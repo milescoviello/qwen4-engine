@@ -1,0 +1,17 @@
+// Q5_K weights x a window of up to 16 tokens on int8 tensor cores; activations as in mmv.cuh.
+#pragma once
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+#include "mmv.cuh"
+
+namespace q4 {
+
+uint64_t tiled_q5k_bytes(int64_t n_out, int K);
+/// Reorders a Q5_K matrix into the tile layout mmv_q5k reads (same bytes).
+void tile_q5k(const uint8_t* src, int64_t n_out, int K, uint8_t* dst, cudaStream_t st);
+/// y[t][o] = W[o] . x[t] for a tiled Q5_K W; n_out a multiple of 16.
+void mmv_q5k(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st);
+
+}  // namespace q4
