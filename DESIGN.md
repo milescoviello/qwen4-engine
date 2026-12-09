@@ -39,8 +39,8 @@ Per layer (40 layers: 30 GDN "linear_attention", 10 QSA "full_attention" at ever
      keys pooled by mean over groups of 4 tokens, RMS-normed, roped at the group start; score per group =
      sum over the 4 heads of relu(q . k) / sqrt(128); top budget / 4 groups (+ the unfinished tail group) are the
      attended tokens. Attention: GQA 16 q heads over 2 kv heads, softmax over the selected tokens, times
-     sigmoid(gate), o_proj 4096 -> 2048. Production budget is 32,768 tokens (Strata's choice; the checkpoint's
-     `indexer_budget` is 2,048: an open question for him, not changed here).
+     sigmoid(gate), o_proj 4096 -> 2048. Budget 2,048 tokens (the checkpoint's `indexer_budget`, the GGUF's
+     `attention.indexer.top_k`; Strata uses the same), so 512 groups + the unfinished tail: at most 2,051 tokens.
 4. Inject: residual = streams + inject_w[s] * mixer_out (per stream s).
 5. MLP hyper-connection: same as 2.
 6. MoE: router 2048 -> 256 (F32), softmax, top 8, renormalized. 8 experts SwiGLU 2048 -> 512 -> 2048 weighted, plus
