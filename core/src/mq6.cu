@@ -93,7 +93,8 @@ __device__ __forceinline__ float sc8(const uint4& v, int g) {
     return (float)(int8_t)((pick(v, g >> 2) >> (8 * (g & 3))) & 0xFF);
 }
 
-template <int NT, int KS>
+// HI: tokens 8..15 present (T > 8); without them the second half of the activation fragment is zeros and not read
+template <int NT, int KS, bool HI>
 __global__ void __launch_bounds__(32 * KS)
     k_mmv_q6k(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ frag,
               const float4* __restrict__ scale, int T, float* __restrict__ y) {
@@ -113,7 +114,7 @@ __global__ void __launch_bounds__(32 * KS)
 #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
             const int kb = sb * 8 + ib;
-            const uint4 f0 = __ldg(f0p + kb * 32), f1 = __ldg(f1p + kb * 32);
+            const uint4 f0 = __ldg(f0p + kb * 32), f1 = HI ? __ldg(f1p + kb * 32) : make_uint4(0, 0, 0, 0);
             const float4 sc = __ldg(scp + kb * 8);
             // per token, the activation sums of the two 16-value groups (for the -32 offset)
             float sx[2][2];
@@ -188,10 +189,15 @@ void tile_q6k(const uint8_t* src, int64_t n_out, int K, uint8_t* dst, cudaStream
 void mmv_q6k(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st) {
     if (n_out % 16 != 0 || K % 256 != 0 || a.K != K || a.T < 1 || a.T > 16)
         throw std::runtime_error("mmv_q6k: bad shape");
-    if (n_out % 32 == 0)
-        k_mmv_q6k<4, 4><<<(unsigned)(n_out / 32), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
+    const bool hi = a.T > 8;
+    if (n_out % 32 == 0 && hi)
+        k_mmv_q6k<4, 4, true><<<(unsigned)(n_out / 32), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
+    else if (n_out % 32 == 0)
+        k_mmv_q6k<4, 4, false><<<(unsigned)(n_out / 32), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
+    else if (hi)
+        k_mmv_q6k<2, 4, true><<<(unsigned)(n_out / 16), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
     else
-        k_mmv_q6k<2, 4><<<(unsigned)(n_out / 16), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
+        k_mmv_q6k<2, 4, false><<<(unsigned)(n_out / 16), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
     check("q6k");
 }
 
