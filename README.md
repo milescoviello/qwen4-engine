@@ -14,7 +14,9 @@ rules for working here.
 
 - `core/`: CUDA C++ (sm_120): GGUF reader, reference path, kernels, tests and benchmarks.
 - `oracle/`: reference dumps from llama.cpp, used only to check results.
+- `train/`: fine-tuning of the DFlash2 drafter on the target's own continuations (PyTorch).
 - `tools/check.sh`: the full local check; needs `Q4_MODEL` (the GGUF), `Q4_DF2` (the drafter pack), `Q4_DF2_VOCAB`
-  (the drafter head's token ids) and the oracle dumps (`Q4_ORACLE_DIR` and `Q4_ORACLE_LONG`, made by `oracle/run.sh`).
+  (the drafter head's token ids), the oracle dumps (`Q4_ORACLE_DIR` and `Q4_ORACLE_LONG`, made by `oracle/run.sh`) and
+  a python with PyTorch (`Q4_TRAIN_PYTHON`).
 
 MIT License, see [LICENSE](LICENSE).

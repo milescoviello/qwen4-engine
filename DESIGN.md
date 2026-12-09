@@ -64,7 +64,8 @@ After the last layer: the mixer hyper-connection (no inject) -> final norm -> he
 
 Drafting: DFlash2 block drafter (5 layers, block 8, reads target layers 19, 23, 27, 31, 35), verified by the target in
 one window of up to 9 tokens. Drafter weights never change the output (every token is checked by the target), so
-the drafter may be stored in any precision.
+the drafter may be stored in any precision. It was trained against the base model; `train/` fine-tunes it on this target's own
+greedy continuations (block cross-entropy over the draft vocabulary plus the selector's over its 16 candidates).
 
 ## Byte budget per verify round (code prompt, measured on Strata 12-08)
 
