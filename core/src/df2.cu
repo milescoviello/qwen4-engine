@@ -1,6 +1,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -21,6 +22,12 @@ namespace {
 constexpr int N = 2048, L = 5, NH = 16, NKV = 2, HD = 128, FF = 6144, WIN = 2048, NG = N / 16, CS = 4 * NG;
 constexpr int RANK = 256, TOPK = 16, TOPP = 32, NTAP = 5, RING = 4096, QKV = (NH + 2 * NKV) * HD;
 constexpr int B = Drafter::kBlock, ND = Drafter::kDrafts, MAXR = Drafter::kMaxRows, MAXS = Drafter::kMaxSessions;
+constexpr int BR = MAXS * B;  // rows of a draft of every session's block
+// A draft's groups in device memory, 4 ints a group (one session's block of B rows): [0] the session, [1] the anchor,
+// [2] the anchor's position
+struct Rings {
+    const float *k[MAXS], *v[MAXS];
+};
 constexpr float EPS = 1e-6f;
 constexpr double THETA = 1e7;
 
@@ -45,11 +52,10 @@ __device__ float block_sum(float v) {
     v = lane < (int)(blockDim.x >> 5) ? s[lane] : 0.0f;
     return warp_sum(v);
 }
-// the block's tokens: the anchor, then mask tokens
-__global__ void k_embed(const uint8_t* E, int type, uint64_t rb, const int* meta, int mask, float* h) {
-    const int anchor = meta[0];
+// each block's tokens: its group's anchor, then mask tokens
+__global__ void k_embed(const uint8_t* E, int type, uint64_t rb, const int* bm, int mask, float* h) {
     const int r = blockIdx.x;
-    const uint8_t* row = E + (uint64_t)(r == 0 ? anchor : mask) * rb;
+    const uint8_t* row = E + (uint64_t)(r % B == 0 ? bm[4 * (r / B) + 1] : mask) * rb;
     for (int i = threadIdx.x; i < N; i += blockDim.x) h[(int64_t)r * N + i] = q4_elem(type, row, i);
 }
 
@@ -62,15 +68,16 @@ __global__ void k_rms(const float* __restrict__ x, const float* __restrict__ w, 
     for (int i = threadIdx.x; i < N; i += blockDim.x) y[(int64_t)blockIdx.x * N + i] = xr[i] * r * w[i];
 }
 
-// The grouped dynamic 2-tap convolution over the block's rows: out[b][c] = resid[b][c] + sum over o in {0, 1} with
-// b - o >= 0 of (base[o][c] + dyn[b][o][c / 16]) x[b - o][c]; dyn rows of CS, this convolution's half at dyn_off.
+// The grouped dynamic 2-tap convolution over each block's rows: out[b][c] = resid[b][c] + sum over o in {0, 1} with
+// row b - o in the same block of (base[o][c] + dyn[b][o][c / 16]) x[b - o][c]; dyn rows of CS, this convolution's half
+// at dyn_off.
 __global__ void k_conv(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_off,
                        const float* __restrict__ base, const float* resid, float* out) {
     const int b = blockIdx.x, c = blockIdx.y * blockDim.x + threadIdx.x;
     float acc = 0.0f;
 #pragma unroll
     for (int o = 0; o < 2; ++o)
-        if (b - o >= 0)
+        if (b % B - o >= 0)
             acc = fmaf(base[o * N + c] + dyn[(int64_t)b * CS + dyn_off + o * NG + c / 16], x[(int64_t)(b - o) * N + c],
                        acc);
     out[(int64_t)b * N + c] = resid != nullptr ? resid[(int64_t)b * N + c] + acc : acc;
@@ -95,12 +102,11 @@ __device__ void norm_rope(float* x, const float* g, int pos) {
     x[d] = d < 64 ? y[d] * c - y[d + 64] * s : y[d] * c + y[d - 64] * s;
 }
 
-// the block's q and k heads (rows of QKV: q heads, k heads, v heads), at positions s + row
-__global__ void k_qk(float* qkv, const float* qn, const float* kn, const int* meta) {
-    const int s = meta[1];
+// each block's q and k heads (rows of QKV: q heads, k heads, v heads), at positions s + row of the block
+__global__ void k_qk(float* qkv, const float* qn, const float* kn, const int* bm) {
     const int r = blockIdx.x, h = blockIdx.y;
     float* x = qkv + (int64_t)r * QKV + h * HD;
-    norm_rope(x, h < NH ? qn : kn, s + r);
+    norm_rope(x, h < NH ? qn : kn, bm[4 * (r / B) + 2] + r % B);
 }
 
 // context rows: k (normed, roped) and v into the ring slot of each row's position; kv rows of [k heads | v heads]
@@ -113,16 +119,18 @@ __global__ void k_ring(float* kv, const float* kn, const int* meta, float* rk, f
     rv[((int64_t)h * RING + slot) * HD + threadIdx.x] = kv[(int64_t)r * 2 * NKV * HD + (NKV + h) * HD + threadIdx.x];
 }
 
-// Attention of the block's rows over the context rows of the window before the block (row r at position s + r sees
-// positions in (s + r - WIN, s)) and all of the block's rows, in chunks of ACH keys of the list [context from
-// s - WIN + 1, then the block]. Block (chunk, kv head) holds the chunk's K and V in shared memory and scores the
-// NH / NKV q heads x B rows that read that kv head, a warp a query, a lane a key; the merge combines the chunks.
+// Attention of each block's rows over the context rows of the window before the block in its session's ring (row r at
+// position s + r sees positions in (s + r - WIN, s)) and all of the block's rows, in chunks of ACH keys of the list
+// [context from s - WIN + 1, then the block]. Grid block (chunk, kv head, ARG rows) holds the chunk's K and V in shared
+// memory and scores the NH / NKV q heads x ARG rows that read that kv head, a warp a query, a lane a key; the merge
+// combines the chunks.
 constexpr int ACH = 32, ARS = HD + 1, AMAXCH = (WIN - 1 + B + ACH - 1) / ACH, ARG = 2;  // ARG rows a block
 __global__ void __launch_bounds__(256)
-    k_attn_part(const float* __restrict__ qkv, const float* __restrict__ rk, const float* __restrict__ rv,
-                const int* meta, float* __restrict__ part) {
+    k_attn_part(const float* __restrict__ qkv, Rings rings, const int* bm, float* __restrict__ part) {
     __shared__ float kvs[2 * ACH * ARS], qs[8][HD];
-    const int ch = blockIdx.x, kvh = blockIdx.y, s = meta[1], lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int g = blockIdx.z * ARG / B, gb = g * B, s = bm[4 * g + 2];
+    const float* __restrict__ rk = rings.k[bm[4 * g]], * __restrict__ rv = rings.v[bm[4 * g]];
+    const int ch = blockIdx.x, kvh = blockIdx.y, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const int lo = max(0, s - WIN + 1), nctx = s - lo, nk = nctx + B, k0 = ch * ACH;
     if (k0 >= nk) return;
     {
@@ -134,10 +142,10 @@ __global__ void __launch_bounds__(256)
             const int i = threadIdx.x + 256 * u, c = i / (HD / 4), d4 = i % (HD / 4), k = k0 + c;
             const float4* ks =
                 reinterpret_cast<const float4*>(k < nctx ? rk + ((int64_t)kvh * RING + ((lo + k) & (RING - 1))) * HD
-                                                         : qkv + (int64_t)(k - nctx) * QKV + (NH + kvh) * HD);
-            const float4* vs =
-                reinterpret_cast<const float4*>(k < nctx ? rv + ((int64_t)kvh * RING + ((lo + k) & (RING - 1))) * HD
-                                                         : qkv + (int64_t)(k - nctx) * QKV + (NH + NKV + kvh) * HD);
+                                                         : qkv + (int64_t)(gb + k - nctx) * QKV + (NH + kvh) * HD);
+            const float4* vs = reinterpret_cast<const float4*>(
+                k < nctx ? rv + ((int64_t)kvh * RING + ((lo + k) & (RING - 1))) * HD
+                         : qkv + (int64_t)(gb + k - nctx) * QKV + (NH + NKV + kvh) * HD);
             const bool in = k < nk;
             kr[u] = in ? ks[d4] : make_float4(0.f, 0.f, 0.f, 0.f);
             vr[u] = in ? vs[d4] : make_float4(0.f, 0.f, 0.f, 0.f);
@@ -160,7 +168,7 @@ __global__ void __launch_bounds__(256)
         float sc = 0.0f;
 #pragma unroll 8
         for (int d = 0; d < HD; ++d) sc += qs[w][d] * kvs[lane * ARS + d];
-        const bool vis = k < nk && (k >= nctx || lo + k > s + r - WIN);
+        const bool vis = k < nk && (k >= nctx || lo + k > s + r % B - WIN);
         sc = vis ? sc : -INFINITY;
         float m = sc;
         for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
@@ -172,7 +180,7 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
             for (int j = 0; j < HD / 32; ++j) o4[j] = fmaf(pc, kvs[(ACH + c) * ARS + lane + 32 * j], o4[j]);
         }
-        float* out = part + (((int64_t)ch * NH + h) * B + r) * (HD + 2);
+        float* out = part + (((int64_t)ch * NH + h) * BR + r) * (HD + 2);
         if (lane == 0) {
             out[0] = m;
             out[1] = l;
@@ -182,10 +190,10 @@ __global__ void __launch_bounds__(256)
     }
 }
 
-__global__ void k_attn_merge(const float* __restrict__ part, const int* meta, float* __restrict__ out) {
-    const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x, s = meta[1];
+__global__ void k_attn_merge(const float* __restrict__ part, const int* bm, float* __restrict__ out) {
+    const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x, s = bm[4 * (r / B) + 2];
     const int nk = s - max(0, s - WIN + 1) + B, nch = (nk + ACH - 1) / ACH;
-    auto at = [&](int ch) { return part + (((int64_t)ch * NH + h) * B + r) * (HD + 2); };
+    auto at = [&](int ch) { return part + (((int64_t)ch * NH + h) * BR + r) * (HD + 2); };
     float M = -INFINITY;
     for (int ch = 0; ch < nch; ++ch) M = fmaxf(M, at(ch)[0]);
     float L = 0.0f, o = 0.0f;
@@ -276,16 +284,22 @@ __global__ void __launch_bounds__(256)
     }
 }
 
-// The selector's greedy walk over the draft rows: row i scores each of its 16 candidates as its logit plus
-// succ[cand] . (pred[prev] * hp[i]), takes the best (and its softmax probability over the 16) and moves on.
+// The selector's greedy walk over block blockIdx.x's draft rows (rows 1 .. ND of it): draft row i scores each of its 16
+// candidates as its logit plus succ[cand] . (pred[prev] * hp[i]), takes the best (and its softmax probability over the
+// 16) and moves on; the session's ND drafts and probabilities.
 __global__ void __launch_bounds__(256)
     k_select(const float* __restrict__ hp, const float* __restrict__ val, const int32_t* __restrict__ tok,
-             const __nv_bfloat16* __restrict__ pred, const __nv_bfloat16* __restrict__ succ, const int* meta,
+             const __nv_bfloat16* __restrict__ pred, const __nv_bfloat16* __restrict__ succ, const int* bm,
              int32_t* drafts, float* probs) {
     __shared__ float vp[RANK], sc[TOPK];
     __shared__ int prev;
-    const int t = threadIdx.x, w = t >> 5, lane = t & 31;
-    if (t == 0) prev = meta[0];
+    const int t = threadIdx.x, w = t >> 5, lane = t & 31, g = blockIdx.x;
+    hp += (int64_t)(g * B + 1) * RANK;
+    val += (int64_t)(g * B + 1) * TOPK;
+    tok += (int64_t)(g * B + 1) * TOPK;
+    drafts += ND * bm[4 * g];
+    probs += ND * bm[4 * g];
+    if (t == 0) prev = bm[4 * g + 1];
     __syncthreads();
     for (int i = 0; i < ND; ++i) {
         vp[t] = __bfloat162float(pred[(int64_t)prev * RANK + t]) * hp[i * RANK + t];
@@ -331,24 +345,30 @@ struct Drafter::Impl {
     float *hidden_norm, *norm;
     __nv_bfloat16 *pred, *succ;
     int32_t* vocab;
-    QAct qt, qa;
+    QAct qt, qa, qb;  // qb: rows MAXR .. of a draft of more than two blocks
     float *fcy, *cxn, *kvy, *h, *xn, *dyn, *xc, *qkvy, *att, *o, *gu, *mlp, *fn, *logits, *partv, *topv, *hsel, *probs,
         *apart;
     int32_t *parti, *topt, *drafts;  // drafts and probs: ND per session
     // each session's round scalars on the device (4 a session: [0] anchor, [1] its position, [2] the first context
     // row's position), staged through pinned memory; the drafter's own stream and, per session, the graphs of a draft
     // and of a context update of n rows
+    // and a draft's groups (bm, 4 ints a group), likewise
     int sessions = 1;
     int32_t *meta = nullptr, *h_meta = nullptr, *h_out = nullptr;  // h_out: drafts then probs (as int32 bits)
+    int32_t *bm = nullptr, *h_bm = nullptr;
     cudaStream_t ds = nullptr;
     cudaEvent_t in = nullptr, out = nullptr, staged = nullptr;
-    cudaGraphExec_t draft_graph[MAXS] = {}, ctx_graph[MAXS][MAXR + 1] = {};
+    cudaGraphExec_t draft_graph[MAXS + 1] = {}, ctx_graph[MAXS][MAXR + 1] = {};
     float* ctx_in = nullptr;  // the context rows' taps, copied in for the graph
 
     void record_context(int n, int sl);
-    void record_draft(int sl);
+    void record_draft(int G);
+    // y[r][o] = W[o] . x[r] for the R rows of x quantized by quant (in halves of MAXR rows)
+    void quant(const float* x, int R, int K, bool swiglu = false);
+    void mm(const uint8_t* W, int rows, int K, int R, float* y);
     // runs `g` on the drafter's stream after the caller's stream reaches here, with session sl's meta from h_meta (and
-    // n rows of taps copied in first when given); then the caller's stream waits for it
+    // n rows of taps copied in first when given), or with the draft groups when sl < 0; then the caller's stream waits
+    // for it
     void run(cudaGraphExec_t g, cudaStream_t st, int sl, const float* taps = nullptr, int n = 0);
 
     std::vector<void*> owned;  // every device allocation, freed with the drafter
@@ -364,6 +384,7 @@ struct Drafter::Impl {
             if (e != nullptr) cudaEventDestroy(e);
         if (ds != nullptr) cudaStreamDestroy(ds);
         if (h_meta != nullptr) cudaFreeHost(h_meta);
+        if (h_bm != nullptr) cudaFreeHost(h_bm);
         if (h_out != nullptr) cudaFreeHost(h_out);
         for (void* p : owned) cudaFree(p);
     }
@@ -491,33 +512,37 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions)
     }
     I.qt.frag = I.dalloc<uint4>(qact_frag_bytes(NTAP * N) / 16);
     I.qt.scale = I.dalloc<float4>(qact_scale_bytes(NTAP * N) / 16);
-    I.qa.frag = I.dalloc<uint4>(qact_frag_bytes(FF) / 16);
-    I.qa.scale = I.dalloc<float4>(qact_scale_bytes(FF) / 16);
+    for (QAct* q : {&I.qa, &I.qb}) {
+        q->frag = I.dalloc<uint4>(qact_frag_bytes(FF) / 16);
+        q->scale = I.dalloc<float4>(qact_scale_bytes(FF) / 16);
+    }
     I.fcy = I.dalloc<float>(MAXR * N);
     I.cxn = I.dalloc<float>(MAXR * N);
     I.kvy = I.dalloc<float>(MAXR * 2 * NKV * HD);
-    I.h = I.dalloc<float>(B * N);
-    I.xn = I.dalloc<float>(B * N);
-    I.dyn = I.dalloc<float>(B * CS);
-    I.xc = I.dalloc<float>(B * N);
-    I.qkvy = I.dalloc<float>(B * QKV);
-    I.att = I.dalloc<float>(B * NH * HD);
-    I.o = I.dalloc<float>(B * N);
-    I.gu = I.dalloc<float>(B * 2 * FF);
-    I.mlp = I.dalloc<float>(B * N);
-    I.fn = I.dalloc<float>(B * N);
-    I.logits = I.dalloc<float>((size_t)ND * I.nvocab);
-    I.partv = I.dalloc<float>(ND * TOPP * TOPK);
-    I.apart = I.dalloc<float>((size_t)AMAXCH * NH * B * (HD + 2));
-    I.parti = I.dalloc<int32_t>(ND * TOPP * TOPK);
-    I.topv = I.dalloc<float>(ND * TOPK);
-    I.topt = I.dalloc<int32_t>(ND * TOPK);
-    I.hsel = I.dalloc<float>(ND * RANK);
+    I.h = I.dalloc<float>(BR * N);
+    I.xn = I.dalloc<float>(BR * N);
+    I.dyn = I.dalloc<float>(BR * CS);
+    I.xc = I.dalloc<float>(BR * N);
+    I.qkvy = I.dalloc<float>(BR * QKV);
+    I.att = I.dalloc<float>(BR * NH * HD);
+    I.o = I.dalloc<float>(BR * N);
+    I.gu = I.dalloc<float>(BR * 2 * FF);
+    I.mlp = I.dalloc<float>(BR * N);
+    I.fn = I.dalloc<float>(BR * N);
+    I.logits = I.dalloc<float>((size_t)BR * I.nvocab);
+    I.partv = I.dalloc<float>(BR * TOPP * TOPK);
+    I.apart = I.dalloc<float>((size_t)AMAXCH * NH * BR * (HD + 2));
+    I.parti = I.dalloc<int32_t>(BR * TOPP * TOPK);
+    I.topv = I.dalloc<float>(BR * TOPK);
+    I.topt = I.dalloc<int32_t>(BR * TOPK);
+    I.hsel = I.dalloc<float>(BR * RANK);
     I.drafts = I.dalloc<int32_t>((size_t)MAXS * ND);
     I.probs = I.dalloc<float>((size_t)MAXS * ND);
     I.meta = I.dalloc<int32_t>(4 * MAXS);
+    I.bm = I.dalloc<int32_t>(4 * MAXS);
     I.ctx_in = I.dalloc<float>((size_t)MAXR * NTAP * N);
     ck(cudaMallocHost(&I.h_meta, 4 * MAXS * sizeof(int32_t)), "pinned");
+    ck(cudaMallocHost(&I.h_bm, 4 * MAXS * sizeof(int32_t)), "pinned");
     ck(cudaMallocHost(&I.h_out, 2 * ND * sizeof(int32_t)), "pinned");
     ck(cudaStreamCreateWithFlags(&I.ds, cudaStreamNonBlocking), "stream");
     for (cudaEvent_t* e : {&I.in, &I.out, &I.staged}) ck(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
@@ -538,13 +563,18 @@ const float* Drafter::final_rows() const {
     return p_->fn;
 }
 const float* Drafter::candidate_logits() const {
-    return p_->topv;
+    return p_->topv + TOPK;
 }
 const int32_t* Drafter::candidate_tokens() const {
-    return p_->topt;
+    return p_->topt + TOPK;
+}
+uint64_t Drafter::draft_bytes() const {
+    const uint64_t layer = tiled_q8_bytes(CS, N) * 2 + tiled_q8_bytes(QKV, N) + tiled_q8_bytes(N, NH * HD) +
+                           tiled_q8_bytes(2 * FF, N) + tiled_q8_bytes(N, FF);
+    return L * layer + tiled_q8_bytes(RANK, N) + tiled_q6k_bytes(p_->nvocab, N);
 }
 const float* Drafter::selector_rows() const {
-    return p_->hsel;
+    return p_->hsel + RANK;
 }
 
 void Drafter::Impl::record_context(int n, int sl) {
@@ -562,42 +592,62 @@ void Drafter::Impl::record_context(int n, int sl) {
     check("context");
 }
 
-void Drafter::Impl::record_draft(int sl) {
-    const int32_t* meta = this->meta + 4 * sl;
-    k_embed<<<B, 256, 0, ds>>>(embd, embd_type, embd_rb, meta, mask, h);
-    k_rms<<<B, 256, 0, ds>>>(h, Ls[0].in_ln, xn);
+void Drafter::Impl::quant(const float* x, int R, int K, bool swiglu) {
+    for (int r = 0; r < R; r += MAXR) {
+        QAct& q = r == 0 ? qa : qb;
+        const int n = std::min(MAXR, R - r);
+        if (swiglu)
+            quantize_act_batch(x + (int64_t)r * 2 * K, n, K, q, nullptr, 1, 0, true, ds);
+        else
+            quantize_act(x + (int64_t)r * K, n, K, q, ds);
+    }
+}
+void Drafter::Impl::mm(const uint8_t* W, int rows, int K, int R, float* y) {
+    for (int r = 0; r < R; r += MAXR) mmv_q8(W, rows, K, r == 0 ? qa : qb, y + (int64_t)r * rows, ds);
+}
+
+// a draft of G groups (one session's block each): the blocks' rows together through every layer, the head and top 16
+// of every row, then each session's selector walk
+void Drafter::Impl::record_draft(int G) {
+    const int R = G * B;
+    k_embed<<<R, 256, 0, ds>>>(embd, embd_type, embd_rb, bm, mask, h);
+    k_rms<<<R, 256, 0, ds>>>(h, Ls[0].in_ln, xn);
     for (int l = 0; l < L; ++l) {
         const Layer& y = Ls[l];
         const float* next = l + 1 < L ? Ls[l + 1].in_ln : norm;
-        quantize_act(xn, B, N, qa, ds);
-        mmv_q8(y.akp, CS, N, qa, dyn, ds);
-        k_conv<<<dim3(B, N / 256), 256, 0, ds>>>(xn, dyn, 0, y.abase, nullptr, xc);
-        quantize_act(xc, B, N, qa, ds);
-        mmv_q8(y.qkv, QKV, N, qa, qkvy, ds);
-        k_qk<<<dim3(B, NH + NKV), HD, 0, ds>>>(qkvy, y.qn, y.kn, meta);
-        k_attn_part<<<dim3(AMAXCH, NKV, B / ARG), 256, 0, ds>>>(qkvy, y.rk[sl], y.rv[sl], meta, apart);
-        k_attn_merge<<<dim3(NH, B), HD, 0, ds>>>(apart, meta, att);
-        quantize_act(att, B, NH * HD, qa, ds);
-        mmv_q8(y.o, N, NH * HD, qa, o, ds);
-        k_conv<<<dim3(B, N / 256), 256, 0, ds>>>(o, dyn, CS / 2, y.abase + 2 * N, h, h);
-        k_rms<<<B, 256, 0, ds>>>(h, y.post_ln, xn);
-        quantize_act(xn, B, N, qa, ds);
-        mmv_q8(y.mkp, CS, N, qa, dyn, ds);
-        k_conv<<<dim3(B, N / 256), 256, 0, ds>>>(xn, dyn, 0, y.mbase, nullptr, xc);
-        quantize_act(xc, B, N, qa, ds);
-        mmv_q8(y.gu, 2 * FF, N, qa, gu, ds);
-        quantize_act_batch(gu, B, FF, qa, nullptr, 1, 0, true, ds);
-        mmv_q8(y.down, N, FF, qa, mlp, ds);
-        k_conv<<<dim3(B, N / 256), 256, 0, ds>>>(mlp, dyn, CS / 2, y.mbase + 2 * N, h, h);
-        k_rms<<<B, 256, 0, ds>>>(h, next, l + 1 < L ? xn : fn);
+        Rings rings;
+        for (int i = 0; i < MAXS; ++i) rings.k[i] = y.rk[i], rings.v[i] = y.rv[i];
+        quant(xn, R, N);
+        mm(y.akp, CS, N, R, dyn);
+        k_conv<<<dim3(R, N / 256), 256, 0, ds>>>(xn, dyn, 0, y.abase, nullptr, xc);
+        quant(xc, R, N);
+        mm(y.qkv, QKV, N, R, qkvy);
+        k_qk<<<dim3(R, NH + NKV), HD, 0, ds>>>(qkvy, y.qn, y.kn, bm);
+        k_attn_part<<<dim3(AMAXCH, NKV, R / ARG), 256, 0, ds>>>(qkvy, rings, bm, apart);
+        k_attn_merge<<<dim3(NH, R), HD, 0, ds>>>(apart, bm, att);
+        quant(att, R, NH * HD);
+        mm(y.o, N, NH * HD, R, o);
+        k_conv<<<dim3(R, N / 256), 256, 0, ds>>>(o, dyn, CS / 2, y.abase + 2 * N, h, h);
+        k_rms<<<R, 256, 0, ds>>>(h, y.post_ln, xn);
+        quant(xn, R, N);
+        mm(y.mkp, CS, N, R, dyn);
+        k_conv<<<dim3(R, N / 256), 256, 0, ds>>>(xn, dyn, 0, y.mbase, nullptr, xc);
+        quant(xc, R, N);
+        mm(y.gu, 2 * FF, N, R, gu);
+        quant(gu, R, FF, true);
+        mm(y.down, N, FF, R, mlp);
+        k_conv<<<dim3(R, N / 256), 256, 0, ds>>>(mlp, dyn, CS / 2, y.mbase + 2 * N, h, h);
+        k_rms<<<R, 256, 0, ds>>>(h, next, l + 1 < L ? xn : fn);
     }
-    // rows 1..7 of the final norm: the head over the draft vocabulary, its top 16, the selector
-    quantize_act(fn + N, ND, N, qa, ds);
-    mmv_q6k(head, nvocab, N, qa, logits, ds);
-    mmv_q8(hp, RANK, N, qa, hsel, ds);
-    k_top16<<<dim3(ND, TOPP), 256, 0, ds>>>(logits, nullptr, nvocab / TOPP, nullptr, partv, parti);
-    k_top16<<<dim3(ND, 1), 256, 0, ds>>>(partv, parti, TOPP * TOPK, vocab, topv, topt);
-    k_select<<<1, 256, 0, ds>>>(hsel, topv, topt, pred, succ, meta, drafts + ND * sl, probs + ND * sl);
+    // every row of the final norm: the head over the draft vocabulary, its top 16, the selector projection
+    quant(fn, R, N);
+    for (int r = 0; r < R; r += MAXR) {
+        mmv_q6k(head, nvocab, N, r == 0 ? qa : qb, logits + (int64_t)r * nvocab, ds);
+        mmv_q8(hp, RANK, N, r == 0 ? qa : qb, hsel + (int64_t)r * RANK, ds);
+    }
+    k_top16<<<dim3(R, TOPP), 256, 0, ds>>>(logits, nullptr, nvocab / TOPP, nullptr, partv, parti);
+    k_top16<<<dim3(R, 1), 256, 0, ds>>>(partv, parti, TOPP * TOPK, vocab, topv, topt);
+    k_select<<<G, 256, 0, ds>>>(hsel, topv, topt, pred, succ, bm, drafts, probs);
     check("draft");
 }
 
@@ -608,7 +658,10 @@ void Drafter::Impl::run(cudaGraphExec_t g, cudaStream_t st, int sl, const float*
     }
     if (taps != nullptr)
         ck(cudaMemcpyAsync(ctx_in, taps, (size_t)n * NTAP * N * sizeof(float), cudaMemcpyDeviceToDevice, ds), "taps");
-    ck(cudaMemcpyAsync(meta + 4 * sl, h_meta + 4 * sl, 4 * sizeof(int32_t), cudaMemcpyHostToDevice, ds), "meta");
+    if (sl >= 0)
+        ck(cudaMemcpyAsync(meta + 4 * sl, h_meta + 4 * sl, 4 * sizeof(int32_t), cudaMemcpyHostToDevice, ds), "meta");
+    else
+        ck(cudaMemcpyAsync(bm, h_bm, 4 * MAXS * sizeof(int32_t), cudaMemcpyHostToDevice, ds), "draft groups");
     ck(cudaEventRecord(staged, ds), "meta");
     ck(cudaGraphLaunch(g, ds), "launch");
     if (st != ds) {
@@ -640,13 +693,25 @@ void Drafter::context(const float* taps, int n, int pos0, cudaStream_t st, int s
 }
 
 void Drafter::draft(int anchor, int s, int slot) {
+    draft_batch(&slot, &anchor, &s, 1);
+}
+
+void Drafter::draft_batch(const int* slots, const int* anchors, const int* s, int G) {
     Impl& I = *p_;
-    if (slot < 0 || slot >= I.sessions) throw std::runtime_error("drafter: no such session");
-    capture(I.ds, &I.draft_graph[slot], [&] { I.record_draft(slot); });
+    if (G < 1 || G > MAXS) throw std::runtime_error("drafter: 1 to 4 sessions a draft");
+    for (int g = 0; g < G; ++g) {
+        if (slots[g] < 0 || slots[g] >= I.sessions) throw std::runtime_error("drafter: no such session");
+        for (int h = 0; h < g; ++h)
+            if (slots[h] == slots[g]) throw std::runtime_error("drafter: a session twice in one draft");
+    }
+    capture(I.ds, &I.draft_graph[G], [&] { I.record_draft(G); });
     ck(cudaEventSynchronize(I.staged), "staging");
-    I.h_meta[4 * slot] = anchor;
-    I.h_meta[4 * slot + 1] = s;
-    I.run(I.draft_graph[slot], I.ds, slot);
+    for (int g = 0; g < G; ++g) {
+        I.h_bm[4 * g] = slots[g];
+        I.h_bm[4 * g + 1] = anchors[g];
+        I.h_bm[4 * g + 2] = s[g];
+    }
+    I.run(I.draft_graph[G], I.ds, -1);
 }
 
 void Drafter::read(int32_t* drafts, float* probs, int slot) {

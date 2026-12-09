@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
     uint8_t* embd;
     CK(cudaMalloc(&embd, et.bytes));
     CK(cudaMemcpy(embd, f.data(et), et.bytes, cudaMemcpyHostToDevice));
-    q4::Drafter dr(argv[1], q4::DrafterTarget{embd, (int)et.type, erb, &f, argv[3]});
+    q4::Drafter dr(argv[1], q4::DrafterTarget{embd, (int)et.type, erb, &f, argv[3]}, q4::Drafter::kMaxSessions);
     const int nctx = 24, anchor = 1000, s = nctx;
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -288,12 +288,22 @@ int main(int argc, char** argv) {
         return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20;
     };
     const double ctx_us = time_us([&] { dr.context(dtaps, 4, nctx, nullptr); });
+    const double gb = dr.draft_bytes() / 1e9;
+    auto rate = [&](double us) { return gb / (us * 1e-6); };
     const double draft_us = time_us([&] { dr.draft(anchor, s); });
-    std::printf("context of 4 rows %.1f us, draft %.1f us (graphs, back to back)\n", ctx_us, draft_us);
+    // every session's block in one draft (sessions 1.. on empty rings)
+    const int slots[4] = {0, 1, 2, 3}, anchors[4] = {anchor, anchor, anchor, anchor}, at[4] = {s, s, s, s};
+    const double draft4_us = time_us([&] { dr.draft_batch(slots, anchors, at, 4); });
+    std::printf(
+        "context of 4 rows %.1f us; draft of one block %.1f us (%.1f GB/s, %.1f%% of 862), of four %.1f us "
+        "(%.1f GB/s, %.1f%%); %.3f GB of weights (graphs, back to back)\n",
+        ctx_us, draft_us, rate(draft_us), 100 * rate(draft_us) / 862, draft4_us, rate(draft4_us),
+        100 * rate(draft4_us) / 862, gb);
     // the same at a full window: context rows up to position 2047, the block after them
     for (int r = nctx; r < 2047; r += 16) dr.context(dtaps, std::min(16, 2047 - r), r, nullptr);
     const double long_us = time_us([&] { dr.draft(anchor, 2047); });
-    std::printf("draft after 2047 context rows %.1f us\n", long_us);
+    std::printf("draft after 2047 context rows %.1f us (%.1f GB/s, %.1f%% of 862)\n", long_us, rate(long_us),
+                100 * rate(long_us) / 862);
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

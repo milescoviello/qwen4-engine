@@ -6,7 +6,7 @@
 // Q4_SKIP_GREEDY=1 runs only the drafted pass (no equality check), Q4_VRAM_CELLS=N keeps N K/V cells a layer in VRAM
 // and the rest in pinned host memory; the context fits the prompt and N. Q4_SESSIONS=n (2 to 4) runs n sessions on
 // the prompt cut 5 tokens shorter each: each alone by plain greedy as session 0, then all of them together in batched
-// steps with the drafter; each must give its plain greedy tokens.
+// steps (one draft and one verify a step for every session); each must give its plain greedy tokens.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -90,10 +90,11 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
         float pb[K];
         int Ts[MAXS] = {};
         const int32_t* tk[MAXS] = {};
-        int live = 0;
+        int live = 0, sl[MAXS], an[MAXS], at[MAXS];
         for (int s = 0; s < ns; ++s)
-            if ((int)out[s].size() < n) d.draft(out[s].back(), pos[s], s), ++live;
+            if ((int)out[s].size() < n) sl[live] = s, an[live] = out[s].back(), at[live] = pos[s], ++live;
         if (live == 0) break;
+        d.draft_batch(sl, an, at, live);
         for (int s = 0; s < ns; ++s) {
             if ((int)out[s].size() >= n) continue;
             d.read(dr[s], pb, s);

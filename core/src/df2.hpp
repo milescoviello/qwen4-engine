@@ -36,6 +36,9 @@ public:
     /// The block after `anchor` (the session's newest target token, at position s), after the drafter's earlier work
     /// only: kDrafts tokens and the selector's probability of each.
     void draft(int anchor, int s, int slot = 0);
+    /// One draft of G sessions' blocks together (session slots[g] after anchors[g] at position s[g]), the weights read
+    /// once for all of them; read() then gives each session's drafts.
+    void draft_batch(const int* slots, const int* anchors, const int* s, int G);
     /// Waits for the drafter's work and copies the session's last draft (kDrafts tokens and probabilities) to the host.
     void read(int32_t* drafts, float* probs, int slot = 0);
     const int32_t* drafts() const;
@@ -46,6 +49,8 @@ public:
     const float* candidate_logits() const;
     const int32_t* candidate_tokens() const;
     const float* selector_rows() const;
+    /// Bytes of weights one draft reads (every matrix once, whatever its sessions).
+    uint64_t draft_bytes() const;
 
     struct Impl;
 
