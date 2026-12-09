@@ -1,6 +1,6 @@
 """Builds the drafter's training prompts: chat-formatted Qwen4 prompts, one line of comma-separated token ids each.
 
-    python3 train/prompts.py OUT.ids N_TASKS SOURCE_DIR [SOURCE_DIR ...]
+    python3 train/prompts.py OUT.ids N_TASKS SEED SOURCE_DIR [SOURCE_DIR ...]
 
 Half are coding and general tasks; half put a source file from the given directories in front of a request about
 it, the way an agent's tool results do. Both thinking off and on, with a plain or an agent system prompt. Token ids
@@ -87,13 +87,13 @@ def tokenize(text):
 
 
 def main():
-    if len(sys.argv) < 4:
-        sys.exit("usage: prompts.py OUT.ids N_TASKS SOURCE_DIR [SOURCE_DIR ...]")
-    out, n = sys.argv[1], int(sys.argv[2])
-    files = sources(sys.argv[3:])
+    if len(sys.argv) < 5:
+        sys.exit("usage: prompts.py OUT.ids N_TASKS SEED SOURCE_DIR [SOURCE_DIR ...]")
+    out, n, seed = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+    files = sources(sys.argv[4:])
     if not files:
         sys.exit("prompts.py: no source files in the given directories")
-    rng = random.Random(7)
+    rng = random.Random(seed)
     lines = []
     for i in range(n):
         think = rng.random() < 0.5
