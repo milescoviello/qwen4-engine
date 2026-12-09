@@ -17,6 +17,10 @@ rules for working here.
 - `oracle/`: reference dumps from llama.cpp, used only to check results.
 - `train/`: fine-tuning of the DFlash2 drafter on the target's own continuations (PyTorch).
 - `crates/tokenizer`: the tokenizer and chat template in Rust, equal to llama.cpp's ids and the GGUF's template.
+- `crates/server` (`q4serve`): the Anthropic Messages API (streaming, thinking, tool use) for Claude Code, four
+  sessions batched, each request on the session holding the longest shared prefix. `Q4_MODEL`, `Q4_DF2` and
+  `Q4_DF2_VOCAB` name the files; `Q4_PORT` (8092), `Q4_SESSIONS` (4), `Q4_CTX` (cells a session, 262144) and
+  `Q4_VRAM_CELLS` set it up. `crates/q4sys` binds the C interface.
 - `tools/check.sh`: the full local check; needs `Q4_MODEL` (the GGUF), `Q4_DF2` (the drafter pack), `Q4_DF2_VOCAB`
   (the drafter head's token ids), the oracle dumps (`Q4_ORACLE_DIR` and `Q4_ORACLE_LONG`, made by `oracle/run.sh`) and
   a python with PyTorch (`Q4_TRAIN_PYTHON`).
