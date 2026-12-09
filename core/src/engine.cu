@@ -164,14 +164,18 @@ struct Engine::Impl {
 
     // the mix; with proj, first that projection of the int8 input in qa, added into the streams with the inject
     // logits of the mix before (loinj rows of inj_stride)
+    // with moe_inj_stride > 0 instead, first the last MoE phase's sum, added with the inject logits of the mix before
+    // it
     void hc(const Weight& norm, const Weight& down, const Weight& up, int T, const Weight* proj = nullptr,
-            int inj_stride = 0) {
+            int inj_stride = 0, int moe_inj_stride = 0) {
         if (down.type != (int)TensorType::BF16 || up.type != (int)TensorType::BF16)
             throw std::runtime_error("engine: hyper-connection matrices must be BF16");
         HcProj p;
         if (proj != nullptr) p = HcProj{proj->d, proj->K, qa.frag, qa.scale, loinj + LR, inj_stride};
+        const HcMoeSum m{ms.down, ms.topw, ms.slot_of, ms.shw, ms.count, loinj + LR, moe_inj_stride};
         hc_mix(res, f32(norm), reinterpret_cast<const uint16_t*>(down.d), (int)down.rows,
-               reinterpret_cast<const uint16_t*>(up.d), T, hcs, loinj, mixed, proj ? &p : nullptr, st);
+               reinterpret_cast<const uint16_t*>(up.d), T, hcs, loinj, mixed, proj ? &p : nullptr,
+               moe_inj_stride > 0 ? &m : nullptr, st);
     }
 
     // the window's n-gram rows from the host table into pinned memory (depends only on the token ids)
@@ -335,8 +339,17 @@ struct Engine::Impl {
         const int l0 = part == 0 ? 0 : ple_first, l1 = part == 0 ? ple_first : (int)L.size();
         for (int il = l0; il < l1; ++il) {
             Layer& l = L[il];
-            if (l.ple) ple(l, T);
-            hc(l.hcan, l.hcadi, l.hcaup, T);
+            // the MoE phase before this layer leaves its sum for this layer's first mix, except before the PLE layer
+            // (which reads the streams first)
+            const int moe_stride = il > 0 ? (int)L[il - 1].hcfdi.rows : 0;
+            if (l.ple) {
+                if (il > 0) {
+                    moe_combine(ms, T, out, st);
+                    op_hc_combine(res, out, loinj + LR, moe_stride, T, st);
+                }
+                ple(l, T);
+            }
+            hc(l.hcan, l.hcadi, l.hcaup, T, nullptr, 0, l.ple ? 0 : moe_stride);
             if (tap_slot[il] >= 0)
                 ck(cudaMemcpy2DAsync(tapbuf + (size_t)tap_slot[il] * NE, opt.taps.size() * NE * sizeof(float), mixed,
                                      NE * sizeof(float), NE * sizeof(float), T, cudaMemcpyDeviceToDevice, st),
@@ -346,11 +359,10 @@ struct Engine::Impl {
             else
                 qsa(l, il, T);
             hc(l.hcfn, l.hcfdi, l.hcfup, T, l.recr ? &l.sout : &l.wo, (int)l.hcadi.rows);
-            moe_forward(l.moe, mixed, T, ms, out, st);
-            op_hc_combine(res, out, loinj + LR, (int)l.hcfdi.rows, T, st);
+            moe_forward(l.moe, mixed, T, ms, nullptr, st);
         }
         if (part == 0) return;
-        hc(ohn, ohd, ohu, T);
+        hc(ohn, ohd, ohu, T, nullptr, 0, (int)L.back().hcfdi.rows);
         matmul(head, mixed, T, logits);
     }
 };

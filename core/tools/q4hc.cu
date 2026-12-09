@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
         const uint16_t* hd = reinterpret_cast<const uint16_t*>(f.data(td));
         const uint16_t* hu = reinterpret_cast<const uint16_t*>(f.data(tu));
         for (int T : {1, 4, 8, 9, 16}) {
-            q4::hc_mix(res, norm, down, rows, up, T, s, lo, mixed, nullptr, nullptr);
+            q4::hc_mix(res, norm, down, rows, up, T, s, lo, mixed, nullptr, nullptr, nullptr);
             CK(cudaDeviceSynchronize());
             std::vector<float> hl((size_t)T * rows), hm((size_t)T * NE);
             CK(cudaMemcpy(hl.data(), lo, hl.size() * 4, cudaMemcpyDeviceToHost));
@@ -136,7 +136,7 @@ int main(int argc, char** argv) {
             compare(hl, rl, rel_l, max_l, bad);
             compare(hm, rm, rel_m, max_m, bad);
             const double us = q4bench::kernel_us(
-                [&](cudaStream_t st) { q4::hc_mix(res, norm, down, rows, up, T, s, lo, mixed, nullptr, st); });
+                [&](cudaStream_t st) { q4::hc_mix(res, norm, down, rows, up, T, s, lo, mixed, nullptr, nullptr, st); });
             const double gbs = (double)(td.bytes + tu.bytes) / (us * 1e3);
             const bool ok = bad == 0 && rel_l <= 1e-4 && rel_m <= 1e-4 && max_l <= 1e-3 && max_m <= 1e-3;
             failures += !ok;
