@@ -30,12 +30,6 @@ void ck(cudaError_t e, const char* what) {
 void check(const char* what) {
     ck(cudaGetLastError(), what);
 }
-template <class P>
-P* dalloc(size_t n) {
-    P* p = nullptr;
-    ck(cudaMalloc(&p, n * sizeof(P)), "alloc");
-    return p;
-}
 
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -304,7 +298,19 @@ struct Drafter::Impl {
     float *fcy, *cxn, *kvy, *h, *xn, *dyn, *xc, *qkvy, *att, *o, *gu, *mlp, *fn, *logits, *partv, *topv, *hsel, *probs;
     int32_t *parti, *topt, *drafts;
 
+    std::vector<void*> owned;  // every device allocation, freed with the drafter
+
     explicit Impl(const std::string& path) : pack(path) {}
+    ~Impl() {
+        for (void* p : owned) cudaFree(p);
+    }
+    template <class P>
+    P* dalloc(size_t n) {
+        P* p = nullptr;
+        ck(cudaMalloc(&p, n * sizeof(P)), "alloc");
+        owned.push_back(p);
+        return p;
+    }
 
     float* f32(const std::string& name, int64_t elems) {
         const Df2Tensor& t = pack.need(name);
@@ -323,7 +329,8 @@ struct Drafter::Impl {
             raw.insert(raw.end(), pack.data(t), pack.data(t) + t.bytes);
             rows += t.rows;
         }
-        uint8_t* r = dalloc<uint8_t>(raw.size());
+        uint8_t* r = nullptr;
+        ck(cudaMalloc(&r, raw.size()), "upload");
         uint8_t* w = dalloc<uint8_t>(tiled_q8_bytes(rows, K));
         ck(cudaMemcpy(r, raw.data(), raw.size(), cudaMemcpyHostToDevice), "upload");
         tile_q8(r, rows, K, w, nullptr);
@@ -371,8 +378,8 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg) : p_(new Impl
         y.kn = I.f32(p + "self_attn.k_norm.weight", HD);
         y.abase = I.f32(p + "attention_conv.base_kernel", 4 * N);
         y.mbase = I.f32(p + "mlp_conv.base_kernel", 4 * N);
-        y.rk = dalloc<float>((size_t)NKV * RING * HD);
-        y.rv = dalloc<float>((size_t)NKV * RING * HD);
+        y.rk = I.dalloc<float>((size_t)NKV * RING * HD);
+        y.rv = I.dalloc<float>((size_t)NKV * RING * HD);
         ck(cudaMemset(y.rk, 0, (size_t)NKV * RING * HD * 4), "ring");
         ck(cudaMemset(y.rv, 0, (size_t)NKV * RING * HD * 4), "ring");
     }
@@ -382,7 +389,7 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg) : p_(new Impl
           {&I.succ, "candidate_selector.successor_codebook"}}) {
         const Df2Tensor& t = pk.need(name);
         if (t.dtype != "bf16" || t.cols != RANK) throw std::runtime_error(std::string("drafter: unexpected ") + name);
-        *dst = dalloc<__nv_bfloat16>((size_t)t.rows * RANK);
+        *dst = I.dalloc<__nv_bfloat16>((size_t)t.rows * RANK);
         ck(cudaMemcpy(*dst, pk.data(t), t.bytes, cudaMemcpyHostToDevice), name);
     }
     // the head rows of the draft vocabulary, gathered from the target's GGUF and tiled
@@ -405,40 +412,41 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg) : p_(new Impl
         }
         I.nvocab = (int)ids.size();
         if (I.nvocab % TOPP != 0) throw std::runtime_error("drafter: the draft vocabulary must split into 32 parts");
-        uint8_t* raw = dalloc<uint8_t>(rows.size());
+        uint8_t* raw = nullptr;
+        ck(cudaMalloc(&raw, rows.size()), "head rows");
         ck(cudaMemcpy(raw, rows.data(), rows.size(), cudaMemcpyHostToDevice), "head rows");
-        I.head = dalloc<uint8_t>(tiled_q6k_bytes(I.nvocab, N));
+        I.head = I.dalloc<uint8_t>(tiled_q6k_bytes(I.nvocab, N));
         tile_q6k(raw, I.nvocab, N, I.head, nullptr);
         ck(cudaDeviceSynchronize(), "head tile");
         cudaFree(raw);
-        I.vocab = dalloc<int32_t>(ids.size());
+        I.vocab = I.dalloc<int32_t>(ids.size());
         ck(cudaMemcpy(I.vocab, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "vocab");
     }
-    I.qt.frag = dalloc<uint4>(qact_frag_bytes(NTAP * N) / 16);
-    I.qt.scale = dalloc<float4>(qact_scale_bytes(NTAP * N) / 16);
-    I.qa.frag = dalloc<uint4>(qact_frag_bytes(FF) / 16);
-    I.qa.scale = dalloc<float4>(qact_scale_bytes(FF) / 16);
-    I.fcy = dalloc<float>(MAXR * N);
-    I.cxn = dalloc<float>(MAXR * N);
-    I.kvy = dalloc<float>(MAXR * 2 * NKV * HD);
-    I.h = dalloc<float>(B * N);
-    I.xn = dalloc<float>(B * N);
-    I.dyn = dalloc<float>(B * CS);
-    I.xc = dalloc<float>(B * N);
-    I.qkvy = dalloc<float>(B * QKV);
-    I.att = dalloc<float>(B * NH * HD);
-    I.o = dalloc<float>(B * N);
-    I.gu = dalloc<float>(B * 2 * FF);
-    I.mlp = dalloc<float>(B * N);
-    I.fn = dalloc<float>(B * N);
-    I.logits = dalloc<float>((size_t)ND * I.nvocab);
-    I.partv = dalloc<float>(ND * TOPP * TOPK);
-    I.parti = dalloc<int32_t>(ND * TOPP * TOPK);
-    I.topv = dalloc<float>(ND * TOPK);
-    I.topt = dalloc<int32_t>(ND * TOPK);
-    I.hsel = dalloc<float>(ND * RANK);
-    I.drafts = dalloc<int32_t>(ND);
-    I.probs = dalloc<float>(ND);
+    I.qt.frag = I.dalloc<uint4>(qact_frag_bytes(NTAP * N) / 16);
+    I.qt.scale = I.dalloc<float4>(qact_scale_bytes(NTAP * N) / 16);
+    I.qa.frag = I.dalloc<uint4>(qact_frag_bytes(FF) / 16);
+    I.qa.scale = I.dalloc<float4>(qact_scale_bytes(FF) / 16);
+    I.fcy = I.dalloc<float>(MAXR * N);
+    I.cxn = I.dalloc<float>(MAXR * N);
+    I.kvy = I.dalloc<float>(MAXR * 2 * NKV * HD);
+    I.h = I.dalloc<float>(B * N);
+    I.xn = I.dalloc<float>(B * N);
+    I.dyn = I.dalloc<float>(B * CS);
+    I.xc = I.dalloc<float>(B * N);
+    I.qkvy = I.dalloc<float>(B * QKV);
+    I.att = I.dalloc<float>(B * NH * HD);
+    I.o = I.dalloc<float>(B * N);
+    I.gu = I.dalloc<float>(B * 2 * FF);
+    I.mlp = I.dalloc<float>(B * N);
+    I.fn = I.dalloc<float>(B * N);
+    I.logits = I.dalloc<float>((size_t)ND * I.nvocab);
+    I.partv = I.dalloc<float>(ND * TOPP * TOPK);
+    I.parti = I.dalloc<int32_t>(ND * TOPP * TOPK);
+    I.topv = I.dalloc<float>(ND * TOPK);
+    I.topt = I.dalloc<int32_t>(ND * TOPK);
+    I.hsel = I.dalloc<float>(ND * RANK);
+    I.drafts = I.dalloc<int32_t>(ND);
+    I.probs = I.dalloc<float>(ND);
 }
 
 Drafter::~Drafter() = default;
