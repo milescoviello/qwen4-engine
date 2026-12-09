@@ -5,6 +5,7 @@
 // visibility rule worked out on the host. Cases cover short windows (every pool picked), ties at the boundary, zero
 // scores, and caches to 262k cells; then the speed of both at contexts to 1M cells.
 //   q4attn
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -39,16 +40,86 @@ __host__ __device__ float hval(uint64_t i) {
     z ^= z >> 31;
     return (float)(z >> 40) * (2.0f / 16777216.0f) - 1.0f;
 }
-__global__ void k_fill(float* x, int64_t n, uint64_t seed) {
+// a random NVFP4 cache: code bytes from the hash, scales E4M3 0x28 .. 0x3f (0.125 to 1.875)
+__host__ __device__ uint8_t nvbyte(uint64_t seed, int64_t i) {
+    const uint32_t r = (uint32_t)((hval(seed + (uint64_t)i) + 1.0f) * 8388608.0f);
+    return i % q4::qsa::KVROW < AD / 2 ? (uint8_t)r : (uint8_t)(0x28 + r % 24);
+}
+__global__ void k_fill(uint8_t* x, int64_t n, uint64_t seed) {
     for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x)
-        x[i] = hval(seed + (uint64_t)i);
+        x[i] = nvbyte(seed, i);
 }
 constexpr uint64_t KSEED = 1ull << 40, VSEED = 2ull << 40;
+float e2m1f(uint32_t c) {
+    const uint32_t l = c & 7u;
+    const float m = l < 4u ? 0.5f * l : l < 6u ? (float)l - 2.0f : 2.0f * l - 8.0f;
+    return c & 8u ? -m : m;
+}
 uint8_t f2e(float x) {
     return __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
 }
 float e2f(uint8_t b) {
     return __half2float(__half(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3)));
+}
+
+// The NVFP4 writer against the host's FlashInfer quantizer, bit for bit, on random rows and edge cases: zeros, a
+// negative zero, values below the smallest scale, values past the largest (saturating), exact rounding ties.
+int kv_test(bool perturb) {
+    constexpr int T = 16, KR = q4::qsa::KVROW;
+    std::mt19937 rng(9);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x((size_t)T * AKV * AD);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = nd(rng) * std::exp2((float)(i / 16 % 24) - 12.0f);
+    for (int j = 0; j < 16; ++j) {
+        x[j] = 0.0f;                                   // group 0: zeros
+        x[16 + j] = j == 3 ? -0.0f : 0.0f;             // group 1: a negative zero
+        x[32 + j] = 1e-12f * (j + 1);                  // group 2: under the smallest scale
+        x[48 + j] = 5000.0f * (j % 2 ? 1.0f : -1.0f);  // group 3: past the largest
+        x[64 + j] = j == 0 ? 6.0f : 0.25f * j;         // group 4: amax 6, scale 1, ties at 0.25, 0.75, ...
+    }
+    float* d_x;
+    uint8_t *d_c, *d_c2;  // K gets the first T / 2 rows, V the rest
+    int* d_pos;
+    const int pos = 3;
+    CK(cudaMalloc(&d_x, x.size() * 4));
+    CK(cudaMalloc(&d_c, (size_t)(pos + T) * AKV * KR));
+    CK(cudaMalloc(&d_c2, (size_t)(pos + T) * AKV * KR));
+    CK(cudaMalloc(&d_pos, 4));
+    CK(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pos, &pos, 4, cudaMemcpyHostToDevice));
+    q4::op_store_kv(d_x, d_x + (size_t)T * AKV * AD / 2, d_c, d_c2, d_pos, T / 2, nullptr);
+    std::vector<uint8_t> got((size_t)T * AKV * KR);
+    CK(cudaMemcpy(got.data(), d_c + (size_t)pos * AKV * KR, got.size() / 2, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(got.data() + got.size() / 2, d_c2 + (size_t)pos * AKV * KR, got.size() / 2, cudaMemcpyDeviceToHost));
+    if (perturb) got[200] ^= 0x10;
+    long bad = 0;
+    for (int r = 0; r < T * AKV; ++r)
+        for (int g = 0; g < AD / 16; ++g) {
+            float xb[16], amax = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                xb[j] = __bfloat162float(__float2bfloat16_rn(x[(size_t)r * AD + 16 * g + j]));
+                amax = std::max(amax, std::fabs(xb[j]));
+            }
+            const uint8_t sf = f2e(amax > 0.0f ? amax / 6.0f : 0.0f);
+            const float sfr = e2f(sf), os = amax > 0.0f && sfr > 0.0f ? 1.0f / sfr : 0.0f;
+            bad += got[(size_t)r * KR + AD / 2 + g] != sf;
+            for (int j = 0; j < 16; ++j) {
+                const float v = xb[j] * os, a = std::fabs(v);
+                const uint32_t c = !(a > 0.25f) ? 0u
+                                   : a < 0.75f  ? 1u
+                                   : a <= 1.25f ? 2u
+                                   : a < 1.75f  ? 3u
+                                   : a <= 2.5f  ? 4u
+                                   : a < 3.5f   ? 5u
+                                   : a <= 5.0f  ? 6u
+                                                : 7u;
+                const uint32_t want = (std::signbit(v) ? 8u : 0u) | c;
+                bad += (got[(size_t)r * KR + 8 * g + j / 2] >> (4 * (j % 2)) & 15u) != want;
+            }
+        }
+    std::printf("nvfp4 writer: %d rows, %ld values or scales off\n", T * AKV, bad);
+    for (void* p : {(void*)d_x, (void*)d_c, (void*)d_c2, (void*)d_pos}) cudaFree(p);
+    return bad == 0 ? 0 : 1;
 }
 
 // The pooled keys of a run of windows (one cut back, as after a verify) against the host's: E4M3 of the mean of the
@@ -124,7 +195,7 @@ struct Case {
 }  // namespace
 
 int main() {
-    constexpr int MAXC = 1 << 20, KVC = 262144 + 64, NP = MAXC / IGROUP;
+    constexpr int MAXC = 1 << 20, KVC = 262144 + 64, NP = MAXC / IGROUP, KR = q4::qsa::KVROW;
     const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
     std::mt19937 rng(3);
     std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
@@ -134,25 +205,29 @@ int main() {
     for (size_t i = 0; i < base.size(); ++i) base[i] = hval(i);
     std::vector<float> iq8(iq.size());
     for (size_t i = 0; i < iq.size(); ++i) iq8[i] = e2f(f2e(iq[i]));
-    float *d_iq, *d_qg, *d_K, *d_V, *d_O, *d_P;
+    float *d_iq, *d_qg, *d_O, *d_P;
+    uint8_t *d_K, *d_V;
     uint8_t* d_pooled;
     int* d_pos;
     CK(cudaMalloc(&d_iq, iq.size() * 4));
     CK(cudaMalloc(&d_pooled, base.size()));
     CK(cudaMalloc(&d_qg, qg.size() * 4));
-    CK(cudaMalloc(&d_K, (size_t)KVC * AKV * AD * 4));
-    CK(cudaMalloc(&d_V, (size_t)KVC * AKV * AD * 4));
+    CK(cudaMalloc(&d_K, (size_t)KVC * AKV * KR));
+    CK(cudaMalloc(&d_V, (size_t)KVC * AKV * KR));
     CK(cudaMalloc(&d_O, 16ull * AH * AD * 4));
     CK(cudaMalloc(&d_P, q4::attn_part_floats() * 4));
     CK(cudaMalloc(&d_pos, 4));
     CK(cudaMemcpy(d_iq, iq.data(), iq.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_qg, qg.data(), qg.size() * 4, cudaMemcpyHostToDevice));
-    k_fill<<<1024, 256>>>(d_K, (int64_t)KVC * AKV * AD, KSEED);
-    k_fill<<<1024, 256>>>(d_V, (int64_t)KVC * AKV * AD, VSEED);
+    k_fill<<<1024, 256>>>(d_K, (int64_t)KVC * AKV * KR, KSEED);
+    k_fill<<<1024, 256>>>(d_V, (int64_t)KVC * AKV * KR, VSEED);
     q4::QsaScratch s = q4::qsa_alloc(MAXC);
-    auto kval = [](uint64_t seed, int c, int kvh, int d) { return hval(seed + ((uint64_t)c * AKV + kvh) * AD + d); };
+    auto kval = [](uint64_t seed, int c, int kvh, int d) {
+        const int64_t row = ((int64_t)c * AKV + kvh) * KR;
+        return e2m1f(nvbyte(seed, row + d / 2) >> (4 * (d % 2)) & 15u) * e2f(nvbyte(seed, row + AD / 2 + d / 16));
+    };
 
-    int failures = pool_test(perturb);
+    int failures = kv_test(perturb) + pool_test(perturb);
     std::printf("%7s %3s %4s %9s %6s %6s %10s\n", "cells", "T", "kind", "score err", "picks", "union", "attn err");
     const Case cases[] = {{0, 1, 0},      {37, 4, 0},     {2040, 16, 0},  {2047, 1, 0},   {2048, 1, 0},
                           {2051, 9, 0},   {5000, 8, 0},   {20000, 1, 1},  {20003, 16, 1}, {30000, 4, 2},

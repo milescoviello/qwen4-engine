@@ -246,13 +246,6 @@ __global__ void k_ple_conv(const float* gv, const float* gvn, float* hist, const
         for (int i = 0; i < 9; ++i) hist[(int64_t)i * HCD + c] = x[i];
 }
 
-// rows [pos, pos + T) of a cache of `width` floats per cell
-__global__ void k_store_rows(const float* src, float* cache, int width, const int* pos_dev, int T) {
-    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (int64_t)T * width) return;
-    cache[(int64_t)*pos_dev * width + i] = src[i];
-}
-
 unsigned blocks(int64_t n, int t) {
     return (unsigned)((n + t - 1) / t);
 }
@@ -389,10 +382,6 @@ void op_argmax(const float* x, int n, int rows, float* scratch, int32_t* out, cu
     k_argmax<<<dim3(rows, ARGMAX_PARTS), 256, 0, st>>>(x, n, nullptr, nullptr, pv, pi, nullptr);
     k_argmax<<<dim3(rows, 1), 256, 0, st>>>(nullptr, ARGMAX_PARTS, pv, pi, nullptr, nullptr, out);
     check("argmax");
-}
-void op_store_rows(const float* src, float* cache, int width, const int* pos, int T, cudaStream_t st) {
-    k_store_rows<<<blocks((int64_t)T * width, 256), 256, 0, st>>>(src, cache, width, pos, T);
-    check("store_rows");
 }
 
 }  // namespace q4
