@@ -16,12 +16,26 @@ __device__ __forceinline__ float wmax(float v) {
 }
 
 // one warp per (token, 32-block); lane k writes its two int8 terms into the A-fragment slots
-__global__ void k_quant_act(const float* __restrict__ x, int T, int K, int nt, uint8_t* frag, float* scale) {
+// SWIGLU: x holds per token [gate(K) | up(K)] and the value quantized is silu(gate) * up
+template <bool SWIGLU>
+__global__ void k_quant_act(const float* __restrict__ x, int T, int K, int nt, uint8_t* frag, float* scale,
+                            const int* count, int64_t x_stride) {
     const int nkb = K / 32;
     const int w = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    if (w >= nt * nkb) return;
+    if (w >= nt * nkb || (count != nullptr && (int)blockIdx.y >= *count)) return;
+    x += blockIdx.y * x_stride;
+    frag += (uint64_t)blockIdx.y * 2 * nkb * 32 * 16;
+    scale += (uint64_t)blockIdx.y * nkb * 8 * 4;
     const int t = w / nkb, kb = w % nkb, k = threadIdx.x & 31;
-    const float v = t < T ? x[(int64_t)t * K + kb * 32 + k] : 0.0f;
+    float v = 0.0f;
+    if (t < T) {
+        if (SWIGLU) {
+            const float g = x[(int64_t)t * 2 * K + kb * 32 + k], u = x[(int64_t)t * 2 * K + K + kb * 32 + k];
+            v = g / (1.0f + expf(-g)) * u;
+        } else {
+            v = x[(int64_t)t * K + kb * 32 + k];
+        }
+    }
     const float amax = wmax(fabsf(v));
     const float dx = amax / 127.0f;
     const float q = amax > 0.0f ? rintf(v / dx) : 0.0f;
@@ -126,10 +140,18 @@ __device__ __forceinline__ float sub_scale(uint32_t dsh, uint32_t sl, int ib) {
 template <int NT, int KS>
 __global__ void __launch_bounds__(32 * KS)
     k_mmv_iq4xs(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ frag,
-                const float4* __restrict__ scale, int T, float* __restrict__ y) {
+                const float4* __restrict__ scale, int T, float* __restrict__ y, MmvBatch b) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, n = lane >> 2, c = lane & 3;
     const int nsb = K / 256, nkb = K / 32;
-    const int64_t tile0 = (int64_t)blockIdx.x * NT;
+    const int64_t ctas_per_mat = (n_out / 8) / NT;
+    const int slot = (int)(blockIdx.x / ctas_per_mat);
+    if (b.count != nullptr && slot >= *b.count) return;
+    const int64_t mat = b.ids != nullptr ? b.ids[slot] : slot;
+    const int64_t tile_local = (blockIdx.x % ctas_per_mat) * NT;
+    const int64_t tile0 = mat * (n_out / 8) + tile_local;
+    frag += slot * b.frag_stride;
+    scale += slot * b.scale_stride;
+    y += slot * b.y_stride;
     const bool hi = T > 8;
     float acc[NT][4];
 #pragma unroll
@@ -183,7 +205,7 @@ __global__ void __launch_bounds__(32 * KS)
             float v = red[0][j * 4 + u][lane];
             for (int w = 1; w < KS; ++w) v += red[w][j * 4 + u][lane];
             const int t = (u < 2) ? n : n + 8;
-            const int64_t row = (tile0 + j) * 8 + 2 * c + (u & 1);
+            const int64_t row = (tile_local + j) * 8 + 2 * c + (u & 1);
             if (t < T && row < n_out) y[(int64_t)t * n_out + row] = v;
         }
 }
@@ -203,11 +225,20 @@ uint64_t qact_scale_bytes(int K) {
 }
 
 void quantize_act(const float* x, int T, int K, QAct& a, cudaStream_t st) {
+    quantize_act_batch(x, T, K, a, nullptr, 1, 0, false, st);
+}
+
+void quantize_act_batch(const float* x, int T, int K, QAct& a, const int* count, int n_slots, int64_t x_stride,
+                        bool swiglu, cudaStream_t st) {
     if (K % 32 != 0 || T < 1 || T > 16) throw std::runtime_error("quantize_act: K a multiple of 32, 1 to 16 tokens");
     const int nt = T > 8 ? 16 : 8;
-    const int warps = nt * (K / 32);
-    k_quant_act<<<(warps + 7) / 8, 256, 0, st>>>(x, T, K, nt, reinterpret_cast<uint8_t*>(a.frag),
-                                                 reinterpret_cast<float*>(a.scale));
+    const dim3 grid((nt * (K / 32) + 7) / 8, n_slots);
+    uint8_t* f = reinterpret_cast<uint8_t*>(a.frag);
+    float* sc = reinterpret_cast<float*>(a.scale);
+    if (swiglu)
+        k_quant_act<true><<<grid, 256, 0, st>>>(x, T, K, nt, f, sc, count, x_stride);
+    else
+        k_quant_act<false><<<grid, 256, 0, st>>>(x, T, K, nt, f, sc, count, x_stride);
     a.T = T;
     a.K = K;
     check("quantize");
@@ -224,21 +255,29 @@ void tile_iq4xs(const uint8_t* src, int64_t n_out, int K, uint8_t* dst, cudaStre
 }
 
 template <int NT, int KS>
-void launch_iq4xs(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st) {
-    const int64_t tiles = (n_out + 7) / 8;
-    if (tiles % NT != 0) throw std::runtime_error("mmv_iq4xs: rows must be a multiple of 8 * NT");
+void launch_iq4xs(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                  cudaStream_t st) {
+    if (rows % (8 * NT) != 0) throw std::runtime_error("mmv_iq4xs: rows must be a multiple of 8 * NT");
     if (K % 256 != 0 || a.K != K)
         throw std::runtime_error("mmv_iq4xs: K must be a multiple of 256 and match the activations");
     if (a.T < 1 || a.T > 16) throw std::runtime_error("mmv_iq4xs: 1 to 16 tokens");
-    k_mmv_iq4xs<NT, KS><<<(unsigned)(tiles / NT), 32 * KS, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
+    const unsigned grid = (unsigned)(rows / 8 / NT * n_slots);
+    k_mmv_iq4xs<NT, KS><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
     check("iq4xs");
 }
 
 void mmv_iq4xs(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st) {
-    if (a.T > 8)
-        launch_iq4xs<2, 2>(W, n_out, K, a, y, st);
+    mmv_iq4xs_batch(W, n_out, K, a, y, MmvBatch{}, 1, st);
+}
+
+void mmv_iq4xs_batch(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                     cudaStream_t st) {
+    if (K < 1024)
+        launch_iq4xs<2, 1>(W, rows, K, a, y, b, n_slots, st);
+    else if (a.T > 8)
+        launch_iq4xs<2, 2>(W, rows, K, a, y, b, n_slots, st);
     else
-        launch_iq4xs<2, 4>(W, n_out, K, a, y, st);
+        launch_iq4xs<2, 4>(W, rows, K, a, y, b, n_slots, st);
 }
 
 }  // namespace q4
