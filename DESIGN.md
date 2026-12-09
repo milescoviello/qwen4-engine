@@ -3,6 +3,18 @@
 A single-slot decode engine for one model on one GPU: Qwen4-35B-A3B Heretic (IQ4_XS GGUF) on the RTX 5090 Laptop GPU
 (sm_120, 82 SMs, 24 GB). Goal: about 600 tok/s on code, with output equal to the current engine (Strata) up to rounding.
 
+## Requirements
+
+- Speed: judged on BOTH the short code prompt (greedy, ~1,000 tokens) and real agent sessions (sampling, real session contexts); neither may regress against Strata. Prefill may not regress either.
+- Context: 1M tokens from day one (K/V that does not fit VRAM beside the weights is streamed from pinned RAM).
+- One session first; the data layout stays ready for several slots later.
+- Drafter: anything (precision, tuning, training a new one on real chat logs); it never changes the output.
+- Server: our own, in Rust, from the start: Anthropic Messages API and
+  OpenAI chat completions, streaming, tool calls, thinking on/off, conversation caching.
+- Weights: the current Heretic IQ4_XS GGUF (Strata on the same file is the token-for-token check).
+- Images: the vision tower (mmproj BF16) in v1.
+- Switch-over: becomes the serving default when it beats Strata on both benchmarks and passes KL, recall and refusal checks.
+
 ## Why a new engine
 
 Strata and Basalt both sit near 340-360 tok/s on code on this GPU. Their decode step runs hundreds of separate kernels.
@@ -13,8 +25,7 @@ Retrofitting that into a general engine fought its structure (a Strata GDN megak
 ## Languages
 
 - GPU: CUDA C++ (sm_120), inline PTX where needed (mma, cp.async, e4m3/e2m1 converts, grid-wide sync).
-- Host: the decode core is a C++ library with a C ABI. The serving shell (loader, API, caching, prefill, long-context K/V)
-  comes later, in Rust.
+- Host: Rust (server, tokenizer, chat template, scheduling, caching), calling the CUDA C++ core through a C ABI.
 
 ## Model math per decode token
 
