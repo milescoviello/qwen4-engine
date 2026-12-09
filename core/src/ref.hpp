@@ -13,6 +13,9 @@ namespace q4 {
 struct RefOptions {
     std::string gguf;
     int max_ctx = 8192;
+    /// Mimic the oracle's rounding: activations of quantized-weight matmuls as Q8_1 (int8 per 32, fp16 scale), K/V
+    /// cached as fp16. Only for checking the math against the oracle; the real path keeps fp32.
+    bool emulate_oracle = false;
 };
 
 /// Called after named points of the forward pass with a device pointer to `n` floats (e.g. "l_last-12").

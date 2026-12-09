@@ -230,6 +230,21 @@ __global__ void k_attn(const float* qg, const float* Kc, const float* Vc, const 
     }
 }
 
+// the oracle's activation rounding: per 32 values d = amax / 127, q = round(x / d), d read as fp16
+__global__ void k_q8_1(const float* x, float* xq, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const float v = i < n ? x[i] : 0.0f;
+    float amax = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = amax / 127.0f;
+    const float q = amax == 0.0f ? 0.0f : roundf(v / d);
+    if (i < n) xq[i] = q * __half2float(__float2half_rn(d));
+}
+__global__ void k_round_f16(float* x, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = __half2float(__float2half_rn(x[i]));
+}
+
 __global__ void k_swiglu(const float* g, const float* u, float* h, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) h[i] = siluf(g[i]) * u[i];
@@ -331,7 +346,7 @@ struct RefModel::Impl {
     // state
     float *res, *xn, *loinj, *gate, *mixed, *mout, *qkvz, *ba, *conv_out, *gdn_o, *qg, *kk, *vv, *iqb, *ikb, *attn,
         *router, *eg, *eu, *eh, *ey, *shg, *logits, *ple_e, *ple_k, *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn,
-        *ple_hist, *scores;
+        *ple_hist, *scores, *xq;
     int32_t* sel;
     std::vector<float*> conv_state, S, Kc, Vc, raw_k, pooled;
     std::vector<int32_t> history, routing;
@@ -421,6 +436,7 @@ RefModel::RefModel(const RefOptions& o) : p_(new Impl(o)) {
     I.ple_e = A(NE); I.ple_k = A(HCD); I.ple_kn = A(HCD); I.ple_qn = A(HCD); I.ple_v = A(NE); I.ple_g = A(HC);
     I.ple_gv = A(HCD); I.ple_gvn = A(HCD); I.ple_hist = A(9 * HCD);
     I.scores = A(o.max_ctx / IGROUP + 1);
+    I.xq = A(16384);
     CK(cudaMalloc(&I.sel, (o.max_ctx + 8) * sizeof(int32_t)));
     for (int il = 0; il < 40; ++il) {
         if (I.L[il].recr) {
@@ -442,7 +458,14 @@ const std::vector<int32_t>& RefModel::last_routing() const { return p_->routing;
 
 void RefModel::forward(int32_t token, int pos, float* logits_host, const DumpFn& dump) {
     Impl& I = *p_;
-    auto gemv = [&](const Mat& W, const float* x, float* y) { k_gemv<<<blocks(W.n_out, 8), 256>>>(W, x, y); };
+    auto gemv = [&](const Mat& W, const float* x, float* y) {
+        const bool quant = W.type != T_F32 && W.type != T_F16 && W.type != T_BF16;
+        if (I.opt.emulate_oracle && quant) {
+            k_q8_1<<<blocks(W.n_in, 256), 256>>>(x, I.xq, W.n_in);
+            x = I.xq;
+        }
+        k_gemv<<<blocks(W.n_out, 8), 256>>>(W, x, y);
+    };
     auto D = [&](const std::string& n, const float* p, int64_t cnt) { if (dump) { CK(cudaDeviceSynchronize()); dump(n, p, cnt); } };
     I.history.push_back(token);
 
@@ -509,6 +532,10 @@ void RefModel::forward(int32_t token, int pos, float* logits_host, const DumpFn&
             k_rms_heads<<<AKV, 256>>>(I.kk, AD, AD, l.kn);
             k_rope<<<AH, 32>>>(I.qg, 2 * AD, pos);
             k_rope<<<AKV, 32>>>(I.kk, AD, pos);
+            if (I.opt.emulate_oracle) {
+                k_round_f16<<<blocks(AKV * AD, 256), 256>>>(I.kk, AKV * AD);
+                k_round_f16<<<blocks(AKV * AD, 256), 256>>>(I.vv, AKV * AD);
+            }
             CK(cudaMemcpy(I.Kc[il] + (size_t) pos * AKV * AD, I.kk, AKV * AD * sizeof(float), cudaMemcpyDeviceToDevice));
             CK(cudaMemcpy(I.Vc[il] + (size_t) pos * AKV * AD, I.vv, AKV * AD * sizeof(float), cudaMemcpyDeviceToDevice));
             // indexer

@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -38,6 +39,7 @@ int main(int argc, char** argv) {
     const int N = argc > 4 ? std::atoi(argv[4]) : (int) toks.size();
     q4::RefOptions o;
     o.gguf = argv[1];
+    o.emulate_oracle = std::getenv("Q4_EMULATE") != nullptr;
     q4::RefModel m(o);
     const int V = m.n_vocab();
     std::map<std::string, std::vector<float>> oracle;
@@ -56,7 +58,7 @@ int main(int argc, char** argv) {
         std::string oname = name;
         int64_t per = n, skip = 0;
         if (name.rfind("hc_mixed", 0) == 0) { per = 2 * n; }   // the oracle has the attention mix then the ffn mix
-        if (name.rfind("attn_out", 0) == 0) return;             // compared through l_last
+        if (name.rfind("attn_out-", 0) == 0) oname = "attn_output-" + name.substr(9);   // the QSA o_proj output
         const std::vector<float>& r = ora(oname);
         if (r.size() < (size_t) per * (pos + 1)) return;
         host.resize(n);
@@ -65,11 +67,14 @@ int main(int argc, char** argv) {
         double num = 0, den = 0;
         for (int64_t i = 0; i < n; ++i) { const double d = host[i] - ref[i]; num += d * d; den += (double) ref[i] * ref[i]; }
         const double rel = std::sqrt(num / (den + 1e-30));
+        static const char* tr = std::getenv("Q4_TRACE");
+        if (tr && name.find(tr) != std::string::npos) std::printf("  trace %-18s pos %2d rel %.3e\n", name.c_str(), pos, rel);
         double& w = worst[name];
         if (rel > w) w = rel;
         if (pos == N - 1) at_last[name] = rel;
     };
     std::vector<float> lg(V);
+    FILE* ourlog = std::fopen((od + "/ours" + (o.emulate_oracle ? "_emul" : "") + ".logits.f32").c_str(), "wb");
     double kl_sum = 0;
     std::vector<std::vector<int32_t>> ids(40);
     long route_total = 0, route_same = 0;
@@ -78,6 +83,7 @@ int main(int argc, char** argv) {
     double worst_logit = 0;
     for (pos = 0; pos < N; ++pos) {
         m.forward(toks[pos], pos, lg.data(), dump);
+        std::fwrite(lg.data(), 4, V, ourlog);
         const float* rl = ologits.data() + (size_t) V * pos;
         int a = 0, b = 0;
         double num = 0, den = 0;
