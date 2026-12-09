@@ -4,9 +4,10 @@
 PRs) as if it is public: no personal names, home paths, private hosts, tokens or local setup details. Paths and
 machine settings come from environment variables or arguments.
 
-Single-slot decode engine for Qwen4-35B-A3B Heretic (IQ4_XS GGUF) on the RTX 5090 Laptop GPU (sm_120, 24 GB,
-862 GB/s measured). Goal: 600 tok/s on the code benchmark and on real agent sessions, output equal to the llama.cpp
-reference up to rounding. Plan and byte budget: [DESIGN.md](DESIGN.md).
+Decode engine for Qwen4-35B-A3B Heretic (IQ4_XS GGUF) on the RTX 5090 Laptop GPU (sm_120, 24 GB, 862 GB/s measured),
+one session or up to four batched in a step. Goals: 600 tok/s on the code benchmark and on real agent sessions in one
+session with a 1M window; 1000 tok/s in all for four sessions of 262k; output equal to the llama.cpp reference up to
+rounding. Plan and byte budget: [DESIGN.md](DESIGN.md).
 
 ## Layout
 

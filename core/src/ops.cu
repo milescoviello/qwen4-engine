@@ -84,11 +84,15 @@ __global__ void k_hc_combine(float* res, const float* out, const float* inj, int
         res[(int64_t)t * HCD + s * NE + i] += 2.0f * sigm(inj[(int64_t)t * inj_stride + s] * (1.0f / HC)) * o;
 }
 
+// session blockIdx.y over its rows
 template <Recur M>
-__global__ void k_gdn_conv(const float* qkvz, float* state, const float* w, float* out, int T, const int* n_dev) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= QKV) return;
-    if (M == Recur::Commit) T = *n_dev;
+__global__ void k_gdn_conv(const float* qkvz, float* state, const float* w, float* out, const StepRows* R) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, sl = blockIdx.y;
+    const int T = M == Recur::Commit ? R->n[sl] : R->T[sl], r0 = R->r0[sl];
+    if (c >= QKV || T == 0) return;
+    state += (int64_t)sl * 3 * QKV;
+    qkvz += (int64_t)r0 * QKVZ;
+    if (M != Recur::Commit) out += (int64_t)r0 * QKV;
     float x0 = state[c], x1 = state[QKV + c], x2 = state[2 * QKV + c];
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
     for (int t = 0; t < T; ++t) {
@@ -105,13 +109,17 @@ __global__ void k_gdn_conv(const float* qkvz, float* state, const float* w, floa
     }
 }
 
-// eight blocks of one warp per value head; two lanes hold a column of S[i][j] (i: key dim), split by rows, in registers
-// for the whole window, and write it back once
+// eight blocks of one warp per value head and session (blockIdx.y); two lanes hold a column of S[i][j] (i: key dim),
+// split by rows, in registers for the whole window, and write it back once
 template <Recur M>
-__global__ void __launch_bounds__(32)
-    k_gdn_step(const float* conv, const float* ba, const float* dt, const float* a_neg, float* S_all, float* o_all,
-               int T, const int* n_dev) {
-    if (M == Recur::Commit) T = *n_dev;
+__global__ void __launch_bounds__(32) k_gdn_step(const float* conv, const float* ba, const float* dt,
+                                                 const float* a_neg, float* S_all, float* o_all, const StepRows* R) {
+    const int sl = blockIdx.y, T = M == Recur::Commit ? R->n[sl] : R->T[sl], r0 = R->r0[sl];
+    if (T == 0) return;
+    S_all += (int64_t)sl * VH * HD * HD;
+    conv += (int64_t)r0 * QKV;
+    ba += (int64_t)r0 * 2 * VH;
+    if (M != Recur::Commit) o_all += (int64_t)r0 * VH * HD;
     // a warp holds 16 columns of one head's state, each split over two lanes by rows (half 0: rows 0-63)
     constexpr int HR = HD / 2;
     const int h = blockIdx.x >> 3, lane = threadIdx.x, half = lane >> 4, j = 16 * (blockIdx.x & 7) + (lane & 15);
@@ -198,12 +206,11 @@ __global__ void k_rms_heads(float* x, int tok_stride, int head_stride, int n, co
     for (int i = threadIdx.x; i < n; i += blockDim.x) xh[i] = xh[i] * r * w[i];
 }
 
-__global__ void k_rope(float* x, int tok_stride, int head_stride, const int* pos_dev) {
-    const int pos0 = *pos_dev;
+__global__ void k_rope(float* x, int tok_stride, int head_stride, const StepRows* R) {
     float* xh = x + (int64_t)blockIdx.y * tok_stride + (int64_t)blockIdx.x * head_stride;
     const int i = threadIdx.x;
     if (i >= NROT / 2) return;
-    const float a = (float)(pos0 + (int)blockIdx.y) * powf(1.0e7f, -2.0f * (float)i / (float)NROT);
+    const float a = (float)R->rpos[blockIdx.y] * powf(1.0e7f, -2.0f * (float)i / (float)NROT);
     const float c = cosf(a), s = sinf(a);
     const float x0 = xh[i], x1 = xh[i + NROT / 2];
     xh[i] = x0 * c - x1 * s;
@@ -226,12 +233,16 @@ __global__ void k_ple_gated(const float* gate, const float* value, float* gv) {
     gv[(int64_t)t * HCD + i] = sigm(gate[t * HC + i / NE]) * value[(int64_t)t * NE + i % NE];
 }
 
+// session blockIdx.y over its rows
 template <Recur M>
-__global__ void k_ple_conv(const float* gv, const float* gvn, float* hist, const uint16_t* w, float* res, int T,
-                           const int* n_dev) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= HCD) return;
-    if (M == Recur::Commit) T = *n_dev;
+__global__ void k_ple_conv(const float* gv, const float* gvn, float* hist, const uint16_t* w, float* res,
+                           const StepRows* R) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, sl = blockIdx.y;
+    const int T = M == Recur::Commit ? R->n[sl] : R->T[sl], r0 = R->r0[sl];
+    if (c >= HCD || T == 0) return;
+    hist += (int64_t)sl * 9 * HCD;
+    gvn += (int64_t)r0 * HCD;
+    if (M != Recur::Commit) gv += (int64_t)r0 * HCD, res += (int64_t)r0 * HCD;
     float x[9];
     for (int i = 0; i < 9; ++i) x[i] = hist[(int64_t)i * HCD + c];
     const float w0 = bf16f(w[c * 4]), w1 = bf16f(w[c * 4 + 1]), w2 = bf16f(w[c * 4 + 2]), w3 = bf16f(w[c * 4 + 3]);
@@ -321,25 +332,26 @@ void op_hc_combine(float* res, const float* out, const float* inj, int inj_strid
     k_hc_combine<<<dim3(blocks(NE, 256), T), 256, 0, st>>>(res, out, inj, inj_stride);
     check("hc_combine");
 }
-void op_gdn_conv(const float* qkvz, float* state, const float* w, float* out, int T, Recur m, const int* n_dev,
+void op_gdn_conv(const float* qkvz, float* state, const float* w, float* out, Recur m, const StepRows* rows, int slots,
                  cudaStream_t st) {
-    const unsigned g = blocks(QKV, 256);
+    const dim3 g(blocks(QKV, 256), slots);
     if (m == Recur::Step)
-        k_gdn_conv<Recur::Step><<<g, 256, 0, st>>>(qkvz, state, w, out, T, n_dev);
+        k_gdn_conv<Recur::Step><<<g, 256, 0, st>>>(qkvz, state, w, out, rows);
     else if (m == Recur::Verify)
-        k_gdn_conv<Recur::Verify><<<g, 256, 0, st>>>(qkvz, state, w, out, T, n_dev);
+        k_gdn_conv<Recur::Verify><<<g, 256, 0, st>>>(qkvz, state, w, out, rows);
     else
-        k_gdn_conv<Recur::Commit><<<g, 256, 0, st>>>(qkvz, state, w, out, T, n_dev);
+        k_gdn_conv<Recur::Commit><<<g, 256, 0, st>>>(qkvz, state, w, out, rows);
     check("gdn_conv");
 }
-void op_gdn_step(const float* conv, const float* ba, const float* dt, const float* a_neg, float* S, float* o, int T,
-                 Recur m, const int* n_dev, cudaStream_t st) {
+void op_gdn_step(const float* conv, const float* ba, const float* dt, const float* a_neg, float* S, float* o, Recur m,
+                 const StepRows* rows, int slots, cudaStream_t st) {
+    const dim3 g(VH * 8, slots);
     if (m == Recur::Step)
-        k_gdn_step<Recur::Step><<<VH * 8, 32, 0, st>>>(conv, ba, dt, a_neg, S, o, T, n_dev);
+        k_gdn_step<Recur::Step><<<g, 32, 0, st>>>(conv, ba, dt, a_neg, S, o, rows);
     else if (m == Recur::Verify)
-        k_gdn_step<Recur::Verify><<<VH * 8, 32, 0, st>>>(conv, ba, dt, a_neg, S, o, T, n_dev);
+        k_gdn_step<Recur::Verify><<<g, 32, 0, st>>>(conv, ba, dt, a_neg, S, o, rows);
     else
-        k_gdn_step<Recur::Commit><<<VH * 8, 32, 0, st>>>(conv, ba, dt, a_neg, S, o, T, n_dev);
+        k_gdn_step<Recur::Commit><<<g, 32, 0, st>>>(conv, ba, dt, a_neg, S, o, rows);
     check("gdn_step");
 }
 void op_gdn_norm(float* o, const float* qkvz, const float* w, int T, cudaStream_t st) {
@@ -350,8 +362,8 @@ void op_rms_heads(float* x, int tok_stride, int head_stride, int n, int heads, c
     k_rms_heads<<<dim3(heads, T), 128, 0, st>>>(x, tok_stride, head_stride, n, w);
     check("rms_heads");
 }
-void op_rope(float* x, int tok_stride, int head_stride, int heads, const int* pos, int T, cudaStream_t st) {
-    k_rope<<<dim3(heads, T), 32, 0, st>>>(x, tok_stride, head_stride, pos);
+void op_rope(float* x, int tok_stride, int head_stride, int heads, const StepRows* rows, int T, cudaStream_t st) {
+    k_rope<<<dim3(heads, T), 32, 0, st>>>(x, tok_stride, head_stride, rows);
     check("rope");
 }
 void op_ple_gate(const float* keyn, const float* queryn, float* gate, int T, cudaStream_t st) {
@@ -362,15 +374,15 @@ void op_ple_gated(const float* gate, const float* value, float* gv, int T, cudaS
     k_ple_gated<<<dim3(blocks(HCD, 256), T), 256, 0, st>>>(gate, value, gv);
     check("ple_gated");
 }
-void op_ple_conv(const float* gv, const float* gvn, float* hist, const uint16_t* w, float* res, int T, Recur m,
-                 const int* n_dev, cudaStream_t st) {
-    const unsigned g = blocks(HCD, 256);
+void op_ple_conv(const float* gv, const float* gvn, float* hist, const uint16_t* w, float* res, Recur m,
+                 const StepRows* rows, int slots, cudaStream_t st) {
+    const dim3 g(blocks(HCD, 256), slots);
     if (m == Recur::Step)
-        k_ple_conv<Recur::Step><<<g, 256, 0, st>>>(gv, gvn, hist, w, res, T, n_dev);
+        k_ple_conv<Recur::Step><<<g, 256, 0, st>>>(gv, gvn, hist, w, res, rows);
     else if (m == Recur::Verify)
-        k_ple_conv<Recur::Verify><<<g, 256, 0, st>>>(gv, gvn, hist, w, res, T, n_dev);
+        k_ple_conv<Recur::Verify><<<g, 256, 0, st>>>(gv, gvn, hist, w, res, rows);
     else
-        k_ple_conv<Recur::Commit><<<g, 256, 0, st>>>(gv, gvn, hist, w, res, T, n_dev);
+        k_ple_conv<Recur::Commit><<<g, 256, 0, st>>>(gv, gvn, hist, w, res, rows);
     check("ple_conv");
 }
 uint64_t argmax_scratch_floats(int rows) {

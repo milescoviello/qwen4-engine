@@ -77,16 +77,18 @@ __device__ __forceinline__ uint8_t e4m3(float x) {
     return __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
 }
 
-// block t: the window token's raw key into the ring, then, when it completes group g, the group's pooled key (its
-// rows from the window where they are in it, from the ring before)
-__global__ void k_pool_keys(const float* __restrict__ k, float* __restrict__ ring, const float* __restrict__ w,
-                            const int* pos_dev, uint8_t* __restrict__ pooled) {
-    const int pos = *pos_dev, p = pos + (int)blockIdx.x, j = threadIdx.x;
-    ring[(p % qsa::RING) * ID + j] = k[blockIdx.x * ID + j];
+// block r: the row's raw key into its session's ring, then, when it completes group g, the group's pooled key (its
+// rows from the session's window where they are in it, from the ring before)
+__global__ void k_pool_keys(const float* __restrict__ k, const float* __restrict__ w, QsaSessions qs,
+                            const StepRows* R) {
+    const int row = blockIdx.x, sl = R->rslot[row], p = R->rpos[row], pos = R->pos[sl], r0 = R->r0[sl], j = threadIdx.x;
+    float* ring = qs.ring[sl];
+    ring[(p % qsa::RING) * ID + j] = k[row * ID + j];
     if ((p + 1) % IGROUP != 0) return;
     const int g = p / IGROUP, pos0 = g * IGROUP;
     float m = 0.0f;
-    for (int r = pos0; r < pos0 + IGROUP; ++r) m += r >= pos ? k[(r - pos) * ID + j] : ring[(r % qsa::RING) * ID + j];
+    for (int r = pos0; r < pos0 + IGROUP; ++r)
+        m += r >= pos ? k[(r0 + r - pos) * ID + j] : ring[(r % qsa::RING) * ID + j];
     m *= 1.0f / IGROUP;
     __shared__ float v[ID];
     v[j] = m * rsqrtf(block_sum(m * m) / ID + EPS) * w[j];
@@ -98,21 +100,24 @@ __global__ void k_pool_keys(const float* __restrict__ k, float* __restrict__ rin
         const float c = cosf(a), s = sinf(a);
         r = j < NROT / 2 ? v[j] * c - v[j + NROT / 2] * s : v[j] * c + v[j - NROT / 2] * s;
     }
-    pooled[(int64_t)g * ID + j] = e4m3(r);
+    qs.pooled[sl][(int64_t)g * ID + j] = e4m3(r);
 }
 
-// Scores of the complete pools g < (pos + T) / 4 for the window's tokens, while some token sees more than TOP, on the
-// FP8 tensor cores: rows are (token, head) pairs (MT tiles of 16, zero past T), columns pools. A warp takes 8 pools at
-// a time, lane l loading bytes 32 (l % 4) .. + 32 of pool l / 4's key; the K dimension is permuted the same way for
-// the queries, so k-step s pairs dims 32 c + 8 s .. + 8 of both. The heads' relu'd dots are summed across lanes; each
-// token's scores also land in a block histogram of their top bits, added to the global one.
+// Scores of session blockIdx.y's complete pools g < (pos + T) / 4 for its window's tokens, while one of them sees more
+// than TOP, on the FP8 tensor cores: rows are (token, head) pairs (MT tiles of 16, zero past T), columns pools. A warp
+// takes 8 pools at a time, lane l loading bytes 32 (l % 4) .. + 32 of pool l / 4's key; the K dimension is permuted the
+// same way for the queries, so k-step s pairs dims 32 c + 8 s .. + 8 of both. The heads' relu'd dots are summed across
+// lanes; each token's scores also land in a block histogram of their top bits, added to the global one.
 constexpr int SC_THREADS = 256, SC_UN = 4;
 template <int MT>
 __global__ void __launch_bounds__(SC_THREADS)
-    k_qsa_score(const float* __restrict__ iq, const uint8_t* __restrict__ pooled, const int* pos_dev, int T,
-                float* __restrict__ score, uint32_t* __restrict__ hist, int ld) {
-    const int pos = *pos_dev, gB = (pos + T) / IGROUP;
-    if (gB <= TOP) return;
+    k_qsa_score(const float* __restrict__ iq, QsaSessions qs, const StepRows* R) {
+    const int sl = blockIdx.y, T = R->T[sl], pos = R->pos[sl], gB = (pos + T) / IGROUP, ld = qs.sc[sl].ld;
+    if (T == 0 || gB <= TOP) return;
+    const uint8_t* __restrict__ pooled = qs.pooled[sl];
+    float* __restrict__ score = qs.sc[sl].score;
+    uint32_t* __restrict__ hist = qs.sc[sl].hist;
+    iq += (int64_t)R->r0[sl] * IH * ID;
     __shared__ uint32_t h[MT * 4 * BINS];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, c = lane & 3;
     for (int i = threadIdx.x; i < MT * 4 * BINS; i += SC_THREADS) h[i] = 0;
@@ -152,6 +157,7 @@ __global__ void __launch_bounds__(SC_THREADS)
                                     kv[u][1].x, kv[u][1].y, kv[u][1].z, kv[u][1].w};
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
+                if (4 * mt >= T) break;
                 float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
                 for (int st = 0; st < 4; ++st) {
@@ -209,18 +215,22 @@ __device__ void qsa_union(uint32_t* __restrict__ sel, uint32_t* __restrict__ any
     if (threadIdx.x == 0) *u.count = nu;
 }
 
-// Token blockIdx.y's TOP pools, once some window token sees more than TOP, by gridDim.x blocks a token, each over a
-// slice of the pools: the histogram's boundary bin, the pools above it marked and those in it collected as 64-bit keys
-// (score bits, then the complement of the pool so ties go to the lower pool). The token's last block to finish runs
-// radix rounds of 8 bits over the collected keys until the boundary digit's pools are exactly the ones still needed,
-// and the window's last builds the union. Marks set the token's bit in sel[g] and the pool's bit in any. done holds
-// the window's ticket, then per token the collected count and the ticket of its blocks.
-__global__ void __launch_bounds__(SEL_THREADS)
-    k_qsa_select(const float* __restrict__ score, uint32_t* __restrict__ hist, uint64_t* __restrict__ cand,
-                 uint32_t* __restrict__ sel, uint32_t* __restrict__ any, uint32_t* done, const int* pos_dev, int T,
-                 int ld, QsaUnion u) {
-    const int t = blockIdx.y, nb = gridDim.x, pos = *pos_dev, n = (pos + t + 1) / IGROUP, gB = (pos + T) / IGROUP;
+// Row blockIdx.y's TOP pools (token t of its session's window), once one of the session's tokens sees more than TOP,
+// by gridDim.x blocks a row, each over a slice of the pools: the histogram's boundary bin, the pools above it marked
+// and those in it collected as 64-bit keys (score bits, then the complement of the pool so ties go to the lower pool).
+// The token's last block to finish runs radix rounds of 8 bits over the collected keys until the boundary digit's pools
+// are exactly the ones still needed, and the window's last builds the union. Marks set the token's bit in sel[g] and
+// the pool's bit in any. done holds the window's ticket, then per token the collected count and the ticket of its
+// blocks.
+__global__ void __launch_bounds__(SEL_THREADS) k_qsa_select(QsaSessions qs, const StepRows* R) {
+    const int sl = R->rslot[blockIdx.y], t = (int)blockIdx.y - R->r0[sl], T = R->T[sl], pos = R->pos[sl];
+    const int nb = gridDim.x, n = (pos + t + 1) / IGROUP, gB = (pos + T) / IGROUP;
     if (gB <= TOP) return;
+    const QsaScratch& sc = qs.sc[sl];
+    const float* __restrict__ score = sc.score;
+    uint32_t* __restrict__ hist = sc.hist, * __restrict__ sel = sc.sel, * __restrict__ any = sc.any, *done = sc.done;
+    uint64_t* __restrict__ cand = sc.cand;
+    const int ld = sc.ld;
     const int g0 = (int)((int64_t)n * blockIdx.x / nb), g1 = (int)((int64_t)n * (blockIdx.x + 1) / nb);
     const uint32_t bit = 1u << t;
     auto mark = [&](int g) {
@@ -304,7 +314,7 @@ __global__ void __launch_bounds__(SEL_THREADS)
     }
     __syncthreads();
     if (!s_last) return;
-    qsa_union(sel, any, pos, T, u);
+    qsa_union(sel, any, pos, T, sc.u);
     if (threadIdx.x == 0) *done = 0;
 }
 
@@ -329,7 +339,7 @@ __device__ __forceinline__ uint32_t e2m1(float x) {
 // one thread a (K or V, token, kv head, 16 dims): FlashInfer's NVFP4 writer with global scale 1 on the bf16-rounded
 // values
 constexpr int KVG = AD / 16;
-__global__ void k_store_kv(const float* __restrict__ k, const float* __restrict__ v, KvCache kv, const int* pos_dev,
+__global__ void k_store_kv(const float* __restrict__ k, const float* __restrict__ v, QsaSessions qs, const StepRows* R,
                            int T) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= 2 * T * AKV * KVG) return;
@@ -347,7 +357,8 @@ __global__ void k_store_kv(const float* __restrict__ k, const float* __restrict_
     uint32_t w[2] = {0u, 0u};
 #pragma unroll
     for (int j = 0; j < 16; ++j) w[j / 8] |= e2m1(xb[j] * os) << (4 * (j % 8));
-    const int c = *pos_dev + t;
+    const int c = R->rpos[t];
+    const KvCache& kv = qs.kv[R->rslot[t]];
     uint8_t* row = (isv ? kv.v : kv.k) + ((int64_t)(c % kv.ring) * AKV + h) * qsa::KVROW;
     *reinterpret_cast<uint2*>(row + 8 * s) = make_uint2(w[0], w[1]);
     row[AD / 2 + s] = sf;
@@ -385,18 +396,19 @@ __device__ __forceinline__ int union_size(const QsaUnion& u, int pos, int T) {
     return (pos + T) / IGROUP <= TOP ? (pos + T) / IGROUP + 1 : *u.count;
 }
 
-// Attention over the union on the fp16 tensor cores, in chunks of ACH cells (ACP pools). Block (b, kv head, token
-// group) holds the group's 2 MT tokens x the kv head's 8 q heads as MT row tiles of 16 and takes chunks b, b + nb, ...
-// (nb = gridDim.x, what one wave of the GPU holds, at most ACB). A chunk's NVFP4 K and V rows (loaded into registers
-// while the previous chunk computes) are dequantized into shared memory, exact in fp16. Warp (tile, quarter) keeps its
-// tile's queries for its quarter of the dims in registers, split into fp16 high and low parts (q = hi + lo to about 22
-// bits); the quarters' partial scores are summed through shared memory, then each warp keeps the running max, sum and P
-// V (P split the same way) of its quarter of the dims, written as one partial for the merge.
-constexpr int ACH = 32, ACB = 80, ACP = ACH / IGROUP, AQ = 4, AUNITS = 2 * ACH * (AD / 32), SPS = ACH + 8;
+// Attention over each session's union on the fp16 tensor cores, in chunks of ACH cells (ACP pools). Block (b, kv head,
+// token group; the groups of every session in turn) holds the group's 2 MT tokens x the kv head's 8 q heads as MT row
+// tiles of 16 and takes chunks b, b + ACB, ... (the same split for every step, so a row's result never depends on the
+// rows beside it). A chunk's
+// NVFP4 K and V rows (loaded into registers while the previous chunk computes) are dequantized into shared memory,
+// exact in fp16. Warp (tile, quarter) keeps its tile's queries for its quarter of the dims in registers, split into
+// fp16 high and low parts (q = hi + lo to about 22 bits); the quarters' partial scores are summed through shared
+// memory, then each warp keeps the running max, sum and P V (P split the same way) of its quarter of the dims, written
+// as one partial for the merge.
+constexpr int ACH = 32, ACB = 40, ACP = ACH / IGROUP, AQ = 4, AUNITS = 2 * ACH * (AD / 32), SPS = ACH + 8;
 template <int MT>
 __global__ void __launch_bounds__(MT * AQ * 32)
-    k_attn_part(const float* __restrict__ qg, KvCache kv, const int* pos_dev, QsaUnion u, int T,
-                float* __restrict__ part) {
+    k_attn_part(const float* __restrict__ qg, QsaSessions qs, const StepRows* R, float* __restrict__ part) {
     constexpr int NT = MT * AQ * 32, TG = 16 * MT / (AH / AKV), UPT = (AUNITS + NT - 1) / NT, KS = AD / 16 / AQ;
     extern __shared__ __align__(16) __half sh[];
     __half *ks = sh, *vs = ks + ACH * AD;
@@ -406,7 +418,17 @@ __global__ void __launch_bounds__(MT * AQ * 32)
     __shared__ __half2 lut[256];  // a code byte as its two E2M1 levels
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, c4 = lane & 3;
     const int mt = warp / AQ, dq = warp % AQ;
-    const int kvh = blockIdx.y, pos = *pos_dev, t0 = blockIdx.z * TG, tn = min(T - t0, TG);
+    int z = blockIdx.z, sl = 0;
+    for (; sl < MAXS; ++sl) {
+        const int gs = (R->T[sl] + TG - 1) / TG;
+        if (z < gs) break;
+        z -= gs;
+    }
+    if (sl == MAXS) return;
+    const KvCache kv = qs.kv[sl];
+    const QsaUnion u = qs.sc[sl].u;
+    // the session's window: T tokens from position pos at rows rb ..; this group's tokens t0 .. t0 + tn - 1 of it
+    const int T = R->T[sl], pos = R->pos[sl], rb = R->r0[sl], kvh = blockIdx.y, t0 = z * TG, tn = min(T - t0, TG);
     const int n_all = pos + T, nu = union_size(u, pos, T), nch = (nu + ACP - 1) / ACP;
     const bool dense = (pos + T) / IGROUP <= TOP;
     const int in_ring = kv.hk == nullptr ? 0 : n_all - (kv.ring - MAXQT);  // cells from here are in the ring
@@ -446,8 +468,8 @@ __global__ void __launch_bounds__(MT * AQ * 32)
     uint32_t qh[KS][4], ql[KS][4];
     {
         const int hd = kvh * (AH / AKV) + gid;
-        const float* qa = qg + (int64_t)ta * AH * 2 * AD + hd * 2 * AD;
-        const float* qb = qg + (int64_t)tb * AH * 2 * AD + hd * 2 * AD;
+        const float* qa = qg + (int64_t)(rb + ta) * AH * 2 * AD + hd * 2 * AD;
+        const float* qb = qg + (int64_t)(rb + tb) * AH * 2 * AD + hd * 2 * AD;
 #pragma unroll
         for (int i = 0; i < KS; ++i)
 #pragma unroll
@@ -596,7 +618,7 @@ __global__ void __launch_bounds__(MT * AQ * 32)
         const int row = 16 * mt + gid + 8 * r, tl = row / (AH / AKV);
         if (tl >= tn) continue;
         float* out = part + (((int64_t)blockIdx.x * AKV + kvh) * (AH / AKV) * MAXQT +
-                             (int64_t)(row % (AH / AKV)) * MAXQT + t0 + tl) *
+                             (int64_t)(row % (AH / AKV)) * MAXQT + rb + t0 + tl) *
                                 (AD + 2);
         if (dq == 0 && c4 == 0) out[0] = m[r], out[1] = l[r];
 #pragma unroll
@@ -608,18 +630,18 @@ __global__ void __launch_bounds__(MT * AQ * 32)
     }
 }
 
-// the partials of a (token, q head) merged, times the head's gate: block (q head, token), warp w takes partials w,
+// the partials of a (row, q head) merged, times the head's gate: block (q head, row), warp w takes partials w,
 // w + 8, ... for 8 dims a lane, then the warps' sums are added
 __global__ void __launch_bounds__(256) k_attn_merge(const float* __restrict__ qg, const float* __restrict__ part,
-                                                    const int* pos_dev, QsaUnion u, int nblk, float* __restrict__ out) {
+                                                    QsaSessions qs, const StepRows* R, float* __restrict__ out) {
     const int h = blockIdx.x, t = blockIdx.y, kvh = h / (AH / AKV), warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int nb = min(nblk, (union_size(u, *pos_dev, (int)gridDim.y) + ACP - 1) / ACP);
+    const int sl = R->rslot[t], nb = min(ACB, (union_size(qs.sc[sl].u, R->pos[sl], R->T[sl]) + ACP - 1) / ACP);
     auto at = [&](int b) {
         return part +
                (((int64_t)b * AKV + kvh) * (AH / AKV) * MAXQT + (int64_t)(h % (AH / AKV)) * MAXQT + t) * (AD + 2);
     };
     static_assert(AD == 8 * 32, "a lane holds 8 dims");
-    __shared__ float sl[8], so[8][AD];
+    __shared__ float wl[8], so[8][AD];
     float M = -INFINITY;
     for (int b = lane; b < nb; b += 32) M = fmaxf(M, at(b)[0]);
     for (int o = 16; o > 0; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
@@ -631,13 +653,13 @@ __global__ void __launch_bounds__(256) k_attn_merge(const float* __restrict__ qg
 #pragma unroll
         for (int x = 0; x < 8; ++x) acc[x] = fmaf(p[2 + 8 * lane + x], w, acc[x]);
     }
-    if (lane == 0) sl[warp] = L;
+    if (lane == 0) wl[warp] = L;
 #pragma unroll
     for (int x = 0; x < 8; ++x) so[warp][8 * lane + x] = acc[x];
     __syncthreads();
     const int d = threadIdx.x;
     float Lt = 0.0f, o = 0.0f;
-    for (int w = 0; w < 8; ++w) Lt += sl[w], o += so[w][d];
+    for (int w = 0; w < 8; ++w) Lt += wl[w], o += so[w][d];
     const float g = qg[(int64_t)t * AH * 2 * AD + h * 2 * AD + AD + d];
     out[(int64_t)t * AH * AD + h * AD + d] = o / Lt * sigm(g);
 }
@@ -650,19 +672,26 @@ P* zalloc(size_t n) {
     return p;
 }
 
-template <int MT>
-void score(const float* iq, const uint8_t* pooled, const int* pos, int T, QsaScratch& s, cudaStream_t st) {
-    static const int grid = [] {
-        int dev, sms, occ;
+int sm_count() {
+    static const int n = [] {
+        int dev, c = 0;
         if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_qsa_score<MT>, SC_THREADS, 0) != cudaSuccess ||
-            occ < 1)
+            cudaDeviceGetAttribute(&c, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
             return 0;
-        return sms * occ;
+        return c;
     }();
-    if (grid == 0) throw std::runtime_error("qsa: cannot size the score kernel");
-    k_qsa_score<MT><<<grid, SC_THREADS, 0, st>>>(iq, pooled, pos, T, s.score, s.hist, s.ld);
+    if (n == 0) throw std::runtime_error("qsa: no device");
+    return n;
+}
+
+template <int MT>
+void score(const float* iq, const QsaSessions& qs, const StepRows* rows, int slots, cudaStream_t st) {
+    static const int occ = [] {
+        int o = 0;
+        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, k_qsa_score<MT>, SC_THREADS, 0) == cudaSuccess ? o : 0;
+    }();
+    if (occ < 1) throw std::runtime_error("qsa: cannot size the score kernel");
+    k_qsa_score<MT><<<dim3(std::max(1, sm_count() * occ / slots), slots), SC_THREADS, 0, st>>>(iq, qs, rows);
 }
 
 }  // namespace
@@ -682,73 +711,57 @@ QsaScratch qsa_alloc(int max_cells) {
     return s;
 }
 
-void op_pool_keys(const float* k, float* ring, const float* w, const int* pos, int T, uint8_t* pooled,
-                  cudaStream_t st) {
-    k_pool_keys<<<T, ID, 0, st>>>(k, ring, w, pos, pooled);
+void op_pool_keys(const float* k, const float* w, const QsaSessions& qs, const StepRows* rows, int T, cudaStream_t st) {
+    k_pool_keys<<<T, ID, 0, st>>>(k, w, qs, rows);
     check("pool_keys");
 }
 
-void op_qsa_select(const float* iq, const uint8_t* pooled, const int* pos, int T, QsaScratch& s, cudaStream_t st) {
-    if (T < 1 || T > MAXQT) throw std::runtime_error("op_qsa_select: 1 to 16 tokens");
+void op_qsa_select(const float* iq, const QsaSessions& qs, const StepRows* rows, int T, int slots, cudaStream_t st) {
+    if (T < 1 || T > MAXQT || slots < 1 || slots > MAXS) throw std::runtime_error("op_qsa_select: 1 to 16 rows");
     if (T <= 4)
-        score<1>(iq, pooled, pos, T, s, st);
+        score<1>(iq, qs, rows, slots, st);
     else if (T <= 8)
-        score<2>(iq, pooled, pos, T, s, st);
+        score<2>(iq, qs, rows, slots, st);
     else if (T <= 12)
-        score<3>(iq, pooled, pos, T, s, st);
+        score<3>(iq, qs, rows, slots, st);
     else
-        score<4>(iq, pooled, pos, T, s, st);
-    static const int sms = [] {
-        int dev, n = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
-            return 0;
-        return n;
-    }();
-    if (sms == 0) throw std::runtime_error("qsa: no device");
-    const int per = std::max(1, 2 * sms / T);
-    k_qsa_select<<<dim3(per, T), SEL_THREADS, 0, st>>>(s.score, s.hist, s.cand, s.sel, s.any, s.done, pos, T, s.ld,
-                                                       s.u);
+        score<4>(iq, qs, rows, slots, st);
+    k_qsa_select<<<dim3(std::max(1, 2 * sm_count() / T), T), SEL_THREADS, 0, st>>>(qs, rows);
     check("select");
 }
 
 uint64_t attn_part_floats() {
     return (uint64_t)ACB * AKV * (AH / AKV) * MAXQT * (AD + 2);
 }
-void op_store_kv(const float* k, const float* v, const KvCache& kv, const int* pos, int T, cudaStream_t st) {
-    k_store_kv<<<(2 * T * AKV * KVG + 127) / 128, 128, 0, st>>>(k, v, kv, pos, T);
+void op_store_kv(const float* k, const float* v, const QsaSessions& qs, const StepRows* rows, int T, cudaStream_t st) {
+    k_store_kv<<<(2 * T * AKV * KVG + 127) / 128, 128, 0, st>>>(k, v, qs, rows, T);
     check("store_kv");
 }
 
-// launches the part kernel on one wave's worth of blocks and returns their number per (kv head, token group)
 template <int MT>
-int attention(const float* qg, const KvCache& kv, const int* pos, const QsaUnion& u, int T, float* part,
-              cudaStream_t st) {
+void attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, float* part,
+               cudaStream_t st) {
     constexpr size_t smem = 2 * ACH * AD * sizeof(__half) + MT * AQ * 16 * SPS * sizeof(float);
-    static const int wave = [] {
-        int dev, sms, occ;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-            cudaFuncSetAttribute(k_attn_part<MT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) !=
-                cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_attn_part<MT>, MT * AQ * 32, smem) != cudaSuccess)
-            return 0;
-        return sms * occ;
-    }();
-    if (wave == 0) throw std::runtime_error("op_attention: cannot size the grid");
+    static const bool attr =
+        cudaFuncSetAttribute(k_attn_part<MT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess;
+    if (!attr) throw std::runtime_error("op_attention: cannot set the shared memory size");
+    // the sessions' groups of TG tokens: at most this many, however the rows split
     constexpr int TG = 16 * MT / (AH / AKV);
-    const int nz = (T + TG - 1) / TG, nb = std::max(1, std::min(ACB, wave / (AKV * nz)));
-    k_attn_part<MT><<<dim3(nb, AKV, nz), MT * AQ * 32, smem, st>>>(qg, kv, pos, u, T, part);
-    return nb;
+    const int nz = (T + TG - 1) / TG + slots - 1;
+    k_attn_part<MT><<<dim3(ACB, AKV, nz), MT * AQ * 32, smem, st>>>(qg, qs, rows, part);
 }
-void op_attention(const float* qg, const KvCache& kv, const int* pos, const QsaUnion& u, int T, float* part, float* out,
-                  cudaStream_t st) {
-    if (T < 1 || T > MAXQT) throw std::runtime_error("op_attention: 1 to 16 tokens");
-    const int nb = T <= 2   ? attention<1>(qg, kv, pos, u, T, part, st)
-                   : T <= 4 ? attention<2>(qg, kv, pos, u, T, part, st)
-                   : T <= 6 ? attention<3>(qg, kv, pos, u, T, part, st)
-                            : attention<4>(qg, kv, pos, u, T, part, st);
-    k_attn_merge<<<dim3(AH, T), 256, 0, st>>>(qg, part, pos, u, nb, out);
+void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, float* part,
+                  float* out, cudaStream_t st) {
+    if (T < 1 || T > MAXQT || slots < 1 || slots > MAXS) throw std::runtime_error("op_attention: 1 to 16 rows");
+    if (T <= 2)
+        attention<1>(qg, qs, rows, T, slots, part, st);
+    else if (T <= 4)
+        attention<2>(qg, qs, rows, T, slots, part, st);
+    else if (T <= 6)
+        attention<3>(qg, qs, rows, T, slots, part, st);
+    else
+        attention<4>(qg, qs, rows, T, slots, part, st);
+    k_attn_merge<<<dim3(AH, T), 256, 0, st>>>(qg, part, qs, rows, out);
     check("attention");
 }
 

@@ -12,6 +12,7 @@ namespace q4 {
 
 struct EngineOptions {
     std::string gguf;
+    int slots = 1;  // sessions (1 to 4) a step can batch; max_ctx and vram_cells are per session
     int max_ctx = 2048;
     // K/V cells each QSA layer keeps in VRAM (the newest; at least 2 MAXQT); the rest are read from pinned host memory.
     // 0 or max_ctx and more: all of them in VRAM
@@ -38,7 +39,14 @@ public:
     void verify(const int32_t* tokens, int T);
     /// After verify: keeps the window's first n tokens (1 <= n <= T) and drops the rest.
     void accept(int n);
-    /// The argmax of each row of the last step's logits, to host `out` (T entries); waits for the step.
+    /// A batched step: session s runs tokens[s][0..T[s]) after its earlier tokens (T[s] 0: not in this step), as the
+    /// step's rows in session order, at most 16 in all. With verify the windows are guesses until accept_batch().
+    /// forward_device, verify and accept are this for session 0 alone.
+    void step_batch(const int32_t* const* tokens, const int* T, bool verify);
+    /// After a verified batched step: session s keeps the first n[s] tokens of its window (1 <= n[s] <= T[s]; 0 where
+    /// it did not run).
+    void accept_batch(const int* n);
+    /// The argmax of each row of the last step's logits, to host `out` (one per row); waits for the step.
     void argmax(int32_t* out);
     /// The last step's taps ([T][taps][2048], device): the attention input of each layer in EngineOptions::taps.
     const float* taps() const;
@@ -49,8 +57,8 @@ public:
     /// GPU time of the last step's two graphs, without the host work before and between them (waits for the step).
     float last_gpu_ms() const;
     int n_vocab() const;
-    int pos() const;
-    /// Back to position 0 with every state cleared.
+    int pos(int slot = 0) const;
+    /// Every session back to position 0 with its states cleared.
     void reset();
 
     struct Impl;

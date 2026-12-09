@@ -4,7 +4,9 @@
 // With a continuation the drafts are judged against it instead of the engine's argmax (a replay: the same text and
 // the same rounds whatever the rounding of this build), for comparing speed across builds. For long prompts:
 // Q4_SKIP_GREEDY=1 runs only the drafted pass (no equality check), Q4_VRAM_CELLS=N keeps N K/V cells a layer in VRAM
-// and the rest in pinned host memory; the context fits the prompt and N.
+// and the rest in pinned host memory; the context fits the prompt and N. Q4_SESSIONS=n (2 to 4) runs n sessions on
+// the prompt cut 5 tokens shorter each: each alone by plain greedy as session 0, then all of them together in batched
+// steps with the drafter; each must give its plain greedy tokens.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -48,6 +50,99 @@ int32_t prefill(q4::Engine& e, const std::vector<int32_t>& p, q4::Drafter* d) {
     throw std::runtime_error("q4spec: empty prompt");
 }
 
+// n sessions in batched steps against each alone; returns 0 when every session gives its plain greedy tokens
+int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& prompt, int n, float conf, bool perturb) {
+    constexpr int NTAP = 5, NE = 2048, K = q4::Drafter::kDrafts, MAXS = q4::Drafter::kMaxSessions;
+    std::vector<std::vector<int32_t>> pr(ns), ref(ns), out(ns);
+    for (int s = 0; s < ns; ++s) {
+        pr[s].assign(prompt.begin(), prompt.end() - 5 * s);
+        e.reset();
+        ref[s] = {prefill(e, pr[s], nullptr)};
+        while ((int)ref[s].size() < n) {
+            int32_t a;
+            e.forward_device(&ref[s].back(), 1);
+            e.argmax(&a);
+            ref[s].push_back(a);
+        }
+    }
+    // each session's prompt alone in windows of up to 16 (its rows only), the drafter's context alongside
+    e.reset();
+    std::vector<int> pos(ns);
+    for (int s = 0; s < ns; ++s) {
+        int32_t a[16];
+        for (size_t i = 0; i < pr[s].size(); i += 16) {
+            const int T = (int)std::min<size_t>(16, pr[s].size() - i);
+            const int32_t* tk[MAXS] = {};
+            int Ts[MAXS] = {};
+            tk[s] = pr[s].data() + i, Ts[s] = T;
+            e.step_batch(tk, Ts, false);
+            d.context(e.taps(), T, (int)i, e.stream(), s);
+            e.argmax(a);
+            if (i + T == pr[s].size()) out[s] = {a[T - 1]};
+        }
+        pos[s] = (int)pr[s].size();
+    }
+    int rounds = 0, rows = 0, gen = 0;
+    double vgpu = 0;
+    const auto t0 = Clock::now();
+    for (;;) {
+        int32_t dr[MAXS][K], w[MAXS][K + 1], a[16];
+        float pb[K];
+        int Ts[MAXS] = {};
+        const int32_t* tk[MAXS] = {};
+        int live = 0;
+        for (int s = 0; s < ns; ++s)
+            if ((int)out[s].size() < n) d.draft(out[s].back(), pos[s], s), ++live;
+        if (live == 0) break;
+        for (int s = 0; s < ns; ++s) {
+            if ((int)out[s].size() >= n) continue;
+            d.read(dr[s], pb, s);
+            int k = 0;
+            while (k < K && pb[k] >= conf) ++k;
+            // at most 16 rows in a step: 4 sessions keep at most 3 drafts each
+            k = std::min(k, 16 / ns - 1);
+            w[s][0] = out[s].back();
+            std::copy(dr[s], dr[s] + k, w[s] + 1);
+            tk[s] = w[s], Ts[s] = k + 1;
+        }
+        e.step_batch(tk, Ts, true);
+        e.argmax(a);
+        vgpu += e.last_gpu_ms();
+        int ns_[MAXS] = {}, r0 = 0;
+        for (int s = 0; s < ns; ++s) {
+            if (Ts[s] == 0) continue;
+            int m = 0;
+            while (m < Ts[s] - 1 && a[r0 + m] == dr[s][m]) ++m;
+            if (perturb && m < Ts[s] - 1) {
+                ++m;  // the negative control: keep a draft the target rejected
+                perturb = false;
+            }
+            d.context(e.taps() + (size_t)r0 * NTAP * NE, m + 1, pos[s], e.stream(), s);
+            for (int i = 0; i < m; ++i) out[s].push_back(dr[s][i]);
+            out[s].push_back(a[r0 + m]);
+            ns_[s] = m + 1;
+            pos[s] += m + 1;
+            gen += m + 1;
+            r0 += Ts[s];
+        }
+        e.accept_batch(ns_);
+        rows += r0;
+        ++rounds;
+    }
+    const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+    bool ok = true;
+    for (int s = 0; s < ns; ++s) {
+        int same = 0;
+        while (same < n && out[s][same] == ref[s][same]) ++same;
+        std::printf("session %d: prompt %zu, tokens equal to its plain greedy: %d of %d\n", s, pr[s].size(), same, n);
+        ok = ok && same == n;
+    }
+    std::printf("%d sessions batched: %d steps, %.2f rows a step, %.2f ms a step (GPU %.2f), %.1f tok/s in all\n", ns,
+                rounds, (double)rows / rounds, 1e3 * sec / rounds, vgpu / rounds, gen / sec);
+    std::printf("%s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -64,15 +159,18 @@ int main(int argc, char** argv) {
     bool perturb = std::getenv("Q4_PERTURB") != nullptr;
     q4::Df2Pack probe(argv[2]);
     const bool skip_greedy = std::getenv("Q4_SKIP_GREEDY") != nullptr;
+    const int ns = std::getenv("Q4_SESSIONS") ? std::atoi(std::getenv("Q4_SESSIONS")) : 1;
     q4::EngineOptions o;
     o.gguf = argv[1];
+    o.slots = ns;
     o.max_ctx = std::max(2048, ((int)prompt.size() + n + 32 + 63) / 64 * 64);
     if (const char* v = std::getenv("Q4_VRAM_CELLS")) o.vram_cells = std::atoi(v);
     for (int t : probe.cfg_ints("taps")) o.taps.push_back(t + 1);  // a tap is the next layer's attention input
     q4::Engine e(o);
     q4::GgufFile f(argv[1]);
     const q4::DeviceTable emb = e.token_embedding();
-    q4::Drafter d(argv[2], q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, argv[3]});
+    q4::Drafter d(argv[2], q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, argv[3]}, ns);
+    if (ns > 1) return multi(ns, e, d, prompt, n, conf, perturb);
 
     // plain greedy
     std::vector<int32_t> ref{skip_greedy ? 0 : prefill(e, prompt, nullptr)};

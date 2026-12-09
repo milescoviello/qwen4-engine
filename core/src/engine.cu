@@ -62,7 +62,7 @@ struct Engine::Impl {
     const TensorInfo* ple_table = nullptr;
     std::vector<int64_t> ple_mult, ple_off, ple_vs;
     int64_t eos = 248044;
-    int V = 0, position = 0;
+    int V = 0;
     cudaStream_t st = nullptr, side[2] = {};
     cudaEvent_t forked = nullptr, joined[2] = {};
     cudaEvent_t ev[4] = {};  // around the last step's two graphs
@@ -71,9 +71,11 @@ struct Engine::Impl {
     BAct ba;
     float *bscratch, *res, *loinj, *mixed, *out, *gdo, *qg, *kk, *vv, *iqb, *ikb, *attn, *logits, *ple_e, *ple_k,
         *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist, *tapbuf, *apart, *amscr;
-    int32_t *tok, *pos_dev, *n_dev, *amax, *h_n, *h_amax;
+    int32_t *tok, *amax, *h_n, *h_amax;
+    StepRows* rows;  // the step's rows on the device
     // pinned staging, two sets so a step never overwrites what the previous one is still copying
     int32_t* h_tok[2];
+    StepRows* h_rows[2];
     float* h_ple[2];
     cudaEvent_t staged[2];
     int stage = 0, ple_first = 0;
@@ -81,16 +83,19 @@ struct Engine::Impl {
     // the PLE rows between); the commit of a verified window
     cudaGraphExec_t graphs[2][2][MAXT + 1] = {}, commit_graph = nullptr;
     Recur mode = Recur::Step;
-    int window_start = 0, window_T = 0;
+    int slots = 1, window_T = 0;  // sessions; rows of the last step
+    struct Session {
+        int position = 0, window_start = 0, window_T = 0;
+        std::vector<int32_t> history;
+    };
+    std::vector<Session> ses;
     std::vector<int> tap_slot;  // per layer: its row in a tap, or -1
     MoeScratch ms;
     HcScratch hcs;
-    QsaScratch qsel;
-    // per GDN layer the window's inputs stay until the next step, for a commit: qkv/gate rows, conv outputs, beta/alpha
-    std::vector<float*> conv_state, S, raw_k, qkvz, convout, bab;
-    std::vector<uint8_t*> pooled;
-    std::vector<KvCache> kv;
-    std::vector<int32_t> history;
+    // per GDN layer the window's inputs stay until the next step, for a commit: qkv/gate rows, conv outputs,
+    // beta/alpha; the recurrent states hold one per session
+    std::vector<float*> conv_state, S, qkvz, convout, bab;
+    std::vector<QsaSessions> qs;  // per QSA layer
 
     explicit Impl(const EngineOptions& o) : f(o.gguf), opt(o) {}
 
@@ -182,13 +187,13 @@ struct Engine::Impl {
                moe_inj_stride > 0 ? &m : nullptr, st);
     }
 
-    // the window's n-gram rows from the host table into pinned memory (depends only on the token ids)
-    void ple_gather(int T, float* e) {
+    // the step's n-gram rows from the host table into pinned memory (depends only on each session's token ids)
+    void ple_gather(const StepRows& R, int T, float* e) {
         const uint64_t rb = (uint64_t)(ple_table->shape[0] / 32) * 22;
         const uint8_t* rows[MAXT][16];
-        const int n0 = (int)history.size() - T;
         for (int t = 0; t < T; ++t) {
-            const int n = n0 + t + 1;
+            const std::vector<int32_t>& history = ses[R.rslot[t]].history;
+            const int n = R.rpos[t] + 1;
             int seg = 0;
             for (int i = n - 2; i >= 0; --i)
                 if (history[i] == eos) {
@@ -222,7 +227,7 @@ struct Engine::Impl {
         op_ple_gate(ple_kn, ple_qn, ple_g, T, st);
         op_ple_gated(ple_g, ple_v, ple_gv, T, st);
         op_rms_group(ple_gv, f32(l.plenc), ple_gvn, NE, HC, T, st);
-        op_ple_conv(ple_gv, ple_gvn, ple_hist, reinterpret_cast<const uint16_t*>(l.pleconv.d), res, T, mode, nullptr,
+        op_ple_conv(ple_gv, ple_gvn, ple_hist, reinterpret_cast<const uint16_t*>(l.pleconv.d), res, mode, rows, slots,
                     st);
     }
 
@@ -232,9 +237,9 @@ struct Engine::Impl {
         prep(l.ba, mixed, T, side[0]);
         apply(l.ba, bab[il], side[0]);
         matmul(l.qkvz, mixed, T, qkvz[il]);
-        op_gdn_conv(qkvz[il], conv_state[il], f32(l.conv), convout[il], T, mode, nullptr, st);
+        op_gdn_conv(qkvz[il], conv_state[il], f32(l.conv), convout[il], mode, rows, slots, st);
         join();
-        op_gdn_step(convout[il], bab[il], f32(l.dt), f32(l.a), S[il], gdo, T, mode, nullptr, st);
+        op_gdn_step(convout[il], bab[il], f32(l.dt), f32(l.a), S[il], gdo, mode, rows, slots, st);
         op_gdn_norm(gdo, qkvz[il], f32(l.snorm), T, st);
         prep(l.sout, gdo, T, st);  // the output projection runs inside the next mix
     }
@@ -248,38 +253,56 @@ struct Engine::Impl {
         apply(l.wk, kk, s1);
         apply(l.wv, vv, s1);
         op_rms_heads(kk, AKV * AD, AD, AD, AKV, f32(l.kn), T, s1);
-        op_rope(kk, AKV * AD, AD, AKV, pos_dev, T, s1);
-        op_store_kv(kk, vv, kv[il], pos_dev, T, s1);
+        op_rope(kk, AKV * AD, AD, AKV, rows, T, s1);
+        op_store_kv(kk, vv, qs[il], rows, T, s1);
         apply(l.iq, iqb, s2);
         apply(l.ik, ikb, s2);
         op_rms_heads(iqb, IH * ID, ID, ID, IH, f32(l.iqn), T, s2);
-        op_rope(iqb, IH * ID, ID, IH, pos_dev, T, s2);
-        op_pool_keys(ikb, raw_k[il], f32(l.ikn), pos_dev, T, pooled[il], s2);
-        op_qsa_select(iqb, pooled[il], pos_dev, T, qsel, s2);
+        op_rope(iqb, IH * ID, ID, IH, rows, T, s2);
+        op_pool_keys(ikb, f32(l.ikn), qs[il], rows, T, s2);
+        op_qsa_select(iqb, qs[il], rows, T, slots, s2);
         apply(l.wq, qg, st);
         op_rms_heads(qg, AH * 2 * AD, 2 * AD, AD, AH, f32(l.qn), T, st);
-        op_rope(qg, AH * 2 * AD, 2 * AD, AH, pos_dev, T, st);
+        op_rope(qg, AH * 2 * AD, 2 * AD, AH, rows, T, st);
         join();
-        op_attention(qg, kv[il], pos_dev, qsel.u, T, apart, attn, st);
+        op_attention(qg, qs[il], rows, T, slots, apart, attn, st);
         prep(l.wo, attn, T, st);  // the output projection runs inside the next mix
     }
 
-    void run(const int32_t* tokens, int T, Recur m) {
-        if (T < 1 || T > MAXT) throw std::runtime_error("engine: 1 to 16 tokens a window");
+    // a step of session s's tokens[s][0..Ts[s]) for every s, as rows in session order
+    void run(const int32_t* const* tokens, const int* Ts, Recur m) {
         if (mode == Recur::Verify)
             throw std::runtime_error("engine: accept() the verified window before the next step");
+        int T = 0;
+        for (int sl = 0; sl < MAXS; ++sl) {
+            if (Ts[sl] < 0 || (sl >= slots && Ts[sl] != 0)) throw std::runtime_error("engine: no such session");
+            if (ses.size() > (size_t)sl && ses[sl].position + Ts[sl] > opt.max_ctx)
+                throw std::runtime_error("engine: past max_ctx");
+            T += Ts[sl];
+        }
+        if (T < 1 || T > MAXT) throw std::runtime_error("engine: 1 to 16 rows a step");
         mode = m;
-        window_start = position;
         window_T = T;
-        if (position + T > opt.max_ctx) throw std::runtime_error("engine: past max_ctx");
-        for (int t = 0; t < T; ++t) history.push_back(tokens[t]);
         const int sg = stage;
         stage ^= 1;
         ck(cudaEventSynchronize(staged[sg]), "staging");
-        std::memcpy(h_tok[sg], tokens, T * sizeof(int32_t));
-        h_tok[sg][MAXT] = position;
+        StepRows& R = *h_rows[sg];
+        for (int sl = 0, r = 0; sl < MAXS; ++sl) {
+            R.r0[sl] = r, R.T[sl] = Ts[sl], R.n[sl] = 0;
+            R.pos[sl] = sl < slots ? ses[sl].position : 0;
+            for (int t = 0; t < Ts[sl]; ++t, ++r) {
+                R.rpos[r] = R.pos[sl] + t, R.rslot[r] = sl;
+                h_tok[sg][r] = tokens[sl][t];
+            }
+            if (sl < slots && Ts[sl] > 0) {
+                Session& se = ses[sl];
+                se.window_start = se.position;
+                se.window_T = Ts[sl];
+                se.history.insert(se.history.end(), tokens[sl], tokens[sl] + Ts[sl]);
+            }
+        }
         ck(cudaMemcpyAsync(tok, h_tok[sg], T * sizeof(int32_t), cudaMemcpyHostToDevice, st), "tokens");
-        ck(cudaMemcpyAsync(pos_dev, h_tok[sg] + MAXT, sizeof(int32_t), cudaMemcpyHostToDevice, st), "position");
+        ck(cudaMemcpyAsync(rows, h_rows[sg], sizeof(StepRows), cudaMemcpyHostToDevice, st), "rows");
         const int mi = m == Recur::Verify ? 1 : 0;
         for (int part = 0; part < 2; ++part)
             if (graphs[mi][part][T] == nullptr) {
@@ -293,32 +316,44 @@ struct Engine::Impl {
         ck(cudaEventRecord(ev[0], st), "event");
         ck(cudaGraphLaunch(graphs[mi][0][T], st), "launch");
         ck(cudaEventRecord(ev[1], st), "event");
-        if (ple_table != nullptr) ple_gather(T, h_ple[sg]);
+        if (ple_table != nullptr) ple_gather(R, T, h_ple[sg]);
         ck(cudaEventRecord(staged[sg], st), "event");
         ck(cudaEventRecord(ev[2], st), "event");
         ck(cudaGraphLaunch(graphs[mi][1][T], st), "launch");
         ck(cudaEventRecord(ev[3], st), "event");
-        position += T;
+        for (int sl = 0; sl < slots; ++sl) ses[sl].position += Ts[sl];
+    }
+    void run1(const int32_t* tokens, int T, Recur m) {
+        const int32_t* tk[MAXS] = {tokens};
+        const int Ts[MAXS] = {T};
+        run(tk, Ts, m);
     }
 
-    // the recurrent states over the first *n_dev tokens of the last (verified) window
+    // each session's recurrent states over the first n[s] tokens of its window in the last (verified) step
     void commit_body() {
         for (int il = 0; il < (int)L.size(); ++il) {
             Layer& l = L[il];
             if (l.ple)
-                op_ple_conv(nullptr, ple_gvn, ple_hist, reinterpret_cast<const uint16_t*>(l.pleconv.d), nullptr, 0,
-                            Recur::Commit, n_dev, st);
+                op_ple_conv(nullptr, ple_gvn, ple_hist, reinterpret_cast<const uint16_t*>(l.pleconv.d), nullptr,
+                            Recur::Commit, rows, slots, st);
             if (!l.recr) continue;
-            op_gdn_conv(qkvz[il], conv_state[il], f32(l.conv), nullptr, 0, Recur::Commit, n_dev, st);
-            op_gdn_step(convout[il], bab[il], f32(l.dt), f32(l.a), S[il], nullptr, 0, Recur::Commit, n_dev, st);
+            op_gdn_conv(qkvz[il], conv_state[il], f32(l.conv), nullptr, Recur::Commit, rows, slots, st);
+            op_gdn_step(convout[il], bab[il], f32(l.dt), f32(l.a), S[il], nullptr, Recur::Commit, rows, slots, st);
         }
     }
 
-    void accept(int n) {
-        if (mode != Recur::Verify || n < 1 || n > window_T)
-            throw std::runtime_error("engine: accept takes 1 to T tokens of the window verify() ran last");
-        *h_n = n;
-        ck(cudaMemcpyAsync(n_dev, h_n, sizeof(int32_t), cudaMemcpyHostToDevice, st), "commit count");
+    // after a verified step: session s keeps the first n[s] tokens of its window (those it ran)
+    void accept(const int* n) {
+        if (mode != Recur::Verify) throw std::runtime_error("engine: accept follows verify()");
+        for (int sl = 0; sl < MAXS; ++sl) {
+            const int w = sl < slots ? h_rows[stage ^ 1]->T[sl] : 0;
+            if ((w > 0 && (n[sl] < 1 || n[sl] > w)) || (w == 0 && n[sl] != 0))
+                throw std::runtime_error("engine: accept takes 1 to T tokens of each window verify() ran last");
+            h_n[sl] = n[sl];
+        }
+        ck(cudaMemcpyAsync(reinterpret_cast<char*>(rows) + offsetof(StepRows, n), h_n, MAXS * sizeof(int32_t),
+                           cudaMemcpyHostToDevice, st),
+           "commit counts");
         if (commit_graph == nullptr) {
             cudaGraph_t g;
             ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
@@ -328,8 +363,11 @@ struct Engine::Impl {
             cudaGraphDestroy(g);
         }
         ck(cudaGraphLaunch(commit_graph, st), "commit");
-        position = window_start + n;
-        history.resize(position);
+        for (int sl = 0; sl < slots; ++sl)
+            if (n[sl] > 0) {
+                ses[sl].position = ses[sl].window_start + n[sl];
+                ses[sl].history.resize(ses[sl].position);
+            }
         mode = Recur::Step;
     }
 
@@ -486,7 +524,6 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.ikb = dalloc<float>(MAXT * ID);
     I.attn = dalloc<float>(MAXT * AH * AD);
     I.apart = dalloc<float>(attn_part_floats());
-    I.qsel = qsa_alloc(o.max_ctx);
     I.amscr = dalloc<float>(argmax_scratch_floats(MAXT));
     I.logits = dalloc<float>((size_t)MAXT * I.V);
     I.ple_e = dalloc<float>(MAXT * NE);
@@ -497,12 +534,14 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.ple_g = dalloc<float>(MAXT * HC);
     I.ple_gv = dalloc<float>(MAXT * HCD);
     I.ple_gvn = dalloc<float>(MAXT * HCD);
-    I.ple_hist = dalloc<float>(9 * HCD);
+    if (o.slots < 1 || o.slots > MAXS) throw std::runtime_error("engine: 1 to 4 sessions");
+    I.slots = o.slots;
+    I.ses.resize(o.slots);
+    I.ple_hist = dalloc<float>((size_t)o.slots * 9 * HCD);
     I.tok = dalloc<int32_t>(MAXT);
-    I.pos_dev = dalloc<int32_t>(1);
-    I.n_dev = dalloc<int32_t>(1);
+    I.rows = dalloc<StepRows>(1);
     I.amax = dalloc<int32_t>(MAXT);
-    ck(cudaMallocHost(&I.h_n, sizeof(int32_t)), "pinned");
+    ck(cudaMallocHost(&I.h_n, MAXS * sizeof(int32_t)), "pinned");
     ck(cudaMallocHost(&I.h_amax, MAXT * sizeof(int32_t)), "pinned");
     I.tap_slot.assign(I.L.size(), -1);
     for (size_t i = 0; i < o.taps.size(); ++i) {
@@ -512,7 +551,8 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     }
     I.tapbuf = dalloc<float>((size_t)MAXT * std::max<size_t>(o.taps.size(), 1) * NE);
     for (int i = 0; i < 2; ++i) {
-        ck(cudaMallocHost(&I.h_tok[i], (MAXT + 1) * sizeof(int32_t)), "pinned");
+        ck(cudaMallocHost(&I.h_tok[i], MAXT * sizeof(int32_t)), "pinned");
+        ck(cudaMallocHost(&I.h_rows[i], sizeof(StepRows)), "pinned");
         ck(cudaMallocHost(&I.h_ple[i], (size_t)MAXT * NE * sizeof(float)), "pinned");
         ck(cudaEventCreateWithFlags(&I.staged[i], cudaEventDisableTiming), "event");
     }
@@ -523,23 +563,23 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     if (I.ple_table != nullptr) I.f.random_access(*I.ple_table);
     I.ms = moe_alloc();
     I.hcs = hc_alloc();
+    std::vector<QsaScratch> sc;
+    for (int sl = 0; sl < o.slots; ++sl) sc.push_back(qsa_alloc(o.max_ctx));
+    const bool host = o.vram_cells > 0 && o.vram_cells < o.max_ctx;
+    if (host && o.vram_cells < 2 * MAXT) throw std::runtime_error("engine: vram_cells under 32");
     for (int il = 0; il < 40; ++il) {
         const bool r = I.L[il].recr;
         I.qkvz.push_back(r ? dalloc<float>(MAXT * QKVZ) : nullptr);
         I.convout.push_back(r ? dalloc<float>(MAXT * QKV) : nullptr);
         I.bab.push_back(r ? dalloc<float>(MAXT * 2 * VH) : nullptr);
-        if (r) {
-            I.conv_state.push_back(dalloc<float>(3 * QKV));
-            I.S.push_back(dalloc<float>((size_t)VH * HD * HD));
-            I.kv.emplace_back();
-            I.raw_k.push_back(nullptr);
-            I.pooled.push_back(nullptr);
-        } else {
-            I.conv_state.push_back(nullptr);
-            I.S.push_back(nullptr);
-            KvCache c;
-            const bool host = o.vram_cells > 0 && o.vram_cells < o.max_ctx;
-            if (host && o.vram_cells < 2 * MAXT) throw std::runtime_error("engine: vram_cells under 32");
+        I.conv_state.push_back(r ? dalloc<float>((size_t)o.slots * 3 * QKV) : nullptr);
+        I.S.push_back(r ? dalloc<float>((size_t)o.slots * VH * HD * HD) : nullptr);
+        QsaSessions q;
+        for (int sl = 0; sl < o.slots && !r; ++sl) {
+            q.sc[sl] = sc[sl];
+            q.pooled[sl] = dalloc<uint8_t>((size_t)(o.max_ctx / IGROUP + 1) * ID);
+            q.ring[sl] = dalloc<float>((size_t)qsa::RING * ID);
+            KvCache& c = q.kv[sl];
             c.ring = host ? o.vram_cells : o.max_ctx;
             c.k = dalloc<uint8_t>((size_t)c.ring * AKV * qsa::KVROW);
             c.v = dalloc<uint8_t>((size_t)c.ring * AKV * qsa::KVROW);
@@ -551,10 +591,8 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
                     ck(cudaHostGetDevicePointer(reinterpret_cast<void**>(hp), h, 0), "pinned K/V");
                 }
             }
-            I.kv.push_back(c);
-            I.raw_k.push_back(dalloc<float>((size_t)qsa::RING * ID));
-            I.pooled.push_back(dalloc<uint8_t>((size_t)(o.max_ctx / IGROUP + 1) * ID));
         }
+        I.qs.push_back(q);
     }
 }
 
@@ -563,17 +601,24 @@ Engine::~Engine() = default;
 int Engine::n_vocab() const {
     return p_->V;
 }
-int Engine::pos() const {
-    return p_->position;
+int Engine::pos(int slot) const {
+    return p_->ses.at(slot).position;
 }
 
 void Engine::forward_device(const int32_t* tokens, int T) {
-    p_->run(tokens, T, Recur::Step);
+    p_->run1(tokens, T, Recur::Step);
 }
 void Engine::verify(const int32_t* tokens, int T) {
-    p_->run(tokens, T, Recur::Verify);
+    p_->run1(tokens, T, Recur::Verify);
 }
 void Engine::accept(int n) {
+    const int ns[MAXS] = {n};
+    p_->accept(ns);
+}
+void Engine::step_batch(const int32_t* const* tokens, const int* T, bool verify) {
+    p_->run(tokens, T, verify ? Recur::Verify : Recur::Step);
+}
+void Engine::accept_batch(const int* n) {
     p_->accept(n);
 }
 void Engine::argmax(int32_t* out) {
@@ -601,7 +646,7 @@ float Engine::last_gpu_ms() const {
 }
 
 void Engine::forward(const int32_t* tokens, int T, float* logits) {
-    p_->run(tokens, T, Recur::Step);
+    p_->run1(tokens, T, Recur::Step);
     ck(cudaMemcpyAsync(logits, p_->logits, (size_t)T * p_->V * sizeof(float), cudaMemcpyDeviceToHost, p_->st),
        "logits");
     ck(cudaStreamSynchronize(p_->st), "sync");
@@ -610,13 +655,12 @@ void Engine::forward(const int32_t* tokens, int T, float* logits) {
 void Engine::reset() {
     Impl& I = *p_;
     for (int il = 0; il < 40; ++il) {
-        if (I.conv_state[il]) cudaMemsetAsync(I.conv_state[il], 0, 3 * QKV * sizeof(float), I.st);
-        if (I.S[il]) cudaMemsetAsync(I.S[il], 0, (size_t)VH * HD * HD * sizeof(float), I.st);
+        if (I.conv_state[il]) cudaMemsetAsync(I.conv_state[il], 0, (size_t)I.slots * 3 * QKV * sizeof(float), I.st);
+        if (I.S[il]) cudaMemsetAsync(I.S[il], 0, (size_t)I.slots * VH * HD * HD * sizeof(float), I.st);
     }
-    cudaMemsetAsync(I.ple_hist, 0, 9 * HCD * sizeof(float), I.st);
+    cudaMemsetAsync(I.ple_hist, 0, (size_t)I.slots * 9 * HCD * sizeof(float), I.st);
     ck(cudaStreamSynchronize(I.st), "reset");
-    I.history.clear();
-    I.position = 0;
+    for (auto& se : I.ses) se = Impl::Session{};
     I.mode = Recur::Step;
 }
 
