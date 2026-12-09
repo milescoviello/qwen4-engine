@@ -1,0 +1,290 @@
+//! The Qwen4 chat template (the GGUF's tokenizer.chat_template), rendered to tokens: the structure as control tokens,
+//! each run of text between two of them tokenized whole, message text never read as control tokens.
+
+use serde_json::Value;
+
+use crate::{Error, Tokenizer};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    Off,
+    Low,
+    High,
+    XHigh,
+}
+
+impl Effort {
+    fn name(self) -> &'static str {
+        match self {
+            Effort::Off => "off",
+            Effort::Low => "low",
+            Effort::High => "high",
+            Effort::XHigh => "xhigh",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolCall {
+    pub id: Option<String>,
+    pub name: String,
+    pub arguments: serde_json::Map<String, Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub role: Role,
+    pub content: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_call_id: Option<String>,
+}
+
+impl Message {
+    pub fn new(role: Role, content: impl Into<String>) -> Message {
+        Message {
+            role,
+            content: content.into(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+}
+
+/// JSON as Python's json.dumps(ensure_ascii=False) writes it (the template's tojson): ", " and ": " separators.
+pub fn py_json(v: &Value) -> String {
+    let mut s = String::new();
+    write_json(v, &mut s);
+    s
+}
+
+fn write_str(t: &str, s: &mut String) {
+    s.push('"');
+    for c in t.chars() {
+        match c {
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            '\n' => s.push_str("\\n"),
+            '\r' => s.push_str("\\r"),
+            '\t' => s.push_str("\\t"),
+            '\u{8}' => s.push_str("\\b"),
+            '\u{c}' => s.push_str("\\f"),
+            c if (c as u32) < 0x20 => s.push_str(&format!("\\u{:04x}", c as u32)),
+            c => s.push(c),
+        }
+    }
+    s.push('"');
+}
+
+fn write_json(v: &Value, s: &mut String) {
+    match v {
+        Value::Null => s.push_str("null"),
+        Value::Bool(b) => s.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(i), _, _) => s.push_str(&i.to_string()),
+            (_, Some(u), _) => s.push_str(&u.to_string()),
+            (_, _, Some(f)) if f.fract() == 0.0 && f.abs() < 1e16 => s.push_str(&format!("{f:.1}")),
+            (_, _, Some(f)) => s.push_str(&f.to_string()),
+            _ => s.push_str(&n.to_string()),
+        },
+        Value::String(t) => write_str(t, s),
+        Value::Array(a) => {
+            s.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                write_json(x, s);
+            }
+            s.push(']');
+        }
+        Value::Object(o) => {
+            s.push('{');
+            for (i, (k, x)) in o.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                write_str(k, s);
+                s.push_str(": ");
+                write_json(x, s);
+            }
+            s.push('}');
+        }
+    }
+}
+
+enum Piece {
+    Special(&'static str),
+    Text(String),
+}
+
+struct Out<'a> {
+    tok: &'a Tokenizer,
+    pieces: Vec<Piece>,
+}
+
+impl Out<'_> {
+    fn sp(&mut self, t: &'static str) {
+        self.pieces.push(Piece::Special(t));
+    }
+    fn tx(&mut self, t: &str) {
+        if let Some(Piece::Text(s)) = self.pieces.last_mut() {
+            s.push_str(t);
+        } else {
+            self.pieces.push(Piece::Text(t.to_string()));
+        }
+    }
+    fn tokens(self) -> Result<Vec<u32>, Error> {
+        let mut out = Vec::new();
+        for p in self.pieces {
+            match p {
+                Piece::Special(t) => out.push(self.tok.id(t).ok_or_else(|| Error(format!("no token {t}")))?),
+                Piece::Text(t) => out.extend(self.tok.encode(&t)),
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn tools_block(o: &mut Out, tools: &[Value]) {
+    o.tx("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function \
+          signatures within <tools></tools> XML tags:\n<tools>\n");
+    for t in tools {
+        let wrapped = if t.get("type").and_then(Value::as_str) == Some("function") && t.get("function").is_some() {
+            t.clone()
+        } else if let Some(f) = t.get("function") {
+            serde_json::json!({"type": "function", "function": f})
+        } else {
+            serde_json::json!({"type": "function", "function": t})
+        };
+        o.tx(&py_json(&wrapped));
+        o.tx("\n");
+    }
+    o.tx("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+    o.sp("<tool_call>");
+    o.tx("\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
+    o.sp("</tool_call>");
+}
+
+fn tool_calls(o: &mut Out, calls: &[ToolCall]) {
+    for c in calls {
+        o.sp("<tool_call>");
+        o.tx(&format!("\n<function={}>\n", c.name));
+        for (k, v) in &c.arguments {
+            o.tx(&format!("<parameter={k}>\n"));
+            match v {
+                Value::String(s) => o.tx(s),
+                v => o.tx(&py_json(v)),
+            }
+            o.tx("\n</parameter>\n");
+        }
+        o.tx("</function>\n");
+        o.sp("</tool_call>");
+    }
+}
+
+// tool results after an assistant turn, in the order of that turn's calls when every result names one of them
+fn ordered(messages: &[Message]) -> Vec<&Message> {
+    let mut out = Vec::new();
+    let mut calls: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < messages.len() {
+        let m = &messages[i];
+        if m.role != Role::Tool {
+            if m.role == Role::Assistant {
+                calls = m.tool_calls.iter().filter_map(|c| c.id.clone()).collect();
+            }
+            out.push(m);
+            i += 1;
+            continue;
+        }
+        let mut run: Vec<&Message> = Vec::new();
+        while i < messages.len() && messages[i].role == Role::Tool {
+            run.push(&messages[i]);
+            i += 1;
+        }
+        let pos = |m: &Message| {
+            m.tool_call_id
+                .as_ref()
+                .and_then(|id| calls.iter().position(|c| c == id))
+        };
+        if run.iter().all(|m| pos(m).is_some()) {
+            run.sort_by_key(|m| pos(m));
+        }
+        out.extend(run);
+    }
+    out
+}
+
+/// The prompt for `messages` (after the template's own system block: effort, then the tools), ending with the
+/// assistant's turn opened when `generate`.
+pub fn render(
+    tok: &Tokenizer,
+    messages: &[Message],
+    tools: &[Value],
+    effort: Effort,
+    generate: bool,
+) -> Result<Vec<u32>, Error> {
+    let mut o = Out {
+        tok,
+        pieces: Vec::new(),
+    };
+    o.sp("<|im_start|>");
+    o.tx(&format!("system\nReasoning effort is set to {}.", effort.name()));
+    if !tools.is_empty() {
+        tools_block(&mut o, tools);
+    }
+    o.sp("<|im_end|>");
+    o.tx("\n");
+    for m in ordered(messages) {
+        match m.role {
+            Role::System | Role::User => {
+                o.sp("<|im_start|>");
+                o.tx(if m.role == Role::System { "system\n" } else { "user\n" });
+                o.tx(&m.content);
+                o.sp("<|im_end|>");
+                o.tx("\n");
+            }
+            Role::Assistant => {
+                let reasoning = m.reasoning.trim();
+                o.sp("<|im_start|>");
+                o.tx("assistant\n");
+                o.sp("<think>");
+                if !(effort == Effort::Off && reasoning.is_empty()) {
+                    o.tx(reasoning);
+                }
+                o.sp("</think>");
+                o.tx(m.content.trim());
+                tool_calls(&mut o, &m.tool_calls);
+                o.sp("<|im_end|>");
+                o.tx("\n");
+            }
+            Role::Tool => {
+                o.sp("<|im_start|>");
+                o.tx("tool\n");
+                o.tx(&m.content);
+                o.tx("\n");
+                o.sp("<|im_end|>");
+                o.tx("\n");
+            }
+        }
+    }
+    if generate {
+        o.sp("<|im_start|>");
+        o.tx("assistant\n");
+        o.sp("<think>");
+        if effort == Effort::Off {
+            o.sp("</think>");
+        }
+    }
+    o.tokens()
+}
