@@ -29,7 +29,7 @@ def main():
     if os.environ.get("Q4_PERTURB"):  # the negative control
         with torch.no_grad():
             model.w("norm.weight").mul_(-1.0)
-    data = Data(data_dir)
+    data = Data([data_dir])
     rec = np.fromfile(f"{data_dir}/drafts.i32", dtype=np.int32).reshape(-1, 2 + ND)
     first = same = total = 0
     with torch.no_grad():

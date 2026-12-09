@@ -1,11 +1,11 @@
 """Fine-tunes the DFlash2 drafter on the target's own continuations (q4taps output) and writes a new pack.
 
-    python3 train/finetune.py PACK DATA_DIR EMBED.bf16 HEAD.bf16 VOCAB OUT.pack [STEPS]
+    python3 train/finetune.py PACK DATA_DIR[,DATA_DIR...] EMBED.bf16 HEAD.bf16 VOCAB OUT.pack [STEPS]
 
-DATA_DIR holds tokens.i32, taps.bf16 and seqs.txt from core/build/q4taps; EMBED and HEAD are the target's token
+Each DATA_DIR holds tokens.i32, taps.bf16 and seqs.txt from core/build/q4taps; EMBED and HEAD are the target's token
 embedding and draft-vocabulary head rows from core/build/q4rows; VOCAB the draft vocabulary (int32 ids). A step takes
 one sequence's context and up to NB anchors in its generated part (each a block: the anchor, then the next B - 1
-target tokens to predict); the last tenth of the sequences is held out and reported.
+target tokens to predict); the last tenth of each directory's sequences is held out and reported.
 """
 
 import math
@@ -28,17 +28,25 @@ def bf16_file(path, cols):
 
 
 class Data:
-    def __init__(self, d):
-        self.tokens = np.memmap(os.path.join(d, "tokens.i32"), dtype=np.int32, mode="r")
-        self.taps = np.memmap(os.path.join(d, "taps.bf16"), dtype=np.uint16, mode="r")
-        self.ntap = self.taps.size // self.tokens.size // N
-        with open(os.path.join(d, "seqs.txt")) as f:
-            self.seqs = [tuple(map(int, line.split())) for line in f if line.strip()]
+    """The sequences of one or more q4taps directories; seqs[i] = (directory, first position, prompt length, length)
+    and held the indices of each directory's last tenth."""
+
+    def __init__(self, dirs):
+        self.tokens, self.taps, self.seqs, self.held = [], [], [], []
+        for k, d in enumerate(dirs):
+            self.tokens.append(np.memmap(os.path.join(d, "tokens.i32"), dtype=np.int32, mode="r"))
+            self.taps.append(np.memmap(os.path.join(d, "taps.bf16"), dtype=np.uint16, mode="r"))
+            with open(os.path.join(d, "seqs.txt")) as f:
+                seqs = [(k, *map(int, line.split())) for line in f if line.strip()]
+            first = len(self.seqs) + len(seqs) - max(1, len(seqs) // 10)
+            self.held += range(first, len(self.seqs) + len(seqs))
+            self.seqs += seqs
+        self.ntap = self.taps[0].size // self.tokens[0].size // N
 
     def seq(self, i, dev):
-        at, plen, n = self.seqs[i]
-        tok = torch.from_numpy(np.array(self.tokens[at : at + n], dtype=np.int64)).to(dev)
-        raw = np.array(self.taps[at * self.ntap * N : (at + n) * self.ntap * N]).view(np.int16)
+        k, at, plen, n = self.seqs[i]
+        tok = torch.from_numpy(np.array(self.tokens[k][at : at + n], dtype=np.int64)).to(dev)
+        raw = np.array(self.taps[k][at * self.ntap * N : (at + n) * self.ntap * N]).view(np.int16)
         taps = torch.from_numpy(raw).view(torch.bfloat16).to(dev).view(n, self.ntap * N).float()
         return tok, taps, plen
 
@@ -87,14 +95,13 @@ def main():
     pack = Pack(pack_path)
     vocab = torch.from_numpy(np.fromfile(vocab_path, dtype=np.int32).astype(np.int64))
     model = DFlash2(pack, bf16_file(embed_path, N), bf16_file(head_path, N), vocab).to(dev)
-    data = Data(data_dir)
-    order = list(range(len(data.seqs)))
-    held = order[-max(1, len(order) // 10) :]
-    train = [i for i in order if i not in held and anchors_of(data.seqs[i][2], data.seqs[i][1])]
+    data = Data(data_dir.split(","))
+    held = set(data.held)
+    train = [i for i in range(len(data.seqs)) if i not in held and anchors_of(data.seqs[i][3], data.seqs[i][2])]
     opt = torch.optim.AdamW(model.p.parameters(), lr=LR, weight_decay=0.0, betas=(0.9, 0.95))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda k: min(1.0, (k + 1) / WARMUP) * 0.5 * (1 + math.cos(math.pi * min(k, steps) / max(steps, 1))))
-    base = evaluate(model, data, held, dev)
+    base = evaluate(model, data, sorted(held), dev)
     print(f"held out before: ce {base[0]:.4f} sel {base[1]:.4f} top-1 {base[2]:.4f} selector {base[3]:.4f} "
           f"accepted run {base[4]:.3f}", flush=True)
     t0, run_avg = time.time(), np.zeros(4)
@@ -116,7 +123,7 @@ def main():
             print(f"step {step + 1}: ce {run_avg[0]:.4f} sel {run_avg[1]:.4f} top-1 {run_avg[2]:.4f} "
                   f"selector {run_avg[3]:.4f} ({time.time() - t0:.0f} s)", flush=True)
         if (step + 1) % 500 == 0 or step + 1 == steps:
-            ev = evaluate(model, data, held, dev)
+            ev = evaluate(model, data, sorted(held), dev)
             print(f"held out at {step + 1}: ce {ev[0]:.4f} sel {ev[1]:.4f} top-1 {ev[2]:.4f} selector {ev[3]:.4f} "
                   f"accepted run {ev[4]:.3f}", flush=True)
     pack.write(out, model.values())
