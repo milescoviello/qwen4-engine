@@ -200,40 +200,96 @@ __global__ void k_rope(float* x, int tok_stride, int head_stride, const int* pos
 }
 
 // one block per (head, token): scores over cells 0..pos0+t, softmax, weighted values, times sigmoid(gate)
-__global__ void k_attention(const float* qg, const float* Kc, const float* Vc, const int* pos_dev, float* out) {
-    const int h = blockIdx.x, t = blockIdx.y, kvh = h / (AH / AKV), n = *pos_dev + t + 1;
-    const float* q = qg + (int64_t)t * AH * 2 * AD + h * 2 * AD;
-    extern __shared__ float sc[];
+// Attention over the cache in chunks of ACH cells: block (chunk, kv head) holds the chunk's K and V rows in shared
+// memory and scores every query that reads that kv head (its AH / AKV q heads x the window's tokens, token t seeing
+// cells <= pos + t); each warp keeps its queries' chunk max, sum and P V for the merge.
+constexpr int ACH = 32, ARS = AD + 1, ATG = 4;  // cells a chunk, padded row stride, tokens a block
+__global__ void __launch_bounds__(256)
+    k_attn_part(const float* __restrict__ qg, const float* __restrict__ Kc, const float* __restrict__ Vc,
+                const int* pos_dev, int T, float* __restrict__ part) {
+    extern __shared__ float kv[];  // K then V, ACH rows of ARS, then each warp's query
+    float* qs = kv + 2 * ACH * ARS + (threadIdx.x >> 5) * AD;
+    const int ch = blockIdx.x, kvh = blockIdx.y, c0 = ch * ACH, pos = *pos_dev, lane = threadIdx.x & 31;
+    const int t0 = blockIdx.z * ATG, tn = min(T - t0, ATG), nq = (AH / AKV) * tn, n_all = pos + t0 + tn;
+    float* pb = part + ((int64_t)ch * AKV + kvh) * (AH / AKV) * MAXQT * (AD + 2);
+    if (tn <= 0 || c0 >= n_all) return;
+    {
+        // the chunk's K and V rows, every load in flight at once (16 float4 a thread)
+        constexpr int PER = ACH * AD / 4 / 256;
+        float4 kr[PER], vr[PER];
+#pragma unroll
+        for (int u = 0; u < PER; ++u) {
+            const int i = threadIdx.x + 256 * u, c = i / (AD / 4), d4 = i % (AD / 4);
+            const bool in = c0 + c < n_all;
+            const int64_t at = ((int64_t)(c0 + c) * AKV + kvh) * AD / 4 + d4;
+            kr[u] = in ? reinterpret_cast<const float4*>(Kc)[at] : make_float4(0.f, 0.f, 0.f, 0.f);
+            vr[u] = in ? reinterpret_cast<const float4*>(Vc)[at] : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+#pragma unroll
+        for (int u = 0; u < PER; ++u) {
+            const int i = threadIdx.x + 256 * u, c = i / (AD / 4), d = 4 * (i % (AD / 4));
+            float* k = kv + c * ARS + d;
+            float* v = kv + (ACH + c) * ARS + d;
+            k[0] = kr[u].x, k[1] = kr[u].y, k[2] = kr[u].z, k[3] = kr[u].w;
+            v[0] = vr[u].x, v[1] = vr[u].y, v[2] = vr[u].z, v[3] = vr[u].w;
+        }
+    }
+    __syncthreads();
     const float scale = rsqrtf((float)AD);
-    for (int c = threadIdx.x; c < n; c += blockDim.x) {
-        const float* kk = Kc + ((int64_t)c * AKV + kvh) * AD;
-        float a = 0.0f;
-        for (int d = 0; d < AD; ++d) a += q[d] * kk[d];
-        sc[c] = a * scale;
+    for (int qi = threadIdx.x >> 5; qi < nq; qi += blockDim.x >> 5) {
+        const int t = t0 + qi / (AH / AKV), h = kvh * (AH / AKV) + qi % (AH / AKV);
+        const float* q = qg + (int64_t)t * AH * 2 * AD + h * 2 * AD;
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < AD / 32; ++j) qs[lane + 32 * j] = q[lane + 32 * j];
+        __syncwarp();
+        float sc = 0.0f;
+#pragma unroll 8
+        for (int d = 0; d < AD; ++d) sc += qs[d] * kv[lane * ARS + d];
+        const bool vis = c0 + lane <= pos + t;
+        sc = vis ? sc * scale : -INFINITY;
+        float m = sc;
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const float p = vis ? __expf(sc - m) : 0.0f;
+        const float l = warp_sum(p);
+        float* out = pb + ((int64_t)(qi % (AH / AKV)) * MAXQT + t) * (AD + 2);
+        float o[AD / 32];
+#pragma unroll
+        for (int j = 0; j < AD / 32; ++j) o[j] = 0.0f;
+        for (int c = 0; c < ACH; ++c) {
+            const float pc = __shfl_sync(0xffffffffu, p, c);
+#pragma unroll
+            for (int j = 0; j < AD / 32; ++j) o[j] = fmaf(pc, kv[(ACH + c) * ARS + lane + 32 * j], o[j]);
+        }
+        if (lane == 0) {
+            out[0] = m;
+            out[1] = l;
+        }
+#pragma unroll
+        for (int j = 0; j < AD / 32; ++j) out[2 + lane + 32 * j] = o[j];
     }
-    __syncthreads();
-    float m = -INFINITY;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) m = fmaxf(m, sc[c]);
-    __shared__ float red[32];
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float mm = red[0];
-        for (int w = 1; w < (int)(blockDim.x >> 5); ++w) mm = fmaxf(mm, red[w]);
-        red[0] = mm;
+}
+
+// the chunks of a (token, q head) merged, times the head's gate: a block per (q head, token)
+__global__ void k_attn_merge(const float* __restrict__ qg, const float* __restrict__ part, const int* pos_dev,
+                             float* __restrict__ out) {
+    const int h = blockIdx.x, t = blockIdx.y, kvh = h / (AH / AKV), d = threadIdx.x;
+    const int nch = (*pos_dev + t + 1 + ACH - 1) / ACH;
+    auto at = [&](int ch) {
+        return part +
+               (((int64_t)ch * AKV + kvh) * (AH / AKV) * MAXQT + (int64_t)(h % (AH / AKV)) * MAXQT + t) * (AD + 2);
+    };
+    float M = -INFINITY;
+    for (int ch = 0; ch < nch; ++ch) M = fmaxf(M, at(ch)[0]);
+    float L = 0.0f, o = 0.0f;
+    for (int ch = 0; ch < nch; ++ch) {
+        const float* p = at(ch);
+        const float w = p[0] == -INFINITY ? 0.0f : __expf(p[0] - M);
+        L += p[1] * w;
+        o = fmaf(p[2 + d], w, o);
     }
-    __syncthreads();
-    m = red[0];
-    __syncthreads();
-    float s = 0.0f;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) s += (sc[c] = expf(sc[c] - m));
-    const float inv = 1.0f / block_sum(s);
-    for (int d = threadIdx.x; d < AD; d += blockDim.x) {
-        float a = 0.0f;
-        for (int c = 0; c < n; ++c) a += sc[c] * Vc[((int64_t)c * AKV + kvh) * AD + d];
-        out[(int64_t)t * AH * AD + h * AD + d] = a * inv * sigm(q[AD + d]);
-    }
+    const float g = qg[(int64_t)t * AH * 2 * AD + h * 2 * AD + AD + d];
+    out[(int64_t)t * AH * AD + h * AD + d] = o / L * sigm(g);
 }
 
 __global__ void k_ple_gate(const float* keyn, const float* queryn, float* gate) {
@@ -389,12 +445,20 @@ void op_rope(float* x, int tok_stride, int head_stride, int heads, const int* po
     k_rope<<<dim3(heads, T), 32, 0, st>>>(x, tok_stride, head_stride, pos);
     check("rope");
 }
-void op_attention(const float* qg, const float* Kc, const float* Vc, const int* pos, int max_cells, int T, float* out,
-                  cudaStream_t st) {
-    const size_t smem = (size_t)max_cells * sizeof(float);
-    if (smem > 96 * 1024) throw std::runtime_error("op_attention: context past the dense-attention limit");
-    if (smem > 48 * 1024) cudaFuncSetAttribute(k_attention, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
-    k_attention<<<dim3(AH, T), 256, smem, st>>>(qg, Kc, Vc, pos, out);
+uint64_t attn_part_floats(int max_cells) {
+    return (uint64_t)((max_cells + ACH - 1) / ACH) * AKV * (AH / AKV) * MAXQT * (AD + 2);
+}
+void op_attention(const float* qg, const float* Kc, const float* Vc, const int* pos, int max_cells, int T, float* part,
+                  float* out, cudaStream_t st) {
+    if (T < 1 || T > MAXQT) throw std::runtime_error("op_attention: 1 to 16 tokens");
+    constexpr size_t smem = (2 * ACH * ARS + 8 * AD) * sizeof(float);
+    static const bool attr = [] {
+        return cudaFuncSetAttribute(k_attn_part, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess;
+    }();
+    if (!attr) throw std::runtime_error("op_attention: cannot set the shared memory size");
+    k_attn_part<<<dim3((max_cells + ACH - 1) / ACH, AKV, (T + ATG - 1) / ATG), 256, smem, st>>>(qg, Kc, Vc, pos, T,
+                                                                                                part);
+    k_attn_merge<<<dim3(AH, T), AD, 0, st>>>(qg, part, pos, out);
     check("attention");
 }
 void op_ple_gate(const float* keyn, const float* queryn, float* gate, int T, cudaStream_t st) {

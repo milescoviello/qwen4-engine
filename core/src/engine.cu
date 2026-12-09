@@ -69,7 +69,7 @@ struct Engine::Impl {
     QAct qa;
     BAct ba;
     float *bscratch, *res, *loinj, *mixed, *out, *gdo, *qg, *kk, *vv, *iqb, *ikb, *attn, *logits, *ple_e, *ple_k,
-        *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist, *tapbuf;
+        *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist, *tapbuf, *apart;
     int32_t *tok, *pos_dev, *n_dev, *amax, *h_n, *h_amax;
     // pinned staging, two sets so a step never overwrites what the previous one is still copying
     int32_t* h_tok[2];
@@ -248,7 +248,7 @@ struct Engine::Impl {
         op_rms_heads(qg, AH * 2 * AD, 2 * AD, AD, AH, f32(l.qn), T, st);
         op_rope(qg, AH * 2 * AD, 2 * AD, AH, pos_dev, T, st);
         join();
-        op_attention(qg, Kc[il], Vc[il], pos_dev, opt.max_ctx, T, attn, st);
+        op_attention(qg, Kc[il], Vc[il], pos_dev, opt.max_ctx, T, apart, attn, st);
         matmul(l.wo, attn, T, out);
     }
 
@@ -464,6 +464,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.iqb = dalloc<float>(MAXT * IH * ID);
     I.ikb = dalloc<float>(MAXT * ID);
     I.attn = dalloc<float>(MAXT * AH * AD);
+    I.apart = dalloc<float>(attn_part_floats(o.max_ctx));
     I.logits = dalloc<float>((size_t)MAXT * I.V);
     I.ple_e = dalloc<float>(MAXT * NE);
     I.ple_k = dalloc<float>(MAXT * HCD);
