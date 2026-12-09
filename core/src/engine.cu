@@ -65,8 +65,8 @@ struct Engine::Impl {
 
     QAct qa;
     BAct ba;
-    float *bscratch, *res, *xn, *loinj, *gate, *mixed, *out, *qkvz, *bab, *convout, *gdo, *qg, *kk, *vv, *iqb, *ikb,
-        *attn, *logits, *ple_e, *ple_k, *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist;
+    float *bscratch, *res, *loinj, *mixed, *out, *qkvz, *bab, *convout, *gdo, *qg, *kk, *vv, *iqb, *ikb, *attn, *logits,
+        *ple_e, *ple_k, *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist;
     int32_t *tok, *pos_dev, *h_tok;
     float* h_ple;
     cudaGraphExec_t graphs[MAXT + 1] = {};
@@ -110,14 +110,12 @@ struct Engine::Impl {
 
     const float* f32(const Weight& w) const { return reinterpret_cast<const float*>(w.d); }
 
-    /// y[t][o] = W[o] . x[t] for the window; x rows of `stride` floats (0: K)
-    void matmul(const Weight& w, const float* x, int T, float* y, int stride = 0) {
+    /// y[t][o] = W[o] . x[t] for the window
+    void matmul(const Weight& w, const float* x, int T, float* y) {
         switch ((TensorType)w.type) {
             case TensorType::IQ4_XS:
             case TensorType::Q5_K:
             case TensorType::Q6_K:
-                if (stride != 0 && stride != w.K)
-                    throw std::runtime_error("engine: strided input for a quantized matmul");
                 quantize_act(x, T, w.K, qa, st);
                 if (w.type == (int)TensorType::IQ4_XS)
                     mmv_iq4xs(w.d, w.rows, w.K, qa, y, st);
@@ -127,7 +125,7 @@ struct Engine::Impl {
                     mmv_q6k(w.d, w.rows, w.K, qa, y, st);
                 return;
             case TensorType::BF16:
-                prep_bf16(x, T, w.K, ba, st, stride);
+                prep_bf16(x, T, w.K, ba, st);
                 mmv_bf16(reinterpret_cast<const uint16_t*>(w.d), w.rows, w.K, ba, y, bscratch, st);
                 return;
             default:
@@ -353,9 +351,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.ba.frag = dalloc<uint4>(bact_bytes(8192) / 16);
     I.bscratch = dalloc<float>(mmb_scratch_floats(8192, 8192));
     I.res = dalloc<float>(MAXT * HCD);
-    I.xn = dalloc<float>(MAXT * HCD);
     I.loinj = dalloc<float>(MAXT * 512);
-    I.gate = dalloc<float>(MAXT * HCD);
     I.mixed = dalloc<float>(MAXT * NE);
     I.out = dalloc<float>(MAXT * NE);
     I.qkvz = dalloc<float>(MAXT * QKVZ);

@@ -17,10 +17,6 @@ void op_embed(const uint8_t* E, int type, uint64_t row_bytes, const int32_t* tok
               cudaStream_t st);
 /// y[t][g n + i] = x[t][g n + i] rsqrt(mean_i x^2 + eps) w[g n + i] for `groups` groups of n
 void op_rms_group(const float* x, const float* w, float* y, int n, int groups, int T, cudaStream_t st);
-/// x[t][i] = silu(x[t][i] * sc) for i < n, rows of `stride`
-void op_silu_scale(float* x, int n, int stride, float sc, int T, cudaStream_t st);
-/// mixed[t][i] = mean_s xn[t][s][i] sigmoid(gate[t][s][i])
-void op_hc_mixed(const float* xn, const float* gate, float* mixed, int T, cudaStream_t st);
 /// res[t][s][i] += 2 sigmoid(inj[t][s] / 4) out[t][i], inj rows of `inj_stride`
 void op_hc_combine(float* res, const float* out, const float* inj, int inj_stride, int T, cudaStream_t st);
 /// depthwise causal conv (kernel 4) + silu over the window; state holds the previous 3 inputs per channel

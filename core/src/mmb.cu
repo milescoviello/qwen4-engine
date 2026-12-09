@@ -25,14 +25,14 @@ __device__ __forceinline__ uint32_t split_bf16(float v, float& rest) {
 }
 
 // one thread per (token, k16 step, lane c): the 4 values k = 16 s + 4c .. +3
-__global__ void k_prep(const float* __restrict__ x, int T, int K, int stride, int nt, uint4* frag) {
+__global__ void k_prep(const float* __restrict__ x, int T, int K, int nt, uint4* frag) {
     const int ns = K / 16;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nt * ns * 4) return;
     const int c = i & 3, s = (i >> 2) % ns, t = (i >> 2) / ns;
     float v[4] = {0.f, 0.f, 0.f, 0.f};
     if (t < T) {
-        const float* p = x + (int64_t)t * stride + 16 * s + 4 * c;
+        const float* p = x + (int64_t)t * K + 16 * s + 4 * c;
         const float4 f = make_float4(p[0], p[1], p[2], p[3]);
         v[0] = f.x;
         v[1] = f.y;
@@ -136,11 +136,11 @@ uint64_t bact_bytes(int K) {
     return 2ull * (K / 16) * 32 * 16;
 }
 
-void prep_bf16(const float* x, int T, int K, BAct& a, cudaStream_t st, int stride) {
+void prep_bf16(const float* x, int T, int K, BAct& a, cudaStream_t st) {
     if (K % 16 != 0 || T < 1 || T > 16) throw std::runtime_error("prep_bf16: K a multiple of 16, 1 to 16 tokens");
     constexpr int nt = 16;
     const int n = nt * (K / 16) * 4;
-    k_prep<<<(n + 255) / 256, 256, 0, st>>>(x, T, K, stride > 0 ? stride : K, nt, a.frag);
+    k_prep<<<(n + 255) / 256, 256, 0, st>>>(x, T, K, nt, a.frag);
     a.T = T;
     a.K = K;
     check("prep");

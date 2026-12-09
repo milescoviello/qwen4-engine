@@ -76,19 +76,6 @@ __global__ void k_rms_group(const float* __restrict__ x, const float* __restrict
     }
 }
 
-__global__ void k_silu_scale(float* x, int n, int stride, float sc) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[(int64_t)blockIdx.y * stride + i] = siluf(x[(int64_t)blockIdx.y * stride + i] * sc);
-}
-
-__global__ void k_hc_mixed(const float* xn, const float* gate, float* mixed) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
-    if (i >= NE) return;
-    float a = 0.0f;
-    for (int s = 0; s < HC; ++s) a += xn[(int64_t)t * HCD + s * NE + i] * sigm(gate[(int64_t)t * HCD + s * NE + i]);
-    mixed[(int64_t)t * NE + i] = a * (1.0f / HC);
-}
-
 __global__ void k_hc_combine(float* res, const float* out, const float* inj, int inj_stride) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (i >= NE) return;
@@ -307,14 +294,6 @@ void op_rms_group(const float* x, const float* w, float* y, int n, int groups, i
     const int rows = groups * T;
     k_rms_group<<<(rows + 7) / 8, 256, 0, st>>>(x, w, y, n, groups, rows);
     check("rms_group");
-}
-void op_silu_scale(float* x, int n, int stride, float sc, int T, cudaStream_t st) {
-    k_silu_scale<<<dim3(blocks(n, 256), T), 256, 0, st>>>(x, n, stride, sc);
-    check("silu_scale");
-}
-void op_hc_mixed(const float* xn, const float* gate, float* mixed, int T, cudaStream_t st) {
-    k_hc_mixed<<<dim3(blocks(NE, 256), T), 256, 0, st>>>(xn, gate, mixed);
-    check("hc_mixed");
 }
 void op_hc_combine(float* res, const float* out, const float* inj, int inj_stride, int T, cudaStream_t st) {
     k_hc_combine<<<dim3(blocks(NE, 256), T), 256, 0, st>>>(res, out, inj, inj_stride);
