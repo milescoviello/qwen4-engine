@@ -290,6 +290,10 @@ int main(int argc, char** argv) {
     const double ctx_us = time_us([&] { dr.context(dtaps, 4, nctx, nullptr); });
     const double draft_us = time_us([&] { dr.draft(anchor, s); });
     std::printf("context of 4 rows %.1f us, draft %.1f us (graphs, back to back)\n", ctx_us, draft_us);
+    // the same at a full window: context rows up to position 2047, the block after them
+    for (int r = nctx; r < 2047; r += 16) dr.context(dtaps, std::min(16, 2047 - r), r, nullptr);
+    const double long_us = time_us([&] { dr.draft(anchor, 2047); });
+    std::printf("draft after 2047 context rows %.1f us\n", long_us);
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
