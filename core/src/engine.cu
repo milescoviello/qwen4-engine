@@ -254,6 +254,8 @@ struct Engine::Impl {
 
     void run(const int32_t* tokens, int T, Recur m) {
         if (T < 1 || T > MAXT) throw std::runtime_error("engine: 1 to 16 tokens a window");
+        if (mode == Recur::Verify)
+            throw std::runtime_error("engine: accept() the verified window before the next step");
         mode = m;
         window_start = position;
         window_T = T;
@@ -316,7 +318,6 @@ struct Engine::Impl {
             cudaGraphDestroy(g);
         }
         ck(cudaGraphLaunch(commit_graph, st), "commit");
-        ck(cudaStreamSynchronize(st), "commit");
         position = window_start + n;
         history.resize(position);
         mode = Recur::Step;
