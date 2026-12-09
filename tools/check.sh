@@ -63,5 +63,7 @@ must_pass "$Q4_TRAIN_PYTHON" train/check.py "$Q4_DF2" "$TC" "$TC/embed.bf16" "$T
 must_fail "$Q4_TRAIN_PYTHON" train/check.py "$Q4_DF2" "$TC" "$TC/embed.bf16" "$TC/head.bf16" "$Q4_DF2_VOCAB"
 must_pass core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE"
 must_fail core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8
+cargo build --release -p q4serve
+must_pass python3 -I tools/serve_check.py target/release/q4serve
 rm -f /tmp/q4check.$$
 echo "check: ok"

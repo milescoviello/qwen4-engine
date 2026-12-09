@@ -1,0 +1,199 @@
+//! Safe bindings to the engine's C interface (core/include/q4.h). An `Engine` is used by one thread at a time.
+
+use std::ffi::{c_char, c_int, CString};
+
+#[repr(C)]
+struct Options {
+    model: *const c_char,
+    drafter: *const c_char,
+    draft_vocab: *const c_char,
+    sessions: c_int,
+    max_ctx: c_int,
+    vram_cells: c_int,
+}
+
+/// How a session samples: temperature 0 is greedy; top_k 1 to 32.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Sampling {
+    pub temperature: f32,
+    pub top_k: c_int,
+    pub top_p: f32,
+    pub seed: u64,
+}
+
+#[repr(C)]
+struct RawEngine {
+    _p: [u8; 0],
+}
+
+extern "C" {
+    fn q4_open(o: *const Options, err: *mut c_char, len: usize) -> *mut RawEngine;
+    fn q4_close(e: *mut RawEngine);
+    fn q4_n_vocab(e: *const RawEngine) -> c_int;
+    fn q4_max_ctx(e: *const RawEngine) -> c_int;
+    fn q4_sessions(e: *const RawEngine) -> c_int;
+    fn q4_position(e: *const RawEngine, session: c_int) -> c_int;
+    fn q4_feed(
+        e: *mut RawEngine,
+        s: c_int,
+        t: *const i32,
+        n: c_int,
+        smp: *const Sampling,
+        next: *mut i32,
+        err: *mut c_char,
+        len: usize,
+    ) -> c_int;
+    fn q4_decode(
+        e: *mut RawEngine,
+        sessions: *const c_int,
+        n: c_int,
+        smp: *const Sampling,
+        out: *mut i32,
+        nout: *mut c_int,
+        err: *mut c_char,
+        len: usize,
+    ) -> c_int;
+    fn q4_save(e: *mut RawEngine, s: c_int, id: c_int, err: *mut c_char, len: usize) -> c_int;
+    fn q4_restore(e: *mut RawEngine, s: c_int, id: c_int, err: *mut c_char, len: usize) -> c_int;
+    fn q4_reset(e: *mut RawEngine, s: c_int, err: *mut c_char, len: usize) -> c_int;
+}
+
+pub struct Engine {
+    p: *mut RawEngine,
+}
+
+// SAFETY: the engine has no thread affinity; Engine is not Sync, so one thread uses it at a time.
+unsafe impl Send for Engine {}
+
+/// What `Engine::open` needs.
+pub struct Config<'a> {
+    pub model: &'a str,
+    pub drafter: &'a str,
+    pub draft_vocab: &'a str,
+    pub sessions: usize,
+    pub max_ctx: usize,
+    pub vram_cells: usize,
+}
+
+const ERR: usize = 512;
+
+fn message(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// Runs a call that writes its error into a buffer; Err with that text when it returns nonzero.
+fn call(f: impl FnOnce(*mut c_char) -> c_int) -> Result<(), String> {
+    let mut buf = [0u8; ERR];
+    if f(buf.as_mut_ptr() as *mut c_char) == 0 {
+        Ok(())
+    } else {
+        Err(message(&buf))
+    }
+}
+
+impl Engine {
+    pub fn open(c: &Config) -> Result<Engine, String> {
+        let s = |x: &str| CString::new(x).map_err(|e| e.to_string());
+        let (m, d, v) = (s(c.model)?, s(c.drafter)?, s(c.draft_vocab)?);
+        let o = Options {
+            model: m.as_ptr(),
+            drafter: d.as_ptr(),
+            draft_vocab: v.as_ptr(),
+            sessions: c.sessions as c_int,
+            max_ctx: c.max_ctx as c_int,
+            vram_cells: c.vram_cells as c_int,
+        };
+        let mut buf = [0u8; ERR];
+        // SAFETY: the strings outlive the call; buf has ERR bytes.
+        let p = unsafe { q4_open(&o, buf.as_mut_ptr() as *mut c_char, ERR) };
+        if p.is_null() {
+            Err(message(&buf))
+        } else {
+            Ok(Engine { p })
+        }
+    }
+
+    pub fn n_vocab(&self) -> usize {
+        // SAFETY: p is a live engine.
+        unsafe { q4_n_vocab(self.p) as usize }
+    }
+    pub fn max_ctx(&self) -> usize {
+        // SAFETY: p is a live engine.
+        unsafe { q4_max_ctx(self.p) as usize }
+    }
+    pub fn sessions(&self) -> usize {
+        // SAFETY: p is a live engine.
+        unsafe { q4_sessions(self.p) as usize }
+    }
+    pub fn position(&self, session: usize) -> usize {
+        // SAFETY: p is a live engine; the C side checks the session.
+        unsafe { q4_position(self.p, session as c_int).max(0) as usize }
+    }
+
+    /// Reads tokens into the session and returns the sampled token after them (pending).
+    pub fn feed(&mut self, session: usize, tokens: &[i32], s: &Sampling) -> Result<i32, String> {
+        let mut next = 0i32;
+        // SAFETY: tokens and next are valid for the call; the error buffer is ERR bytes.
+        call(|e| unsafe {
+            q4_feed(
+                self.p,
+                session as c_int,
+                tokens.as_ptr(),
+                tokens.len() as c_int,
+                s,
+                &mut next,
+                e,
+                ERR,
+            )
+        })?;
+        Ok(next)
+    }
+
+    /// One drafted round for the sessions: each one's new tokens (the last its new pending token).
+    pub fn decode(&mut self, sessions: &[usize], s: &[Sampling]) -> Result<Vec<Vec<i32>>, String> {
+        if sessions.len() != s.len() {
+            return Err("decode: a sampler per session".into());
+        }
+        let ids: Vec<c_int> = sessions.iter().map(|&x| x as c_int).collect();
+        let mut out = vec![0i32; sessions.len() * 8];
+        let mut n = vec![0 as c_int; sessions.len()];
+        // SAFETY: every buffer has the length the C side writes (8 tokens and one count per session).
+        call(|e| unsafe {
+            q4_decode(
+                self.p,
+                ids.as_ptr(),
+                ids.len() as c_int,
+                s.as_ptr(),
+                out.as_mut_ptr(),
+                n.as_mut_ptr(),
+                e,
+                ERR,
+            )
+        })?;
+        Ok((0..sessions.len())
+            .map(|i| out[i * 8..i * 8 + n[i] as usize].to_vec())
+            .collect())
+    }
+
+    pub fn save(&mut self, session: usize, id: i32) -> Result<(), String> {
+        // SAFETY: p is a live engine; the error buffer is ERR bytes.
+        call(|e| unsafe { q4_save(self.p, session as c_int, id, e, ERR) })
+    }
+    pub fn restore(&mut self, session: usize, id: i32) -> Result<(), String> {
+        // SAFETY: p is a live engine; the error buffer is ERR bytes.
+        call(|e| unsafe { q4_restore(self.p, session as c_int, id, e, ERR) })
+    }
+    pub fn reset(&mut self, session: usize) -> Result<(), String> {
+        // SAFETY: p is a live engine; the error buffer is ERR bytes.
+        call(|e| unsafe { q4_reset(self.p, session as c_int, e, ERR) })
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // SAFETY: p came from q4_open and is closed once.
+        unsafe { q4_close(self.p) }
+    }
+}
