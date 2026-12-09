@@ -10,7 +10,8 @@ SMs, 24 GB). Goals: about 600 tok/s on code in one session with a 1M window, and
   contexts); neither may regress against Strata, and prefill may not either.
 - Context: 1M tokens (K/V that does not fit VRAM beside the weights streams from pinned RAM).
 - Up to four sessions batched in one step: every row-wise kernel reads the weights once for all of them; the
-  recurrent states, K/V, selection and drafter ring are per session, located through the step's row table.
+  recurrent states, K/V, selection and drafter ring are per session, located through the step's row table. One drafter
+  pass drafts every session's block (up to 32 rows) the same way.
 - Drafter: any precision, tuning or retraining; it never changes the output.
 - Server in Rust: Anthropic Messages and OpenAI chat completions, streaming, tool calls, thinking on/off, caching.
 - Weights: the Heretic IQ4_XS GGUF as published; Strata on the same file is the token-for-token check.
