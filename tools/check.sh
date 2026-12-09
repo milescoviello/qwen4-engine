@@ -1,12 +1,13 @@
 #!/bin/bash
 # Full local check: format, -Werror build, kernel tests against the reference, reference against the llama.cpp
 # oracle, and negative controls that must fail. Needs Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB, the oracle dumps (Q4_ORACLE_DIR),
-# the long-context oracle logits (Q4_ORACLE_LONG) and a free GPU.
+# the long-context oracle logits (Q4_ORACLE_LONG), a python with PyTorch (Q4_TRAIN_PYTHON) and a free GPU.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${Q4_MODEL:?set Q4_MODEL to the IQ4_XS GGUF}"
 : "${Q4_DF2:?set Q4_DF2 to the DFlash2 drafter pack}"
 : "${Q4_DF2_VOCAB:?set Q4_DF2_VOCAB to the token ids the drafter head scores (int32)}"
+: "${Q4_TRAIN_PYTHON:?set Q4_TRAIN_PYTHON to a python with PyTorch (CUDA) for the drafter fine-tuning check}"
 ORACLE=${Q4_ORACLE_DIR:-oracle/d32}
 [ -f "$ORACLE/logits.f32" ] || { echo "check: no oracle dumps in $ORACLE (make them with oracle/run.sh oracle/p32.ids $ORACLE)"; exit 1; }
 LONG=${Q4_ORACLE_LONG:-oracle/dlong}
@@ -42,6 +43,13 @@ must_fail env Q4_SESSIONS=4 core/build/q4spec "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOC
 must_fail core/build/q4engine "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8
 must_pass env Q4_ORACLE_FROM=2040 core/build/q4engine "$Q4_MODEL" oracle/long.ids "$LONG" 8
 must_fail env Q4_ORACLE_FROM=2040 core/build/q4engine "$Q4_MODEL" oracle/long.ids "$LONG" 8
+TC=core/build/train-check
+mkdir -p "$TC"
+must_pass core/build/q4taps "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids "$TC" 512
+must_pass core/build/q4rows "$Q4_MODEL" output.weight "$TC/head.bf16" "$Q4_DF2_VOCAB"
+must_pass core/build/q4rows "$Q4_MODEL" token_embd.weight "$TC/embed.bf16"
+must_pass "$Q4_TRAIN_PYTHON" train/check.py "$Q4_DF2" "$TC" "$TC/embed.bf16" "$TC/head.bf16" "$Q4_DF2_VOCAB"
+must_fail "$Q4_TRAIN_PYTHON" train/check.py "$Q4_DF2" "$TC" "$TC/embed.bf16" "$TC/head.bf16" "$Q4_DF2_VOCAB"
 must_pass core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE"
 must_fail core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8
 rm -f /tmp/q4check.$$
