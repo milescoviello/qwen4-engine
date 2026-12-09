@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
             ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
         std::sort(ms.begin(), ms.end());
-        std::printf("step T=%2d: %7.2f ms (median of 6, host-timed, no graph)\n", T, ms[3]);
+        std::printf("step T=%2d: %7.2f ms (median of 6, host-timed, CUDA graph)\n", T, ms[3]);
     }
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

@@ -65,7 +65,9 @@ struct Engine::Impl {
     BAct ba;
     float *bscratch, *res, *xn, *loinj, *gate, *mixed, *out, *qkvz, *bab, *convout, *gdo, *qg, *kk, *vv, *iqb, *ikb,
         *attn, *logits, *ple_e, *ple_k, *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist;
-    int32_t* tok;
+    int32_t *tok, *pos_dev, *h_tok;
+    float* h_ple;
+    cudaGraphExec_t graphs[MAXT + 1] = {};
     MoeScratch ms;
     std::vector<float*> conv_state, S, Kc, Vc, raw_k, pooled;
     std::vector<int32_t> history;
@@ -141,8 +143,9 @@ struct Engine::Impl {
         op_hc_mixed(xn, gate, mixed, T, st);
     }
 
-    void ple(Layer& l, int T) {
-        std::vector<float> e((size_t)T * NE);
+    // the window's n-gram rows from the host table into pinned memory (depends only on the token ids)
+    void ple_gather(int T) {
+        float* e = h_ple;
         const uint64_t rb = (uint64_t)(ple_table->shape[0] / 32) * 22;
         const int n0 = (int)history.size() - T;
         for (int t = 0; t < T; ++t) {
@@ -166,7 +169,10 @@ struct Engine::Impl {
                 }
             }
         }
-        ck(cudaMemcpyAsync(ple_e, e.data(), e.size() * sizeof(float), cudaMemcpyHostToDevice, st), "ple upload");
+        ck(cudaMemcpyAsync(ple_e, h_ple, (size_t)T * NE * sizeof(float), cudaMemcpyHostToDevice, st), "ple upload");
+    }
+
+    void ple(Layer& l, int T) {
         matmul(l.plek, ple_e, T, ple_k);
         matmul(l.plev, ple_e, T, ple_v);
         op_rms_group(ple_k, f32(l.plenk), ple_kn, NE, HC, T, st);
@@ -187,44 +193,50 @@ struct Engine::Impl {
     }
 
     void qsa(Layer& l, int il, int T) {
-        const int pos0 = position;
-        if (pos0 + T > 2048 + IGROUP - 1)
-            throw std::runtime_error("engine: past 2,051 cells QSA needs block selection, not in the fast path yet");
         matmul(l.wq, mixed, T, qg);
         matmul(l.wk, mixed, T, kk);
         matmul(l.wv, mixed, T, vv);
         op_rms_heads(qg, AH * 2 * AD, 2 * AD, AD, AH, f32(l.qn), T, st);
         op_rms_heads(kk, AKV * AD, AD, AD, AKV, f32(l.kn), T, st);
-        op_rope(qg, AH * 2 * AD, 2 * AD, AH, pos0, T, st);
-        op_rope(kk, AKV * AD, AD, AKV, pos0, T, st);
-        ck(cudaMemcpyAsync(Kc[il] + (size_t)pos0 * AKV * AD, kk, (size_t)T * AKV * AD * 4, cudaMemcpyDeviceToDevice,
-                           st),
-           "k");
-        ck(cudaMemcpyAsync(Vc[il] + (size_t)pos0 * AKV * AD, vv, (size_t)T * AKV * AD * 4, cudaMemcpyDeviceToDevice,
-                           st),
-           "v");
+        op_rope(qg, AH * 2 * AD, 2 * AD, AH, pos_dev, T, st);
+        op_rope(kk, AKV * AD, AD, AKV, pos_dev, T, st);
+        op_store_rows(kk, Kc[il], AKV * AD, pos_dev, T, st);
+        op_store_rows(vv, Vc[il], AKV * AD, pos_dev, T, st);
         matmul(l.iq, mixed, T, iqb);
         matmul(l.ik, mixed, T, ikb);
         op_rms_heads(iqb, IH * ID, ID, ID, IH, f32(l.iqn), T, st);
-        op_rope(iqb, IH * ID, ID, IH, pos0, T, st);
-        ck(cudaMemcpyAsync(raw_k[il] + (size_t)pos0 * ID, ikb, (size_t)T * ID * 4, cudaMemcpyDeviceToDevice, st), "ik");
-        for (int t = 0; t < T; ++t) {
-            const int p = pos0 + t;
-            if ((p + 1) % IGROUP == 0) {
-                const int g = p / IGROUP;
-                op_pool_key(raw_k[il] + (size_t)g * IGROUP * ID, f32(l.ikn), g * IGROUP, pooled[il] + (size_t)g * ID,
-                            st);
-            }
-        }
-        op_attention(qg, Kc[il], Vc[il], pos0, T, attn, st);
+        op_rope(iqb, IH * ID, ID, IH, pos_dev, T, st);
+        op_store_rows(ikb, raw_k[il], ID, pos_dev, T, st);
+        op_pool_keys(raw_k[il], f32(l.ikn), pos_dev, T, pooled[il], st);
+        op_attention(qg, Kc[il], Vc[il], pos_dev, opt.max_ctx, T, attn, st);
         matmul(l.wo, attn, T, out);
     }
 
     void run(const int32_t* tokens, int T) {
         if (T < 1 || T > MAXT) throw std::runtime_error("engine: 1 to 16 tokens a window");
         if (position + T > opt.max_ctx) throw std::runtime_error("engine: past max_ctx");
+        if (position + T > 2048 + IGROUP - 1)
+            throw std::runtime_error("engine: past 2,051 cells QSA needs block selection, not in the fast path yet");
         for (int t = 0; t < T; ++t) history.push_back(tokens[t]);
-        ck(cudaMemcpyAsync(tok, tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, st), "tokens");
+        std::memcpy(h_tok, tokens, T * sizeof(int32_t));
+        h_tok[MAXT] = position;
+        ck(cudaMemcpyAsync(tok, h_tok, T * sizeof(int32_t), cudaMemcpyHostToDevice, st), "tokens");
+        ck(cudaMemcpyAsync(pos_dev, h_tok + MAXT, sizeof(int32_t), cudaMemcpyHostToDevice, st), "position");
+        ple_gather(T);
+        if (graphs[T] == nullptr) {
+            cudaGraph_t g;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
+            body(T);
+            ck(cudaStreamEndCapture(st, &g), "end capture");
+            ck(cudaGraphInstantiate(&graphs[T], g, 0), "instantiate");
+            cudaGraphDestroy(g);
+        }
+        ck(cudaGraphLaunch(graphs[T], st), "launch");
+        position += T;
+    }
+
+    // one window step, everything on the device (captured once per T)
+    void body(int T) {
         op_embed(embd.d, embd.type, (uint64_t)(embd.K / 256) * 136, tok, T, res, st);
         for (int il = 0; il < (int)L.size(); ++il) {
             Layer& l = L[il];
@@ -245,7 +257,6 @@ struct Engine::Impl {
         matmul(ohu, loinj, T, gate, (int)ohd.rows);
         op_hc_mixed(xn, gate, mixed, T, st);
         matmul(head, mixed, T, logits);
-        position += T;
     }
 };
 
@@ -369,6 +380,9 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.ple_gvn = dalloc<float>(MAXT * HCD);
     I.ple_hist = dalloc<float>(9 * HCD);
     I.tok = dalloc<int32_t>(MAXT);
+    I.pos_dev = dalloc<int32_t>(1);
+    ck(cudaMallocHost(&I.h_tok, (MAXT + 1) * sizeof(int32_t)), "pinned");
+    ck(cudaMallocHost(&I.h_ple, (size_t)MAXT * NE * sizeof(float)), "pinned");
     I.ms = moe_alloc();
     for (int il = 0; il < 40; ++il) {
         if (I.L[il].recr) {
