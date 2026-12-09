@@ -6,6 +6,7 @@
 
 #include "engine.hpp"
 #include "gguf.hpp"
+#include "hcmix.cuh"
 #include "mmb.cuh"
 #include "mmv.cuh"
 #include "moe.cuh"
@@ -64,12 +65,13 @@ struct Engine::Impl {
 
     QAct qa;
     BAct ba;
-    float *bscratch, *res, *xn, *loinj, *gate, *mixed, *out, *qkvz, *bab, *convout, *gdo, *qg, *kk, *vv, *iqb, *ikb,
-        *attn, *logits, *ple_e, *ple_k, *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist;
+    float *bscratch, *res, *loinj, *mixed, *out, *qkvz, *bab, *convout, *gdo, *qg, *kk, *vv, *iqb, *ikb, *attn, *logits,
+        *ple_e, *ple_k, *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist;
     int32_t *tok, *pos_dev, *h_tok;
     float* h_ple;
     cudaGraphExec_t graphs[MAXT + 1] = {};
     MoeScratch ms;
+    HcScratch hcs;
     std::vector<float*> conv_state, S, Kc, Vc, raw_k, pooled;
     std::vector<int32_t> history;
 
@@ -108,14 +110,12 @@ struct Engine::Impl {
 
     const float* f32(const Weight& w) const { return reinterpret_cast<const float*>(w.d); }
 
-    /// y[t][o] = W[o] . x[t] for the window; x rows of `stride` floats (0: K)
-    void matmul(const Weight& w, const float* x, int T, float* y, int stride = 0) {
+    /// y[t][o] = W[o] . x[t] for the window
+    void matmul(const Weight& w, const float* x, int T, float* y) {
         switch ((TensorType)w.type) {
             case TensorType::IQ4_XS:
             case TensorType::Q5_K:
             case TensorType::Q6_K:
-                if (stride != 0 && stride != w.K)
-                    throw std::runtime_error("engine: strided input for a quantized matmul");
                 quantize_act(x, T, w.K, qa, st);
                 if (w.type == (int)TensorType::IQ4_XS)
                     mmv_iq4xs(w.d, w.rows, w.K, qa, y, st);
@@ -125,7 +125,7 @@ struct Engine::Impl {
                     mmv_q6k(w.d, w.rows, w.K, qa, y, st);
                 return;
             case TensorType::BF16:
-                prep_bf16(x, T, w.K, ba, st, stride);
+                prep_bf16(x, T, w.K, ba, st);
                 mmv_bf16(reinterpret_cast<const uint16_t*>(w.d), w.rows, w.K, ba, y, bscratch, st);
                 return;
             default:
@@ -133,15 +133,11 @@ struct Engine::Impl {
         }
     }
 
-    // xn = grouped norm of res, [lo | inject] = down_inject . xn, gate = up . silu(lo / 4), mixed = mean_s xn
-    // sigmoid(gate)
-    void hc_mix(const Weight& norm, const Weight& down, const Weight& up, int T) {
-        op_rms_group(res, f32(norm), xn, NE, HC, T, st);
-        matmul(down, xn, T, loinj);
-        const int lo_stride = (int)down.rows;
-        op_silu_scale(loinj, LR, lo_stride, 1.0f / HC, T, st);
-        matmul(up, loinj, T, gate, lo_stride);
-        op_hc_mixed(xn, gate, mixed, T, st);
+    void hc(const Weight& norm, const Weight& down, const Weight& up, int T) {
+        if (down.type != (int)TensorType::BF16 || up.type != (int)TensorType::BF16)
+            throw std::runtime_error("engine: hyper-connection matrices must be BF16");
+        hc_mix(res, f32(norm), reinterpret_cast<const uint16_t*>(down.d), (int)down.rows,
+               reinterpret_cast<const uint16_t*>(up.d), T, hcs, loinj, mixed, st);
     }
 
     // the window's n-gram rows from the host table into pinned memory (depends only on the token ids)
@@ -244,21 +240,17 @@ struct Engine::Impl {
         for (int il = 0; il < (int)L.size(); ++il) {
             Layer& l = L[il];
             if (l.ple) ple(l, T);
-            hc_mix(l.hcan, l.hcadi, l.hcaup, T);
+            hc(l.hcan, l.hcadi, l.hcaup, T);
             if (l.recr)
                 gdn(l, il, T);
             else
                 qsa(l, il, T);
             op_hc_combine(res, out, loinj + LR, (int)l.hcadi.rows, T, st);
-            hc_mix(l.hcfn, l.hcfdi, l.hcfup, T);
+            hc(l.hcfn, l.hcfdi, l.hcfup, T);
             moe_forward(l.moe, mixed, T, ms, out, st);
             op_hc_combine(res, out, loinj + LR, (int)l.hcfdi.rows, T, st);
         }
-        op_rms_group(res, f32(ohn), xn, NE, HC, T, st);
-        matmul(ohd, xn, T, loinj);
-        op_silu_scale(loinj, LR, (int)ohd.rows, 1.0f / HC, T, st);
-        matmul(ohu, loinj, T, gate, (int)ohd.rows);
-        op_hc_mixed(xn, gate, mixed, T, st);
+        hc(ohn, ohd, ohu, T);
         matmul(head, mixed, T, logits);
     }
 };
@@ -359,9 +351,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.ba.frag = dalloc<uint4>(bact_bytes(8192) / 16);
     I.bscratch = dalloc<float>(mmb_scratch_floats(8192, 8192));
     I.res = dalloc<float>(MAXT * HCD);
-    I.xn = dalloc<float>(MAXT * HCD);
     I.loinj = dalloc<float>(MAXT * 512);
-    I.gate = dalloc<float>(MAXT * HCD);
     I.mixed = dalloc<float>(MAXT * NE);
     I.out = dalloc<float>(MAXT * NE);
     I.qkvz = dalloc<float>(MAXT * QKVZ);
@@ -389,6 +379,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     ck(cudaMallocHost(&I.h_tok, (MAXT + 1) * sizeof(int32_t)), "pinned");
     ck(cudaMallocHost(&I.h_ple, (size_t)MAXT * NE * sizeof(float)), "pinned");
     I.ms = moe_alloc();
+    I.hcs = hc_alloc();
     for (int il = 0; il < 40; ++il) {
         if (I.L[il].recr) {
             I.conv_state.push_back(dalloc<float>(3 * QKV));
