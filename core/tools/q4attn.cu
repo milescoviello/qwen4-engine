@@ -1,5 +1,8 @@
-// q4attn: the window's attention over the cache against a double-precision reference on random q, K, V, at cache
-// lengths that span many chunks; then its speed.
+// q4attn: QSA block selection and the attention over the selected blocks, on synthetic queries and caches.
+// The scores against a double-precision reference; each token's picks against the exact top 512 of those scores (ties
+// to the lower pool); the union, and the scratch left zero; the attention over the union against a double-precision
+// reference with the visibility rule worked out on the host. Cases cover short windows (every pool picked), ties at the
+// boundary, zero scores, and caches to 262k cells; then the speed of both at contexts to 1M cells.
 //   q4attn
 #include <cuda_runtime.h>
 
@@ -13,6 +16,7 @@
 
 #include "bench.cuh"
 #include "ops.cuh"
+#include "qsa.cuh"
 
 #define CK(x)                                                                    \
     do {                                                                         \
@@ -21,68 +25,209 @@
     } while (0)
 
 using namespace q4::geo;
+using q4::qsa::TOP;
+
+namespace {
+
+__host__ __device__ float hval(uint64_t i) {
+    uint64_t z = i + 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return (float)(z >> 40) * (2.0f / 16777216.0f) - 1.0f;
+}
+__global__ void k_fill(float* x, int64_t n, uint64_t seed) {
+    for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x)
+        x[i] = hval(seed + (uint64_t)i);
+}
+constexpr uint64_t KSEED = 1ull << 40, VSEED = 2ull << 40;
+
+struct Case {
+    int pos, T, kind;  // kind 0 random keys, 1 a run of equal keys at the boundary, 2 mostly zero keys
+};
+
+}  // namespace
 
 int main() {
-    constexpr int maxc = 2048;
+    constexpr int MAXC = 1 << 20, KVC = 262144 + 64, NP = MAXC / IGROUP;
     const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
     std::mt19937 rng(3);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
-    std::vector<float> K((size_t)maxc * AKV * AD), V(K.size()), Q(16ull * AH * 2 * AD);
-    for (auto* v : {&K, &V, &Q})
-        for (auto& x : *v) x = nd(rng);
-    float *dK, *dV, *dQ, *dO, *dP;
-    int* dpos;
-    CK(cudaMalloc(&dK, K.size() * 4));
-    CK(cudaMalloc(&dV, V.size() * 4));
-    CK(cudaMalloc(&dQ, Q.size() * 4));
-    CK(cudaMalloc(&dO, 16ull * AH * AD * 4));
-    CK(cudaMalloc(&dP, q4::attn_part_floats(maxc) * 4));
-    CK(cudaMalloc(&dpos, 4));
-    CK(cudaMemcpy(dK, K.data(), K.size() * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dV, V.data(), V.size() * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dQ, Q.data(), Q.size() * 4, cudaMemcpyHostToDevice));
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    std::vector<float> iq(16ull * IH * ID), qg(16ull * AH * 2 * AD), base((size_t)NP * ID);
+    for (auto* v : {&iq, &qg})
+        for (auto& x : *v) x = ud(rng);
+    for (size_t i = 0; i < base.size(); ++i) base[i] = hval(i);
+    float *d_iq, *d_pooled, *d_qg, *d_K, *d_V, *d_O, *d_P;
+    int* d_pos;
+    CK(cudaMalloc(&d_iq, iq.size() * 4));
+    CK(cudaMalloc(&d_pooled, base.size() * 4));
+    CK(cudaMalloc(&d_qg, qg.size() * 4));
+    CK(cudaMalloc(&d_K, (size_t)KVC * AKV * AD * 4));
+    CK(cudaMalloc(&d_V, (size_t)KVC * AKV * AD * 4));
+    CK(cudaMalloc(&d_O, 16ull * AH * AD * 4));
+    CK(cudaMalloc(&d_P, q4::attn_part_floats() * 4));
+    CK(cudaMalloc(&d_pos, 4));
+    CK(cudaMemcpy(d_iq, iq.data(), iq.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_qg, qg.data(), qg.size() * 4, cudaMemcpyHostToDevice));
+    k_fill<<<1024, 256>>>(d_K, (int64_t)KVC * AKV * AD, KSEED);
+    k_fill<<<1024, 256>>>(d_V, (int64_t)KVC * AKV * AD, VSEED);
+    q4::QsaScratch s = q4::qsa_alloc(MAXC);
+    auto kval = [](uint64_t seed, int c, int kvh, int d) { return hval(seed + ((uint64_t)c * AKV + kvh) * AD + d); };
+
     int failures = 0;
-    std::printf("%5s %3s %10s %9s %8s\n", "cells", "T", "rel err", "us", "GB/s");
-    for (int pos : {0, 20, 40, 100, 500, 1500, maxc - 16})
-        for (int T : {1, 4, 9, 16}) {
-            CK(cudaMemcpy(dpos, &pos, 4, cudaMemcpyHostToDevice));
-            q4::op_attention(dQ, dK, dV, dpos, maxc, T, dP, dO, nullptr);
+    std::printf("%7s %3s %4s %9s %6s %6s %10s\n", "cells", "T", "kind", "score err", "picks", "union", "attn err");
+    const Case cases[] = {{0, 1, 0},      {37, 4, 0},     {2040, 16, 0},  {2047, 1, 0},   {2048, 1, 0},
+                          {2051, 9, 0},   {5000, 8, 0},   {20000, 1, 1},  {20003, 16, 1}, {30000, 4, 2},
+                          {65531, 16, 0}, {262000, 8, 0}, {262143, 1, 0}, {100001, 13, 0}};
+    for (const Case& c : cases) {
+        const int pos = c.pos, T = c.T, gB = (pos + T) / IGROUP;
+        // the case's pooled keys
+        std::vector<float> pooled(base.begin(), base.begin() + (size_t)std::max(gB, 1) * ID);
+        auto score_ref = [&](int t, int g) {
+            double s = 0;
+            for (int h = 0; h < IH; ++h) {
+                double a = 0;
+                for (int d = 0; d < ID; ++d)
+                    a += (double)iq[((size_t)t * IH + h) * ID + d] * pooled[(size_t)g * ID + d];
+                s += std::max(a, 0.0);
+            }
+            return s / std::sqrt((double)ID);
+        };
+        if (c.kind == 1) {
+            // pools [1000, 2500) share a key aimed at token 0's queries, scaled to score at its 300th place
+            std::vector<double> sc;
+            for (int g = 0; g < gB; ++g)
+                if (g < 1000 || g >= 2500) sc.push_back(score_ref(0, g));
+            std::nth_element(sc.begin(), sc.begin() + 299, sc.end(), std::greater<double>());
+            std::vector<float> u(ID, 0.0f);
+            for (int h = 0; h < IH; ++h)
+                for (int d = 0; d < ID; ++d) u[d] += iq[(size_t)h * ID + d];
+            std::copy(u.begin(), u.end(), pooled.begin() + 1000ull * ID);
+            const double a = sc[299] / score_ref(0, 1000);
+            for (int g = 1000; g < 2500; ++g)
+                for (int d = 0; d < ID; ++d) pooled[(size_t)g * ID + d] = (float)(a * u[d]);
+        } else if (c.kind == 2) {
+            for (int g = 100; g < gB; ++g)
+                if (g % 50 != 0)
+                    std::fill(pooled.begin() + (size_t)g * ID, pooled.begin() + (size_t)(g + 1) * ID, 0.0f);
+        }
+        CK(cudaMemcpy(d_pooled, pooled.data(), pooled.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_pos, &pos, 4, cudaMemcpyHostToDevice));
+        q4::op_qsa_select(d_iq, d_pooled, d_pos, T, s, nullptr);
+        // while no token sees more than TOP pools the union is implicit
+        const bool dense = gB <= TOP;
+        int nu = gB + 1;
+        if (!dense) CK(cudaMemcpy(&nu, s.u.count, 4, cudaMemcpyDeviceToHost));
+        std::vector<int32_t> upools(std::max(nu, 1));
+        std::vector<uint32_t> umasks(std::max(nu, 1));
+        CK(cudaMemcpy(upools.data(), s.u.pools, nu * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(umasks.data(), s.u.masks, nu * 4, cudaMemcpyDeviceToHost));
+        // the scores the device ranked, and each token's exact top TOP of them
+        double serr = 0;
+        bool picks_ok = true;
+        std::vector<uint32_t> want_mask(std::max(gB + 1, 1), 0);
+        for (int t = 0; t < T; ++t) {
+            const int n = (pos + t + 1) / IGROUP;
+            std::vector<int> order(n);
+            for (int g = 0; g < n; ++g) order[g] = g;
+            if (gB > TOP) {
+                std::vector<float> sc(n);
+                CK(cudaMemcpy(sc.data(), s.score + (size_t)t * s.ld, n * 4, cudaMemcpyDeviceToHost));
+                for (int g = 0; g < n; g += std::max(1, n / 4096)) {
+                    const double r = score_ref(t, g);
+                    serr = std::max(serr, std::fabs(sc[g] - r) / (1.0 + std::fabs(r)));
+                }
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sc[a] > sc[b]; });
+            }
+            for (int i = 0; i < std::min(n, TOP); ++i) want_mask[order[i]] |= 1u << t;
+        }
+        // the union expected: picked pools below the window's first partial pool, then the window's own
+        const int gA = (pos + 1) / IGROUP;
+        std::vector<int32_t> wp;
+        std::vector<uint32_t> wm;
+        for (int g = 0; g < gA; ++g)
+            if (want_mask[g] != 0) wp.push_back(g), wm.push_back(want_mask[g]);
+        for (int g = gA; g <= gB; ++g) wp.push_back(g), wm.push_back(want_mask[g]);
+        if (perturb && c.pos == 5000) wm[3] ^= 1u;
+        if (dense) std::fill(wm.begin(), wm.end(), 0xffffffffu);
+        picks_ok = nu == (int)wp.size() && (dense || (std::equal(wp.begin(), wp.end(), upools.begin()) &&
+                                                      std::equal(wm.begin(), wm.end(), umasks.begin())));
+        // the scratch is left zero
+        {
+            std::vector<uint32_t> sel(s.ld), any(s.ld / 32 + 1), hist(16ull * q4::qsa::BINS);
+            CK(cudaMemcpy(sel.data(), s.sel, sel.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(any.data(), s.any, any.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hist.data(), s.hist, hist.size() * 4, cudaMemcpyDeviceToHost));
+            for (auto* v : {&sel, &any, &hist})
+                picks_ok = picks_ok && std::all_of(v->begin(), v->end(), [](uint32_t x) { return x == 0; });
+        }
+        // the attention over the union, against the host's visibility rule
+        double num = 0, den = 0;
+        long bad = 0;
+        if (pos + T <= KVC) {
+            CK(cudaMemcpy(s.u.pools, wp.data(), wp.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(s.u.masks, wm.data(), wm.size() * 4, cudaMemcpyHostToDevice));
+            const int wn = (int)wp.size();
+            CK(cudaMemcpy(s.u.count, &wn, 4, cudaMemcpyHostToDevice));
+            q4::op_attention(d_qg, d_K, d_V, d_pos, s.u, T, d_P, d_O, nullptr);
             std::vector<float> O(16ull * AH * AD);
-            CK(cudaMemcpy(O.data(), dO, O.size() * 4, cudaMemcpyDeviceToHost));
-            if (perturb) O[5] += 1.0f;
-            double num = 0, den = 0;
-            long bad = 0;
-            for (int t = 0; t < T; ++t)
+            CK(cudaMemcpy(O.data(), d_O, O.size() * 4, cudaMemcpyDeviceToHost));
+            for (int t = 0; t < T; ++t) {
+                const int p = pos + t;
+                std::vector<int> cells;
+                for (int g = 0; g <= gB; ++g)
+                    for (int c4 = 0; c4 < IGROUP; ++c4) {
+                        const int cell = IGROUP * g + c4;
+                        if (cell <= p && ((want_mask[g] >> t & 1u) || g == (p + 1) / IGROUP)) cells.push_back(cell);
+                    }
                 for (int h = 0; h < AH; ++h) {
-                    const int kvh = h / (AH / AKV), n = pos + t + 1;
-                    const float* q = &Q[((size_t)t * AH + h) * 2 * AD];
-                    std::vector<double> sc(n);
+                    const int kvh = h / (AH / AKV);
+                    const float* q = &qg[((size_t)t * AH + h) * 2 * AD];
+                    std::vector<double> sc(cells.size());
                     double m = -1e300;
-                    for (int c = 0; c < n; ++c) {
+                    for (size_t i = 0; i < cells.size(); ++i) {
                         double a = 0;
-                        for (int d = 0; d < AD; ++d) a += q[d] * (double)K[((size_t)c * AKV + kvh) * AD + d];
-                        sc[c] = a / std::sqrt((double)AD);
-                        m = std::max(m, sc[c]);
+                        for (int d = 0; d < AD; ++d) a += q[d] * (double)kval(KSEED, cells[i], kvh, d);
+                        sc[i] = a / std::sqrt((double)AD);
+                        m = std::max(m, sc[i]);
                     }
                     double z = 0;
                     for (auto& x : sc) z += (x = std::exp(x - m));
                     for (int d = 0; d < AD; ++d) {
                         double o = 0;
-                        for (int c = 0; c < n; ++c) o += sc[c] * V[((size_t)c * AKV + kvh) * AD + d];
+                        for (size_t i = 0; i < cells.size(); ++i) o += sc[i] * kval(VSEED, cells[i], kvh, d);
                         o = o / z / (1.0 + std::exp(-(double)q[AD + d]));
-                        const float g = O[((size_t)t * AH + h) * AD + d];
+                        float g = O[((size_t)t * AH + h) * AD + d];
+                        if (perturb && t == 0 && h == 0 && d == 5) g += 1.0f;
                         bad += !std::isfinite(g);
                         num += (g - o) * (g - o);
                         den += o * o;
                     }
                 }
-            const double rel = std::sqrt(num / den);
-            const double us =
-                q4bench::kernel_us([&](cudaStream_t st) { q4::op_attention(dQ, dK, dV, dpos, maxc, T, dP, dO, st); });
-            const double gbs = (double)(pos + T) * AKV * AD * 2 * 4 / (us * 1e3);
-            const bool ok = bad == 0 && rel <= 1e-5;
-            failures += !ok;
-            std::printf("%5d %3d %10.2e %9.1f %8.1f%s\n", pos + T, T, rel, us, gbs, ok ? "" : "  FAIL");
+            }
+        }
+        const double rel = den > 0 ? std::sqrt(num / den) : 0.0;
+        const bool ok = picks_ok && serr <= 1e-5 && bad == 0 && rel <= 1e-5;
+        failures += !ok;
+        std::printf("%7d %3d %4d %9.1e %6s %6d %10.2e%s\n", pos + T, T, c.kind, serr, picks_ok ? "exact" : "WRONG", nu,
+                    rel, ok ? "" : "  FAIL");
+    }
+    // speed: the selection, then the attention over the union it leaves
+    CK(cudaMemcpy(d_pooled, base.data(), base.size() * 4, cudaMemcpyHostToDevice));
+    std::printf("\n%8s %3s %6s %11s %11s\n", "cells", "T", "union", "select us", "attn us");
+    for (int cells : {2048, 4096, 65536, 262144, MAXC})
+        for (int T : {1, 8, 16}) {
+            const int pos = cells - T;
+            CK(cudaMemcpy(d_pos, &pos, 4, cudaMemcpyHostToDevice));
+            const double sel_us =
+                q4bench::kernel_us([&](cudaStream_t st) { q4::op_qsa_select(d_iq, d_pooled, d_pos, T, s, st); });
+            int nu = cells / IGROUP + 1;
+            if (cells / IGROUP > TOP) CK(cudaMemcpy(&nu, s.u.count, 4, cudaMemcpyDeviceToHost));
+            double at_us = 0;
+            if (cells <= KVC)
+                at_us = q4bench::kernel_us(
+                    [&](cudaStream_t st) { q4::op_attention(d_qg, d_K, d_V, d_pos, s.u, T, d_P, d_O, st); });
+            std::printf("%8d %3d %6d %11.1f %11.1f\n", cells, T, nu, sel_us, at_us);
         }
     std::printf("%s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

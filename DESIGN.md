@@ -105,7 +105,10 @@ The decode window is T = 1..9 tokens. Every weight matrix is read once per round
   beside the per-stream RMS (each K chunk lies in one stream, so its inverse RMS scales the partial sums), then the
   ordered reduction with silu, then the up projection with the stream mix as its epilogue.
 - GDN state stays in fp32, read and written once per round per layer, all T tokens stepped while it is in registers.
-- QSA: indexer scores on tensor cores, top-k, sparse attention over the selected tokens.
+- QSA: once a token sees more than 512 complete groups, one pass scores every group for the window's tokens (with a
+  histogram of the scores' top bits), a block per token takes its exact top 512 (radix rounds over the boundary bin,
+  ties to the lower group), and the attention reads the union of the window's picks plus its own groups, each cell
+  visible to the tokens that picked its group. Below that every group is picked and the union stays implicit.
 - Head: Q6_K GEMV over 248,320 rows for T tokens, fused argmax / sampling.
 
 ## Verification

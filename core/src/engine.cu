@@ -14,6 +14,7 @@
 #include "mq5.cuh"
 #include "mq6.cuh"
 #include "ops.cuh"
+#include "qsa.cuh"
 #include "quant.cuh"
 
 namespace q4 {
@@ -84,6 +85,7 @@ struct Engine::Impl {
     std::vector<int> tap_slot;  // per layer: its row in a tap, or -1
     MoeScratch ms;
     HcScratch hcs;
+    QsaScratch qsel;
     // per GDN layer the window's inputs stay until the next step, for a commit: qkv/gate rows, conv outputs, beta/alpha
     std::vector<float*> conv_state, S, Kc, Vc, raw_k, pooled, qkvz, convout, bab;
     std::vector<int32_t> history;
@@ -253,11 +255,12 @@ struct Engine::Impl {
         op_rope(iqb, IH * ID, ID, IH, pos_dev, T, s2);
         op_store_rows(ikb, raw_k[il], ID, pos_dev, T, s2);
         op_pool_keys(raw_k[il], f32(l.ikn), pos_dev, T, pooled[il], s2);
+        op_qsa_select(iqb, pooled[il], pos_dev, T, qsel, s2);
         apply(l.wq, qg, st);
         op_rms_heads(qg, AH * 2 * AD, 2 * AD, AD, AH, f32(l.qn), T, st);
         op_rope(qg, AH * 2 * AD, 2 * AD, AH, pos_dev, T, st);
         join();
-        op_attention(qg, Kc[il], Vc[il], pos_dev, opt.max_ctx, T, apart, attn, st);
+        op_attention(qg, Kc[il], Vc[il], pos_dev, qsel.u, T, apart, attn, st);
         prep(l.wo, attn, T, st);  // the output projection runs inside the next mix
     }
 
@@ -269,8 +272,6 @@ struct Engine::Impl {
         window_start = position;
         window_T = T;
         if (position + T > opt.max_ctx) throw std::runtime_error("engine: past max_ctx");
-        if (position + T > 2048 + IGROUP - 1)
-            throw std::runtime_error("engine: past 2,051 cells QSA needs block selection, not in the fast path yet");
         for (int t = 0; t < T; ++t) history.push_back(tokens[t]);
         const int sg = stage;
         stage ^= 1;
@@ -484,7 +485,8 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.iqb = dalloc<float>(MAXT * IH * ID);
     I.ikb = dalloc<float>(MAXT * ID);
     I.attn = dalloc<float>(MAXT * AH * AD);
-    I.apart = dalloc<float>(attn_part_floats(o.max_ctx));
+    I.apart = dalloc<float>(attn_part_floats());
+    I.qsel = qsa_alloc(o.max_ctx);
     I.amscr = dalloc<float>(argmax_scratch_floats(MAXT));
     I.logits = dalloc<float>((size_t)MAXT * I.V);
     I.ple_e = dalloc<float>(MAXT * NE);

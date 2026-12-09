@@ -7,9 +7,11 @@
 // matches the tensors "NAME-<layer>" (and "NAME" for whole-model ones). For every position p and every matched
 // tensor, the f32 values are appended to OUT_DIR/<tensor>.f32 (tensors that are not f32 are converted; i32 ids are
 // written as i32 to OUT_DIR/<tensor>.i32). OUT_DIR/logits.f32 gets one row of n_vocab per position and
-// OUT_DIR/index.txt lists every file with its per-position element count.
+// OUT_DIR/index.txt lists every file with its per-position element count. With Q4_ORACLE_FROM=N the logits rows start
+// at position N (for long prompts, whose full logits would be gigabytes).
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -156,6 +158,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const size_t from = std::getenv("Q4_ORACLE_FROM") ? std::strtoull(std::getenv("Q4_ORACLE_FROM"), nullptr, 10) : 0;
     FILE* lf = std::fopen((out_dir + "/logits.f32").c_str(), "wb");
     std::vector<int32_t> greedy;
     for (size_t p = 0; p < toks.size(); ++p) {
@@ -166,7 +169,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         const float* lg = llama_get_logits_ith(ctx, -1);
-        std::fwrite(lg, sizeof(float), n_vocab, lf);
+        if (p >= from) std::fwrite(lg, sizeof(float), n_vocab, lf);
         int best = 0;
         for (int i = 1; i < n_vocab; ++i)
             if (lg[i] > lg[best]) best = i;

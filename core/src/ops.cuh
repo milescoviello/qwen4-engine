@@ -38,12 +38,6 @@ void op_rms_heads(float* x, int tok_stride, int head_stride, int n, int heads, c
 // every step.
 /// NeoX rope on the first NROT dims of each head at the token's position
 void op_rope(float* x, int tok_stride, int head_stride, int heads, const int* pos, int T, cudaStream_t st);
-/// causal attention of the window's tokens over cells 0..pos+t (at most max_cells), times sigmoid(gate)
-/// Floats of the chunk partials op_attention needs for max_cells cells.
-uint64_t attn_part_floats(int max_cells);
-/// The window's gated attention over the cache: token t (at pos + t) sees cells <= pos + t.
-void op_attention(const float* qg, const float* Kc, const float* Vc, const int* pos, int max_cells, int T, float* part,
-                  float* out, cudaStream_t st);
 /// cache rows [pos, pos + T) = src
 void op_store_rows(const float* src, float* cache, int width, const int* pos, int T, cudaStream_t st);
 uint64_t argmax_scratch_floats(int rows);
