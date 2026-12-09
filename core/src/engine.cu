@@ -147,7 +147,7 @@ struct Engine::Impl {
         if (down.type != (int)TensorType::BF16 || up.type != (int)TensorType::BF16)
             throw std::runtime_error("engine: hyper-connection matrices must be BF16");
         hc_mix(res, f32(norm), reinterpret_cast<const uint16_t*>(down.d), (int)down.rows,
-               reinterpret_cast<const uint16_t*>(up.d), T, hcs, loinj, mixed, st);
+               reinterpret_cast<const uint16_t*>(up.d), T, hcs, loinj, mixed, &qa, &ba, st);
     }
 
     // the window's n-gram rows from the host table into pinned memory (depends only on the token ids)
@@ -194,8 +194,8 @@ struct Engine::Impl {
     }
 
     void gdn(Layer& l, int il, int T) {
-        matmul(l.qkvz, mixed, T, qkvz);
-        matmul(l.ba, mixed, T, bab);
+        apply(l.qkvz, qkvz);
+        apply(l.ba, bab);
         op_gdn_conv(qkvz, conv_state[il], f32(l.conv), convout, T, st);
         op_gdn_step(convout, bab, f32(l.dt), f32(l.a), S[il], gdo, T, st);
         op_gdn_norm(gdo, qkvz, f32(l.snorm), T, st);
@@ -203,7 +203,6 @@ struct Engine::Impl {
     }
 
     void qsa(Layer& l, int il, int T) {
-        prep(l.wq, mixed, T);
         apply(l.wq, qg);
         apply(l.wk, kk);
         apply(l.wv, vv);
@@ -213,7 +212,6 @@ struct Engine::Impl {
         op_rope(kk, AKV * AD, AD, AKV, pos_dev, T, st);
         op_store_rows(kk, Kc[il], AKV * AD, pos_dev, T, st);
         op_store_rows(vv, Vc[il], AKV * AD, pos_dev, T, st);
-        prep(l.iq, mixed, T);
         apply(l.iq, iqb);
         apply(l.ik, ikb);
         op_rms_heads(iqb, IH * ID, ID, ID, IH, f32(l.iqn), T, st);
@@ -272,12 +270,12 @@ struct Engine::Impl {
                 qsa(l, il, T);
             op_hc_combine(res, out, loinj + LR, (int)l.hcadi.rows, T, st);
             hc(l.hcfn, l.hcfdi, l.hcfup, T);
-            moe_forward(l.moe, mixed, T, ms, out, st);
+            moe_forward(l.moe, mixed, qa, T, ms, out, st);
             op_hc_combine(res, out, loinj + LR, (int)l.hcfdi.rows, T, st);
         }
         if (part == 0) return;
         hc(ohn, ohd, ohu, T);
-        matmul(head, mixed, T, logits);
+        apply(head, logits);
     }
 };
 
@@ -305,6 +303,9 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             l.a = I.load(b + "ssm_a");
             l.snorm = I.load(b + "ssm_norm.weight");
             l.sout = I.load(b + "ssm_out.weight");
+            // both read the mix's output as hc_mix writes it: int8 for qkv/gate, BF16 for beta/alpha
+            if (!Impl::int8_input(l.qkvz) || l.ba.type != (int)TensorType::BF16 || l.qkvz.K != NE || l.ba.K != NE)
+                throw std::runtime_error("engine: unexpected GDN projection types in " + b);
         } else {
             l.wq = I.load(b + "attn_q.weight");
             l.wk = I.load(b + "attn_k.weight");
@@ -316,10 +317,10 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             l.ik = I.load(b + "indexer.k_proj.weight");
             l.iqn = I.load(b + "indexer.q_norm.weight");
             l.ikn = I.load(b + "indexer.k_norm.weight");
-            // q/k/v share one quantized input, the indexer pair one BF16 input
+            // q/k/v read the mix's output as int8, the indexer pair as BF16
             if (!Impl::int8_input(l.wq) || !Impl::int8_input(l.wk) || !Impl::int8_input(l.wv) ||
-                l.iq.type != (int)TensorType::BF16 || l.ik.type != (int)TensorType::BF16 || l.wk.K != l.wq.K ||
-                l.wv.K != l.wq.K || l.ik.K != l.iq.K)
+                l.iq.type != (int)TensorType::BF16 || l.ik.type != (int)TensorType::BF16 || l.wq.K != NE ||
+                l.wk.K != NE || l.wv.K != NE || l.iq.K != NE || l.ik.K != NE)
                 throw std::runtime_error("engine: unexpected attention projection types in " + b);
         }
         if (I.f.find(b + "ple_key.weight")) {
@@ -367,6 +368,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         ck(cudaMemcpy(I.embd.d, I.f.data(t), t.bytes, cudaMemcpyHostToDevice), "token_embd");
     }
     I.head = I.load("output.weight");
+    if (!Impl::int8_input(I.head) || I.head.K != NE) throw std::runtime_error("engine: unexpected output head type");
     I.ohn = I.load("output_hc_norm.weight");
     I.ohd = I.load("output_hc_down.weight");
     I.ohu = I.load("output_hc_up.weight");

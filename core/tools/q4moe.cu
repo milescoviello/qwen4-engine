@@ -78,6 +78,9 @@ int main(int argc, char** argv) {
     int failures = 0;
     q4::MoeScratch s = q4::moe_alloc();
     float *x, *y;
+    q4::QAct xq;
+    CK(cudaMalloc(&xq.frag, q4::qact_frag_bytes(2048)));
+    CK(cudaMalloc(&xq.scale, q4::qact_scale_bytes(2048)));
     CK(cudaMalloc(&x, 16 * 2048 * 4));
     CK(cudaMalloc(&y, 16 * 2048 * 4));
     std::mt19937 rng(7);
@@ -87,7 +90,8 @@ int main(int argc, char** argv) {
         std::vector<float> hx(16 * 2048);
         for (auto& v : hx) v = nd(rng);
         CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
-        q4::moe_forward(w, x, T, s, y, st);
+        q4::quantize_act(x, T, 2048, xq, st);
+        q4::moe_forward(w, x, xq, T, s, y, st);
         CK(cudaStreamSynchronize(st));
         std::vector<float> hy(T * 2048);
         std::vector<int> kt(T * 8);
@@ -135,7 +139,10 @@ int main(int argc, char** argv) {
                 den += out[o] * out[o];
             }
         }
-        const double us = q4bench::kernel_us([&](cudaStream_t s2) { q4::moe_forward(w, x, T, s, y, s2); });
+        const double us = q4bench::kernel_us([&](cudaStream_t s2) {
+            q4::quantize_act(x, T, 2048, xq, s2);
+            q4::moe_forward(w, x, xq, T, s, y, s2);
+        });
         const double rel = std::sqrt(num / den);
         const double bytes = nu * 3.0 * 512 * 2048 * 136 / 256 + 257.0 * 2048 * 4;
         const bool ok = bad == 0 && route_diff == 0 && rel <= max_rel;

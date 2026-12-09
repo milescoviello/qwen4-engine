@@ -10,6 +10,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "bench.cuh"
@@ -96,8 +97,15 @@ int main(int argc, char** argv) {
     std::mt19937 rng(5);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     q4::HcScratch s = q4::hc_alloc();
-    std::printf("%-16s %4s %3s %10s %10s %9s %8s %6s\n", "mix", "rows", "T", "rel lo", "rel mixed", "us", "GB/s",
-                "%862");
+    q4::QAct qa, qr;
+    q4::BAct ba, br;
+    for (q4::QAct* q : {&qa, &qr}) {
+        CK(cudaMalloc(&q->frag, q4::qact_frag_bytes(NE)));
+        CK(cudaMalloc(&q->scale, q4::qact_scale_bytes(NE)));
+    }
+    for (q4::BAct* b : {&ba, &br}) CK(cudaMalloc(&b->frag, q4::bact_bytes(NE)));
+    std::printf("%-16s %4s %3s %10s %10s %7s %9s %8s %6s\n", "mix", "rows", "T", "rel lo", "rel mixed", "bytes!=", "us",
+                "GB/s", "%862");
     for (const auto& p : prefixes) {
         const q4::TensorInfo& tn = f.need(p + "norm.weight");
         const q4::TensorInfo& td = f.need(p == "output_hc_" ? p + "down.weight" : p + "down_inject.weight");
@@ -123,8 +131,22 @@ int main(int argc, char** argv) {
         const uint16_t* hd = reinterpret_cast<const uint16_t*>(f.data(td));
         const uint16_t* hu = reinterpret_cast<const uint16_t*>(f.data(tu));
         for (int T : {1, 4, 8, 9, 16}) {
-            q4::hc_mix(res, norm, down, rows, up, T, s, lo, mixed, nullptr);
+            q4::hc_mix(res, norm, down, rows, up, T, s, lo, mixed, &qa, &ba, nullptr);
+            q4::quantize_act(mixed, T, NE, qr, nullptr);
+            q4::prep_bf16(mixed, T, NE, br, nullptr);
             CK(cudaDeviceSynchronize());
+            // the fused int8 and BF16 inputs must equal what the standalone kernels make from mixed, byte for byte
+            long diff = 0;
+            for (auto [p, r, n] :
+                 {std::tuple<const void*, const void*, uint64_t>{qa.frag, qr.frag, q4::qact_frag_bytes(NE)},
+                  {qa.scale, qr.scale, q4::qact_scale_bytes(NE)},
+                  {ba.frag, br.frag, q4::bact_bytes(NE)}}) {
+                std::vector<uint8_t> hp(n), hr2(n);
+                CK(cudaMemcpy(hp.data(), p, n, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(hr2.data(), r, n, cudaMemcpyDeviceToHost));
+                if (perturb) hp[n / 3] ^= 1;
+                for (uint64_t i = 0; i < n; ++i) diff += hp[i] != hr2[i];
+            }
             std::vector<float> hl((size_t)T * rows), hm((size_t)T * NE);
             CK(cudaMemcpy(hl.data(), lo, hl.size() * 4, cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(hm.data(), mixed, hm.size() * 4, cudaMemcpyDeviceToHost));
@@ -136,12 +158,12 @@ int main(int argc, char** argv) {
             compare(hl, rl, rel_l, max_l, bad);
             compare(hm, rm, rel_m, max_m, bad);
             const double us = q4bench::kernel_us(
-                [&](cudaStream_t st) { q4::hc_mix(res, norm, down, rows, up, T, s, lo, mixed, st); });
+                [&](cudaStream_t st) { q4::hc_mix(res, norm, down, rows, up, T, s, lo, mixed, &qa, &ba, st); });
             const double gbs = (double)(td.bytes + tu.bytes) / (us * 1e3);
-            const bool ok = bad == 0 && rel_l <= 1e-4 && rel_m <= 1e-4 && max_l <= 1e-3 && max_m <= 1e-3;
+            const bool ok = bad == 0 && diff == 0 && rel_l <= 1e-4 && rel_m <= 1e-4 && max_l <= 1e-3 && max_m <= 1e-3;
             failures += !ok;
-            std::printf("%-16s %4d %3d %10.2e %10.2e %9.1f %8.1f %5.0f%%%s\n", p.c_str(), rows, T, rel_l, rel_m, us,
-                        gbs, 100.0 * gbs / 862.0, ok ? "" : "  FAIL");
+            std::printf("%-16s %4d %3d %10.2e %10.2e %7ld %9.1f %8.1f %5.0f%%%s\n", p.c_str(), rows, T, rel_l, rel_m,
+                        diff, us, gbs, 100.0 * gbs / 862.0, ok ? "" : "  FAIL");
         }
         cudaFree(norm);
         cudaFree(down);
@@ -151,6 +173,8 @@ int main(int argc, char** argv) {
         cudaFree(mixed);
     }
     q4::hc_free(s);
+    for (void* p : {(void*)qa.frag, (void*)qa.scale, (void*)qr.frag, (void*)qr.scale, (void*)ba.frag, (void*)br.frag})
+        cudaFree(p);
     std::printf("%s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

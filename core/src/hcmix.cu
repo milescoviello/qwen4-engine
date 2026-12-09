@@ -47,7 +47,15 @@ struct Args {
     uint4* lf;
     float* lo_inj;
     float* mixed;
+    uint8_t* qf;  // optional: mixed as the int8 kernels' input (QAct)
+    float* qs;
+    uint4* bf;  // optional: mixed as the BF16 kernel's input (BAct)
 };
+
+__device__ __forceinline__ float wmax(float v) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
 
 __device__ __forceinline__ uint4 frag4(float x0, float x1, float x2, float x3) {
     uint32_t h0, l0, h1, l1;
@@ -194,15 +202,43 @@ __global__ void __launch_bounds__(256, 1) k_hc_mix(Args a) {
 #pragma unroll
             for (int q = 0; q < 4; ++q) gate[w >> 2][j][g + 8 * (q >> 1)][tt * 8 + 2 * c + (q & 1)] = sigm(acc[tt][q]);
         __syncthreads();
-        for (int o = threadIdx.x; o < 32 * a.T; o += 256) {
-            const int p = o % 32, t = o / 32, i = bp * 32 + p;
+        // a warp per token, a lane per position: the block's 32 positions are one 32-wide block of the next
+        // matmul's input, quantized (and split to BF16) here exactly as quantize_act and prep_bf16 do, zeros past T
+        for (int t = w; t < 16; t += 8) {
+            const int i = bp * 32 + lane;
             float m = 0.0f;
+            if (t < a.T) {
 #pragma unroll
-            for (int s = 0; s < HC; ++s) {
-                const int k = s * NE + i;
-                m += a.res[(int64_t)t * HCD + k] * a.norm[k] * a.rinv[t * HC + s] * gate[p / 16][s][p % 16][t];
+                for (int s = 0; s < HC; ++s) {
+                    const int k = s * NE + i;
+                    m +=
+                        a.res[(int64_t)t * HCD + k] * a.norm[k] * a.rinv[t * HC + s] * gate[lane / 16][s][lane % 16][t];
+                }
+                m *= 1.0f / HC;
+                a.mixed[(int64_t)t * NE + i] = m;
             }
-            a.mixed[(int64_t)t * NE + i] = m * (1.0f / HC);
+            if (a.qf != nullptr) {
+                const float amax = wmax(fabsf(m)), dx = amax / 127.0f;
+                const float q = amax > 0.0f ? rintf(m / dx) : 0.0f, r = m - dx * q;
+                const float ar = wmax(fabsf(r)), dr = ar / 127.0f;
+                const float qr = ar > 0.0f ? rintf(r / dr) : 0.0f;
+                const int dlane = 4 * (t & 7) + ((lane & 15) >> 2), half = lane >> 4;
+                uint8_t* f = a.qf + (((int64_t)(t >> 3) * (NE / 32) + bp) * 32 + dlane) * 16 + (lane & 3);
+                f[4 * half] = (uint8_t)(int8_t)q;
+                f[8 + 4 * half] = (uint8_t)(int8_t)qr;
+                if (lane == 0) {
+                    float* sc = a.qs + ((int64_t)bp * 8 + (t & 7)) * 4 + 2 * (t >> 3);
+                    sc[0] = dx;
+                    sc[1] = dr;
+                }
+            }
+            if (a.bf != nullptr) {
+                const float m1 = __shfl_down_sync(0xffffffffu, m, 1), m2 = __shfl_down_sync(0xffffffffu, m, 2),
+                            m3 = __shfl_down_sync(0xffffffffu, m, 3);
+                if ((lane & 3) == 0)
+                    a.bf[((int64_t)(t >> 3) * (NE / 16) + 2 * bp + (lane >> 4)) * 32 + 4 * (t & 7) +
+                         ((lane & 15) >> 2)] = frag4(m, m1, m2, m3);
+            }
         }
         __syncthreads();
     }
@@ -232,7 +268,7 @@ void hc_free(HcScratch& s) {
 }
 
 void hc_mix(const float* res, const float* norm, const uint16_t* down, int down_rows, const uint16_t* up, int T,
-            HcScratch& s, float* lo_inj, float* mixed, cudaStream_t st) {
+            HcScratch& s, float* lo_inj, float* mixed, QAct* qa, BAct* ba, cudaStream_t st) {
     if (T < 1 || T > 16 || down_rows > 512) throw std::runtime_error("hc_mix: bad shape");
     static int grid[2] = {0, 0};
     const int nt = T > 8 ? 1 : 0;
@@ -244,7 +280,28 @@ void hc_mix(const float* res, const float* norm, const uint16_t* down, int down_
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, fn, 256, 0);
         grid[nt] = sms * per;
     }
-    Args a{res, norm, down, down_rows, up, T, s.rinv, s.part, s.lf, lo_inj, mixed};
+    Args a{res,
+           norm,
+           down,
+           down_rows,
+           up,
+           T,
+           s.rinv,
+           s.part,
+           s.lf,
+           lo_inj,
+           mixed,
+           qa ? reinterpret_cast<uint8_t*>(qa->frag) : nullptr,
+           qa ? reinterpret_cast<float*>(qa->scale) : nullptr,
+           ba ? ba->frag : nullptr};
+    if (qa) {
+        qa->T = T;
+        qa->K = NE;
+    }
+    if (ba) {
+        ba->T = T;
+        ba->K = NE;
+    }
     void* args[] = {&a};
     if (cudaLaunchCooperativeKernel(fn, grid[nt], 256, args, 0, st) != cudaSuccess) check("launch");
     check("hc_mix");

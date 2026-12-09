@@ -39,12 +39,13 @@ struct MoeScratch {
     int* count;
     float* gu;    // [129][16][1024]
     float* down;  // [129][16][2048]
-    QAct x, h;
+    QAct h;
 };
 
 MoeScratch moe_alloc();
 void moe_free(MoeScratch& s);
-/// y[t] = sum over the token's 8 experts of w * expert(x[t]) + sigmoid(gate . x[t]) * shared(x[t]).
-void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, float* y, cudaStream_t st);
+/// y[t] = sum over the token's 8 experts of w * expert(x[t]) + sigmoid(gate . x[t]) * shared(x[t]); xq is x quantized
+/// (quantize_act).
+void moe_forward(const MoeWeights& w, const float* x, const QAct& xq, int T, MoeScratch& s, float* y, cudaStream_t st);
 
 }  // namespace q4

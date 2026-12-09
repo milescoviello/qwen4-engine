@@ -188,33 +188,30 @@ MoeScratch moe_alloc() {
     s.count = alloc<int>(1);
     s.gu = alloc<float>((size_t)kMaxSlots * 16 * 2 * kExpertFF);
     s.down = alloc<float>((size_t)kMaxSlots * 16 * kHidden);
-    s.x.frag = alloc<uint4>(qact_frag_bytes(kHidden) / 16);
-    s.x.scale = alloc<float4>(qact_scale_bytes(kHidden) / 16);
     s.h.frag = alloc<uint4>(kMaxSlots * qact_frag_bytes(kExpertFF) / 16);
     s.h.scale = alloc<float4>(kMaxSlots * qact_scale_bytes(kExpertFF) / 16);
     return s;
 }
 
 void moe_free(MoeScratch& s) {
-    for (void* p :
-         {(void*)s.logits, (void*)s.topk, (void*)s.topw, (void*)s.slot_of, (void*)s.shw, (void*)s.ids, (void*)s.count,
-          (void*)s.gu, (void*)s.down, (void*)s.x.frag, (void*)s.x.scale, (void*)s.h.frag, (void*)s.h.scale})
+    for (void* p : {(void*)s.logits, (void*)s.topk, (void*)s.topw, (void*)s.slot_of, (void*)s.shw, (void*)s.ids,
+                    (void*)s.count, (void*)s.gu, (void*)s.down, (void*)s.h.frag, (void*)s.h.scale})
         cudaFree(p);
     s = MoeScratch{};
 }
 
-void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, float* y, cudaStream_t st) {
-    if (T < 1 || T > 16) throw std::runtime_error("moe_forward: 1 to 16 tokens");
+void moe_forward(const MoeWeights& w, const float* x, const QAct& xq, int T, MoeScratch& s, float* y, cudaStream_t st) {
+    if (T < 1 || T > 16 || xq.T != T || xq.K != kHidden)
+        throw std::runtime_error("moe_forward: 1 to 16 tokens, quantized input to match");
     const int slots = T * kTopK + 1;
     k_router<<<dim3((kMats + 7) / 8, kRouterChunks), 256, 0, st>>>(w.router, x, T, s.logits);
     k_route<<<1, 512, 0, st>>>(s.logits, T, s.topk, s.topw, s.shw, s.ids, s.count, s.slot_of);
     check("route");
-    quantize_act(x, T, kHidden, s.x, st);
     MmvBatch b{};
     b.ids = s.ids;
     b.count = s.count;
     b.y_stride = 16 * 2 * kExpertFF;
-    mmv_iq4xs_batch(w.gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, b, slots, st);
+    mmv_iq4xs_batch(w.gate_up, 2 * kExpertFF, kHidden, xq, s.gu, b, slots, st);
     quantize_act_batch(s.gu, T, kExpertFF, s.h, s.count, slots, 16 * 2 * kExpertFF, true, st);
     MmvBatch bd = b;
     bd.frag_stride = qact_frag_bytes(kExpertFF) / 16;
