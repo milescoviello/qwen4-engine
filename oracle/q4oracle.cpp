@@ -8,12 +8,6 @@
 // tensor, the f32 values are appended to OUT_DIR/<tensor>.f32 (tensors that are not f32 are converted; i32 ids are
 // written as i32 to OUT_DIR/<tensor>.i32). OUT_DIR/logits.f32 gets one row of n_vocab per position and
 // OUT_DIR/index.txt lists every file with its per-position element count.
-#include "arg.h"
-#include "common.h"
-#include "llama.h"
-#include "ggml.h"
-#include "ggml-backend.h"
-
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +17,12 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include "arg.h"
+#include "common.h"
+#include "ggml-backend.h"
+#include "ggml.h"
+#include "llama.h"
 
 struct Capture {
     std::vector<std::string> names;
@@ -75,10 +75,13 @@ static bool cb_eval(struct ggml_tensor* t, bool ask, void* user) {
         }
     } else {
         // non-contiguous view: walk it element by element (f32 / i32 only)
-        if (t->type != GGML_TYPE_F32 && !is_i32) { std::fprintf(stderr, "q4oracle: %s non-contiguous %s, skipped\n", t->name, ggml_type_name(t->type)); return true; }
+        if (t->type != GGML_TYPE_F32 && !is_i32) {
+            std::fprintf(stderr, "q4oracle: %s non-contiguous %s, skipped\n", t->name, ggml_type_name(t->type));
+            return true;
+        }
         // fetch the whole underlying span the view touches
         size_t last = 0;
-        for (int d = 0; d < 4; ++d) last += (size_t) (t->ne[d] - 1) * t->nb[d];
+        for (int d = 0; d < 4; ++d) last += (size_t)(t->ne[d] - 1) * t->nb[d];
         last += ggml_type_size(t->type);
         c->buf.resize(last);
         ggml_backend_tensor_get(t, c->buf.data(), 0, last);
@@ -86,9 +89,12 @@ static bool cb_eval(struct ggml_tensor* t, bool ask, void* user) {
             for (int64_t i2 = 0; i2 < t->ne[2]; ++i2)
                 for (int64_t i1 = 0; i1 < t->ne[1]; ++i1)
                     for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
-                        const uint8_t* p = c->buf.data() + i0 * t->nb[0] + i1 * t->nb[1] + i2 * t->nb[2] + i3 * t->nb[3];
-                        if (is_i32) ids.push_back(*reinterpret_cast<const int32_t*>(p));
-                        else f.push_back(*reinterpret_cast<const float*>(p));
+                        const uint8_t* p =
+                            c->buf.data() + i0 * t->nb[0] + i1 * t->nb[1] + i2 * t->nb[2] + i3 * t->nb[3];
+                        if (is_i32)
+                            ids.push_back(*reinterpret_cast<const int32_t*>(p));
+                        else
+                            f.push_back(*reinterpret_cast<const float*>(p));
                     }
     }
     const std::string key = std::string(t->name) + (is_i32 ? ".i32" : ".f32");
@@ -97,14 +103,20 @@ static bool cb_eval(struct ggml_tensor* t, bool ask, void* user) {
         fp = std::fopen((c->out + "/" + key).c_str(), "wb");
         c->elems[key] = n;
     }
-    if (is_i32) std::fwrite(ids.data(), sizeof(int32_t), ids.size(), fp);
-    else std::fwrite(f.data(), sizeof(float), f.size(), fp);
+    if (is_i32)
+        std::fwrite(ids.data(), sizeof(int32_t), ids.size(), fp);
+    else
+        std::fwrite(f.data(), sizeof(float), f.size(), fp);
     return true;
 }
 
 int main(int argc, char** argv) {
     int sep = -1;
-    for (int i = 1; i < argc; ++i) if (std::strcmp(argv[i], "--") == 0) { sep = i; break; }
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--") == 0) {
+            sep = i;
+            break;
+        }
     if (sep < 0 || argc - sep - 1 != 3) {
         std::fprintf(stderr, "usage: q4oracle -m MODEL [llama flags] -- IDS_FILE OUT_DIR NAME[,NAME...]\n");
         return 2;
@@ -114,17 +126,19 @@ int main(int argc, char** argv) {
     {
         std::ifstream in(ids_file);
         std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        for (char& ch : s) if (ch == ',') ch = ' ';
+        for (char& ch : s)
+            if (ch == ',') ch = ' ';
         std::istringstream ss(s);
         long v;
-        while (ss >> v) toks.push_back((llama_token) v);
+        while (ss >> v) toks.push_back((llama_token)v);
     }
     Capture cap;
     cap.out = out_dir;
     {
         std::stringstream ss(names);
         std::string n;
-        while (std::getline(ss, n, ',')) if (!n.empty()) cap.names.push_back(n);
+        while (std::getline(ss, n, ','))
+            if (!n.empty()) cap.names.push_back(n);
     }
 
     common_params params;
@@ -137,25 +151,35 @@ int main(int argc, char** argv) {
     auto init = common_init_from_params(params);
     llama_model* model = init->model();
     llama_context* ctx = init->context();
-    if (model == nullptr || ctx == nullptr) { std::fprintf(stderr, "q4oracle: init failed\n"); return 1; }
+    if (model == nullptr || ctx == nullptr) {
+        std::fprintf(stderr, "q4oracle: init failed\n");
+        return 1;
+    }
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
     FILE* lf = std::fopen((out_dir + "/logits.f32").c_str(), "wb");
     std::vector<int32_t> greedy;
     for (size_t p = 0; p < toks.size(); ++p) {
         llama_token tk = toks[p];
         llama_batch b = llama_batch_get_one(&tk, 1);
-        if (llama_decode(ctx, b) != 0) { std::fprintf(stderr, "q4oracle: decode failed at %zu\n", p); return 1; }
+        if (llama_decode(ctx, b) != 0) {
+            std::fprintf(stderr, "q4oracle: decode failed at %zu\n", p);
+            return 1;
+        }
         const float* lg = llama_get_logits_ith(ctx, -1);
         std::fwrite(lg, sizeof(float), n_vocab, lf);
         int best = 0;
-        for (int i = 1; i < n_vocab; ++i) if (lg[i] > lg[best]) best = i;
+        for (int i = 1; i < n_vocab; ++i)
+            if (lg[i] > lg[best]) best = i;
         greedy.push_back(best);
         std::fprintf(stderr, "pos %zu token %d -> argmax %d\n", p, tk, best);
     }
     std::fclose(lf);
     std::ofstream idx(out_dir + "/index.txt");
     idx << "logits.f32 " << n_vocab << "\n";
-    for (auto& [k, fp] : cap.files) { std::fclose(fp); idx << k << " " << cap.elems[k] << "\n"; }
+    for (auto& [k, fp] : cap.files) {
+        std::fclose(fp);
+        idx << k << " " << cap.elems[k] << "\n";
+    }
     std::ofstream g(out_dir + "/argmax.txt");
     for (auto x : greedy) g << x << "\n";
     std::printf("positions %zu, tensors %zu\n", toks.size(), cap.files.size());

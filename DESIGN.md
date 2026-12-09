@@ -120,17 +120,3 @@ floor with `lp.py`, and recall at 135k / 259k).
 3. Persistent per-layer kernels; measure bytes/time per phase against the 862 GB/s line.
 4. Drafter (DFlash2) on the same path.
 5. Rust shell: API (OpenAI + Anthropic), caching, prefill, long-context K/V; then it becomes the serving default if it wins.
-
-## Verification log
-
-- 2026-12-08, reference path (`core/src/ref.cu`, fp32 activations) on 32 code tokens against llama.cpp, KL over the full vocabulary:
-
-  | Pair | KL mean | top-1 |
-  |---|---|---|
-  | llama.cpp CUDA vs llama.cpp CPU | 0.032 | 30/32 |
-  | llama.cpp CUDA vs ours | 0.022 | 32/32 |
-  | llama.cpp CPU vs ours | 0.019 | 30/32 |
-
-  Ours is closer to each llama.cpp backend than they are to each other. Layer 0 matches to 3e-5 relative when ours
-  emulates the oracle's rounding (Q8_1 activations, fp16 K/V), so the GDN state, conv, hyper-connections and MoE
-  are right; later layers carry the inputs' differences (and expert near-tie swaps) forward.

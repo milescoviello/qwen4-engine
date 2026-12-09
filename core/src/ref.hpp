@@ -25,13 +25,15 @@ class RefModel {
 public:
     explicit RefModel(const RefOptions& o);
     ~RefModel();
-    /// Runs one token at position `pos` (positions must arrive in order from 0). Writes n_vocab logits to host `logits`.
+    /// Runs one token at position `pos` (positions must arrive in order from 0). Writes n_vocab logits to host
+    /// `logits`.
     void forward(int32_t token, int pos, float* logits, const DumpFn& dump = nullptr);
     int n_vocab() const;
     /// Top-8 expert ids of each layer for the last token (40 x 8).
     const std::vector<int32_t>& last_routing() const;
 
     struct Impl;
+
 private:
     std::unique_ptr<Impl> p_;
 };

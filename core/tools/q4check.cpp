@@ -1,23 +1,23 @@
 // q4check: run the reference model on an id file and compare it, layer by layer, with oracle dumps (oracle/run.sh).
 //   q4check MODEL.gguf IDS ORACLE_DIR
-#include "ref.hpp"
-
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <cstdlib>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include "ref.hpp"
+
 static std::vector<float> load(const std::string& p) {
     std::ifstream f(p, std::ios::binary);
     if (!f) return {};
     f.seekg(0, std::ios::end);
-    const size_t n = (size_t) f.tellg() / 4;
+    const size_t n = (size_t)f.tellg() / 4;
     f.seekg(0);
     std::vector<float> v(n);
     f.read(reinterpret_cast<char*>(v.data()), n * 4);
@@ -25,18 +25,22 @@ static std::vector<float> load(const std::string& p) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 4) { std::fprintf(stderr, "usage: q4check MODEL.gguf IDS ORACLE_DIR [N]\n"); return 2; }
+    if (argc < 4) {
+        std::fprintf(stderr, "usage: q4check MODEL.gguf IDS ORACLE_DIR [N]\n");
+        return 2;
+    }
     std::vector<int> toks;
     {
         std::ifstream in(argv[2]);
         std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        for (char& c : s) if (c == ',') c = ' ';
+        for (char& c : s)
+            if (c == ',') c = ' ';
         std::istringstream ss(s);
         int v;
         while (ss >> v) toks.push_back(v);
     }
     const std::string od = argv[3];
-    const int N = argc > 4 ? std::atoi(argv[4]) : (int) toks.size();
+    const int N = argc > 4 ? std::atoi(argv[4]) : (int)toks.size();
     q4::RefOptions o;
     o.gguf = argv[1];
     o.emulate_oracle = std::getenv("Q4_EMULATE") != nullptr;
@@ -57,18 +61,25 @@ int main(int argc, char** argv) {
     auto dump = [&](const std::string& name, const float* dev, int64_t n) {
         std::string oname = name;
         int64_t per = n, skip = 0;
-        if (name.rfind("hc_mixed", 0) == 0) { per = 2 * n; }   // the oracle has the attention mix then the ffn mix
-        if (name.rfind("attn_out-", 0) == 0) oname = "attn_output-" + name.substr(9);   // the QSA o_proj output
+        if (name.rfind("hc_mixed", 0) == 0) {
+            per = 2 * n;
+        }  // the oracle has the attention mix then the ffn mix
+        if (name.rfind("attn_out-", 0) == 0) oname = "attn_output-" + name.substr(9);  // the QSA o_proj output
         const std::vector<float>& r = ora(oname);
-        if (r.size() < (size_t) per * (pos + 1)) return;
+        if (r.size() < (size_t)per * (pos + 1)) return;
         host.resize(n);
         cudaMemcpy(host.data(), dev, n * 4, cudaMemcpyDeviceToHost);
-        const float* ref = r.data() + (size_t) per * pos + skip;
+        const float* ref = r.data() + (size_t)per * pos + skip;
         double num = 0, den = 0;
-        for (int64_t i = 0; i < n; ++i) { const double d = host[i] - ref[i]; num += d * d; den += (double) ref[i] * ref[i]; }
+        for (int64_t i = 0; i < n; ++i) {
+            const double d = host[i] - ref[i];
+            num += d * d;
+            den += (double)ref[i] * ref[i];
+        }
         const double rel = std::sqrt(num / (den + 1e-30));
         static const char* tr = std::getenv("Q4_TRACE");
-        if (tr && name.find(tr) != std::string::npos) std::printf("  trace %-18s pos %2d rel %.3e\n", name.c_str(), pos, rel);
+        if (tr && name.find(tr) != std::string::npos)
+            std::printf("  trace %-18s pos %2d rel %.3e\n", name.c_str(), pos, rel);
         double& w = worst[name];
         if (rel > w) w = rel;
         if (pos == N - 1) at_last[name] = rel;
@@ -84,20 +95,24 @@ int main(int argc, char** argv) {
     for (pos = 0; pos < N; ++pos) {
         m.forward(toks[pos], pos, lg.data(), dump);
         std::fwrite(lg.data(), 4, V, ourlog);
-        const float* rl = ologits.data() + (size_t) V * pos;
+        const float* rl = ologits.data() + (size_t)V * pos;
         int a = 0, b = 0;
         double num = 0, den = 0;
         for (int i = 0; i < V; ++i) {
             if (lg[i] > lg[a]) a = i;
             if (rl[i] > rl[b]) b = i;
             const double d = lg[i] - rl[i];
-            num += d * d; den += (double) rl[i] * rl[i];
+            num += d * d;
+            den += (double)rl[i] * rl[i];
         }
         const double rel = std::sqrt(num / den);
         worst_logit = std::max(worst_logit, rel);
         // KL(oracle || ours) over the full vocabulary
         double mo = rl[b], mu = lg[a], zo = 0, zu = 0;
-        for (int i = 0; i < V; ++i) { zo += std::exp(rl[i] - mo); zu += std::exp(lg[i] - mu); }
+        for (int i = 0; i < V; ++i) {
+            zo += std::exp(rl[i] - mo);
+            zu += std::exp(lg[i] - mu);
+        }
         double kl = 0;
         for (int i = 0; i < V; ++i) {
             const double lpo = rl[i] - mo - std::log(zo), lpu = lg[i] - mu - std::log(zu);
@@ -110,19 +125,28 @@ int main(int argc, char** argv) {
             auto& r = ids[il];
             if (r.empty()) {
                 std::ifstream fi(od + "/ffn_moe_topk-" + std::to_string(il) + ".i32", std::ios::binary);
-                fi.seekg(0, std::ios::end); const size_t n = (size_t) fi.tellg() / 4; fi.seekg(0);
-                r.resize(n); fi.read(reinterpret_cast<char*>(r.data()), n * 4);
+                fi.seekg(0, std::ios::end);
+                const size_t n = (size_t)fi.tellg() / 4;
+                fi.seekg(0);
+                r.resize(n);
+                fi.read(reinterpret_cast<char*>(r.data()), n * 4);
             }
-            if (r.size() < (size_t) 8 * (pos + 1)) continue;
+            if (r.size() < (size_t)8 * (pos + 1)) continue;
             int same = 0;
-            for (int k = 0; k < 8; ++k) for (int k2 = 0; k2 < 8; ++k2) same += ours[il * 8 + k] == r[8 * pos + k2];
-            route_total += 8; route_same += same;
-            if (same < 8) route_diff_layers.push_back(std::to_string(pos) + ":" + std::to_string(il) + "(" + std::to_string(8 - same) + ")");
+            for (int k = 0; k < 8; ++k)
+                for (int k2 = 0; k2 < 8; ++k2) same += ours[il * 8 + k] == r[8 * pos + k2];
+            route_total += 8;
+            route_same += same;
+            if (same < 8)
+                route_diff_layers.push_back(std::to_string(pos) + ":" + std::to_string(il) + "(" +
+                                            std::to_string(8 - same) + ")");
         }
         agree += a == b;
-        std::printf("pos %2d tok %6d  argmax ours %6d oracle %6d %s  logits rel %.2e\n", pos, toks[pos], a, b, a == b ? "  " : "!!", rel);
+        std::printf("pos %2d tok %6d  argmax ours %6d oracle %6d %s  logits rel %.2e\n", pos, toks[pos], a, b,
+                    a == b ? "  " : "!!", rel);
     }
-    std::printf("\nargmax agreement %d / %d, worst logits rel %.2e, mean KL(oracle||ours) %.5f\n", agree, N, worst_logit, kl_sum / N);
+    std::printf("\nargmax agreement %d / %d, worst logits rel %.2e, mean KL(oracle||ours) %.5f\n", agree, N,
+                worst_logit, kl_sum / N);
     std::printf("routing: %ld of %ld expert picks the same; differing (pos:layer(n)):", route_same, route_total);
     for (auto& d : route_diff_layers) std::printf(" %s", d.c_str());
     std::printf("\n\n");

@@ -1,39 +1,51 @@
 # AGENTS.md
 
-Rules for anyone (human or agent) working in this repo.
-
-## What this is
-
-Our own single-slot decode engine for Qwen4-35B-A3B Heretic (IQ4_XS GGUF) on the RTX 5090 Laptop GPU (sm_120, 82 SMs,
-24 GB, ~862 GB/s measured). Goal: 600 tok/s on both the code benchmark and real agent sessions, output equal to
-today's (Strata) up to rounding. Plan, byte budget and verification log: [DESIGN.md](DESIGN.md).
+Single-slot decode engine for Qwen4-35B-A3B Heretic (IQ4_XS GGUF) on the RTX 5090 Laptop GPU (sm_120, 24 GB,
+862 GB/s measured). Goal: 600 tok/s on the code benchmark and on real agent sessions, output equal to Strata's up to
+rounding. Plan and byte budget: [DESIGN.md](DESIGN.md).
 
 ## Layout
 
-- `core/` CUDA C++ (kernels, GGUF reader, reference path). CMake + Ninja, sm_120 only.
-- `oracle/` llama.cpp reference dumps (`q4oracle`, built against a llama.cpp with qwen4exp support).
-- Rust host (server, tokenizer, caching) comes next, in its own crates.
+- `core/`: CUDA C++ kernels, GGUF reader, the fp32 reference path. CMake + Ninja, sm_120.
+- `oracle/`: llama.cpp reference dumps (`q4oracle`, built against a llama.cpp with qwen4exp support).
+- Rust crates (server, tokenizer, caching) call `core` through a C ABI.
 
-## Build and check
+## Check before every push
 
-```sh
-cmake -S core -B core/build -G Ninja && ninja -C core/build
-oracle/build.sh                                  # once
-oracle/run.sh oracle/p32.ids oracle/d32          # reference dumps
-core/build/q4check MODEL.gguf oracle/p32.ids oracle/d32
-python3 oracle/kl.py oracle/d32/logits.f32 oracle/d32/ours.logits.f32
-```
+`tools/check.sh` runs format, build with warnings as errors, the kernel tests against the reference, and the
+benchmarks. It must pass.
 
-## Rules
+## Code
 
-- **Speed first, own design.** Every kernel is built for this card and measured against the memory line (GB/s and
-  % of 862). Don't port another engine's structure; borrow a small helper at most.
-- **Quality is fixed.** No change to sampling or weights. Rounding-level changes ship only with KL at the noise
-  floor against the reference (see DESIGN.md's verification log), plus recall and refusal checks before it becomes the serving default.
-- **Measure, don't assume.** A claim of "faster" or "correct" needs a number from a run in the commit message or
-  DESIGN.md.
-- **Comments:** only where useful and necessary. No restating the code.
-- **Commits:** small, one working piece each, pushed right away (the owner watches the repo). Author
-  `milescoviello`. No secrets, no personal data.
-- **GPU etiquette:** don't use the GPU while another model server is running, a game runs, or another GPU app is up. Check
-  `nvidia-smi` first. Leave nothing running afterwards.
+- Speed first, our own design for this card. Don't port another engine's structure.
+- Every function does exactly what it should or fails with a clear error. No fake success, no silent fallback, no
+  special-casing one input.
+- clang-format and rustfmt; warnings are errors (`-Werror`, `clippy -D warnings`).
+- Short functions and files. Clear names; standard math names are fine in kernels.
+- Comments only where useful and necessary.
+- No dead or commented-out code. No TODOs: open an issue.
+- `unsafe` Rust only in the CUDA bridge, with a one-line reason each.
+- Few dependencies. Third-party code is a submodule built from source, never copied in.
+
+## Tests and speed
+
+- Every fast kernel has a test against the reference path; every fixed bug gets a regression test.
+- Every kernel has a benchmark reporting GB/s and % of 862 GB/s. A slower change is not merged.
+- Quality is fixed: no sampling or weight changes. Rounding-level changes need KL at the noise floor against the
+  reference, then recall and refusal checks before the engine becomes the serving default.
+- Speed claims show main and the change, measured on the target GPU in the same run.
+
+## GitHub workflow
+
+- An issue for every task and bug. One branch per topic (worktrees), one PR per branch with `Fixes #N`.
+- Conventional Commits for commits and PR titles. A commit states what changed and its measured result.
+- PR body follows the template: What, Tested, checklist.
+- Merge your own PR once `tools/check.sh` passes and the diff review is clean.
+- Review the diff before pushing. Push often.
+- Docs change in the same commit as the code they describe.
+- Few, short markdown files. Notes, reports and logs go in the PR or issue, not the repo.
+- Author `milescoviello`. No AI-use disclosure (no AI co-author lines or notes). No emojis.
+
+## GPU use
+
+Never while another model server is running, a game runs, or another GPU app is up: check `nvidia-smi` first. Leave nothing running.
