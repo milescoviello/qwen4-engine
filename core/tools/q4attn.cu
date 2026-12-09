@@ -3,8 +3,9 @@
 // windows against the host's; the scores (E4M3 keys and queries) against a double-precision reference; each token's
 // picks against the exact top 512 of those scores (ties to the lower pool); the union, and the scratch left zero; the
 // attention over the union against a double-precision reference with the visibility rule worked out on the host, and
-// bit for bit the same over a VRAM ring with a mapped host copy. Cases cover short windows (every pool picked), ties
-// at the boundary, zero scores, and caches to 262k cells; then the speed of both at contexts to 1M cells.
+// bit for bit the same over a VRAM ring with a mapped host copy, and with two sessions in one step. Cases cover short
+// windows (every pool picked), ties at the boundary, zero scores, and caches to 262k cells; then the speed of both at
+// contexts to 1M cells.
 //   q4attn
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -64,6 +65,20 @@ float e2f(uint8_t b) {
     return __half2float(__half(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3)));
 }
 
+// session 0's window of T rows from pos as a step's rows (one device buffer, rewritten each call)
+q4::StepRows* rows_for(int pos, int T) {
+    static q4::StepRows* d = [] {
+        q4::StepRows* p;
+        CK(cudaMalloc(&p, sizeof(q4::StepRows)));
+        return p;
+    }();
+    q4::StepRows R{};
+    for (int r = 0; r < T; ++r) R.rpos[r] = pos + r;
+    R.T[0] = T, R.pos[0] = pos;
+    CK(cudaMemcpy(d, &R, sizeof R, cudaMemcpyHostToDevice));
+    return d;
+}
+
 // The NVFP4 writer against the host's FlashInfer quantizer, bit for bit, on random rows and edge cases: zeros, a
 // negative zero, values below the smallest scale, values past the largest (saturating), exact rounding ties.
 int kv_test(bool perturb) {
@@ -81,17 +96,14 @@ int kv_test(bool perturb) {
     }
     float* d_x;
     uint8_t *d_c, *d_c2;  // K gets the first T / 2 rows, V the rest
-    int* d_pos;
     const int pos = 3;
     CK(cudaMalloc(&d_x, x.size() * 4));
     CK(cudaMalloc(&d_c, (size_t)(pos + T) * AKV * KR));
     CK(cudaMalloc(&d_c2, (size_t)(pos + T) * AKV * KR));
-    CK(cudaMalloc(&d_pos, 4));
     CK(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_pos, &pos, 4, cudaMemcpyHostToDevice));
-    q4::KvCache kv;
-    kv.k = d_c, kv.v = d_c2, kv.ring = pos + T;
-    q4::op_store_kv(d_x, d_x + (size_t)T * AKV * AD / 2, kv, d_pos, T / 2, nullptr);
+    q4::QsaSessions qa;
+    qa.kv[0].k = d_c, qa.kv[0].v = d_c2, qa.kv[0].ring = pos + T;
+    q4::op_store_kv(d_x, d_x + (size_t)T * AKV * AD / 2, qa, rows_for(pos, T / 2), T / 2, nullptr);
     // the same rows through a ring of T / 2 cells (no slot written twice) with a mapped host copy
     q4::KvCache kr;
     uint8_t *h_k, *h_v;
@@ -102,7 +114,8 @@ int kv_test(bool perturb) {
     CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&kr.hk), h_k, 0));
     CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&kr.hv), h_v, 0));
     kr.ring = T / 2;
-    q4::op_store_kv(d_x, d_x + (size_t)T * AKV * AD / 2, kr, d_pos, T / 2, nullptr);
+    qa.kv[0] = kr;
+    q4::op_store_kv(d_x, d_x + (size_t)T * AKV * AD / 2, qa, rows_for(pos, T / 2), T / 2, nullptr);
     CK(cudaDeviceSynchronize());
     std::vector<uint8_t> got((size_t)T * AKV * KR);
     CK(cudaMemcpy(got.data(), d_c + (size_t)pos * AKV * KR, got.size() / 2, cudaMemcpyDeviceToHost));
@@ -143,7 +156,7 @@ int kv_test(bool perturb) {
             }
         }
     std::printf("nvfp4 writer: %d rows, %ld values or scales off\n", T * AKV, bad);
-    for (void* p : {(void*)d_x, (void*)d_c, (void*)d_c2, (void*)d_pos, (void*)kr.k, (void*)kr.v}) cudaFree(p);
+    for (void* p : {(void*)d_x, (void*)d_c, (void*)d_c2, (void*)kr.k, (void*)kr.v}) cudaFree(p);
     cudaFreeHost(h_k);
     cudaFreeHost(h_v);
     return bad == 0 ? 0 : 1;
@@ -160,12 +173,12 @@ int pool_test(bool perturb) {
     for (auto& x : w) x = 1.0f + 0.25f * ud(rng);
     float *d_k, *d_ring, *d_w;
     uint8_t* d_pooled;
-    int* d_pos;
     CK(cudaMalloc(&d_k, 16ull * ID * 4));
     CK(cudaMalloc(&d_ring, (size_t)q4::qsa::RING * ID * 4));
     CK(cudaMalloc(&d_w, ID * 4));
     CK(cudaMalloc(&d_pooled, (size_t)NPOS / IGROUP * ID));
-    CK(cudaMalloc(&d_pos, 4));
+    q4::QsaSessions qp;
+    qp.ring[0] = d_ring, qp.pooled[0] = d_pooled;
     CK(cudaMemcpy(d_w, w.data(), ID * 4, cudaMemcpyHostToDevice));
     // (start, T) windows; the one at 101 is cut to 102 by the next
     const int wins[][2] = {{0, 1},   {1, 3},   {4, 16},  {20, 5},   {25, 2},  {27, 9},   {36, 16},  {52, 16}, {68, 7},
@@ -178,8 +191,7 @@ int pool_test(bool perturb) {
         for (auto& x : k) x = ud(rng);
         std::copy(k.begin(), k.end(), rows.begin() + (size_t)pos * ID);
         CK(cudaMemcpy(d_k, k.data(), k.size() * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_pos, &pos, 4, cudaMemcpyHostToDevice));
-        q4::op_pool_keys(d_k, d_ring, d_w, d_pos, T, d_pooled, nullptr);
+        q4::op_pool_keys(d_k, d_w, qp, rows_for(pos, T), T, nullptr);
         pos += T;
     }
     const int ng = pos / IGROUP;
@@ -211,7 +223,7 @@ int pool_test(bool perturb) {
         }
     }
     std::printf("pooled keys: %d groups over %zu windows, %ld bytes off\n", ng, sizeof wins / sizeof wins[0], bad);
-    for (void* p : {(void*)d_k, (void*)d_ring, (void*)d_w, (void*)d_pooled, (void*)d_pos}) cudaFree(p);
+    for (void* p : {(void*)d_k, (void*)d_ring, (void*)d_w, (void*)d_pooled}) cudaFree(p);
     return bad == 0 ? 0 : 1;
 }
 
@@ -235,7 +247,6 @@ int main() {
     float *d_iq, *d_qg, *d_O, *d_P;
     uint8_t *d_K, *d_V;
     uint8_t* d_pooled;
-    int* d_pos;
     CK(cudaMalloc(&d_iq, iq.size() * 4));
     CK(cudaMalloc(&d_pooled, base.size()));
     CK(cudaMalloc(&d_qg, qg.size() * 4));
@@ -243,7 +254,6 @@ int main() {
     CK(cudaMalloc(&d_V, (size_t)KVC * AKV * KR));
     CK(cudaMalloc(&d_O, 16ull * AH * AD * 4));
     CK(cudaMalloc(&d_P, q4::attn_part_floats() * 4));
-    CK(cudaMalloc(&d_pos, 4));
     CK(cudaMemcpy(d_iq, iq.data(), iq.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_qg, qg.data(), qg.size() * 4, cudaMemcpyHostToDevice));
     k_fill<<<1024, 256>>>(d_K, (int64_t)KVC * AKV * KR, KSEED);
@@ -266,6 +276,10 @@ int main() {
     kvr.ring = RING;
     float* d_O2;
     CK(cudaMalloc(&d_O2, 16ull * AH * AD * 4));
+    q4::QsaSessions qs;
+    qs.sc[0] = s, qs.pooled[0] = d_pooled, qs.kv[0] = kvf;
+    q4::QsaSessions qr = qs;
+    qr.kv[0] = kvr;
     auto kval = [](uint64_t seed, int c, int kvh, int d) {
         const int64_t row = ((int64_t)c * AKV + kvh) * KR;
         return e2m1f(nvbyte(seed, row + d / 2) >> (4 * (d % 2)) & 15u) * e2f(nvbyte(seed, row + AD / 2 + d / 16));
@@ -313,8 +327,8 @@ int main() {
         std::vector<uint8_t> pb(pooled.size());
         for (size_t i = 0; i < pooled.size(); ++i) pooled[i] = e2f(pb[i] = f2e(pooled[i]));
         CK(cudaMemcpy(d_pooled, pb.data(), pb.size(), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_pos, &pos, 4, cudaMemcpyHostToDevice));
-        q4::op_qsa_select(d_iq, d_pooled, d_pos, T, s, nullptr);
+        const q4::StepRows* d_rows = rows_for(pos, T);
+        q4::op_qsa_select(d_iq, qs, d_rows, T, 1, nullptr);
         // while no token sees more than TOP pools the union is implicit
         const bool dense = gB <= TOP;
         int nu = gB + 1;
@@ -372,7 +386,7 @@ int main() {
             CK(cudaMemcpy(s.u.masks, wm.data(), wm.size() * 4, cudaMemcpyHostToDevice));
             const int wn = (int)wp.size();
             CK(cudaMemcpy(s.u.count, &wn, 4, cudaMemcpyHostToDevice));
-            q4::op_attention(d_qg, kvf, d_pos, s.u, T, d_P, d_O, nullptr);
+            q4::op_attention(d_qg, qs, d_rows, T, 1, d_P, d_O, nullptr);
             std::vector<float> O(16ull * AH * AD), O2(O.size());
             CK(cudaMemcpy(O.data(), d_O, O.size() * 4, cudaMemcpyDeviceToHost));
             // the ring holds the newest RING - MAXQT cells (others garbage), the rest come from the host copy
@@ -383,7 +397,7 @@ int main() {
                 CK(cudaMemcpy(kvr.k + (cl % RING) * rb, d_K + cl * rb, rb, cudaMemcpyDeviceToDevice));
                 CK(cudaMemcpy(kvr.v + (cl % RING) * rb, d_V + cl * rb, rb, cudaMemcpyDeviceToDevice));
             }
-            q4::op_attention(d_qg, kvr, d_pos, s.u, T, d_P, d_O2, nullptr);
+            q4::op_attention(d_qg, qr, d_rows, T, 1, d_P, d_O2, nullptr);
             CK(cudaMemcpy(O2.data(), d_O2, O2.size() * 4, cudaMemcpyDeviceToHost));
             ring_same = std::memcmp(O.data(), O2.data(), (size_t)T * AH * AD * 4) == 0;
             for (int t = 0; t < T; ++t) {
@@ -426,26 +440,86 @@ int main() {
         std::printf("%7d %3d %4d %9.1e %6s %6d %10.2e %5s%s\n", pos + T, T, c.kind, serr, picks_ok ? "exact" : "WRONG",
                     nu, rel, ring_same ? "same" : "DIFF", ok ? "" : "  FAIL");
     }
-    // speed: the selection, then the attention over the union it leaves
+    // two sessions in one step against each alone: the unions and the attention rows bit for bit the same
+    {
+        const int pos2[2] = {20003, 7001}, T2[2] = {5, 7}, r02[2] = {0, 5};
+        q4::QsaScratch s1 = q4::qsa_alloc(MAXC);
+        uint8_t* d_pooled1;
+        CK(cudaMalloc(&d_pooled1, base.size()));
+        {
+            std::vector<uint8_t> p0(base.size()), p1(base.size());
+            for (size_t i = 0; i < base.size(); ++i) p0[i] = f2e(base[i]), p1[i] = f2e(base[base.size() - 1 - i]);
+            CK(cudaMemcpy(d_pooled, p0.data(), p0.size(), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_pooled1, p1.data(), p1.size(), cudaMemcpyHostToDevice));
+        }
+        q4::QsaSessions one[2] = {qs, qs}, two = qs;
+        one[1].sc[0] = s1, one[1].pooled[0] = d_pooled1;
+        two.sc[1] = s1, two.pooled[1] = d_pooled1, two.kv[1] = kvf;
+        auto get = [&](const q4::QsaScratch& sc, std::vector<int32_t>& v) {
+            int n = 0;
+            CK(cudaMemcpy(&n, sc.u.count, 4, cudaMemcpyDeviceToHost));
+            v.assign(1 + 2 * (size_t)n, n);
+            CK(cudaMemcpy(v.data() + 1, sc.u.pools, n * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(v.data() + 1 + n, sc.u.masks, n * 4, cudaMemcpyDeviceToHost));
+        };
+        std::vector<int32_t> ua[2], ub[2];
+        std::vector<float> Oa(16ull * AH * AD), Ob(Oa.size());
+        for (int i = 0; i < 2; ++i) {
+            const q4::StepRows* d_rows = rows_for(pos2[i], T2[i]);
+            q4::op_qsa_select(d_iq + (size_t)r02[i] * IH * ID, one[i], d_rows, T2[i], 1, nullptr);
+            get(i ? s1 : s, ua[i]);
+            q4::op_attention(d_qg + (size_t)r02[i] * AH * 2 * AD, one[i], d_rows, T2[i], 1, d_P, d_O, nullptr);
+            CK(cudaMemcpy(Oa.data() + (size_t)r02[i] * AH * AD, d_O, (size_t)T2[i] * AH * AD * 4,
+                          cudaMemcpyDeviceToHost));
+        }
+        q4::StepRows R{};
+        for (int i = 0, r = 0; i < 2; ++i) {
+            R.r0[i] = r, R.T[i] = T2[i], R.pos[i] = pos2[i];
+            for (int t = 0; t < T2[i]; ++t, ++r) R.rpos[r] = pos2[i] + t, R.rslot[r] = i;
+        }
+        q4::StepRows* d_r2;
+        CK(cudaMalloc(&d_r2, sizeof R));
+        CK(cudaMemcpy(d_r2, &R, sizeof R, cudaMemcpyHostToDevice));
+        const int T = T2[0] + T2[1];
+        q4::op_qsa_select(d_iq, two, d_r2, T, 2, nullptr);
+        get(s, ub[0]);
+        get(s1, ub[1]);
+        q4::op_attention(d_qg, two, d_r2, T, 2, d_P, d_O, nullptr);
+        CK(cudaMemcpy(Ob.data(), d_O, (size_t)T * AH * AD * 4, cudaMemcpyDeviceToHost));
+        if (perturb) Ob[7] += 1.0f;
+        const bool su = ua[0] == ub[0] && ua[1] == ub[1],
+                   so = std::memcmp(Oa.data(), Ob.data(), (size_t)T * AH * AD * 4) == 0;
+        std::printf("two sessions in one step: unions %s (%d and %d pools), attention %s\n", su ? "same" : "DIFF",
+                    ua[0][0], ua[1][0], so ? "same" : "DIFF");
+        failures += !(su && so);
+        cudaFree(d_r2);
+        cudaFree(d_pooled1);
+    }
+    // speed: the selection (bytes: the pooled keys it scores), then the attention over the union it leaves (bytes: the
+    // union's K and V), each as GB/s and % of 862 GB/s
     {
         std::vector<uint8_t> pb(base.size());
         for (size_t i = 0; i < base.size(); ++i) pb[i] = f2e(base[i]);
         CK(cudaMemcpy(d_pooled, pb.data(), pb.size(), cudaMemcpyHostToDevice));
     }
-    std::printf("\n%8s %3s %6s %11s %11s\n", "cells", "T", "union", "select us", "attn us");
+    std::printf("\n%8s %3s %6s %10s %7s %5s %10s %7s %5s\n", "cells", "T", "union", "select us", "GB/s", "%", "attn us",
+                "GB/s", "%");
     for (int cells : {2048, 4096, 65536, 262144, MAXC})
         for (int T : {1, 8, 16}) {
             const int pos = cells - T;
-            CK(cudaMemcpy(d_pos, &pos, 4, cudaMemcpyHostToDevice));
+            const q4::StepRows* d_rows = rows_for(pos, T);
             const double sel_us =
-                q4bench::kernel_us([&](cudaStream_t st) { q4::op_qsa_select(d_iq, d_pooled, d_pos, T, s, st); });
+                q4bench::kernel_us([&](cudaStream_t st) { q4::op_qsa_select(d_iq, qs, d_rows, T, 1, st); });
             int nu = cells / IGROUP + 1;
             if (cells / IGROUP > TOP) CK(cudaMemcpy(&nu, s.u.count, 4, cudaMemcpyDeviceToHost));
             double at_us = 0;
             if (cells <= KVC)
                 at_us = q4bench::kernel_us(
-                    [&](cudaStream_t st) { q4::op_attention(d_qg, kvf, d_pos, s.u, T, d_P, d_O, st); });
-            std::printf("%8d %3d %6d %11.1f %11.1f\n", cells, T, nu, sel_us, at_us);
+                    [&](cudaStream_t st) { q4::op_attention(d_qg, qs, d_rows, T, 1, d_P, d_O, st); });
+            const double sel_gbs = cells / IGROUP > TOP ? (double)cells / IGROUP * ID / (sel_us * 1e3) : 0.0;
+            const double at_gbs = at_us > 0 ? (double)nu * IGROUP * AKV * KR * 2 / (at_us * 1e3) : 0.0;
+            std::printf("%8d %3d %6d %10.1f %7.1f %5.1f %10.1f %7.1f %5.1f\n", cells, T, nu, sel_us, sel_gbs,
+                        100.0 * sel_gbs / 862.0, at_us, at_gbs, 100.0 * at_gbs / 862.0);
         }
     std::printf("%s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

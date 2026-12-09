@@ -24,19 +24,20 @@ struct DrafterTarget {
 
 class Drafter {
 public:
-    static constexpr int kBlock = 8, kDrafts = kBlock - 1, kMaxRows = 16;
-    Drafter(const std::string& pack, const DrafterTarget& target);
+    static constexpr int kBlock = 8, kDrafts = kBlock - 1, kMaxRows = 16, kMaxSessions = 4;
+    /// The weights once; a K/V ring and a draft's outputs per session (1 to kMaxSessions).
+    Drafter(const std::string& pack, const DrafterTarget& target, int sessions = 1);
     ~Drafter();
     /// The target layers whose attention input (the mixed streams) a tap row holds, in tap order.
     const std::vector<int>& tap_layers() const;
-    /// Rows [0, n) of taps ([row][tap][2048] floats, device) at positions pos0.. into each layer's K/V ring; n <= 16.
-    /// Runs after the work queued on st so far, and st's later work waits for it.
-    void context(const float* taps, int n, int pos0, cudaStream_t st);
-    /// The block after `anchor` (the target's newest token, at position s), after the drafter's earlier work only:
-    /// kDrafts tokens and the selector's probability of each.
-    void draft(int anchor, int s);
-    /// Waits for the last draft and copies its tokens and probabilities (kDrafts each) to the host.
-    void read(int32_t* drafts, float* probs);
+    /// Rows [0, n) of taps ([row][tap][2048] floats, device) at positions pos0.. into each layer's K/V ring of
+    /// session `slot`; n <= 16. Runs after the work queued on st so far, and st's later work waits for it.
+    void context(const float* taps, int n, int pos0, cudaStream_t st, int slot = 0);
+    /// The block after `anchor` (the session's newest target token, at position s), after the drafter's earlier work
+    /// only: kDrafts tokens and the selector's probability of each.
+    void draft(int anchor, int s, int slot = 0);
+    /// Waits for the drafter's work and copies the session's last draft (kDrafts tokens and probabilities) to the host.
+    void read(int32_t* drafts, float* probs, int slot = 0);
     const int32_t* drafts() const;
     const float* probs() const;
     /// Of the last draft (after read), for tests (device): the final-norm rows [kBlock][2048], each draft row's 16

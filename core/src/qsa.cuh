@@ -18,15 +18,15 @@ constexpr int RING = 32;   // raw indexer key rows kept (row p at p % RING): a w
 constexpr int KVROW = geo::AD / 2 + geo::AD / 16;
 }  // namespace qsa
 
-/// The union a window's attention reads: count pools, each with the mask of the window tokens that picked it.
+/// The union a session's attention reads: count pools, each with the mask of the window tokens that picked it.
 struct QsaUnion {
     int32_t* pools;
     uint32_t* masks;
     int32_t* count;
 };
 
-/// Device scratch of the selection for caches of up to max_cells cells; hist, sel, any and done stay zero between
-/// windows.
+/// A session's device scratch of the selection for caches of up to max_cells cells; hist, sel, any and done stay zero
+/// between windows.
 struct QsaScratch {
     int ld = 0;  // pools a row: max_cells / 4 + 1
     float* score = nullptr;
@@ -39,37 +39,47 @@ struct QsaScratch {
 };
 QsaScratch qsa_alloc(int max_cells);
 
-/// The window's raw indexer keys k ([T][ID]) into the ring, and the pooled key of every group of 4 a window token
-/// completes: the mean of its 4 raw keys, RMS-normed (weight w), roped at the group's first position, as E4M3 bytes
-/// (pooled[g][ID], round to nearest even, saturating: the indexer's trained format).
-void op_pool_keys(const float* k, float* ring, const float* w, const int* pos, int T, uint8_t* pooled, cudaStream_t st);
-
-/// The window's union from its indexer queries iq ([T][IH][ID], normed and roped; scored as their E4M3 values) and the
-/// pooled keys: token t at p = pos + t picks, among the complete pools g < (p + 1) / 4, the TOP with the largest
-/// sum_h relu(q_h . k_g) / sqrt(ID) (ties to the lower pool; all of them when there are no more than TOP). The union is
-/// every pool below (pos + 1) / 4 that some token picked, in order, then the window's own pools (pos + 1) / 4 .. (pos +
-/// T) / 4; while no token sees more than TOP pools it is every pool to (pos + T) / 4 and stays implicit (u is not
-/// written).
-void op_qsa_select(const float* iq, const uint8_t* pooled, const int* pos, int T, QsaScratch& s, cudaStream_t st);
-
-/// A layer's NVFP4 K and V. Cell c is at slot c % ring of k and v (device memory). With hk / hv (device pointers to
-/// mapped pinned host memory holding every cell) the ring keeps only the newest cells: a window ending at cell n reads
-/// cell c from the ring when c >= n - (ring - MAXQT), else from the host copy (the MAXQT spare slots cover cells a cut
-/// verify window wrote past the next window). Without them the ring holds every cell.
+/// A layer's NVFP4 K and V for a session. Cell c is at slot c % ring of k and v (device memory). With hk / hv (device
+/// pointers to mapped pinned host memory holding every cell) the ring keeps only the newest cells: a window ending at
+/// cell n reads cell c from the ring when c >= n - (ring - MAXQT), else from the host copy (the MAXQT spare slots cover
+/// cells a cut verify window wrote past the next window). Without them the ring holds every cell.
 struct KvCache {
     uint8_t *k = nullptr, *v = nullptr, *hk = nullptr, *hv = nullptr;
     int ring = 0;
 };
 
-/// cache rows [pos, pos + T) of K and V = k, v ([T][AKV][AD]) as NVFP4: FlashInfer's writer with global scale 1 on the
-/// bf16-rounded values (an E4M3 scale of amax / 6 per 16 values, E2M1 codes of value / scale, ties to even)
-void op_store_kv(const float* k, const float* v, const KvCache& kv, const int* pos, int T, cudaStream_t st);
+/// A QSA layer's per-session pieces for a step: the selection scratch (shared by the layers), the pooled keys
+/// (pooled[g][ID]), the raw-key ring (RING rows of ID) and the K/V.
+struct QsaSessions {
+    QsaScratch sc[geo::MAXS];
+    uint8_t* pooled[geo::MAXS] = {};
+    float* ring[geo::MAXS] = {};
+    KvCache kv[geo::MAXS];
+};
+
+/// Each row's raw indexer key (k [T][ID]) into its session's ring, and the pooled key of every group of 4 a row
+/// completes: the mean of its 4 raw keys, RMS-normed (weight w), roped at the group's first position, as E4M3 bytes
+/// (round to nearest even, saturating: the indexer's trained format).
+void op_pool_keys(const float* k, const float* w, const QsaSessions& qs, const StepRows* rows, int T, cudaStream_t st);
+
+/// Each session's union (in sc[s].u) from its rows' indexer queries iq ([T][IH][ID], normed and roped; scored as their
+/// E4M3 values) and its pooled keys. With the session's window at pos, its token t at p = pos + t picks, among the
+/// complete pools g < (p + 1) / 4, the TOP with the largest sum_h relu(q_h . k_g) / sqrt(ID) (ties to the lower pool;
+/// all of them when there are no more than TOP). The union is every pool below (pos + 1) / 4 that some token picked, in
+/// order, then the window's own pools (pos + 1) / 4 .. (pos + T) / 4; while no token sees more than TOP pools it is
+/// every pool to (pos + T) / 4 and stays implicit (u is not written).
+void op_qsa_select(const float* iq, const QsaSessions& qs, const StepRows* rows, int T, int slots, cudaStream_t st);
+
+/// Each row's K and V (k, v [T][AKV][AD]) into its session's cache at its position, as NVFP4: FlashInfer's writer with
+/// global scale 1 on the bf16-rounded values (an E4M3 scale of amax / 6 per 16 values, E2M1 codes of value / scale,
+/// ties to even)
+void op_store_kv(const float* k, const float* v, const QsaSessions& qs, const StepRows* rows, int T, cudaStream_t st);
 
 /// Floats of the partials op_attention needs.
 uint64_t attn_part_floats();
-/// The window's gated attention over the union: token t at p = pos + t sees cell c of pool g when c <= p and t picked
-/// g or g is its own partial pool (p + 1) / 4.
-void op_attention(const float* qg, const KvCache& kv, const int* pos, const QsaUnion& u, int T, float* part, float* out,
-                  cudaStream_t st);
+/// Each session's gated attention over its union: its token t at p = pos + t sees cell c of pool g when c <= p and t
+/// picked g or g is its own partial pool (p + 1) / 4.
+void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, float* part,
+                  float* out, cudaStream_t st);
 
 }  // namespace q4

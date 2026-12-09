@@ -20,7 +20,7 @@ namespace {
 // the pack's geometry (checked against its cfg at load)
 constexpr int N = 2048, L = 5, NH = 16, NKV = 2, HD = 128, FF = 6144, WIN = 2048, NG = N / 16, CS = 4 * NG;
 constexpr int RANK = 256, TOPK = 16, TOPP = 32, NTAP = 5, RING = 4096, QKV = (NH + 2 * NKV) * HD;
-constexpr int B = Drafter::kBlock, ND = Drafter::kDrafts, MAXR = Drafter::kMaxRows;
+constexpr int B = Drafter::kBlock, ND = Drafter::kDrafts, MAXR = Drafter::kMaxRows, MAXS = Drafter::kMaxSessions;
 constexpr float EPS = 1e-6f;
 constexpr double THETA = 1e7;
 
@@ -324,7 +324,7 @@ struct Drafter::Impl {
     struct Layer {
         uint8_t *akp, *mkp, *qkv, *o, *gu, *down;
         float *in_ln, *post_ln, *qn, *kn, *abase, *mbase;
-        float *rk, *rv;
+        float *rk[MAXS], *rv[MAXS];  // each session's K/V ring
     };
     Layer Ls[L];
     uint8_t *fc, *hp, *head;
@@ -334,28 +334,32 @@ struct Drafter::Impl {
     QAct qt, qa;
     float *fcy, *cxn, *kvy, *h, *xn, *dyn, *xc, *qkvy, *att, *o, *gu, *mlp, *fn, *logits, *partv, *topv, *hsel, *probs,
         *apart;
-    int32_t *parti, *topt, *drafts;
-    // the round's scalars on the device ([0] anchor, [1] its position, [2] the first context row's position), staged
-    // through pinned memory; the drafter's own stream and the graphs of a draft and of a context update of n rows
+    int32_t *parti, *topt, *drafts;  // drafts and probs: ND per session
+    // each session's round scalars on the device (4 a session: [0] anchor, [1] its position, [2] the first context
+    // row's position), staged through pinned memory; the drafter's own stream and, per session, the graphs of a draft
+    // and of a context update of n rows
+    int sessions = 1;
     int32_t *meta = nullptr, *h_meta = nullptr, *h_out = nullptr;  // h_out: drafts then probs (as int32 bits)
     cudaStream_t ds = nullptr;
     cudaEvent_t in = nullptr, out = nullptr, staged = nullptr;
-    cudaGraphExec_t draft_graph = nullptr, ctx_graph[MAXR + 1] = {};
+    cudaGraphExec_t draft_graph[MAXS] = {}, ctx_graph[MAXS][MAXR + 1] = {};
     float* ctx_in = nullptr;  // the context rows' taps, copied in for the graph
 
-    void record_context(int n);
-    void record_draft();
-    // runs `g` on the drafter's stream after the caller's stream reaches here, with meta from h_meta (and n rows of
-    // taps copied in first when given); then the caller's stream waits for it
-    void run(cudaGraphExec_t g, cudaStream_t st, const float* taps = nullptr, int n = 0);
+    void record_context(int n, int sl);
+    void record_draft(int sl);
+    // runs `g` on the drafter's stream after the caller's stream reaches here, with session sl's meta from h_meta (and
+    // n rows of taps copied in first when given); then the caller's stream waits for it
+    void run(cudaGraphExec_t g, cudaStream_t st, int sl, const float* taps = nullptr, int n = 0);
 
     std::vector<void*> owned;  // every device allocation, freed with the drafter
 
     explicit Impl(const std::string& path) : pack(path) {}
     ~Impl() {
-        for (auto g : ctx_graph)
+        for (auto& gs : ctx_graph)
+            for (auto g : gs)
+                if (g != nullptr) cudaGraphExecDestroy(g);
+        for (auto g : draft_graph)
             if (g != nullptr) cudaGraphExecDestroy(g);
-        if (draft_graph != nullptr) cudaGraphExecDestroy(draft_graph);
         for (cudaEvent_t e : {in, out, staged})
             if (e != nullptr) cudaEventDestroy(e);
         if (ds != nullptr) cudaStreamDestroy(ds);
@@ -399,7 +403,9 @@ struct Drafter::Impl {
     }
 };
 
-Drafter::Drafter(const std::string& path, const DrafterTarget& tg) : p_(new Impl(path)) {
+Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions) : p_(new Impl(path)) {
+    if (sessions < 1 || sessions > MAXS) throw std::runtime_error("drafter: 1 to 4 sessions");
+    p_->sessions = sessions;
     Impl& I = *p_;
     const Df2Pack& pk = I.pack;
     if (pk.cfg_int("hidden") != N || pk.cfg_int("layers") != L || pk.cfg_int("heads") != NH ||
@@ -437,10 +443,12 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg) : p_(new Impl
         y.kn = I.f32(p + "self_attn.k_norm.weight", HD);
         y.abase = I.f32(p + "attention_conv.base_kernel", 4 * N);
         y.mbase = I.f32(p + "mlp_conv.base_kernel", 4 * N);
-        y.rk = I.dalloc<float>((size_t)NKV * RING * HD);
-        y.rv = I.dalloc<float>((size_t)NKV * RING * HD);
-        ck(cudaMemset(y.rk, 0, (size_t)NKV * RING * HD * 4), "ring");
-        ck(cudaMemset(y.rv, 0, (size_t)NKV * RING * HD * 4), "ring");
+        for (int sl = 0; sl < sessions; ++sl) {
+            y.rk[sl] = I.dalloc<float>((size_t)NKV * RING * HD);
+            y.rv[sl] = I.dalloc<float>((size_t)NKV * RING * HD);
+            ck(cudaMemset(y.rk[sl], 0, (size_t)NKV * RING * HD * 4), "ring");
+            ck(cudaMemset(y.rv[sl], 0, (size_t)NKV * RING * HD * 4), "ring");
+        }
     }
     I.hp = I.q8({"candidate_selector.hidden_projection.weight"}, N);
     for (auto [dst, name] :
@@ -505,11 +513,11 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg) : p_(new Impl
     I.topv = I.dalloc<float>(ND * TOPK);
     I.topt = I.dalloc<int32_t>(ND * TOPK);
     I.hsel = I.dalloc<float>(ND * RANK);
-    I.drafts = I.dalloc<int32_t>(ND);
-    I.probs = I.dalloc<float>(ND);
-    I.meta = I.dalloc<int32_t>(4);
+    I.drafts = I.dalloc<int32_t>((size_t)MAXS * ND);
+    I.probs = I.dalloc<float>((size_t)MAXS * ND);
+    I.meta = I.dalloc<int32_t>(4 * MAXS);
     I.ctx_in = I.dalloc<float>((size_t)MAXR * NTAP * N);
-    ck(cudaMallocHost(&I.h_meta, 4 * sizeof(int32_t)), "pinned");
+    ck(cudaMallocHost(&I.h_meta, 4 * MAXS * sizeof(int32_t)), "pinned");
     ck(cudaMallocHost(&I.h_out, 2 * ND * sizeof(int32_t)), "pinned");
     ck(cudaStreamCreateWithFlags(&I.ds, cudaStreamNonBlocking), "stream");
     for (cudaEvent_t* e : {&I.in, &I.out, &I.staged}) ck(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
@@ -539,7 +547,8 @@ const float* Drafter::selector_rows() const {
     return p_->hsel;
 }
 
-void Drafter::Impl::record_context(int n) {
+void Drafter::Impl::record_context(int n, int sl) {
+    const int32_t* meta = this->meta + 4 * sl;
     quantize_act(ctx_in, n, NTAP * N, qt, ds);
     mmv_q8(fc, N, NTAP * N, qt, fcy, ds);
     k_rms<<<n, 256, 0, ds>>>(fcy, hidden_norm, cxn);
@@ -548,12 +557,13 @@ void Drafter::Impl::record_context(int n) {
         const Layer& y = Ls[l];
         // the k and v rows of the stacked q/k/v matrix: tiles NH * HD / 8 onward
         mmv_q8(y.qkv + tiled_q8_bytes(NH * HD, N), 2 * NKV * HD, N, qa, kvy, ds);
-        k_ring<<<dim3(n, NKV), HD, 0, ds>>>(kvy, y.kn, meta, y.rk, y.rv);
+        k_ring<<<dim3(n, NKV), HD, 0, ds>>>(kvy, y.kn, meta, y.rk[sl], y.rv[sl]);
     }
     check("context");
 }
 
-void Drafter::Impl::record_draft() {
+void Drafter::Impl::record_draft(int sl) {
+    const int32_t* meta = this->meta + 4 * sl;
     k_embed<<<B, 256, 0, ds>>>(embd, embd_type, embd_rb, meta, mask, h);
     k_rms<<<B, 256, 0, ds>>>(h, Ls[0].in_ln, xn);
     for (int l = 0; l < L; ++l) {
@@ -565,7 +575,7 @@ void Drafter::Impl::record_draft() {
         quantize_act(xc, B, N, qa, ds);
         mmv_q8(y.qkv, QKV, N, qa, qkvy, ds);
         k_qk<<<dim3(B, NH + NKV), HD, 0, ds>>>(qkvy, y.qn, y.kn, meta);
-        k_attn_part<<<dim3(AMAXCH, NKV, B / ARG), 256, 0, ds>>>(qkvy, y.rk, y.rv, meta, apart);
+        k_attn_part<<<dim3(AMAXCH, NKV, B / ARG), 256, 0, ds>>>(qkvy, y.rk[sl], y.rv[sl], meta, apart);
         k_attn_merge<<<dim3(NH, B), HD, 0, ds>>>(apart, meta, att);
         quantize_act(att, B, NH * HD, qa, ds);
         mmv_q8(y.o, N, NH * HD, qa, o, ds);
@@ -587,18 +597,18 @@ void Drafter::Impl::record_draft() {
     mmv_q8(hp, RANK, N, qa, hsel, ds);
     k_top16<<<dim3(ND, TOPP), 256, 0, ds>>>(logits, nullptr, nvocab / TOPP, nullptr, partv, parti);
     k_top16<<<dim3(ND, 1), 256, 0, ds>>>(partv, parti, TOPP * TOPK, vocab, topv, topt);
-    k_select<<<1, 256, 0, ds>>>(hsel, topv, topt, pred, succ, meta, drafts, probs);
+    k_select<<<1, 256, 0, ds>>>(hsel, topv, topt, pred, succ, meta, drafts + ND * sl, probs + ND * sl);
     check("draft");
 }
 
-void Drafter::Impl::run(cudaGraphExec_t g, cudaStream_t st, const float* taps, int n) {
+void Drafter::Impl::run(cudaGraphExec_t g, cudaStream_t st, int sl, const float* taps, int n) {
     if (st != ds) {
         ck(cudaEventRecord(in, st), "order");
         ck(cudaStreamWaitEvent(ds, in), "order");
     }
     if (taps != nullptr)
         ck(cudaMemcpyAsync(ctx_in, taps, (size_t)n * NTAP * N * sizeof(float), cudaMemcpyDeviceToDevice, ds), "taps");
-    ck(cudaMemcpyAsync(meta, h_meta, 4 * sizeof(int32_t), cudaMemcpyHostToDevice, ds), "meta");
+    ck(cudaMemcpyAsync(meta + 4 * sl, h_meta + 4 * sl, 4 * sizeof(int32_t), cudaMemcpyHostToDevice, ds), "meta");
     ck(cudaEventRecord(staged, ds), "meta");
     ck(cudaGraphLaunch(g, ds), "launch");
     if (st != ds) {
@@ -619,28 +629,30 @@ void capture(cudaStream_t ds, cudaGraphExec_t* g, F record) {
     cudaGraphDestroy(gr);
 }
 
-void Drafter::context(const float* taps, int n, int pos0, cudaStream_t st) {
+void Drafter::context(const float* taps, int n, int pos0, cudaStream_t st, int slot) {
     Impl& I = *p_;
     if (n < 1 || n > MAXR) throw std::runtime_error("drafter: 1 to 16 context rows a call");
-    capture(I.ds, &I.ctx_graph[n], [&] { I.record_context(n); });
+    if (slot < 0 || slot >= I.sessions) throw std::runtime_error("drafter: no such session");
+    capture(I.ds, &I.ctx_graph[slot][n], [&] { I.record_context(n, slot); });
     ck(cudaEventSynchronize(I.staged), "staging");
-    I.h_meta[2] = pos0;
-    I.run(I.ctx_graph[n], st, taps, n);
+    I.h_meta[4 * slot + 2] = pos0;
+    I.run(I.ctx_graph[slot][n], st, slot, taps, n);
 }
 
-void Drafter::draft(int anchor, int s) {
+void Drafter::draft(int anchor, int s, int slot) {
     Impl& I = *p_;
-    capture(I.ds, &I.draft_graph, [&] { I.record_draft(); });
+    if (slot < 0 || slot >= I.sessions) throw std::runtime_error("drafter: no such session");
+    capture(I.ds, &I.draft_graph[slot], [&] { I.record_draft(slot); });
     ck(cudaEventSynchronize(I.staged), "staging");
-    I.h_meta[0] = anchor;
-    I.h_meta[1] = s;
-    I.run(I.draft_graph, I.ds);
+    I.h_meta[4 * slot] = anchor;
+    I.h_meta[4 * slot + 1] = s;
+    I.run(I.draft_graph[slot], I.ds, slot);
 }
 
-void Drafter::read(int32_t* drafts, float* probs) {
+void Drafter::read(int32_t* drafts, float* probs, int slot) {
     Impl& I = *p_;
-    ck(cudaMemcpyAsync(I.h_out, I.drafts, ND * sizeof(int32_t), cudaMemcpyDeviceToHost, I.ds), "drafts");
-    ck(cudaMemcpyAsync(I.h_out + ND, I.probs, ND * sizeof(float), cudaMemcpyDeviceToHost, I.ds), "probs");
+    ck(cudaMemcpyAsync(I.h_out, I.drafts + ND * slot, ND * sizeof(int32_t), cudaMemcpyDeviceToHost, I.ds), "drafts");
+    ck(cudaMemcpyAsync(I.h_out + ND, I.probs + ND * slot, ND * sizeof(float), cudaMemcpyDeviceToHost, I.ds), "probs");
     ck(cudaStreamSynchronize(I.ds), "drafts");
     std::memcpy(drafts, I.h_out, ND * sizeof(int32_t));
     std::memcpy(probs, I.h_out + ND, ND * sizeof(float));

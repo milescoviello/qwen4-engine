@@ -1,14 +1,16 @@
 # qwen4-engine: design
 
-A single-slot decode engine for one model on one GPU: Qwen4-35B-A3B Heretic (IQ4_XS GGUF) on the RTX 5090 Laptop GPU
-(sm_120, 82 SMs, 24 GB). Goal: about 600 tok/s on code, with output equal to the current engine (Strata) up to rounding.
+A decode engine for one model on one GPU: Qwen4-35B-A3B Heretic (IQ4_XS GGUF) on the RTX 5090 Laptop GPU (sm_120, 82
+SMs, 24 GB). Goals: about 600 tok/s on code in one session with a 1M window, and 1000 tok/s in all for four sessions of
+262k, with output equal to the current engine (Strata) up to rounding.
 
 ## Requirements
 
 - Speed: judged on both a short code prompt (greedy, ~1,000 tokens) and real agent sessions (sampling, real session
   contexts); neither may regress against Strata, and prefill may not either.
 - Context: 1M tokens (K/V that does not fit VRAM beside the weights streams from pinned RAM).
-- One session first; the data layout stays ready for several slots.
+- Up to four sessions batched in one step: every row-wise kernel reads the weights once for all of them; the
+  recurrent states, K/V, selection and drafter ring are per session, located through the step's row table.
 - Drafter: any precision, tuning or retraining; it never changes the output.
 - Server in Rust: Anthropic Messages and OpenAI chat completions, streaming, tool calls, thinking on/off, caching.
 - Weights: the Heretic IQ4_XS GGUF as published; Strata on the same file is the token-for-token check.
@@ -115,8 +117,10 @@ The decode window is T = 1..9 tokens. Every weight matrix is read once per round
 - K/V cache in NVFP4, the format the model was trained for (FlashInfer's writer with global scale 1: bf16 values, an
   E4M3 scale per 16, E2M1 codes; 144 bytes a cell and kv head instead of 1,024). Attention runs on the fp16 tensor
   cores: chunks of 32 cells are dequantized into shared memory (exact in fp16), queries and probabilities are split
-  into fp16 high and low parts, and the grid is one wave of the GPU. NVFP4 K/V alone moves llama.cpp's own logits by
-  KL 0.026 against its f16 cache (oracle/long.ids), which is what the engine's gate allows for.
+  into fp16 high and low parts, and each (kv head, token group) splits its chunks over the same 40 blocks in every
+  step, so a row's result never depends on the rows beside it (spec decoding and batching stay exact). NVFP4 K/V
+  alone moves llama.cpp's own logits by KL 0.026 against its f16 cache (oracle/long.ids), which is what the engine's
+  gate allows for. Past VRAM, each layer keeps a ring of the newest cells and reads older ones from pinned host memory.
 - Head: Q6_K GEMV over 248,320 rows for T tokens, fused argmax / sampling.
 
 ## Verification
