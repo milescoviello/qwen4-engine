@@ -1,6 +1,5 @@
-// ref.cu - see ref.hpp. GGUF qwen4exp conventions:
-// (norm gammas folded to 1 + w, [q | gate] per attention head, [qkv | z], [beta | alpha], [down | inject],
-// ssm_a = -exp(A_log), GDN value head h reads key head h % 16).
+// ref.cu - see ref.hpp. GGUF qwen4exp conventions: norm gammas stored as 1 + w, [q | gate] per attention head, [qkv |
+// z], [beta | alpha], [down | inject], ssm_a = -exp(A_log), GDN value head h reads key head h % 16).
 #include <cuda_runtime.h>
 
 #include <algorithm>

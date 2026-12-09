@@ -46,19 +46,26 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], const int (&a)[4], int b0, i
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// IQ4_NL codebook values of four 4-bit indices (one per byte of idx), as four int8
-__device__ __forceinline__ uint32_t iq4_values(uint32_t idx) {
+// A tiled word holds the 4-bit codes of k = 4c..4c+3 in its low half and of k = 4c+16..4c+19 in its high half, one
+// per nibble, so each half is a byte_perm selector into the 16-entry IQ4_NL codebook (bit 3 picks the upper 8).
+__device__ __forceinline__ uint32_t iq4_half(uint32_t sel) {
     constexpr uint32_t e0 = 0xBFAD9881u, e4 = 0xF6EADDCFu, e8 = 0x26190D01u, e12 = 0x71594535u;
-    const uint32_t pair = idx | (idx >> 4);
-    const uint32_t sel = (pair & 0xFFu) | ((pair >> 8) & 0xFF00u);
-    const uint32_t low = __byte_perm(e0, e4, sel), high = __byte_perm(e8, e12, sel);
-    const uint32_t upper = ((idx >> 3) & 0x01010101u) * 0xFFu;
-    return (low & ~upper) | (high & upper);
+    return __byte_perm(__byte_perm(e0, e4, sel), __byte_perm(e8, e12, sel), 0x3210u | ((sel >> 1) & 0x4444u));
 }
 
-// .x: the values of the low nibbles of q's 4 bytes, .y: of the high nibbles
-__device__ __forceinline__ int2 iq4_lut(uint32_t q) {
-    return make_int2((int)iq4_values(q & 0x0F0F0F0Fu), (int)iq4_values((q >> 4) & 0x0F0F0F0Fu));
+__device__ __forceinline__ int2 iq4_lut(uint32_t w) {
+    return make_int2((int)iq4_half(w), (int)iq4_half(w >> 16));
+}
+
+// the GGUF word (byte j: code of k = 4c+j in the low nibble, of 4c+16+j in the high one) to the tiled one
+__device__ __forceinline__ uint32_t iq4_selectors(uint32_t g) {
+    uint32_t w = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        w |= ((g >> (8 * j)) & 0xFu) << (4 * j);
+        w |= ((g >> (8 * j + 4)) & 0xFu) << (16 + 4 * j);
+    }
+    return w;
 }
 
 // Tiled IQ4_XS: per (8-row tile, super-block) 1 KB of codes, lane (n, c) owning the 8 words at bytes 16 ib + 4 c of
@@ -72,7 +79,7 @@ __global__ void k_tile_iq4xs(const uint8_t* __restrict__ src, int64_t n_out, int
     uint32_t w[8];
 #pragma unroll
     for (int ib = 0; ib < 8; ++ib)
-        w[ib] = row < n_out ? *reinterpret_cast<const uint32_t*>(s + 8 + 16 * ib + 4 * c) : 0u;
+        w[ib] = row < n_out ? iq4_selectors(*reinterpret_cast<const uint32_t*>(s + 8 + 16 * ib + 4 * c)) : 0u;
     uint4* q = reinterpret_cast<uint4*>(t + 32 * lane);
     q[0] = make_uint4(w[0], w[1], w[2], w[3]);
     q[1] = make_uint4(w[4], w[5], w[6], w[7]);
@@ -80,6 +87,11 @@ __global__ void k_tile_iq4xs(const uint8_t* __restrict__ src, int64_t n_out, int
         *reinterpret_cast<uint2*>(t + 1024 + 8 * n) =
             row < n_out ? *reinterpret_cast<const uint2*>(s) : make_uint2(0, 0);
 }
+
+// An int32 MMA accumulator started at these bits reads as the float 1.5 * 2^23 + sum (exact for |sum| < 2^22; a
+// 32-block's int8 dot is at most 32 * 127 * 127); subtracting 1.5 * 2^23 is exact, so no int-to-float conversion.
+constexpr int kMagicBits = 0x4B400000;
+constexpr float kMagic = 12582912.0f;
 
 template <int NT>
 struct Iq4Slab {
@@ -142,13 +154,17 @@ __global__ void __launch_bounds__(32 * KS)
             for (int j = 0; j < NT; ++j) {
                 const int2 bv = iq4_lut(word(cur.q[j], ib));
                 const float sA = sub_scale(cur.h[j].x, cur.h[j].y, ib), sB = sub_scale(cur.h[j].z, cur.h[j].w, ib);
-                int ci[4] = {0, 0, 0, 0}, cr[4] = {0, 0, 0, 0};
+                int ci[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
+                int cr[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
                 mma_s8(ci, a, bv.x, bv.y);
                 mma_s8(cr, ar, bv.x, bv.y);
-                acc[j][0] += sA * ((float)ci[0] * sc.x + (float)cr[0] * sc.y);
-                acc[j][1] += sB * ((float)ci[1] * sc.x + (float)cr[1] * sc.y);
-                acc[j][2] += sA * ((float)ci[2] * sc.z + (float)cr[2] * sc.w);
-                acc[j][3] += sB * ((float)ci[3] * sc.z + (float)cr[3] * sc.w);
+                const float s4[4] = {sA, sB, sA, sB}, dx[4] = {sc.x, sc.x, sc.z, sc.z},
+                            dr[4] = {sc.y, sc.y, sc.w, sc.w};
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float vi = __int_as_float(ci[u]) - kMagic, vr = __int_as_float(cr[u]) - kMagic;
+                    acc[j][u] = fmaf(s4[u], fmaf(vi, dx[u], vr * dr[u]), acc[j][u]);
+                }
             }
         }
         if (sb + 1 < s1) cur = nxt;
