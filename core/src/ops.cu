@@ -112,13 +112,24 @@ __global__ void __launch_bounds__(32) k_gdn_step(const float* conv, const float*
 #pragma unroll
     for (int i = 0; i < HD; ++i) s[i] = S[i * HD + j];
     const float dth = dt[h], ah = a_neg[h];
-    for (int t = 0; t < T; ++t) {
+    // the token's inputs, loaded one token ahead
+    float qv[4], kv[4], v, b0, b1;
+    auto load = [&](int t) {
         const float* cv = conv + (int64_t)t * QKV;
-        float qv[4], kv[4], qs = 0.0f, ks = 0.0f;
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
             qv[u] = cv[kh * HD + 32 * u + lane];
             kv[u] = cv[KH * HD + kh * HD + 32 * u + lane];
+        }
+        v = cv[2 * KH * HD + h * HD + j];
+        b0 = ba[(int64_t)t * 2 * VH + h];
+        b1 = ba[(int64_t)t * 2 * VH + VH + h];
+    };
+    load(0);
+    for (int t = 0; t < T; ++t) {
+        float qs = 0.0f, ks = 0.0f;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
             qs += qv[u] * qv[u];
             ks += kv[u] * kv[u];
         }
@@ -129,24 +140,23 @@ __global__ void __launch_bounds__(32) k_gdn_step(const float* conv, const float*
             k[32 * u + lane] = kv[u] * kr;
         }
         __syncwarp();
-        const float v = cv[2 * KH * HD + h * HD + j];
-        const float beta = sigm(ba[(int64_t)t * 2 * VH + h]);
-        const float al = ba[(int64_t)t * 2 * VH + VH + h] + dth;
+        const float vt = v, beta = sigm(b0), al = b1 + dth;
+        if (t + 1 < T) load(t + 1);
         const float decay = expf((al > 20.0f ? al : log1pf(expf(al))) * ah);
-        float kvm = 0.0f;
+        float kvm[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int i = 0; i < HD; ++i) {
             s[i] *= decay;
-            kvm += s[i] * k[i];
+            kvm[i & 3] += s[i] * k[i];
         }
-        const float delta = (v - kvm) * beta;
-        float o = 0.0f;
+        const float delta = (vt - ((kvm[0] + kvm[1]) + (kvm[2] + kvm[3]))) * beta;
+        float o[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int i = 0; i < HD; ++i) {
             s[i] += k[i] * delta;
-            o += s[i] * q[i];
+            o[i & 3] += s[i] * q[i];
         }
-        o_all[(int64_t)t * VH * HD + h * HD + j] = o;
+        o_all[(int64_t)t * VH * HD + h * HD + j] = (o[0] + o[1]) + (o[2] + o[3]);
         __syncwarp();
     }
 #pragma unroll
