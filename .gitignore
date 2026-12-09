@@ -4,3 +4,9 @@ build/
 *.bin
 *.gguf
 __pycache__/
+oracle/d*/
+oracle/q4oracle
+oracle/*.log
+oracle/*.bin
+oracle/*.out
+oracle/*.err
