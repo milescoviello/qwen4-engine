@@ -1,0 +1,52 @@
+// The DFlash2 block drafter: 5 small layers that read hidden rows of the target (its taps) and propose the next 7
+// tokens in one pass over a block of 8 (the newest target token + 7 mask tokens).
+#pragma once
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "gguf.hpp"
+
+namespace q4 {
+
+/// What the drafter borrows from the target: its token embedding (on the device) and its output head (rows gathered
+/// from the GGUF for the draft vocabulary).
+struct DrafterTarget {
+    const uint8_t* embd = nullptr;
+    int embd_type = 0;
+    uint64_t embd_row_bytes = 0;
+    const GgufFile* gguf = nullptr;
+    std::string vocab_file;  // int32 token ids: the head rows the drafter scores
+};
+
+class Drafter {
+public:
+    static constexpr int kBlock = 8, kDrafts = kBlock - 1, kMaxRows = 16;
+    Drafter(const std::string& pack, const DrafterTarget& target);
+    ~Drafter();
+    /// The target layers whose attention input (the mixed streams) a tap row holds, in tap order.
+    const std::vector<int>& tap_layers() const;
+    /// Rows [0, n) of taps ([row][tap][2048] floats, device) at positions pos0.. into each layer's K/V ring; n <= 16.
+    void context(const float* taps, int n, int pos0, cudaStream_t st);
+    /// The block after `anchor` (the target's newest token, at position s): kDrafts tokens and the selector's
+    /// probability of each, in device memory once the stream reaches here.
+    void draft(int anchor, int s, cudaStream_t st);
+    const int32_t* drafts() const;
+    const float* probs() const;
+    /// Of the last draft, for tests (device): the final-norm rows [kBlock][2048], each draft row's 16 candidates
+    /// (logits and tokens, [kDrafts][16]) and its selector projection ([kDrafts][256]).
+    const float* final_rows() const;
+    const float* candidate_logits() const;
+    const int32_t* candidate_tokens() const;
+    const float* selector_rows() const;
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> p_;
+};
+
+}  // namespace q4

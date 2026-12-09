@@ -10,7 +10,7 @@ rules for working here.
 
 - `core/`: CUDA C++ (sm_120): GGUF reader, reference path, kernels, tests and benchmarks.
 - `oracle/`: reference dumps from llama.cpp, used only to check results.
-- `tools/check.sh`: the full local check; needs `Q4_MODEL` (the GGUF), `Q4_DF2` (the drafter pack) and the oracle
-  dumps (`Q4_ORACLE_DIR`, made by `oracle/run.sh`).
+- `tools/check.sh`: the full local check; needs `Q4_MODEL` (the GGUF), `Q4_DF2` (the drafter pack), `Q4_DF2_VOCAB`
+  (the drafter head's token ids) and the oracle dumps (`Q4_ORACLE_DIR`, made by `oracle/run.sh`).
 
 MIT License, see [LICENSE](LICENSE).
