@@ -45,6 +45,9 @@ struct MoeScratch {
 MoeScratch moe_alloc();
 void moe_free(MoeScratch& s);
 /// y[t] = sum over the token's 8 experts of w * expert(x[t]) + sigmoid(gate . x[t]) * shared(x[t]).
+/// With y null the experts' outputs stay in s for moe_combine (or a fused consumer, see HcMoeSum).
 void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, float* y, cudaStream_t st);
+/// y[t] from the experts' outputs the last moe_forward left in s.
+void moe_combine(const MoeScratch& s, int T, float* y, cudaStream_t st);
 
 }  // namespace q4

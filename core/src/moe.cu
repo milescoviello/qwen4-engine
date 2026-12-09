@@ -221,6 +221,10 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     bd.scale_stride = qact_scale_bytes(kExpertFF) / 16;
     bd.y_stride = 16 * kHidden;
     mmv_iq4xs_batch(w.down, kHidden, kExpertFF, s.h, s.down, bd, slots, st);
+    if (y != nullptr) moe_combine(s, T, y, st);
+}
+
+void moe_combine(const MoeScratch& s, int T, float* y, cudaStream_t st) {
     k_combine<<<dim3(kHidden / 256, T), 256, 0, st>>>(s.down, s.topw, s.slot_of, s.shw, s.count, y);
     check("combine");
 }

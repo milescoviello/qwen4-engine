@@ -25,12 +25,24 @@ struct HcProj {
     int inj_stride = 0;
 };
 
+/// The MoE phase's last sum the mix runs first instead: y[t] = sum_k topw[t][k] down[slot_of[t][k]][t] + shw[t]
+/// down[*count - 1][t] (down: per slot 16 token rows of 2048), added into the streams like HcProj's y.
+struct HcMoeSum {
+    const float* down = nullptr;
+    const float* topw = nullptr;
+    const int* slot_of = nullptr;
+    const float* shw = nullptr;
+    const int* count = nullptr;
+    const float* inj = nullptr;
+    int inj_stride = 0;
+};
+
 HcScratch hc_alloc();
 void hc_free(HcScratch& s);
 /// lo_inj[t][0..rows) = [silu(lo / 4) | inject logits], mixed[t][i] = mean_s xn[t][s][i] sigmoid(up . lo)[t][s][i];
 /// down has 256 rows plus 4 inject rows in the layers, 256 in the final mixer. With proj, the projection first (see
 /// HcProj).
 void hc_mix(float* res, const float* norm, const uint16_t* down, int down_rows, const uint16_t* up, int T, HcScratch& s,
-            float* lo_inj, float* mixed, const HcProj* proj, cudaStream_t st);
+            float* lo_inj, float* mixed, const HcProj* proj, const HcMoeSum* moe, cudaStream_t st);
 
 }  // namespace q4
