@@ -105,19 +105,22 @@ __global__ void k_gdn_conv(const float* qkvz, float* state, const float* w, floa
     }
 }
 
-// four blocks of one warp per value head; lane j of block (h, part) holds column 32 part + j of S[i][j] (i: key
-// dim) in registers for the whole window and writes it back once
+// eight blocks of one warp per value head; two lanes hold a column of S[i][j] (i: key dim), split by rows, in registers
+// for the whole window, and write it back once
 template <Recur M>
 __global__ void __launch_bounds__(32)
     k_gdn_step(const float* conv, const float* ba, const float* dt, const float* a_neg, float* S_all, float* o_all,
                int T, const int* n_dev) {
     if (M == Recur::Commit) T = *n_dev;
-    const int h = blockIdx.x >> 2, j = 32 * (blockIdx.x & 3) + threadIdx.x, lane = threadIdx.x, kh = h % KH;
+    // a warp holds 16 columns of one head's state, each split over two lanes by rows (half 0: rows 0-63)
+    constexpr int HR = HD / 2;
+    const int h = blockIdx.x >> 3, lane = threadIdx.x, half = lane >> 4, j = 16 * (blockIdx.x & 7) + (lane & 15);
+    const int kh = h % KH;
     __shared__ float q[HD], k[HD];
-    float* S = S_all + (int64_t)h * HD * HD;
-    float s[HD];
+    float* S = S_all + (int64_t)h * HD * HD + (int64_t)half * HR * HD;
+    float s[HR];
 #pragma unroll
-    for (int i = 0; i < HD; ++i) s[i] = S[i * HD + j];
+    for (int i = 0; i < HR; ++i) s[i] = S[i * HD + j];
     const float dth = dt[h], ah = a_neg[h];
     // the token's inputs, loaded one token ahead
     float qv[4], kv[4], v, b0, b1;
@@ -150,25 +153,33 @@ __global__ void __launch_bounds__(32)
         const float vt = v, beta = sigm(b0), al = b1 + dth;
         if (t + 1 < T) load(t + 1);
         const float decay = expf((al > 20.0f ? al : log1pf(expf(al))) * ah);
+        const float* kh_ = k + half * HR;
+        const float* qh = q + half * HR;
         float kvm[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-        for (int i = 0; i < HD; ++i) {
+        for (int i = 0; i < HR; ++i) {
             s[i] *= decay;
-            kvm[i & 3] += s[i] * k[i];
+            kvm[i & 3] += s[i] * kh_[i];
         }
-        const float delta = (vt - ((kvm[0] + kvm[1]) + (kvm[2] + kvm[3]))) * beta;
+        float km = (kvm[0] + kvm[1]) + (kvm[2] + kvm[3]);
+        km += __shfl_xor_sync(0xffffffffu, km, 16);
+        const float delta = (vt - km) * beta;
         float o[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-        for (int i = 0; i < HD; ++i) {
-            s[i] += k[i] * delta;
-            if (M != Recur::Commit) o[i & 3] += s[i] * q[i];
+        for (int i = 0; i < HR; ++i) {
+            s[i] += kh_[i] * delta;
+            if (M != Recur::Commit) o[i & 3] += s[i] * qh[i];
         }
-        if (M != Recur::Commit) o_all[(int64_t)t * VH * HD + h * HD + j] = (o[0] + o[1]) + (o[2] + o[3]);
+        if (M != Recur::Commit) {
+            float om = (o[0] + o[1]) + (o[2] + o[3]);
+            om += __shfl_xor_sync(0xffffffffu, om, 16);
+            if (half == 0) o_all[(int64_t)t * VH * HD + h * HD + j] = om;
+        }
         __syncwarp();
     }
     if (M != Recur::Verify)
 #pragma unroll
-        for (int i = 0; i < HD; ++i) S[i * HD + j] = s[i];
+        for (int i = 0; i < HR; ++i) S[i * HD + j] = s[i];
 }
 
 __global__ void k_gdn_norm(float* o, const float* qkvz, const float* w) {
@@ -446,11 +457,11 @@ void op_gdn_conv(const float* qkvz, float* state, const float* w, float* out, in
 void op_gdn_step(const float* conv, const float* ba, const float* dt, const float* a_neg, float* S, float* o, int T,
                  Recur m, const int* n_dev, cudaStream_t st) {
     if (m == Recur::Step)
-        k_gdn_step<Recur::Step><<<VH * 4, 32, 0, st>>>(conv, ba, dt, a_neg, S, o, T, n_dev);
+        k_gdn_step<Recur::Step><<<VH * 8, 32, 0, st>>>(conv, ba, dt, a_neg, S, o, T, n_dev);
     else if (m == Recur::Verify)
-        k_gdn_step<Recur::Verify><<<VH * 4, 32, 0, st>>>(conv, ba, dt, a_neg, S, o, T, n_dev);
+        k_gdn_step<Recur::Verify><<<VH * 8, 32, 0, st>>>(conv, ba, dt, a_neg, S, o, T, n_dev);
     else
-        k_gdn_step<Recur::Commit><<<VH * 4, 32, 0, st>>>(conv, ba, dt, a_neg, S, o, T, n_dev);
+        k_gdn_step<Recur::Commit><<<VH * 8, 32, 0, st>>>(conv, ba, dt, a_neg, S, o, T, n_dev);
     check("gdn_step");
 }
 void op_gdn_norm(float* o, const float* qkvz, const float* w, int T, cudaStream_t st) {
