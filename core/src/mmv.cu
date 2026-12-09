@@ -1,0 +1,228 @@
+// mmv.cu - see mmv.cuh.
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <stdexcept>
+#include <string>
+
+#include "mmv.cuh"
+
+namespace q4 {
+namespace {
+
+__device__ __forceinline__ float wmax(float v) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+// one warp per (token, 32-block); lane k writes its two int8 terms into the A-fragment slots
+__global__ void k_quant_act(const float* __restrict__ x, int T, int K, int nt, uint8_t* frag, float* scale) {
+    const int nkb = K / 32;
+    const int w = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (w >= nt * nkb) return;
+    const int t = w / nkb, kb = w % nkb, k = threadIdx.x & 31;
+    const float v = t < T ? x[(int64_t)t * K + kb * 32 + k] : 0.0f;
+    const float amax = wmax(fabsf(v));
+    const float dx = amax / 127.0f;
+    const float q = amax > 0.0f ? rintf(v / dx) : 0.0f;
+    const float r = v - dx * q;
+    const float ar = wmax(fabsf(r));
+    const float dr = ar / 127.0f;
+    const float qr = ar > 0.0f ? rintf(r / dr) : 0.0f;
+    const int dlane = 4 * (t & 7) + ((k & 15) >> 2), half = k >> 4;
+    uint8_t* f = frag + (((uint64_t)(t >> 3) * nkb + kb) * 32 + dlane) * 16 + (k & 3);
+    f[4 * half] = (uint8_t)(int8_t)q;
+    f[8 + 4 * half] = (uint8_t)(int8_t)qr;
+    if (k == 0) {
+        float* sc = scale + ((uint64_t)kb * 8 + (t & 7)) * 4 + 2 * (t >> 3);
+        sc[0] = dx;
+        sc[1] = dr;
+    }
+}
+
+__device__ __forceinline__ void mma_s8(int (&c)[4], const int (&a)[4], int b0, int b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// IQ4_NL codebook values of four 4-bit indices (one per byte of idx), as four int8
+__device__ __forceinline__ uint32_t iq4_values(uint32_t idx) {
+    constexpr uint32_t e0 = 0xBFAD9881u, e4 = 0xF6EADDCFu, e8 = 0x26190D01u, e12 = 0x71594535u;
+    const uint32_t pair = idx | (idx >> 4);
+    const uint32_t sel = (pair & 0xFFu) | ((pair >> 8) & 0xFF00u);
+    const uint32_t low = __byte_perm(e0, e4, sel), high = __byte_perm(e8, e12, sel);
+    const uint32_t upper = ((idx >> 3) & 0x01010101u) * 0xFFu;
+    return (low & ~upper) | (high & upper);
+}
+
+// .x: the values of the low nibbles of q's 4 bytes, .y: of the high nibbles
+__device__ __forceinline__ int2 iq4_lut(uint32_t q) {
+    return make_int2((int)iq4_values(q & 0x0F0F0F0Fu), (int)iq4_values((q >> 4) & 0x0F0F0F0Fu));
+}
+
+// Tiled IQ4_XS: per (8-row tile, super-block) 1 KB of codes, lane (n, c) owning the 8 words at bytes 16 ib + 4 c of
+// row n (one per 32-block), then 64 B of headers (d, scales_h, scales_l per row). Same bytes, MMA order.
+__global__ void k_tile_iq4xs(const uint8_t* __restrict__ src, int64_t n_out, int nsb, uint8_t* __restrict__ dst) {
+    const int64_t tile = blockIdx.x;
+    const int sb = blockIdx.y, lane = threadIdx.x, n = lane >> 2, c = lane & 3;
+    const int64_t row = tile * 8 + n;
+    const uint8_t* s = src + (uint64_t)row * nsb * 136 + (uint64_t)sb * 136;
+    uint8_t* t = dst + ((uint64_t)tile * nsb + sb) * 1088;
+    uint32_t w[8];
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib)
+        w[ib] = row < n_out ? *reinterpret_cast<const uint32_t*>(s + 8 + 16 * ib + 4 * c) : 0u;
+    uint4* q = reinterpret_cast<uint4*>(t + 32 * lane);
+    q[0] = make_uint4(w[0], w[1], w[2], w[3]);
+    q[1] = make_uint4(w[4], w[5], w[6], w[7]);
+    if (c == 0)
+        *reinterpret_cast<uint2*>(t + 1024 + 8 * n) =
+            row < n_out ? *reinterpret_cast<const uint2*>(s) : make_uint2(0, 0);
+}
+
+template <int NT>
+struct Iq4Slab {
+    uint4 q[NT][2];
+    uint4 h[NT];  // headers of rows 2c and 2c + 1: the C columns of this lane
+};
+
+template <int NT>
+__device__ __forceinline__ void load_slab(Iq4Slab<NT>& s, const uint8_t* __restrict__ W, int64_t tile0, int nsb, int sb,
+                                          int lane) {
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        const uint8_t* t = W + ((uint64_t)(tile0 + j) * nsb + sb) * 1088;
+        s.q[j][0] = __ldg(reinterpret_cast<const uint4*>(t + 32 * lane));
+        s.q[j][1] = __ldg(reinterpret_cast<const uint4*>(t + 32 * lane) + 1);
+        s.h[j] = __ldg(reinterpret_cast<const uint4*>(t + 1024 + 16 * (lane & 3)));
+    }
+}
+
+__device__ __forceinline__ uint32_t word(const uint4 (&q)[2], int ib) {
+    const uint4& v = q[ib >> 2];
+    return (ib & 3) == 0 ? v.x : (ib & 3) == 1 ? v.y : (ib & 3) == 2 ? v.z : v.w;
+}
+
+__device__ __forceinline__ float sub_scale(uint32_t dsh, uint32_t sl, int ib) {
+    const float d = __half2float(__ushort_as_half((unsigned short)(dsh & 0xFFFFu)));
+    const int ls = (int)(((sl >> (4 * ib)) & 0xFu) | (((dsh >> (16 + 2 * ib)) & 3u) << 4));
+    return d * (float)(ls - 32);
+}
+
+// tiles [blockIdx.x * NT, +NT); KS warps split the super-blocks and add their sums in warp order
+template <int NT, int KS>
+__global__ void __launch_bounds__(32 * KS)
+    k_mmv_iq4xs(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ frag,
+                const float4* __restrict__ scale, int T, float* __restrict__ y) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, n = lane >> 2, c = lane & 3;
+    const int nsb = K / 256, nkb = K / 32;
+    const int64_t tile0 = (int64_t)blockIdx.x * NT;
+    const bool hi = T > 8;
+    float acc[NT][4];
+#pragma unroll
+    for (int j = 0; j < NT; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+    const int s0 = (nsb * warp) / KS, s1 = (nsb * (warp + 1)) / KS;
+    const uint4* f0p = frag + lane;
+    const uint4* f1p = frag + (uint64_t)nkb * 32 + lane;
+    const float4* scp = scale + n;
+    Iq4Slab<NT> cur, nxt;
+    if (s0 < s1) load_slab<NT>(cur, W, tile0, nsb, s0, lane);
+    for (int sb = s0; sb < s1; ++sb) {
+        if (sb + 1 < s1) load_slab<NT>(nxt, W, tile0, nsb, sb + 1, lane);
+#pragma unroll
+        for (int ib = 0; ib < 8; ++ib) {
+            const int kb = sb * 8 + ib;
+            const uint4 f0 = __ldg(f0p + kb * 32);
+            const uint4 f1 = hi ? __ldg(f1p + kb * 32) : make_uint4(0, 0, 0, 0);
+            const float4 sc = __ldg(scp + kb * 8);
+            const int a[4] = {(int)f0.x, (int)f1.x, (int)f0.y, (int)f1.y};
+            const int ar[4] = {(int)f0.z, (int)f1.z, (int)f0.w, (int)f1.w};
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                const int2 bv = iq4_lut(word(cur.q[j], ib));
+                const float sA = sub_scale(cur.h[j].x, cur.h[j].y, ib), sB = sub_scale(cur.h[j].z, cur.h[j].w, ib);
+                int ci[4] = {0, 0, 0, 0}, cr[4] = {0, 0, 0, 0};
+                mma_s8(ci, a, bv.x, bv.y);
+                mma_s8(cr, ar, bv.x, bv.y);
+                acc[j][0] += sA * ((float)ci[0] * sc.x + (float)cr[0] * sc.y);
+                acc[j][1] += sB * ((float)ci[1] * sc.x + (float)cr[1] * sc.y);
+                acc[j][2] += sA * ((float)ci[2] * sc.z + (float)cr[2] * sc.w);
+                acc[j][3] += sB * ((float)ci[3] * sc.z + (float)cr[3] * sc.w);
+            }
+        }
+        if (sb + 1 < s1) cur = nxt;
+    }
+    __shared__ float red[KS][NT * 4][32];
+#pragma unroll
+    for (int j = 0; j < NT; ++j)
+#pragma unroll
+        for (int u = 0; u < 4; ++u) red[warp][j * 4 + u][lane] = acc[j][u];
+    __syncthreads();
+    if (warp != 0) return;
+#pragma unroll
+    for (int j = 0; j < NT; ++j)
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            float v = red[0][j * 4 + u][lane];
+            for (int w = 1; w < KS; ++w) v += red[w][j * 4 + u][lane];
+            const int t = (u < 2) ? n : n + 8;
+            const int64_t row = (tile0 + j) * 8 + 2 * c + (u & 1);
+            if (t < T && row < n_out) y[(int64_t)t * n_out + row] = v;
+        }
+}
+
+void check(const char* w) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("mmv ") + w + ": " + cudaGetErrorString(e));
+}
+
+}  // namespace
+
+uint64_t qact_frag_bytes(int K) {
+    return 2ull * (K / 32) * 32 * 16;
+}
+uint64_t qact_scale_bytes(int K) {
+    return (uint64_t)(K / 32) * 8 * 16;
+}
+
+void quantize_act(const float* x, int T, int K, QAct& a, cudaStream_t st) {
+    if (K % 32 != 0 || T < 1 || T > 16) throw std::runtime_error("quantize_act: K a multiple of 32, 1 to 16 tokens");
+    const int nt = T > 8 ? 16 : 8;
+    const int warps = nt * (K / 32);
+    k_quant_act<<<(warps + 7) / 8, 256, 0, st>>>(x, T, K, nt, reinterpret_cast<uint8_t*>(a.frag),
+                                                 reinterpret_cast<float*>(a.scale));
+    a.T = T;
+    a.K = K;
+    check("quantize");
+}
+
+uint64_t tiled_iq4xs_bytes(int64_t n_out, int K) {
+    return (uint64_t)((n_out + 7) / 8) * (K / 256) * 1088;
+}
+
+void tile_iq4xs(const uint8_t* src, int64_t n_out, int K, uint8_t* dst, cudaStream_t st) {
+    if (K % 256 != 0) throw std::runtime_error("tile_iq4xs: K must be a multiple of 256");
+    k_tile_iq4xs<<<dim3((unsigned)((n_out + 7) / 8), (unsigned)(K / 256)), 32, 0, st>>>(src, n_out, K / 256, dst);
+    check("tile");
+}
+
+template <int NT, int KS>
+void launch_iq4xs(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st) {
+    const int64_t tiles = (n_out + 7) / 8;
+    if (tiles % NT != 0) throw std::runtime_error("mmv_iq4xs: rows must be a multiple of 8 * NT");
+    if (K % 256 != 0 || a.K != K)
+        throw std::runtime_error("mmv_iq4xs: K must be a multiple of 256 and match the activations");
+    if (a.T < 1 || a.T > 16) throw std::runtime_error("mmv_iq4xs: 1 to 16 tokens");
+    k_mmv_iq4xs<NT, KS><<<(unsigned)(tiles / NT), 32 * KS, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
+    check("iq4xs");
+}
+
+void mmv_iq4xs(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st) {
+    if (a.T > 8)
+        launch_iq4xs<2, 2>(W, n_out, K, a, y, st);
+    else
+        launch_iq4xs<2, 4>(W, n_out, K, a, y, st);
+}
+
+}  // namespace q4
