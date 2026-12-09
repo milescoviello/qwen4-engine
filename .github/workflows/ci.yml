@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: pip install clang-format==22.1.8
-      - run: clang-format --dry-run -Werror $(git ls-files 'core/*.cpp' 'core/*.cu' 'core/*.cuh' 'core/*.hpp' 'oracle/*.cpp')
+      - run: clang-format --dry-run -Werror $(git ls-files 'core/*.cpp' 'core/*.cu' 'core/*.cuh' 'core/*.hpp' 'core/*.h' 'core/*.c' 'oracle/*.cpp')
   build:
     runs-on: ubuntu-24.04
     container: nvidia/cuda:13.4.3-devel-ubuntu24.04
