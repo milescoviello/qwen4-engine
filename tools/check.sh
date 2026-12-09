@@ -17,6 +17,8 @@ must_pass() { "$@" > /tmp/q4check.$$ 2>&1 || { tail -20 /tmp/q4check.$$; echo "c
 must_fail() { if Q4_PERTURB=1 "$@" > /dev/null 2>&1; then echo "check: negative control passed: $*"; exit 1; fi; echo "negative control fails as it should: $1"; }
 must_pass core/build/q4mmv "$Q4_MODEL"
 must_fail core/build/q4mmv "$Q4_MODEL" blk.3.attn_q.weight
+must_pass core/build/q4bf16 "$Q4_MODEL"
+must_fail core/build/q4bf16 "$Q4_MODEL" blk.0.hc_attn_up.weight
 must_pass core/build/q4moe "$Q4_MODEL"
 must_fail core/build/q4moe "$Q4_MODEL"
 must_pass core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE"
