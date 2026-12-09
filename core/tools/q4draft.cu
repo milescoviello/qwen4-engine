@@ -14,7 +14,6 @@
 #include <string>
 #include <vector>
 
-#include "bench.cuh"
 #include "df2.hpp"
 #include "df2pack.hpp"
 #include "gguf.hpp"
@@ -278,9 +277,25 @@ int main(int argc, char** argv) {
         rel_fn, rel_hs, worst_cand, beaten, walk_diff);
     const bool ok = std::isfinite(rel_fn) && rel_fn <= 5e-3 && rel_hs <= 5e-3 && worst_cand <= 5e-3 && beaten == 0 &&
                     walk_diff == 0;
-    const double ctx_us = q4bench::kernel_us([&](cudaStream_t st) { dr.context(dtaps, 4, nctx, st); });
-    const double draft_us = q4bench::kernel_us([&](cudaStream_t st) { dr.draft(anchor, s, st); });
-    std::printf("context of 4 rows %.1f us, draft %.1f us (kernel-only)\n", ctx_us, draft_us);
+    // the drafter runs its own graphs: time 20 rounds of each with events (its weights do not fit in L2)
+    auto time_us = [&](auto f) {
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        f();
+        cudaEventRecord(e0);
+        for (int i = 0; i < 20; ++i) f();
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        float ms = 0;
+        cudaEventElapsedTime(&ms, e0, e1);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        return ms * 1e3 / 20;
+    };
+    const double ctx_us = time_us([&] { dr.context(dtaps, 4, nctx, nullptr); });
+    const double draft_us = time_us([&] { dr.draft(anchor, s, nullptr); });
+    std::printf("context of 4 rows %.1f us, draft %.1f us (graphs, back to back)\n", ctx_us, draft_us);
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
