@@ -246,28 +246,6 @@ __global__ void k_ple_conv(const float* gv, const float* gvn, float* hist, const
         for (int i = 0; i < 9; ++i) hist[(int64_t)i * HCD + c] = x[i];
 }
 
-// for each window token that completes a group of 4, the group's pooled key (block t of the grid)
-__global__ void k_pool_keys(const float* raw_k, const float* w, const int* pos_dev, float* pooled) {
-    const int p = *pos_dev + (int)blockIdx.x;
-    if ((p + 1) % IGROUP != 0) return;
-    const int g = p / IGROUP, pos0 = g * IGROUP;
-    const float* raw4 = raw_k + (int64_t)g * IGROUP * ID;
-    float* out = pooled + (int64_t)g * ID;
-    const int j = threadIdx.x;
-    __shared__ float v[ID];
-    const float m = 0.25f * (raw4[j] + raw4[ID + j] + raw4[2 * ID + j] + raw4[3 * ID + j]);
-    v[j] = m * rsqrtf(block_sum(m * m) / ID + EPS) * w[j];
-    __syncthreads();
-    float r = v[j];
-    if (j < NROT) {
-        const int i = j % (NROT / 2);
-        const float a = (float)pos0 * powf(1.0e7f, -2.0f * (float)i / (float)NROT);
-        const float c = cosf(a), s = sinf(a);
-        r = j < NROT / 2 ? v[j] * c - v[j + NROT / 2] * s : v[j] * c + v[j - NROT / 2] * s;
-    }
-    out[j] = r;
-}
-
 // rows [pos, pos + T) of a cache of `width` floats per cell
 __global__ void k_store_rows(const float* src, float* cache, int width, const int* pos_dev, int T) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -401,10 +379,6 @@ void op_ple_conv(const float* gv, const float* gvn, float* hist, const uint16_t*
     else
         k_ple_conv<Recur::Commit><<<g, 256, 0, st>>>(gv, gvn, hist, w, res, T, n_dev);
     check("ple_conv");
-}
-void op_pool_keys(const float* raw_k, const float* w, const int* pos, int T, float* pooled, cudaStream_t st) {
-    k_pool_keys<<<T, ID, 0, st>>>(raw_k, w, pos, pooled);
-    check("pool_keys");
 }
 uint64_t argmax_scratch_floats(int rows) {
     return 2ull * rows * ARGMAX_PARTS;

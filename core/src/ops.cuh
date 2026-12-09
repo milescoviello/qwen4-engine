@@ -49,7 +49,5 @@ void op_ple_gated(const float* gate, const float* value, float* gv, int T, cudaS
 /// res += gv + silu(dilated conv of gvn) token by token; hist holds the previous 9 normed inputs
 void op_ple_conv(const float* gv, const float* gvn, float* hist, const uint16_t* w_bf16, float* res, int T, Recur m,
                  const int* n_dev, cudaStream_t st);
-/// the pooled indexer key of every group of 4 that a window token completes
-void op_pool_keys(const float* raw_k, const float* w, const int* pos, int T, float* pooled, cudaStream_t st);
 
 }  // namespace q4
