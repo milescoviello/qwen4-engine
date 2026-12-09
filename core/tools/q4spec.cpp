@@ -1,0 +1,128 @@
+// q4spec: greedy decoding with the DFlash2 drafter against plain greedy decoding of the same prompt; the two must
+// give the same tokens. Prints tokens per round and tok/s.
+//   q4spec MODEL.gguf PACK VOCAB PROMPT.ids N
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "df2.hpp"
+#include "df2pack.hpp"
+#include "engine.hpp"
+#include "gguf.hpp"
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+std::vector<int32_t> read_ids(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("q4spec: cannot open " + path);
+    std::vector<int32_t> ids;
+    for (std::string x; std::getline(f, x, ',');) ids.push_back(std::stoi(x));
+    return ids;
+}
+
+// the prompt in windows of up to 16; returns the argmax after its last token
+int32_t prefill(q4::Engine& e, const std::vector<int32_t>& p, q4::Drafter* d) {
+    int32_t a[16] = {};
+    for (size_t i = 0; i < p.size(); i += 16) {
+        const int T = (int)std::min<size_t>(16, p.size() - i);
+        e.forward_device(p.data() + i, T);
+        if (d != nullptr) d->context(e.taps(), T, (int)i, nullptr);
+        e.argmax(a);
+        if (i + T == p.size()) return a[T - 1];
+    }
+    throw std::runtime_error("q4spec: empty prompt");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 6) {
+        std::fprintf(stderr, "usage: q4spec MODEL.gguf PACK VOCAB PROMPT.ids N\n");
+        return 2;
+    }
+    const std::vector<int32_t> prompt = read_ids(argv[4]);
+    const int n = std::atoi(argv[5]);
+    // drafts are verified up to the first one the selector gives less than this probability
+    const float conf = std::getenv("Q4_DRAFT_CONF") ? (float)std::atof(std::getenv("Q4_DRAFT_CONF")) : 0.4f;
+    bool perturb = std::getenv("Q4_PERTURB") != nullptr;
+    q4::Df2Pack probe(argv[2]);
+    q4::EngineOptions o;
+    o.gguf = argv[1];
+    for (int t : probe.cfg_ints("taps")) o.taps.push_back(t + 1);  // a tap is the next layer's attention input
+    q4::Engine e(o);
+    q4::GgufFile f(argv[1]);
+    const q4::DeviceTable emb = e.token_embedding();
+    q4::Drafter d(argv[2], q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, argv[3]});
+
+    // plain greedy
+    std::vector<int32_t> ref{prefill(e, prompt, nullptr)};
+    const auto r0 = Clock::now();
+    while ((int)ref.size() < n) {
+        int32_t a;
+        e.forward_device(&ref.back(), 1);
+        e.argmax(&a);
+        ref.push_back(a);
+    }
+    const double ref_s = std::chrono::duration<double>(Clock::now() - r0).count();
+
+    // with the drafter
+    e.reset();
+    std::vector<int32_t> out{prefill(e, prompt, &d)};
+    int s = (int)prompt.size(), rounds = 0, drafted = 0;
+    double vgpu = 0;
+    int vT[9] = {};
+    const auto t0 = Clock::now();
+    while ((int)out.size() < n) {
+        int32_t dr[q4::Drafter::kDrafts], a[q4::Drafter::kBlock];
+        float pr[q4::Drafter::kDrafts];
+        d.draft(out.back(), s, nullptr);
+        cudaMemcpy(dr, d.drafts(), sizeof(dr), cudaMemcpyDeviceToHost);
+        cudaMemcpy(pr, d.probs(), sizeof(pr), cudaMemcpyDeviceToHost);
+        int k = 0;
+        while (k < q4::Drafter::kDrafts && pr[k] >= conf) ++k;
+        int32_t w[q4::Drafter::kBlock] = {out.back()};
+        std::copy(dr, dr + k, w + 1);
+        e.verify(w, k + 1);
+        e.argmax(a);
+        vgpu += e.last_gpu_ms();
+        vT[k + 1] += 1;
+        int m = 0;
+        while (m < k && a[m] == dr[m]) ++m;
+        if (perturb && m < k) {
+            ++m;  // the negative control: keep a draft the target rejected
+            perturb = false;
+        }
+        e.accept(m + 1);
+        d.context(e.taps(), m + 1, s, nullptr);
+        for (int i = 0; i < m; ++i) out.push_back(dr[i]);
+        out.push_back(a[m]);
+        s += m + 1;
+        drafted += k;
+        ++rounds;
+    }
+    const double spec_s = std::chrono::duration<double>(Clock::now() - t0).count();
+    int same = 0;
+    while (same < n && out[same] == ref[same]) ++same;
+    const int gen = (int)out.size() - 1;
+    std::printf("plain greedy: %d tokens, %.1f tok/s\n", n, (n - 1) / ref_s);
+    std::printf(
+        "with drafts:  %d rounds, %.2f tokens a round, %.2f drafts verified a round, %.2f ms a round, %.1f tok/s\n",
+        rounds, (double)gen / rounds, (double)drafted / rounds, 1e3 * spec_s / rounds, gen / spec_s);
+    std::printf("tokens equal to plain greedy: %d of %d\n", same, n);
+    std::printf("verify GPU %.2f ms a round; windows:", vgpu / rounds);
+    for (int t = 1; t <= 8; ++t) std::printf(" T%d=%d", t, vT[t]);
+    std::printf("\n");
+    const bool ok = same == n;
+    std::printf("%s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}

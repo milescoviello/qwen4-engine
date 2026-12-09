@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -56,6 +57,7 @@ struct Engine::Impl {
     };
     std::vector<Layer> L;
     Weight embd, head, ohn, ohd, ohu;
+    uint64_t embd_rb = 0;  // bytes per embedding row
     const TensorInfo* ple_table = nullptr;
     std::vector<int64_t> ple_mult, ple_off, ple_vs;
     int64_t eos = 248044;
@@ -66,19 +68,24 @@ struct Engine::Impl {
 
     QAct qa;
     BAct ba;
-    float *bscratch, *res, *loinj, *mixed, *out, *qkvz, *bab, *convout, *gdo, *qg, *kk, *vv, *iqb, *ikb, *attn, *logits,
-        *ple_e, *ple_k, *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist;
-    int32_t *tok, *pos_dev;
+    float *bscratch, *res, *loinj, *mixed, *out, *gdo, *qg, *kk, *vv, *iqb, *ikb, *attn, *logits, *ple_e, *ple_k,
+        *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist, *tapbuf;
+    int32_t *tok, *pos_dev, *n_dev, *amax, *h_n, *h_amax;
     // pinned staging, two sets so a step never overwrites what the previous one is still copying
     int32_t* h_tok[2];
     float* h_ple[2];
     cudaEvent_t staged[2];
     int stage = 0, ple_first = 0;
-    // per window size: the layers before the first PLE layer, then the rest (the host gathers the PLE rows between)
-    cudaGraphExec_t graphs[2][MAXT + 1] = {};
+    // per mode (step, verify) and window size: the layers before the first PLE layer, then the rest (the host gathers
+    // the PLE rows between); the commit of a verified window
+    cudaGraphExec_t graphs[2][2][MAXT + 1] = {}, commit_graph = nullptr;
+    Recur mode = Recur::Step;
+    int window_start = 0, window_T = 0;
+    std::vector<int> tap_slot;  // per layer: its row in a tap, or -1
     MoeScratch ms;
     HcScratch hcs;
-    std::vector<float*> conv_state, S, Kc, Vc, raw_k, pooled;
+    // per GDN layer the window's inputs stay until the next step, for a commit: qkv/gate rows, conv outputs, beta/alpha
+    std::vector<float*> conv_state, S, Kc, Vc, raw_k, pooled, qkvz, convout, bab;
     std::vector<int32_t> history;
 
     explicit Impl(const EngineOptions& o) : f(o.gguf), opt(o) {}
@@ -202,19 +209,20 @@ struct Engine::Impl {
         op_ple_gate(ple_kn, ple_qn, ple_g, T, st);
         op_ple_gated(ple_g, ple_v, ple_gv, T, st);
         op_rms_group(ple_gv, f32(l.plenc), ple_gvn, NE, HC, T, st);
-        op_ple_conv(ple_gv, ple_gvn, ple_hist, reinterpret_cast<const uint16_t*>(l.pleconv.d), res, T, st);
+        op_ple_conv(ple_gv, ple_gvn, ple_hist, reinterpret_cast<const uint16_t*>(l.pleconv.d), res, T, mode, nullptr,
+                    st);
     }
 
     // beta/alpha (BF16) beside qkv/gate
     void gdn(Layer& l, int il, int T) {
         fork();
         prep(l.ba, mixed, T, side[0]);
-        apply(l.ba, bab, side[0]);
-        matmul(l.qkvz, mixed, T, qkvz);
-        op_gdn_conv(qkvz, conv_state[il], f32(l.conv), convout, T, st);
+        apply(l.ba, bab[il], side[0]);
+        matmul(l.qkvz, mixed, T, qkvz[il]);
+        op_gdn_conv(qkvz[il], conv_state[il], f32(l.conv), convout[il], T, mode, nullptr, st);
         join();
-        op_gdn_step(convout, bab, f32(l.dt), f32(l.a), S[il], gdo, T, st);
-        op_gdn_norm(gdo, qkvz, f32(l.snorm), T, st);
+        op_gdn_step(convout[il], bab[il], f32(l.dt), f32(l.a), S[il], gdo, T, mode, nullptr, st);
+        op_gdn_norm(gdo, qkvz[il], f32(l.snorm), T, st);
         matmul(l.sout, gdo, T, out);
     }
 
@@ -244,8 +252,13 @@ struct Engine::Impl {
         matmul(l.wo, attn, T, out);
     }
 
-    void run(const int32_t* tokens, int T) {
+    void run(const int32_t* tokens, int T, Recur m) {
         if (T < 1 || T > MAXT) throw std::runtime_error("engine: 1 to 16 tokens a window");
+        if (mode == Recur::Verify)
+            throw std::runtime_error("engine: accept() the verified window before the next step");
+        mode = m;
+        window_start = position;
+        window_T = T;
         if (position + T > opt.max_ctx) throw std::runtime_error("engine: past max_ctx");
         if (position + T > 2048 + IGROUP - 1)
             throw std::runtime_error("engine: past 2,051 cells QSA needs block selection, not in the fast path yet");
@@ -257,35 +270,72 @@ struct Engine::Impl {
         h_tok[sg][MAXT] = position;
         ck(cudaMemcpyAsync(tok, h_tok[sg], T * sizeof(int32_t), cudaMemcpyHostToDevice, st), "tokens");
         ck(cudaMemcpyAsync(pos_dev, h_tok[sg] + MAXT, sizeof(int32_t), cudaMemcpyHostToDevice, st), "position");
+        const int mi = m == Recur::Verify ? 1 : 0;
         for (int part = 0; part < 2; ++part)
-            if (graphs[part][T] == nullptr) {
+            if (graphs[mi][part][T] == nullptr) {
                 cudaGraph_t g;
                 ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
                 body(T, part);
                 ck(cudaStreamEndCapture(st, &g), "end capture");
-                ck(cudaGraphInstantiate(&graphs[part][T], g, 0), "instantiate");
+                ck(cudaGraphInstantiate(&graphs[mi][part][T], g, 0), "instantiate");
                 cudaGraphDestroy(g);
             }
         ck(cudaEventRecord(ev[0], st), "event");
-        ck(cudaGraphLaunch(graphs[0][T], st), "launch");
+        ck(cudaGraphLaunch(graphs[mi][0][T], st), "launch");
         ck(cudaEventRecord(ev[1], st), "event");
         if (ple_table != nullptr) ple_gather(T, h_ple[sg]);
         ck(cudaEventRecord(staged[sg], st), "event");
         ck(cudaEventRecord(ev[2], st), "event");
-        ck(cudaGraphLaunch(graphs[1][T], st), "launch");
+        ck(cudaGraphLaunch(graphs[mi][1][T], st), "launch");
         ck(cudaEventRecord(ev[3], st), "event");
         position += T;
+    }
+
+    // the recurrent states over the first *n_dev tokens of the last (verified) window
+    void commit_body() {
+        for (int il = 0; il < (int)L.size(); ++il) {
+            Layer& l = L[il];
+            if (l.ple)
+                op_ple_conv(nullptr, ple_gvn, ple_hist, reinterpret_cast<const uint16_t*>(l.pleconv.d), nullptr, 0,
+                            Recur::Commit, n_dev, st);
+            if (!l.recr) continue;
+            op_gdn_conv(qkvz[il], conv_state[il], f32(l.conv), nullptr, 0, Recur::Commit, n_dev, st);
+            op_gdn_step(convout[il], bab[il], f32(l.dt), f32(l.a), S[il], nullptr, 0, Recur::Commit, n_dev, st);
+        }
+    }
+
+    void accept(int n) {
+        if (mode != Recur::Verify || n < 1 || n > window_T)
+            throw std::runtime_error("engine: accept takes 1 to T tokens of the window verify() ran last");
+        *h_n = n;
+        ck(cudaMemcpyAsync(n_dev, h_n, sizeof(int32_t), cudaMemcpyHostToDevice, st), "commit count");
+        if (commit_graph == nullptr) {
+            cudaGraph_t g;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
+            commit_body();
+            ck(cudaStreamEndCapture(st, &g), "end capture");
+            ck(cudaGraphInstantiate(&commit_graph, g, 0), "instantiate");
+            cudaGraphDestroy(g);
+        }
+        ck(cudaGraphLaunch(commit_graph, st), "commit");
+        position = window_start + n;
+        history.resize(position);
+        mode = Recur::Step;
     }
 
     // one window step, everything on the device (captured once per T): part 0 is the embedding and the layers before
     // the first PLE layer, part 1 the rest
     void body(int T, int part) {
-        if (part == 0) op_embed(embd.d, embd.type, (uint64_t)(embd.K / 256) * 136, tok, T, res, st);
+        if (part == 0) op_embed(embd.d, embd.type, embd_rb, tok, T, res, st);
         const int l0 = part == 0 ? 0 : ple_first, l1 = part == 0 ? ple_first : (int)L.size();
         for (int il = l0; il < l1; ++il) {
             Layer& l = L[il];
             if (l.ple) ple(l, T);
             hc(l.hcan, l.hcadi, l.hcaup, T);
+            if (tap_slot[il] >= 0)
+                ck(cudaMemcpy2DAsync(tapbuf + (size_t)tap_slot[il] * NE, opt.taps.size() * NE * sizeof(float), mixed,
+                                     NE * sizeof(float), NE * sizeof(float), T, cudaMemcpyDeviceToDevice, st),
+                   "tap");
             if (l.recr)
                 gdn(l, il, T);
             else
@@ -380,12 +430,12 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         l.moe = moe_prepare(mr, I.st);
         for (uint8_t* p : {g, u, dn, sg, su, sd, rt, srt}) cudaFree(p);
     }
-    I.embd.type = (int)TensorType::IQ4_XS;
     {
         const TensorInfo& t = I.f.need("token_embd.weight");
         I.embd.type = (int)t.type;
         I.embd.K = (int)t.shape[0];
         I.embd.rows = t.shape[1];
+        I.embd_rb = t.bytes / (uint64_t)t.shape[1];
         I.embd.d = dalloc<uint8_t>(t.bytes);
         ck(cudaMemcpy(I.embd.d, I.f.data(t), t.bytes, cudaMemcpyHostToDevice), "token_embd");
     }
@@ -407,9 +457,6 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.loinj = dalloc<float>(MAXT * 512);
     I.mixed = dalloc<float>(MAXT * NE);
     I.out = dalloc<float>(MAXT * NE);
-    I.qkvz = dalloc<float>(MAXT * QKVZ);
-    I.bab = dalloc<float>(MAXT * 2 * VH);
-    I.convout = dalloc<float>(MAXT * QKV);
     I.gdo = dalloc<float>(MAXT * VH * HD);
     I.qg = dalloc<float>(MAXT * AH * 2 * AD);
     I.kk = dalloc<float>(MAXT * AKV * AD);
@@ -429,6 +476,17 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.ple_hist = dalloc<float>(9 * HCD);
     I.tok = dalloc<int32_t>(MAXT);
     I.pos_dev = dalloc<int32_t>(1);
+    I.n_dev = dalloc<int32_t>(1);
+    I.amax = dalloc<int32_t>(MAXT);
+    ck(cudaMallocHost(&I.h_n, sizeof(int32_t)), "pinned");
+    ck(cudaMallocHost(&I.h_amax, MAXT * sizeof(int32_t)), "pinned");
+    I.tap_slot.assign(I.L.size(), -1);
+    for (size_t i = 0; i < o.taps.size(); ++i) {
+        if (o.taps[i] < 0 || o.taps[i] >= (int)I.L.size() || I.tap_slot[o.taps[i]] >= 0)
+            throw std::runtime_error("engine: tap layers must be distinct layers of the model");
+        I.tap_slot[o.taps[i]] = (int)i;
+    }
+    I.tapbuf = dalloc<float>((size_t)MAXT * std::max<size_t>(o.taps.size(), 1) * NE);
     for (int i = 0; i < 2; ++i) {
         ck(cudaMallocHost(&I.h_tok[i], (MAXT + 1) * sizeof(int32_t)), "pinned");
         ck(cudaMallocHost(&I.h_ple[i], (size_t)MAXT * NE * sizeof(float)), "pinned");
@@ -442,7 +500,11 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.ms = moe_alloc();
     I.hcs = hc_alloc();
     for (int il = 0; il < 40; ++il) {
-        if (I.L[il].recr) {
+        const bool r = I.L[il].recr;
+        I.qkvz.push_back(r ? dalloc<float>(MAXT * QKVZ) : nullptr);
+        I.convout.push_back(r ? dalloc<float>(MAXT * QKV) : nullptr);
+        I.bab.push_back(r ? dalloc<float>(MAXT * 2 * VH) : nullptr);
+        if (r) {
             I.conv_state.push_back(dalloc<float>(3 * QKV));
             I.S.push_back(dalloc<float>((size_t)VH * HD * HD));
             I.Kc.push_back(nullptr);
@@ -470,7 +532,26 @@ int Engine::pos() const {
 }
 
 void Engine::forward_device(const int32_t* tokens, int T) {
-    p_->run(tokens, T);
+    p_->run(tokens, T, Recur::Step);
+}
+void Engine::verify(const int32_t* tokens, int T) {
+    p_->run(tokens, T, Recur::Verify);
+}
+void Engine::accept(int n) {
+    p_->accept(n);
+}
+void Engine::argmax(int32_t* out) {
+    Impl& I = *p_;
+    op_argmax(I.logits, I.V, I.window_T, I.amax, I.st);
+    ck(cudaMemcpyAsync(I.h_amax, I.amax, I.window_T * sizeof(int32_t), cudaMemcpyDeviceToHost, I.st), "argmax");
+    ck(cudaStreamSynchronize(I.st), "argmax");
+    std::memcpy(out, I.h_amax, I.window_T * sizeof(int32_t));
+}
+const float* Engine::taps() const {
+    return p_->tapbuf;
+}
+DeviceTable Engine::token_embedding() const {
+    return DeviceTable{p_->embd.d, p_->embd.type, p_->embd_rb};
 }
 float Engine::last_gpu_ms() const {
     float a = 0.0f, b = 0.0f;
@@ -481,7 +562,7 @@ float Engine::last_gpu_ms() const {
 }
 
 void Engine::forward(const int32_t* tokens, int T, float* logits) {
-    p_->run(tokens, T);
+    p_->run(tokens, T, Recur::Step);
     ck(cudaMemcpyAsync(logits, p_->logits, (size_t)T * p_->V * sizeof(float), cudaMemcpyDeviceToHost, p_->st),
        "logits");
     ck(cudaStreamSynchronize(p_->st), "sync");
@@ -497,6 +578,7 @@ void Engine::reset() {
     ck(cudaStreamSynchronize(I.st), "reset");
     I.history.clear();
     I.position = 0;
+    I.mode = Recur::Step;
 }
 
 }  // namespace q4
