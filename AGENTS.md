@@ -11,7 +11,8 @@ rounding. Plan and byte budget: [DESIGN.md](DESIGN.md).
 
 ## Layout
 
-- `core/`: CUDA C++ kernels, GGUF reader, the fp32 reference path. CMake + Ninja, sm_120.
+- `core/`: CUDA C++ kernels, GGUF reader, the fp32 reference path; `core/include/q4.h` the C interface (`libq4`).
+  CMake + Ninja, sm_120.
 - `oracle/`: llama.cpp reference dumps (`q4oracle`, built against a llama.cpp with qwen4exp support: `LLAMA_CPP_DIR`).
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
   `core/build/q4rows`); `train/check.py` holds it to the engine's drafter.

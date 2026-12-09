@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <stdexcept>
 #include <string>
 
@@ -387,6 +388,82 @@ void op_ple_conv(const float* gv, const float* gvn, float* hist, const uint16_t*
 }
 uint64_t argmax_scratch_floats(int rows) {
     return 2ull * rows * ARGMAX_PARTS;
+}
+// The TOPN largest of each row's part (ties to the lower index): block (row, part) of gridDim.y parts keeps a sorted
+// TOPN list a thread (so no candidate is lost), merges the lists in shared memory and writes (value, index) to
+// part[row][part][TOPN]; with pv / pi given it merges those lists instead (gridDim.y 1) into out.
+constexpr int TOPN = 32;
+__global__ void __launch_bounds__(256)
+    k_topn(const float* __restrict__ x, int n, const float* __restrict__ pv, const int* __restrict__ pi,
+           float* __restrict__ ov, int* __restrict__ oi) {
+    extern __shared__ float cv[];  // 256 TOPN values, then their indices
+    int* ci = reinterpret_cast<int*>(cv + 256 * TOPN);
+    const int row = blockIdx.x, part = blockIdx.y, parts = gridDim.y, t = threadIdx.x;
+    float lv[TOPN];
+    int li[TOPN];
+#pragma unroll
+    for (int j = 0; j < TOPN; ++j) lv[j] = -INFINITY, li[j] = INT_MAX;
+    auto push = [&](float v, int i) {
+        if (v < lv[TOPN - 1] || (v == lv[TOPN - 1] && i > li[TOPN - 1])) return;
+#pragma unroll
+        for (int j = 0; j < TOPN; ++j)
+            if (v > lv[j] || (v == lv[j] && i < li[j])) {
+                const float tv = lv[j];
+                const int ti = li[j];
+                lv[j] = v, li[j] = i, v = tv, i = ti;
+            }
+    };
+    if (pv == nullptr) {
+        const int64_t per = (n + parts - 1) / parts, b = (int64_t)part * per, e = min((int64_t)n, b + per);
+        for (int64_t i = b + t; i < e; i += 256) push(x[(int64_t)row * n + i], (int)i);
+    } else {
+        for (int i = t; i < n; i += 256) push(pv[(int64_t)row * n + i], pi[(int64_t)row * n + i]);
+    }
+#pragma unroll
+    for (int j = 0; j < TOPN; ++j) cv[t * TOPN + j] = lv[j], ci[t * TOPN + j] = li[j];
+    __syncthreads();
+    __shared__ float wv[8];
+    __shared__ int wp[8];
+    for (int k = 0; k < TOPN; ++k) {
+        float bv = -INFINITY;
+        int bi = INT_MAX, bp = -1;
+        for (int i = t; i < 256 * TOPN; i += 256)
+            if (cv[i] > bv || (cv[i] == bv && ci[i] < bi)) bv = cv[i], bi = ci[i], bp = i;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float xv = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int xi = __shfl_xor_sync(0xffffffffu, bi, o), xp = __shfl_xor_sync(0xffffffffu, bp, o);
+            if (xv > bv || (xv == bv && xi < bi)) bv = xv, bi = xi, bp = xp;
+        }
+        if ((t & 31) == 0) wv[t >> 5] = bv, wp[t >> 5] = bp;
+        __syncthreads();
+        if (t == 0) {
+            int best = 0;
+            for (int w = 1; w < 8; ++w)
+                if (wp[w] >= 0 && (wp[best] < 0 || wv[w] > wv[best] || (wv[w] == wv[best] && ci[wp[w]] < ci[wp[best]])))
+                    best = w;
+            const int at = wp[best];
+            const int64_t o = ((int64_t)row * parts + part) * TOPN + k;
+            ov[o] = at >= 0 ? cv[at] : -INFINITY;
+            oi[o] = at >= 0 ? ci[at] : INT_MAX;
+            if (at >= 0) cv[at] = -INFINITY, ci[at] = INT_MAX;
+        }
+        __syncthreads();
+    }
+}
+
+uint64_t topn_scratch_floats(int rows) {
+    return 2ull * rows * ARGMAX_PARTS * TOPN;
+}
+void op_topn(const float* x, int n, int rows, float* scratch, float* vals, int32_t* ids, cudaStream_t st) {
+    float* pv = scratch;
+    int* pi = reinterpret_cast<int*>(scratch + (size_t)rows * ARGMAX_PARTS * TOPN);
+    constexpr size_t smem = 256 * TOPN * (sizeof(float) + sizeof(int));
+    static const bool attr =
+        cudaFuncSetAttribute(k_topn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess;
+    if (!attr) throw std::runtime_error("op_topn: cannot set the shared memory size");
+    k_topn<<<dim3(rows, ARGMAX_PARTS), 256, smem, st>>>(x, n, nullptr, nullptr, pv, pi);
+    k_topn<<<dim3(rows, 1), 256, smem, st>>>(nullptr, ARGMAX_PARTS * TOPN, pv, pi, vals, ids);
+    check("topn");
 }
 void op_argmax(const float* x, int n, int rows, float* scratch, int32_t* out, cudaStream_t st) {
     float* pv = scratch;

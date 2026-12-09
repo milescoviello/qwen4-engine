@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <string>
 
@@ -85,10 +86,40 @@ struct Engine::Impl {
     Recur mode = Recur::Step;
     int slots = 1, window_T = 0;  // sessions; rows of the last step
     struct Session {
-        int position = 0, window_start = 0, window_T = 0;
+        int position = 0, window_start = 0, window_T = 0, reached = 0;  // reached: the furthest position written
         std::vector<int32_t> history;
     };
     std::vector<Session> ses;
+    struct Checkpoint {
+        int position = 0;
+        std::vector<int32_t> history;
+        float* buf = nullptr;
+    };
+    std::map<std::pair<int, int>, Checkpoint> ckpt;
+    float *topv = nullptr, *topscr = nullptr, *h_topv = nullptr;
+    int32_t *topi = nullptr, *h_topi = nullptr;
+
+    // a session's checkpointed state: (device pointer, floats) pieces
+    std::vector<std::pair<float*, size_t>> state_of(int sl) {
+        std::vector<std::pair<float*, size_t>> v;
+        for (size_t il = 0; il < L.size(); ++il)
+            if (L[il].recr) {
+                v.emplace_back(conv_state[il] + (size_t)sl * 3 * QKV, (size_t)3 * QKV);
+                v.emplace_back(S[il] + (size_t)sl * VH * HD * HD, (size_t)VH * HD * HD);
+            } else {
+                v.emplace_back(qs[il].ring[sl], (size_t)qsa::RING * ID);
+            }
+        v.emplace_back(ple_hist + (size_t)sl * 9 * HCD, (size_t)9 * HCD);
+        return v;
+    }
+    void copy_state(int sl, float* buf, bool out) {
+        size_t at = 0;
+        for (auto [p, n] : state_of(sl)) {
+            ck(cudaMemcpyAsync(out ? buf + at : p, out ? p : buf + at, n * sizeof(float), cudaMemcpyDeviceToDevice, st),
+               "checkpoint");
+            at += n;
+        }
+    }
     std::vector<int> tap_slot;  // per layer: its row in a tap, or -1
     MoeScratch ms;
     HcScratch hcs;
@@ -321,7 +352,10 @@ struct Engine::Impl {
         ck(cudaEventRecord(ev[2], st), "event");
         ck(cudaGraphLaunch(graphs[mi][1][T], st), "launch");
         ck(cudaEventRecord(ev[3], st), "event");
-        for (int sl = 0; sl < slots; ++sl) ses[sl].position += Ts[sl];
+        for (int sl = 0; sl < slots; ++sl) {
+            ses[sl].position += Ts[sl];
+            ses[sl].reached = std::max(ses[sl].reached, ses[sl].position);
+        }
     }
     void run1(const int32_t* tokens, int T, Recur m) {
         const int32_t* tk[MAXS] = {tokens};
@@ -525,6 +559,11 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.attn = dalloc<float>(MAXT * AH * AD);
     I.apart = dalloc<float>(attn_part_floats());
     I.amscr = dalloc<float>(argmax_scratch_floats(MAXT));
+    I.topscr = dalloc<float>(topn_scratch_floats(MAXT));
+    I.topv = dalloc<float>(MAXT * 32);
+    I.topi = dalloc<int32_t>(MAXT * 32);
+    ck(cudaMallocHost(&I.h_topv, MAXT * 32 * sizeof(float)), "pinned");
+    ck(cudaMallocHost(&I.h_topi, MAXT * 32 * sizeof(int32_t)), "pinned");
     I.logits = dalloc<float>((size_t)MAXT * I.V);
     I.ple_e = dalloc<float>(MAXT * NE);
     I.ple_k = dalloc<float>(MAXT * HCD);
@@ -621,6 +660,60 @@ void Engine::step_batch(const int32_t* const* tokens, const int* T, bool verify)
 void Engine::accept_batch(const int* n) {
     p_->accept(n);
 }
+void Engine::topn(float* vals, int32_t* ids) {
+    Impl& I = *p_;
+    constexpr int K = 32;
+    op_topn(I.logits, I.V, I.window_T, I.topscr, I.topv, I.topi, I.st);
+    ck(cudaMemcpyAsync(I.h_topv, I.topv, (size_t)I.window_T * K * sizeof(float), cudaMemcpyDeviceToHost, I.st), "topn");
+    ck(cudaMemcpyAsync(I.h_topi, I.topi, (size_t)I.window_T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, I.st),
+       "topn");
+    ck(cudaStreamSynchronize(I.st), "topn");
+    std::memcpy(vals, I.h_topv, (size_t)I.window_T * K * sizeof(float));
+    std::memcpy(ids, I.h_topi, (size_t)I.window_T * K * sizeof(int32_t));
+}
+void Engine::save(int slot, int id) {
+    Impl& I = *p_;
+    if (slot < 0 || slot >= I.slots) throw std::runtime_error("engine: no such session");
+    if (I.mode == Recur::Verify) throw std::runtime_error("engine: accept() before a checkpoint");
+    Impl::Checkpoint& c = I.ckpt[{slot, id}];
+    if (c.buf == nullptr) {
+        size_t n = 0;
+        for (auto [p, k] : I.state_of(slot)) n += k;
+        c.buf = dalloc<float>(n);
+    }
+    I.copy_state(slot, c.buf, true);
+    c.position = I.ses[slot].position;
+    c.history = I.ses[slot].history;
+    ck(cudaStreamSynchronize(I.st), "checkpoint");
+}
+void Engine::restore(int slot, int id) {
+    Impl& I = *p_;
+    const auto it = I.ckpt.find({slot, id});
+    if (it == I.ckpt.end()) throw std::runtime_error("engine: no such checkpoint");
+    if (I.mode == Recur::Verify) throw std::runtime_error("engine: accept() before a restore");
+    const Impl::Checkpoint& c = it->second;
+    I.copy_state(slot, c.buf, false);
+    Impl::Session& se = I.ses[slot];
+    // a VRAM ring slot of a cell the session reads again may hold a later cell (any written up to `reached`, the
+    // furthest ever): those cells come back from the host copy, in at most two runs of slots
+    for (auto& q : I.qs) {
+        const KvCache& kv = q.kv[slot];
+        if (kv.hk == nullptr) continue;
+        const size_t rb = (size_t)AKV * qsa::KVROW;
+        for (int lo = std::max(0, c.position - (kv.ring - MAXT)), hi = std::min(c.position, se.reached - kv.ring);
+             lo < hi;) {
+            const int n = std::min(hi - lo, kv.ring - lo % kv.ring);
+            for (auto [d, h] : {std::pair{kv.k, kv.hk}, std::pair{kv.v, kv.hv}})
+                ck(cudaMemcpyAsync(d + (size_t)(lo % kv.ring) * rb, h + (size_t)lo * rb, n * rb,
+                                   cudaMemcpyDeviceToDevice, I.st),
+                   "ring refill");
+            lo += n;
+        }
+    }
+    se.position = c.position;
+    se.history = c.history;
+    ck(cudaStreamSynchronize(I.st), "restore");
+}
 void Engine::argmax(int32_t* out) {
     Impl& I = *p_;
     op_argmax(I.logits, I.V, I.window_T, I.amscr, I.amax, I.st);
@@ -653,14 +746,21 @@ void Engine::forward(const int32_t* tokens, int T, float* logits) {
 }
 
 void Engine::reset() {
+    for (int sl = 0; sl < p_->slots; ++sl) reset(sl);
+}
+void Engine::reset(int slot) {
     Impl& I = *p_;
-    for (int il = 0; il < 40; ++il) {
-        if (I.conv_state[il]) cudaMemsetAsync(I.conv_state[il], 0, (size_t)I.slots * 3 * QKV * sizeof(float), I.st);
-        if (I.S[il]) cudaMemsetAsync(I.S[il], 0, (size_t)I.slots * VH * HD * HD * sizeof(float), I.st);
-    }
-    cudaMemsetAsync(I.ple_hist, 0, (size_t)I.slots * 9 * HCD * sizeof(float), I.st);
+    if (slot < 0 || slot >= I.slots) throw std::runtime_error("engine: no such session");
+    for (auto [p, n] : I.state_of(slot)) ck(cudaMemsetAsync(p, 0, n * sizeof(float), I.st), "reset");
     ck(cudaStreamSynchronize(I.st), "reset");
-    for (auto& se : I.ses) se = Impl::Session{};
+    for (auto it = I.ckpt.begin(); it != I.ckpt.end();)
+        if (it->first.first == slot) {
+            cudaFree(it->second.buf);
+            it = I.ckpt.erase(it);
+        } else {
+            ++it;
+        }
+    I.ses[slot] = Impl::Session{};
     I.mode = Recur::Step;
 }
 

@@ -12,7 +12,8 @@ memory (`vram_cells`).
 [DESIGN.md](DESIGN.md) has the model math, the per-step byte budget and the milestones; [AGENTS.md](AGENTS.md) the
 rules for working here.
 
-- `core/`: CUDA C++ (sm_120): GGUF reader, reference path, kernels, tests and benchmarks.
+- `core/`: CUDA C++ (sm_120): GGUF reader, reference path, kernels, tests and benchmarks. `core/include/q4.h` is the C
+  interface: sessions read tokens and decode in drafted rounds that sample exactly from the target, with checkpoints.
 - `oracle/`: reference dumps from llama.cpp, used only to check results.
 - `train/`: fine-tuning of the DFlash2 drafter on the target's own continuations (PyTorch).
 - `crates/tokenizer`: the tokenizer and chat template in Rust, equal to llama.cpp's ids and the GGUF's template.
