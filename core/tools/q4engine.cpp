@@ -1,0 +1,108 @@
+// q4engine: the fast path on an id file in windows of W tokens, against the oracle's logits (KL, argmax), then the
+// time of one window step for several window sizes.
+//   q4engine MODEL.gguf IDS ORACLE_DIR [W]
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "engine.hpp"
+
+static std::vector<float> load(const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return {};
+    f.seekg(0, std::ios::end);
+    const size_t n = (size_t)f.tellg() / 4;
+    f.seekg(0);
+    std::vector<float> v(n);
+    f.read(reinterpret_cast<char*>(v.data()), n * 4);
+    return v;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 4) {
+        std::fprintf(stderr, "usage: q4engine MODEL.gguf IDS ORACLE_DIR [W]\n");
+        return 2;
+    }
+    std::vector<int32_t> toks;
+    {
+        std::ifstream in(argv[2]);
+        std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        for (char& c : s)
+            if (c == ',') c = ' ';
+        std::istringstream ss(s);
+        int v;
+        while (ss >> v) toks.push_back(v);
+    }
+    const int W = argc > 4 ? std::atoi(argv[4]) : 1;
+    const std::vector<float> ol = load(std::string(argv[3]) + "/logits.f32");
+    q4::EngineOptions o;
+    o.gguf = argv[1];
+    q4::Engine e(o);
+    const int V = e.n_vocab(), N = (int)toks.size();
+    if (ol.size() < (size_t)V * N) {
+        std::fprintf(stderr, "FAIL: oracle logits missing\n");
+        return 1;
+    }
+    std::vector<float> lg((size_t)16 * V);
+    double kl_sum = 0;
+    int agree = 0;
+    long bad = 0;
+    const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
+    for (int p = 0; p < N; p += W) {
+        const int T = std::min(W, N - p);
+        e.forward(toks.data() + p, T, lg.data());
+        for (int t = 0; t < T; ++t) {
+            float* a = lg.data() + (size_t)t * V;
+            const float* r = ol.data() + (size_t)(p + t) * V;
+            if (perturb)
+                for (int i = 0; i < V; ++i) a[i] += 3.0f * std::sin(0.37f * i + p + t);
+            int ia = 0, ib = 0;
+            for (int i = 0; i < V; ++i) {
+                bad += !std::isfinite(a[i]);
+                if (a[i] > a[ia]) ia = i;
+                if (r[i] > r[ib]) ib = i;
+            }
+            double zo = 0, zu = 0;
+            for (int i = 0; i < V; ++i) {
+                zo += std::exp((double)r[i] - r[ib]);
+                zu += std::exp((double)a[i] - a[ia]);
+            }
+            double kl = 0;
+            for (int i = 0; i < V; ++i) {
+                const double lo = r[i] - r[ib] - std::log(zo), lu = a[i] - a[ia] - std::log(zu);
+                kl += std::exp(lo) * (lo - lu);
+            }
+            kl_sum += kl;
+            agree += ia == ib;
+        }
+    }
+    const double kl = kl_sum / N;
+    const bool ok = bad == 0 && agree >= 0.95 * N && kl <= 0.05;
+    std::printf("window %d: argmax agreement %d / %d, mean KL(oracle||engine) %.5f, non-finite %ld\n", W, agree, N, kl,
+                bad);
+    // one step per window size, after the prompt (all positions accepted)
+    for (int T : {1, 4, 8, 9, 16}) {
+        e.reset();
+        e.forward(toks.data(), 16, lg.data());
+        std::vector<double> ms;
+        for (int it = 0; it < 6; ++it) {
+            cudaDeviceSynchronize();
+            const auto t0 = std::chrono::steady_clock::now();
+            e.forward_device(toks.data() + it % 16, T);
+            cudaDeviceSynchronize();
+            ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        std::sort(ms.begin(), ms.end());
+        std::printf("step T=%2d: %7.2f ms (median of 6, host-timed, no graph)\n", T, ms[3]);
+    }
+    std::printf("%s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}

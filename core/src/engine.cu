@@ -1,0 +1,424 @@
+#include <cuda_runtime.h>
+
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+#include "engine.hpp"
+#include "gguf.hpp"
+#include "mmb.cuh"
+#include "mmv.cuh"
+#include "moe.cuh"
+#include "mq5.cuh"
+#include "mq6.cuh"
+#include "ops.cuh"
+#include "quant.cuh"
+
+namespace q4 {
+namespace {
+
+using namespace geo;
+constexpr int MAXT = 16;
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string("engine ") + what + ": " + cudaGetErrorString(e));
+}
+
+template <class P>
+P* dalloc(size_t n) {
+    P* p;
+    ck(cudaMalloc(&p, n * sizeof(P)), "alloc");
+    ck(cudaMemset(p, 0, n * sizeof(P)), "memset");
+    return p;
+}
+
+/// A matrix ready for its kernel: tiled for IQ4_XS / Q5_K / Q6_K, as stored for BF16 and F32.
+struct Weight {
+    int type = -1;
+    uint8_t* d = nullptr;
+    int64_t rows = 0;
+    int K = 0;
+};
+
+}  // namespace
+
+struct Engine::Impl {
+    GgufFile f;
+    EngineOptions opt;
+    struct Layer {
+        bool recr = false, ple = false;
+        Weight hcan, hcadi, hcaup, hcfn, hcfdi, hcfup;
+        Weight qkvz, ba, conv, dt, a, snorm, sout;
+        Weight wq, wk, wv, wo, qn, kn, iq, ik, iqn, ikn;
+        Weight plek, plev, plenk, plenq, plenc, pleconv;
+        MoeWeights moe;
+    };
+    std::vector<Layer> L;
+    Weight embd, head, ohn, ohd, ohu;
+    const TensorInfo* ple_table = nullptr;
+    std::vector<int64_t> ple_mult, ple_off, ple_vs;
+    int64_t eos = 248044;
+    int V = 0, position = 0;
+    cudaStream_t st = nullptr;
+
+    QAct qa;
+    BAct ba;
+    float *bscratch, *res, *xn, *loinj, *gate, *mixed, *out, *qkvz, *bab, *convout, *gdo, *qg, *kk, *vv, *iqb, *ikb,
+        *attn, *logits, *ple_e, *ple_k, *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist;
+    int32_t* tok;
+    MoeScratch ms;
+    std::vector<float*> conv_state, S, Kc, Vc, raw_k, pooled;
+    std::vector<int32_t> history;
+
+    explicit Impl(const EngineOptions& o) : f(o.gguf), opt(o) {}
+
+    Weight load(const std::string& name) {
+        const TensorInfo& t = f.need(name);
+        Weight w;
+        w.type = (int)t.type;
+        w.K = (int)t.shape[0];
+        w.rows = 1;
+        for (size_t i = 1; i < t.shape.size(); ++i) w.rows *= t.shape[i];
+        uint8_t* raw = dalloc<uint8_t>(t.bytes);
+        ck(cudaMemcpy(raw, f.data(t), t.bytes, cudaMemcpyHostToDevice), name.c_str());
+        if (t.type == TensorType::IQ4_XS || t.type == TensorType::Q5_K || t.type == TensorType::Q6_K) {
+            const uint64_t bytes = t.type == TensorType::IQ4_XS ? tiled_iq4xs_bytes(w.rows, w.K)
+                                   : t.type == TensorType::Q5_K ? tiled_q5k_bytes(w.rows, w.K)
+                                                                : tiled_q6k_bytes(w.rows, w.K);
+            w.d = dalloc<uint8_t>(bytes);
+            if (t.type == TensorType::IQ4_XS)
+                tile_iq4xs(raw, w.rows, w.K, w.d, st);
+            else if (t.type == TensorType::Q5_K)
+                tile_q5k(raw, w.rows, w.K, w.d, st);
+            else
+                tile_q6k(raw, w.rows, w.K, w.d, st);
+            ck(cudaStreamSynchronize(st), "tile");
+            cudaFree(raw);
+        } else if (t.type == TensorType::BF16 || t.type == TensorType::F32) {
+            w.d = raw;
+        } else {
+            throw std::runtime_error("engine: " + name +
+                                     " has a type the fast path does not read: " + type_name(t.type));
+        }
+        return w;
+    }
+
+    const float* f32(const Weight& w) const { return reinterpret_cast<const float*>(w.d); }
+
+    /// y[t][o] = W[o] . x[t] for the window; x rows of `stride` floats (0: K)
+    void matmul(const Weight& w, const float* x, int T, float* y, int stride = 0) {
+        switch ((TensorType)w.type) {
+            case TensorType::IQ4_XS:
+            case TensorType::Q5_K:
+            case TensorType::Q6_K:
+                if (stride != 0 && stride != w.K)
+                    throw std::runtime_error("engine: strided input for a quantized matmul");
+                quantize_act(x, T, w.K, qa, st);
+                if (w.type == (int)TensorType::IQ4_XS)
+                    mmv_iq4xs(w.d, w.rows, w.K, qa, y, st);
+                else if (w.type == (int)TensorType::Q5_K)
+                    mmv_q5k(w.d, w.rows, w.K, qa, y, st);
+                else
+                    mmv_q6k(w.d, w.rows, w.K, qa, y, st);
+                return;
+            case TensorType::BF16:
+                prep_bf16(x, T, w.K, ba, st, stride);
+                mmv_bf16(reinterpret_cast<const uint16_t*>(w.d), w.rows, w.K, ba, y, bscratch, st);
+                return;
+            default:
+                throw std::runtime_error("engine: matmul on an unsupported type");
+        }
+    }
+
+    // xn = grouped norm of res, [lo | inject] = down_inject . xn, gate = up . silu(lo / 4), mixed = mean_s xn
+    // sigmoid(gate)
+    void hc_mix(const Weight& norm, const Weight& down, const Weight& up, int T) {
+        op_rms_group(res, f32(norm), xn, NE, HC, T, st);
+        matmul(down, xn, T, loinj);
+        const int lo_stride = (int)down.rows;
+        op_silu_scale(loinj, LR, lo_stride, 1.0f / HC, T, st);
+        matmul(up, loinj, T, gate, lo_stride);
+        op_hc_mixed(xn, gate, mixed, T, st);
+    }
+
+    void ple(Layer& l, int T) {
+        std::vector<float> e((size_t)T * NE);
+        const uint64_t rb = (uint64_t)(ple_table->shape[0] / 32) * 22;
+        const int n0 = (int)history.size() - T;
+        for (int t = 0; t < T; ++t) {
+            const int n = n0 + t + 1;
+            int seg = 0;
+            for (int i = n - 2; i >= 0; --i)
+                if (history[i] == eos) {
+                    seg = i + 1;
+                    break;
+                }
+            uint64_t tk[3];
+            for (int s = 0; s < 3; ++s) tk[s] = (n - 1 - s >= seg) ? (uint64_t)history[n - 1 - s] : (uint64_t)eos;
+            for (int ng = 2; ng <= 3; ++ng) {
+                uint64_t mixed_id = tk[0] * (uint64_t)ple_mult[0];
+                for (int p = 1; p < ng; ++p) mixed_id ^= tk[p] * (uint64_t)ple_mult[p];
+                for (int hh = 0; hh < 8; ++hh) {
+                    const int head_i = (ng - 2) * 8 + hh;
+                    const uint64_t row = mixed_id % (uint64_t)ple_vs[head_i] + (uint64_t)ple_off[head_i];
+                    const uint8_t* r = f.data(*ple_table) + row * rb;
+                    for (int j = 0; j < 128; ++j) e[(size_t)t * NE + head_i * 128 + j] = q4_elem(T_Q5_0, r, j);
+                }
+            }
+        }
+        ck(cudaMemcpyAsync(ple_e, e.data(), e.size() * sizeof(float), cudaMemcpyHostToDevice, st), "ple upload");
+        matmul(l.plek, ple_e, T, ple_k);
+        matmul(l.plev, ple_e, T, ple_v);
+        op_rms_group(ple_k, f32(l.plenk), ple_kn, NE, HC, T, st);
+        op_rms_group(res, f32(l.plenq), ple_qn, NE, HC, T, st);
+        op_ple_gate(ple_kn, ple_qn, ple_g, T, st);
+        op_ple_gated(ple_g, ple_v, ple_gv, T, st);
+        op_rms_group(ple_gv, f32(l.plenc), ple_gvn, NE, HC, T, st);
+        op_ple_conv(ple_gv, ple_gvn, ple_hist, reinterpret_cast<const uint16_t*>(l.pleconv.d), res, T, st);
+    }
+
+    void gdn(Layer& l, int il, int T) {
+        matmul(l.qkvz, mixed, T, qkvz);
+        matmul(l.ba, mixed, T, bab);
+        op_gdn_conv(qkvz, conv_state[il], f32(l.conv), convout, T, st);
+        op_gdn_step(convout, bab, f32(l.dt), f32(l.a), S[il], gdo, T, st);
+        op_gdn_norm(gdo, qkvz, f32(l.snorm), T, st);
+        matmul(l.sout, gdo, T, out);
+    }
+
+    void qsa(Layer& l, int il, int T) {
+        const int pos0 = position;
+        if (pos0 + T > 2048 + IGROUP - 1)
+            throw std::runtime_error("engine: past 2,051 cells QSA needs block selection, not in the fast path yet");
+        matmul(l.wq, mixed, T, qg);
+        matmul(l.wk, mixed, T, kk);
+        matmul(l.wv, mixed, T, vv);
+        op_rms_heads(qg, AH * 2 * AD, 2 * AD, AD, AH, f32(l.qn), T, st);
+        op_rms_heads(kk, AKV * AD, AD, AD, AKV, f32(l.kn), T, st);
+        op_rope(qg, AH * 2 * AD, 2 * AD, AH, pos0, T, st);
+        op_rope(kk, AKV * AD, AD, AKV, pos0, T, st);
+        ck(cudaMemcpyAsync(Kc[il] + (size_t)pos0 * AKV * AD, kk, (size_t)T * AKV * AD * 4, cudaMemcpyDeviceToDevice,
+                           st),
+           "k");
+        ck(cudaMemcpyAsync(Vc[il] + (size_t)pos0 * AKV * AD, vv, (size_t)T * AKV * AD * 4, cudaMemcpyDeviceToDevice,
+                           st),
+           "v");
+        matmul(l.iq, mixed, T, iqb);
+        matmul(l.ik, mixed, T, ikb);
+        op_rms_heads(iqb, IH * ID, ID, ID, IH, f32(l.iqn), T, st);
+        op_rope(iqb, IH * ID, ID, IH, pos0, T, st);
+        ck(cudaMemcpyAsync(raw_k[il] + (size_t)pos0 * ID, ikb, (size_t)T * ID * 4, cudaMemcpyDeviceToDevice, st), "ik");
+        for (int t = 0; t < T; ++t) {
+            const int p = pos0 + t;
+            if ((p + 1) % IGROUP == 0) {
+                const int g = p / IGROUP;
+                op_pool_key(raw_k[il] + (size_t)g * IGROUP * ID, f32(l.ikn), g * IGROUP, pooled[il] + (size_t)g * ID,
+                            st);
+            }
+        }
+        op_attention(qg, Kc[il], Vc[il], pos0, T, attn, st);
+        matmul(l.wo, attn, T, out);
+    }
+
+    void run(const int32_t* tokens, int T) {
+        if (T < 1 || T > MAXT) throw std::runtime_error("engine: 1 to 16 tokens a window");
+        if (position + T > opt.max_ctx) throw std::runtime_error("engine: past max_ctx");
+        for (int t = 0; t < T; ++t) history.push_back(tokens[t]);
+        ck(cudaMemcpyAsync(tok, tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, st), "tokens");
+        op_embed(embd.d, embd.type, (uint64_t)(embd.K / 256) * 136, tok, T, res, st);
+        for (int il = 0; il < (int)L.size(); ++il) {
+            Layer& l = L[il];
+            if (l.ple) ple(l, T);
+            hc_mix(l.hcan, l.hcadi, l.hcaup, T);
+            if (l.recr)
+                gdn(l, il, T);
+            else
+                qsa(l, il, T);
+            op_hc_combine(res, out, loinj + LR, (int)l.hcadi.rows, T, st);
+            hc_mix(l.hcfn, l.hcfdi, l.hcfup, T);
+            moe_forward(l.moe, mixed, T, ms, out, st);
+            op_hc_combine(res, out, loinj + LR, (int)l.hcfdi.rows, T, st);
+        }
+        op_rms_group(res, f32(ohn), xn, NE, HC, T, st);
+        matmul(ohd, xn, T, loinj);
+        op_silu_scale(loinj, LR, (int)ohd.rows, 1.0f / HC, T, st);
+        matmul(ohu, loinj, T, gate, (int)ohd.rows);
+        op_hc_mixed(xn, gate, mixed, T, st);
+        matmul(head, mixed, T, logits);
+        position += T;
+    }
+};
+
+Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
+    Impl& I = *p_;
+    ck(cudaStreamCreate(&I.st), "stream");
+    const auto recr = I.f.get_ints("qwen4exp.attention.recurrent_layers");
+    I.L.resize(40);
+    for (int il = 0; il < 40; ++il) {
+        auto& l = I.L[il];
+        const std::string b = "blk." + std::to_string(il) + ".";
+        l.recr = recr[il] != 0;
+        l.hcan = I.load(b + "hc_attn_norm.weight");
+        l.hcadi = I.load(b + "hc_attn_down_inject.weight");
+        l.hcaup = I.load(b + "hc_attn_up.weight");
+        l.hcfn = I.load(b + "hc_ffn_norm.weight");
+        l.hcfdi = I.load(b + "hc_ffn_down_inject.weight");
+        l.hcfup = I.load(b + "hc_ffn_up.weight");
+        if (l.recr) {
+            l.qkvz = I.load(b + "attn_qkv_gate.weight");
+            l.ba = I.load(b + "ssm_beta_alpha.weight");
+            l.conv = I.load(b + "ssm_conv1d.weight");
+            l.dt = I.load(b + "ssm_dt.bias");
+            l.a = I.load(b + "ssm_a");
+            l.snorm = I.load(b + "ssm_norm.weight");
+            l.sout = I.load(b + "ssm_out.weight");
+        } else {
+            l.wq = I.load(b + "attn_q.weight");
+            l.wk = I.load(b + "attn_k.weight");
+            l.wv = I.load(b + "attn_v.weight");
+            l.wo = I.load(b + "attn_output.weight");
+            l.qn = I.load(b + "attn_q_norm.weight");
+            l.kn = I.load(b + "attn_k_norm.weight");
+            l.iq = I.load(b + "indexer.q_proj.weight");
+            l.ik = I.load(b + "indexer.k_proj.weight");
+            l.iqn = I.load(b + "indexer.q_norm.weight");
+            l.ikn = I.load(b + "indexer.k_norm.weight");
+        }
+        if (I.f.find(b + "ple_key.weight")) {
+            l.ple = true;
+            l.plek = I.load(b + "ple_key.weight");
+            l.plev = I.load(b + "ple_value.weight");
+            l.plenk = I.load(b + "ple_norm_key.weight");
+            l.plenq = I.load(b + "ple_norm_query.weight");
+            l.plenc = I.load(b + "ple_norm_conv.weight");
+            l.pleconv = I.load(b + "ple_conv1d.weight");
+        }
+        auto raw = [&](const std::string& n) {
+            const TensorInfo& t = I.f.need(b + n);
+            uint8_t* d = dalloc<uint8_t>(t.bytes);
+            ck(cudaMemcpy(d, I.f.data(t), t.bytes, cudaMemcpyHostToDevice), n.c_str());
+            return d;
+        };
+        MoeRaw mr{};
+        uint8_t* g = raw("ffn_gate_exps.weight");
+        uint8_t* u = raw("ffn_up_exps.weight");
+        uint8_t* dn = raw("ffn_down_exps.weight");
+        uint8_t* sg = raw("ffn_gate_shexp.weight");
+        uint8_t* su = raw("ffn_up_shexp.weight");
+        uint8_t* sd = raw("ffn_down_shexp.weight");
+        uint8_t* rt = raw("ffn_gate_inp.weight");
+        uint8_t* srt = raw("ffn_gate_inp_shexp.weight");
+        mr.gate = g;
+        mr.up = u;
+        mr.down = dn;
+        mr.sh_gate = sg;
+        mr.sh_up = su;
+        mr.sh_down = sd;
+        mr.router = reinterpret_cast<const float*>(rt);
+        mr.sh_router = reinterpret_cast<const float*>(srt);
+        l.moe = moe_prepare(mr, I.st);
+        for (uint8_t* p : {g, u, dn, sg, su, sd, rt, srt}) cudaFree(p);
+    }
+    I.embd.type = (int)TensorType::IQ4_XS;
+    {
+        const TensorInfo& t = I.f.need("token_embd.weight");
+        I.embd.type = (int)t.type;
+        I.embd.K = (int)t.shape[0];
+        I.embd.rows = t.shape[1];
+        I.embd.d = dalloc<uint8_t>(t.bytes);
+        ck(cudaMemcpy(I.embd.d, I.f.data(t), t.bytes, cudaMemcpyHostToDevice), "token_embd");
+    }
+    I.head = I.load("output.weight");
+    I.ohn = I.load("output_hc_norm.weight");
+    I.ohd = I.load("output_hc_down.weight");
+    I.ohu = I.load("output_hc_up.weight");
+    I.V = (int)I.head.rows;
+    I.ple_table = I.f.find("per_layer_token_embd.weight");
+    I.ple_mult = I.f.get_ints("qwen4exp.ple.layer_multipliers");
+    I.ple_off = I.f.get_ints("qwen4exp.ple.head_offsets");
+    I.ple_vs = I.f.get_ints("qwen4exp.ple.head_vocab_sizes");
+
+    I.qa.frag = dalloc<uint4>(qact_frag_bytes(8192) / 16);
+    I.qa.scale = dalloc<float4>(qact_scale_bytes(8192) / 16);
+    I.ba.frag = dalloc<uint4>(bact_bytes(8192) / 16);
+    I.bscratch = dalloc<float>(mmb_scratch_floats(8192, 8192));
+    I.res = dalloc<float>(MAXT * HCD);
+    I.xn = dalloc<float>(MAXT * HCD);
+    I.loinj = dalloc<float>(MAXT * 512);
+    I.gate = dalloc<float>(MAXT * HCD);
+    I.mixed = dalloc<float>(MAXT * NE);
+    I.out = dalloc<float>(MAXT * NE);
+    I.qkvz = dalloc<float>(MAXT * QKVZ);
+    I.bab = dalloc<float>(MAXT * 2 * VH);
+    I.convout = dalloc<float>(MAXT * QKV);
+    I.gdo = dalloc<float>(MAXT * VH * HD);
+    I.qg = dalloc<float>(MAXT * AH * 2 * AD);
+    I.kk = dalloc<float>(MAXT * AKV * AD);
+    I.vv = dalloc<float>(MAXT * AKV * AD);
+    I.iqb = dalloc<float>(MAXT * IH * ID);
+    I.ikb = dalloc<float>(MAXT * ID);
+    I.attn = dalloc<float>(MAXT * AH * AD);
+    I.logits = dalloc<float>((size_t)MAXT * I.V);
+    I.ple_e = dalloc<float>(MAXT * NE);
+    I.ple_k = dalloc<float>(MAXT * HCD);
+    I.ple_kn = dalloc<float>(MAXT * HCD);
+    I.ple_qn = dalloc<float>(MAXT * HCD);
+    I.ple_v = dalloc<float>(MAXT * NE);
+    I.ple_g = dalloc<float>(MAXT * HC);
+    I.ple_gv = dalloc<float>(MAXT * HCD);
+    I.ple_gvn = dalloc<float>(MAXT * HCD);
+    I.ple_hist = dalloc<float>(9 * HCD);
+    I.tok = dalloc<int32_t>(MAXT);
+    I.ms = moe_alloc();
+    for (int il = 0; il < 40; ++il) {
+        if (I.L[il].recr) {
+            I.conv_state.push_back(dalloc<float>(3 * QKV));
+            I.S.push_back(dalloc<float>((size_t)VH * HD * HD));
+            I.Kc.push_back(nullptr);
+            I.Vc.push_back(nullptr);
+            I.raw_k.push_back(nullptr);
+            I.pooled.push_back(nullptr);
+        } else {
+            I.conv_state.push_back(nullptr);
+            I.S.push_back(nullptr);
+            I.Kc.push_back(dalloc<float>((size_t)o.max_ctx * AKV * AD));
+            I.Vc.push_back(dalloc<float>((size_t)o.max_ctx * AKV * AD));
+            I.raw_k.push_back(dalloc<float>((size_t)o.max_ctx * ID));
+            I.pooled.push_back(dalloc<float>((size_t)(o.max_ctx / IGROUP + 1) * ID));
+        }
+    }
+}
+
+Engine::~Engine() = default;
+
+int Engine::n_vocab() const {
+    return p_->V;
+}
+int Engine::pos() const {
+    return p_->position;
+}
+
+void Engine::forward_device(const int32_t* tokens, int T) {
+    p_->run(tokens, T);
+}
+
+void Engine::forward(const int32_t* tokens, int T, float* logits) {
+    p_->run(tokens, T);
+    ck(cudaMemcpyAsync(logits, p_->logits, (size_t)T * p_->V * sizeof(float), cudaMemcpyDeviceToHost, p_->st),
+       "logits");
+    ck(cudaStreamSynchronize(p_->st), "sync");
+}
+
+void Engine::reset() {
+    Impl& I = *p_;
+    for (int il = 0; il < 40; ++il) {
+        if (I.conv_state[il]) cudaMemsetAsync(I.conv_state[il], 0, 3 * QKV * sizeof(float), I.st);
+        if (I.S[il]) cudaMemsetAsync(I.S[il], 0, (size_t)VH * HD * HD * sizeof(float), I.st);
+    }
+    cudaMemsetAsync(I.ple_hist, 0, 9 * HCD * sizeof(float), I.st);
+    ck(cudaStreamSynchronize(I.st), "reset");
+    I.history.clear();
+    I.position = 0;
+}
+
+}  // namespace q4

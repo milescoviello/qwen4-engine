@@ -15,7 +15,8 @@ struct BAct {
 };
 
 uint64_t bact_bytes(int K);
-void prep_bf16(const float* x, int T, int K, BAct& a, cudaStream_t st);
+/// Token t's K values start at x + t * stride (stride 0: K).
+void prep_bf16(const float* x, int T, int K, BAct& a, cudaStream_t st, int stride = 0);
 /// Partial sums scratch for split-K: n_split x 16 x rows floats.
 uint64_t mmb_scratch_floats(int64_t rows, int K);
 /// y[t][o] = W[o] . x[t] for a row-major BF16 matrix of rows x K (K a multiple of 16).

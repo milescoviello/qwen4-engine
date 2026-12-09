@@ -1,0 +1,48 @@
+// The non-matmul ops of the fast path, batched over a window of T tokens ([T][...] row-major everywhere).
+#pragma once
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace q4 {
+
+namespace geo {
+constexpr int NE = 2048, HC = 4, HCD = NE * HC, LR = 256, INJ = LR + HC;
+constexpr int KH = 16, VH = 32, HD = 128, QKV = 2 * KH * HD + VH * HD, QKVZ = QKV + VH * HD;
+constexpr int AH = 16, AKV = 2, AD = 256, NROT = 64;
+constexpr int IH = 4, ID = 128, IGROUP = 4;
+}  // namespace geo
+
+void op_embed(const uint8_t* E, int type, uint64_t row_bytes, const int32_t* tokens, int T, float* res,
+              cudaStream_t st);
+/// y[t][g n + i] = x[t][g n + i] rsqrt(mean_i x^2 + eps) w[g n + i] for `groups` groups of n
+void op_rms_group(const float* x, const float* w, float* y, int n, int groups, int T, cudaStream_t st);
+/// x[t][i] = silu(x[t][i] * sc) for i < n, rows of `stride`
+void op_silu_scale(float* x, int n, int stride, float sc, int T, cudaStream_t st);
+/// mixed[t][i] = mean_s xn[t][s][i] sigmoid(gate[t][s][i])
+void op_hc_mixed(const float* xn, const float* gate, float* mixed, int T, cudaStream_t st);
+/// res[t][s][i] += 2 sigmoid(inj[t][s] / 4) out[t][i], inj rows of `inj_stride`
+void op_hc_combine(float* res, const float* out, const float* inj, int inj_stride, int T, cudaStream_t st);
+/// depthwise causal conv (kernel 4) + silu over the window; state holds the previous 3 inputs per channel
+void op_gdn_conv(const float* qkvz, float* state, const float* w, float* out, int T, cudaStream_t st);
+/// the delta rule, token by token, for every value head; o[t][h][j]
+void op_gdn_step(const float* conv, const float* ba, const float* dt, const float* a_neg, float* S, float* o, int T,
+                 cudaStream_t st);
+/// o = rms(o per head) w sigmoid(z)
+void op_gdn_norm(float* o, const float* qkvz, const float* w, int T, cudaStream_t st);
+/// per-head RMS norm in place: head h of token t at x + t * tok_stride + h * head_stride, n values
+void op_rms_heads(float* x, int tok_stride, int head_stride, int n, int heads, const float* w, int T, cudaStream_t st);
+/// NeoX rope on the first NROT dims of each head at the token's position
+void op_rope(float* x, int tok_stride, int head_stride, int heads, int pos0, int T, cudaStream_t st);
+/// causal attention of the window's tokens over cells 0..pos0+t, times sigmoid(gate); out[t][h][d]
+void op_attention(const float* qg, const float* Kc, const float* Vc, int pos0, int T, float* out, cudaStream_t st);
+/// PLE gate: per (token, stream) the signed square root of the normed key . normed query / sqrt(2048)
+void op_ple_gate(const float* keyn, const float* queryn, float* gate, int T, cudaStream_t st);
+void op_ple_gated(const float* gate, const float* value, float* gv, int T, cudaStream_t st);
+/// res += gv + silu(dilated conv of gvn) token by token; hist holds the previous 9 normed inputs
+void op_ple_conv(const float* gv, const float* gvn, float* hist, const uint16_t* w_bf16, float* res, int T,
+                 cudaStream_t st);
+/// pooled indexer key of a completed group of 4 raw keys
+void op_pool_key(const float* raw4, const float* w, int pos0, float* out, cudaStream_t st);
+
+}  // namespace q4
