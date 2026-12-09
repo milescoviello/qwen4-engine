@@ -46,6 +46,9 @@ int main(int argc, char** argv) {
     const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
     const double max_rel = std::getenv("Q4_MAX_REL") ? std::atof(std::getenv("Q4_MAX_REL")) : 1e-4;
     int failures = 0;
+    constexpr size_t kFlushBytes = 256ull << 20;
+    void* flush;
+    CK(cudaMalloc(&flush, kFlushBytes));
     std::mt19937 rng(1);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::printf("%-28s %8s %6s %3s %10s %10s %8s %6s\n", "tensor", "rows", "K", "T", "rel err", "us", "GB/s", "%862");
@@ -93,19 +96,25 @@ int main(int argc, char** argv) {
                     num += (double)(h[i] - hr[i]) * (h[i] - hr[i]);
                     den += (double)hr[i] * hr[i];
                 }
-                cudaEvent_t e0, e1;
-                cudaEventCreate(&e0);
-                cudaEventCreate(&e1);
-                const int iters = n_out > 100000 ? 20 : 200;
-                cudaEventRecord(e0);
+                // every timed run starts with the weights out of the 64 MiB L2, as in a real step
+                const int iters = 20;
+                std::vector<cudaEvent_t> ev(2 * iters);
+                for (auto& e : ev) cudaEventCreate(&e);
                 for (int it = 0; it < iters; ++it) {
+                    CK(cudaMemsetAsync(flush, it & 0xFF, kFlushBytes));
+                    cudaEventRecord(ev[2 * it]);
                     q4::quantize_act(x, T, K, a, nullptr);
                     q4::mmv_iq4xs(Wt, n_out, K, a, y, nullptr);
+                    cudaEventRecord(ev[2 * it + 1]);
                 }
-                cudaEventRecord(e1);
-                CK(cudaEventSynchronize(e1));
+                CK(cudaDeviceSynchronize());
                 float ms = 0;
-                cudaEventElapsedTime(&ms, e0, e1);
+                for (int it = 0; it < iters; ++it) {
+                    float m1 = 0;
+                    cudaEventElapsedTime(&m1, ev[2 * it], ev[2 * it + 1]);
+                    ms += m1;
+                }
+                for (auto& e : ev) cudaEventDestroy(e);
                 const double us = 1000.0 * ms / iters, gbs = (double)t.bytes / (us * 1e3);
                 const double rel = std::sqrt(num / den), rms = std::sqrt(den / (double)h.size());
                 const bool ok = bad == 0 && rel <= max_rel && maxd <= 1e-3 * rms;

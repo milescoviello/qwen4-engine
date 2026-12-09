@@ -15,14 +15,30 @@ struct QAct {
     int T = 0, K = 0;
 };
 
+/// Several matrices of one stacked tensor in one launch: slot s uses matrix ids[s] (s when null), slots at or past
+/// *count do nothing, and each slot's activations and outputs sit at the given strides (0 = shared).
+struct MmvBatch {
+    const int* ids = nullptr;
+    const int* count = nullptr;
+    uint64_t frag_stride = 0, scale_stride = 0;
+    int64_t y_stride = 0;
+};
+
+/// Per slot: 2 planes x K/32 x 32 lanes x 16 B of fragments, K/32 x 8 float4 of scales.
 uint64_t qact_frag_bytes(int K);
 uint64_t qact_scale_bytes(int K);
 void quantize_act(const float* x, int T, int K, QAct& a, cudaStream_t st);
+/// Slot s reads x + s * x_stride; with swiglu each token row is [gate(K) | up(K)] and silu(gate) * up is quantized.
+void quantize_act_batch(const float* x, int T, int K, QAct& a, const int* count, int n_slots, int64_t x_stride,
+                        bool swiglu, cudaStream_t st);
 
 uint64_t tiled_iq4xs_bytes(int64_t n_out, int K);
 /// Reorders an IQ4_XS matrix into the tile layout mmv_iq4xs reads (same bytes).
 void tile_iq4xs(const uint8_t* src, int64_t n_out, int K, uint8_t* dst, cudaStream_t st);
 /// y[t][o] = W[o] . x[t] for a tiled W; n_out a multiple of 16.
 void mmv_iq4xs(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st);
+/// `rows` is one matrix's row count; the tensor holds the matrices back to back in tile layout.
+void mmv_iq4xs_batch(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                     cudaStream_t st);
 
 }  // namespace q4
