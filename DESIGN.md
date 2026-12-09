@@ -1,0 +1,111 @@
+# qwen4-engine: design
+
+A single-slot decode engine for one model on one GPU: Qwen4-35B-A3B Heretic (IQ4_XS GGUF) on the RTX 5090 Laptop GPU
+(sm_120, 82 SMs, 24 GB). Goal: about 600 tok/s on code, with output equal to the current engine (Strata) up to rounding.
+
+## Why a new engine
+
+Strata and Basalt both sit near 340-360 tok/s on code on this GPU. Their decode step runs hundreds of separate kernels.
+Profiles show long stretches with one small kernel on the GPU, memory reads far below peak, and gaps between launches. The
+fix is a decode path built around persistent kernels that stream each layer's weights at close to full memory speed.
+Retrofitting that into a general engine fought its structure (a Strata GDN megakernel came out slower).
+
+## Languages
+
+- GPU: CUDA C++ (sm_120), inline PTX where needed (mma, cp.async, e4m3/e2m1 converts, grid-wide sync).
+- Host: the decode core is a C++ library with a C ABI. The serving shell (loader, API, caching, prefill, long-context K/V)
+  comes later, in Rust.
+
+## Model math per decode token
+
+State per token: a residual of hc_count = 4 streams x 2048 (8192 floats).
+
+Per layer (40 layers: 30 GDN "linear_attention", 10 QSA "full_attention" at every 4th layer, indices 3, 7, ..., 39):
+
+1. PLE (layer 1 only, `ple_layer_ids = [2]`): hashed 2- and 3-gram ids (16 heads, primes ~10M each) -> rows of
+   128 values from the 160M-row table (IQ4_NL, 11.5 GB, host RAM) -> key (8192) and value (2048) projections ->
+   per-stream gate from normalized key x normalized residual -> sigmoid-gated value per stream + a dilated (3) depthwise
+   causal conv (kernel 4, silu) on its norm -> added to the residual.
+2. Attention hyper-connection (`GatedResidual`): grouped RMS norm of the 4 streams (weight 1 + w), down 8192 -> 256,
+   silu(x / 4), up 256 -> 8192, sigmoid, multiply the normed streams, mean over the 4 streams -> 2048 input. Inject
+   weights 2 sigmoid(inject(normed) / 4), 4 values.
+3. Mixer:
+   - GDN: in_proj_qkv 2048 -> 8192 (q 2048, k 2048, v 4096), z 2048 -> 4096, b and a 2048 -> 32. Depthwise causal conv
+     (kernel 4) + silu on qkv. q, k L2-normalized, q / sqrt(128); 16 k heads shared by 32 v heads. Per v head: state
+     S (128 x 128) decays by exp(-exp(A_log) softplus(a + dt_bias)), delta = (v - S^T k) sigmoid(b), S += k delta^T,
+     out = S^T q. Gated RMS norm (per 128, weight w) times sigmoid(z). out_proj 4096 -> 2048.
+   - QSA: q_proj 2048 -> 16 heads x (256 q + 256 gate); k, v 2048 -> 2 x 256; q and k RMS-normed per head; partial
+     M-RoPE (64 of 256 dims, sections 11/11/10, interleaved, theta 1e7). Indexer: 2048 -> 4 x 128 q + 1 x 128 k;
+     keys pooled by mean over groups of 4 tokens, RMS-normed, roped at the group start; score per group =
+     sum over the 4 heads of relu(q . k) / sqrt(128); top budget / 4 groups (+ the unfinished tail group) are the
+     attended tokens. Attention: GQA 16 q heads over 2 kv heads, softmax over the selected tokens, times
+     sigmoid(gate), o_proj 4096 -> 2048. Production budget is 32,768 tokens (Strata's choice; the checkpoint's
+     `indexer_budget` is 2,048: an open question for him, not changed here).
+4. Inject: residual = streams + inject_w[s] * mixer_out (per stream s).
+5. MLP hyper-connection: same as 2.
+6. MoE: router 2048 -> 256 (F32), softmax, top 8, renormalized. 8 experts SwiGLU 2048 -> 512 -> 2048 weighted, plus
+   a shared expert (512) times sigmoid(shared_gate . x). Inject as in 4.
+
+After the last layer: the mixer hyper-connection (no inject) -> final norm -> head 2048 -> 248,320.
+
+Drafting: DFlash2 block drafter (5 layers, block 8, reads target layers 19, 23, 27, 31, 35), verified by the target in
+one window of up to 9 tokens. Drafter weights never change the output (every token is checked by the target), so
+the drafter may be stored in any precision.
+
+## Byte budget per verify round (code prompt, measured on Strata 12-08)
+
+Strata direct engine, code prompt, 1024 greedy tokens: 319 rounds, window 4.3 tokens, 3.21 tokens per round,
+8.87 ms per round, 362 tok/s.
+
+| Read every round | GB |
+|---|---|
+| Dense weights (qkv/gate, out, q/k/v/o, routers, shared experts, indexer) | 1.05 |
+| Hyper-connection matrices (BF16) | 0.68 |
+| Output head (Q6_K) | 0.42 |
+| Routed experts: ~28 distinct per layer x 40 x 1.67 MB (IQ4_XS) | 1.87 |
+| GDN state read + write (30 x 2 x 2.1 MB) | 0.13 |
+| Drafter (Q8_0) | ~0.5 |
+| Total | ~4.7 |
+
+At the card's measured 862 GB/s: 5.4 ms. At 92% of it: 5.9 ms.
+
+| Engine at | Step | Code tok/s (3.21 tokens/round) |
+|---|---|---|
+| Strata today | 8.87 ms | 362 |
+| 92% of memory speed | 5.9 ms | ~545 |
+| 100% | 5.4 ms | ~595 |
+| 92%, drafter at 4 bits (-0.27 GB) | 5.6 ms | ~570 |
+
+600 needs the step near full memory speed AND a few percent more accepted tokens per round (drafter work; output
+unchanged).
+
+## Kernel plan
+
+The decode window is T = 1..9 tokens. Every weight matrix is read once per round and applied to all T tokens.
+
+- One persistent cooperative kernel per layer (or per layer half: attention side, MLP side), all SMs, grid-wide
+  barriers between phases. Weights for the next phase are prefetched into L2 / shared memory while the current phase
+  finishes, so the memory system never idles at a phase boundary.
+- GEMV-style phases split by output rows across all SMs, IQ4_XS / Q5_K / Q6_K decode in registers, activations in
+  shared memory (T x 2048 floats = 72 KB at T = 9).
+- Experts: the router's top-8 per token, union per layer, one work list; each SM streams whole experts
+  (gate+up then down) so expert bytes are read once.
+- GDN state stays in fp32, read and written once per round per layer, all T tokens stepped while it is in registers.
+- QSA: indexer scores on tensor cores, top-k, sparse attention over the selected tokens.
+- Head: Q6_K GEMV over 248,320 rows for T tokens, fused argmax / sampling.
+
+## Verification
+
+Strata is the oracle on the same GGUF: `--dump-layers` (residual after every layer, per position), `--dump-routing`,
+`--dump-logits`. Each kernel is checked layer by layer against Strata on real inputs. The engine is accepted only
+with greedy text equal to Strata's over the code and long prompts (or, where rounding order differs, KL at the noise
+floor with `lp.py`, and recall at 135k / 259k).
+
+## Milestones
+
+1. Loader: mmap the GGUF, tensors to VRAM, layout table. Reference ops in plain CUDA (correct, not fast), layer-by-layer
+   match against Strata dumps.
+2. Full decode of one token, then a T-token verify window, greedy text equal to Strata.
+3. Persistent per-layer kernels; measure bytes/time per phase against the 862 GB/s line.
+4. Drafter (DFlash2) on the same path.
+5. Rust shell: API (OpenAI + Anthropic), caching, prefill, long-context K/V; then it becomes the serving default if it wins.
