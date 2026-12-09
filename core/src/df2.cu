@@ -45,18 +45,6 @@ __device__ float block_sum(float v) {
     v = lane < (int)(blockDim.x >> 5) ? s[lane] : 0.0f;
     return warp_sum(v);
 }
-__device__ float block_max(float v) {
-    __shared__ float s[32];
-    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    __syncthreads();
-    if (lane == 0) s[w] = v;
-    __syncthreads();
-    v = lane < (int)(blockDim.x >> 5) ? s[lane] : -INFINITY;
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    return v;
-}
-
 // the block's tokens: the anchor, then mask tokens
 __global__ void k_embed(const uint8_t* E, int type, uint64_t rb, const int* meta, int mask, float* h) {
     const int anchor = meta[0];
@@ -125,43 +113,77 @@ __global__ void k_ring(float* kv, const float* kn, const int* meta, float* rk, f
     rv[((int64_t)h * RING + slot) * HD + threadIdx.x] = kv[(int64_t)r * 2 * NKV * HD + (NKV + h) * HD + threadIdx.x];
 }
 
-// Attention of block row r (position s + r), query head h, over the context rows of the window before the block
-// (positions p in (s + r - WIN, s)) and all of the block's rows. A block of 128 per (head, row).
-__global__ void __launch_bounds__(128) k_attn(const float* __restrict__ qkv, const float* __restrict__ rk,
-                                              const float* __restrict__ rv, const int* meta, float* __restrict__ out) {
-    const int s = meta[1];
-    __shared__ float q[HD], p[WIN + B];
-    const int h = blockIdx.x, r = blockIdx.y, kvh = h / (NH / NKV), t = threadIdx.x;
-    const int lo = max(0, s + r - WIN + 1), nctx = s - lo, nk = nctx + B;
-    q[t] = qkv[(int64_t)r * QKV + h * HD + t] * rsqrtf((float)HD);
-    __syncthreads();
-    for (int k = t; k < nk; k += 128) {
-        const float* kr = k < nctx ? rk + ((int64_t)kvh * RING + ((lo + k) & (RING - 1))) * HD
-                                   : qkv + (int64_t)(k - nctx) * QKV + (NH + kvh) * HD;
-        float a = 0.0f;
-        for (int d = 0; d < HD; d += 4) {
-            const float4 kv = *reinterpret_cast<const float4*>(kr + d);
-            a += q[d] * kv.x + q[d + 1] * kv.y + q[d + 2] * kv.z + q[d + 3] * kv.w;
+// Attention of the block's rows over the context rows of the window before the block (row r at position s + r sees
+// positions in (s + r - WIN, s)) and all of the block's rows, in chunks of ACH keys of the list [context from
+// s - WIN + 1, then the block]. Block (chunk, kv head) holds the chunk's K and V in shared memory and scores the
+// NH / NKV q heads x B rows that read that kv head, a warp a query, a lane a key; the merge combines the chunks.
+constexpr int ACH = 32, ARS = HD + 1, AMAXCH = (WIN - 1 + B + ACH - 1) / ACH, ARG = 2;  // ARG rows a block
+__global__ void __launch_bounds__(256)
+    k_attn_part(const float* __restrict__ qkv, const float* __restrict__ rk, const float* __restrict__ rv,
+                const int* meta, float* __restrict__ part) {
+    __shared__ float kvs[2 * ACH * ARS], qs[8][HD];
+    const int ch = blockIdx.x, kvh = blockIdx.y, s = meta[1], lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int lo = max(0, s - WIN + 1), nctx = s - lo, nk = nctx + B, k0 = ch * ACH;
+    if (k0 >= nk) return;
+    for (int i = threadIdx.x; i < ACH * HD; i += 256) {
+        const int c = i / HD, d = i % HD, k = k0 + c;
+        float kv = 0.0f, vv = 0.0f;
+        if (k < nctx) {
+            const int64_t at = ((int64_t)kvh * RING + ((lo + k) & (RING - 1))) * HD + d;
+            kv = rk[at];
+            vv = rv[at];
+        } else if (k < nk) {
+            kv = qkv[(int64_t)(k - nctx) * QKV + (NH + kvh) * HD + d];
+            vv = qkv[(int64_t)(k - nctx) * QKV + (NH + NKV + kvh) * HD + d];
         }
-        p[k] = a;
+        kvs[c * ARS + d] = kv;
+        kvs[(ACH + c) * ARS + d] = vv;
     }
     __syncthreads();
-    float m = -INFINITY;
-    for (int k = t; k < nk; k += 128) m = fmaxf(m, p[k]);
-    m = block_max(m);
-    float z = 0.0f;
-    for (int k = t; k < nk; k += 128) {
-        p[k] = __expf(p[k] - m);
-        z += p[k];
+    for (int qi = w; qi < (NH / NKV) * ARG; qi += 8) {
+        const int r = blockIdx.z * ARG + qi / (NH / NKV), h = kvh * (NH / NKV) + qi % (NH / NKV), k = k0 + lane;
+        __syncwarp();
+        for (int d = lane; d < HD; d += 32) qs[w][d] = qkv[(int64_t)r * QKV + h * HD + d] * rsqrtf((float)HD);
+        __syncwarp();
+        float sc = 0.0f;
+#pragma unroll 8
+        for (int d = 0; d < HD; ++d) sc += qs[w][d] * kvs[lane * ARS + d];
+        const bool vis = k < nk && (k >= nctx || lo + k > s + r - WIN);
+        sc = vis ? sc : -INFINITY;
+        float m = sc;
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const float pk = vis ? __expf(sc - m) : 0.0f;
+        const float l = warp_sum(pk);
+        float o4[HD / 32] = {};
+        for (int c = 0; c < ACH; ++c) {
+            const float pc = __shfl_sync(0xffffffffu, pk, c);
+#pragma unroll
+            for (int j = 0; j < HD / 32; ++j) o4[j] = fmaf(pc, kvs[(ACH + c) * ARS + lane + 32 * j], o4[j]);
+        }
+        float* out = part + (((int64_t)ch * NH + h) * B + r) * (HD + 2);
+        if (lane == 0) {
+            out[0] = m;
+            out[1] = l;
+        }
+#pragma unroll
+        for (int j = 0; j < HD / 32; ++j) out[2 + lane + 32 * j] = o4[j];
     }
-    z = block_sum(z);
-    float o = 0.0f;
-    for (int k = 0; k < nk; ++k) {
-        const float* vr = k < nctx ? rv + ((int64_t)kvh * RING + ((lo + k) & (RING - 1))) * HD
-                                   : qkv + (int64_t)(k - nctx) * QKV + (NH + NKV + kvh) * HD;
-        o = fmaf(p[k], vr[t], o);
+}
+
+__global__ void k_attn_merge(const float* __restrict__ part, const int* meta, float* __restrict__ out) {
+    const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x, s = meta[1];
+    const int nk = s - max(0, s - WIN + 1) + B, nch = (nk + ACH - 1) / ACH;
+    auto at = [&](int ch) { return part + (((int64_t)ch * NH + h) * B + r) * (HD + 2); };
+    float M = -INFINITY;
+    for (int ch = 0; ch < nch; ++ch) M = fmaxf(M, at(ch)[0]);
+    float L = 0.0f, o = 0.0f;
+    for (int ch = 0; ch < nch; ++ch) {
+        const float* p = at(ch);
+        const float wgt = p[0] == -INFINITY ? 0.0f : __expf(p[0] - M);
+        L += p[1] * wgt;
+        o = fmaf(p[2 + d], wgt, o);
     }
-    out[(int64_t)r * NH * HD + h * HD + t] = o / z;
+    out[(int64_t)r * NH * HD + h * HD + d] = o / L;
 }
 
 // The 16 largest of n values (ties to the lower index) of block (row, part): values v + (row * parts + part) * n with
@@ -298,7 +320,8 @@ struct Drafter::Impl {
     __nv_bfloat16 *pred, *succ;
     int32_t* vocab;
     QAct qt, qa;
-    float *fcy, *cxn, *kvy, *h, *xn, *dyn, *xc, *qkvy, *att, *o, *gu, *mlp, *fn, *logits, *partv, *topv, *hsel, *probs;
+    float *fcy, *cxn, *kvy, *h, *xn, *dyn, *xc, *qkvy, *att, *o, *gu, *mlp, *fn, *logits, *partv, *topv, *hsel, *probs,
+        *apart;
     int32_t *parti, *topt, *drafts;
     // the round's scalars on the device ([0] anchor, [1] its position, [2] the first context row's position), staged
     // through pinned memory; the drafter's own stream and the graphs of a draft and of a context update of n rows
@@ -465,6 +488,7 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg) : p_(new Impl
     I.fn = I.dalloc<float>(B * N);
     I.logits = I.dalloc<float>((size_t)ND * I.nvocab);
     I.partv = I.dalloc<float>(ND * TOPP * TOPK);
+    I.apart = I.dalloc<float>((size_t)AMAXCH * NH * B * (HD + 2));
     I.parti = I.dalloc<int32_t>(ND * TOPP * TOPK);
     I.topv = I.dalloc<float>(ND * TOPK);
     I.topt = I.dalloc<int32_t>(ND * TOPK);
@@ -529,7 +553,8 @@ void Drafter::Impl::record_draft() {
         quantize_act(xc, B, N, qa, ds);
         mmv_q8(y.qkv, QKV, N, qa, qkvy, ds);
         k_qk<<<dim3(B, NH + NKV), HD, 0, ds>>>(qkvy, y.qn, y.kn, meta);
-        k_attn<<<dim3(NH, B), 128, 0, ds>>>(qkvy, y.rk, y.rv, meta, att);
+        k_attn_part<<<dim3(AMAXCH, NKV, B / ARG), 256, 0, ds>>>(qkvy, y.rk, y.rv, meta, apart);
+        k_attn_merge<<<dim3(NH, B), HD, 0, ds>>>(apart, meta, att);
         quantize_act(att, B, NH * HD, qa, ds);
         mmv_q8(y.o, N, NH * HD, qa, o, ds);
         k_conv<<<dim3(B, N / 256), 256, 0, ds>>>(o, dyn, CS / 2, y.abase + 2 * N, h, h);
