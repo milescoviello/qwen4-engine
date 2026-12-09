@@ -11,6 +11,7 @@ constexpr int NE = 2048, HC = 4, HCD = NE * HC, LR = 256, INJ = LR + HC;
 constexpr int KH = 16, VH = 32, HD = 128, QKV = 2 * KH * HD + VH * HD, QKVZ = QKV + VH * HD;
 constexpr int AH = 16, AKV = 2, AD = 256, NROT = 64;
 constexpr int IH = 4, ID = 128, IGROUP = 4;
+constexpr int MAXQT = 16;  // most tokens a window
 }  // namespace geo
 
 void op_embed(const uint8_t* E, int type, uint64_t row_bytes, const int32_t* tokens, int T, float* res,
@@ -38,8 +39,11 @@ void op_rms_heads(float* x, int tok_stride, int head_stride, int n, int heads, c
 /// NeoX rope on the first NROT dims of each head at the token's position
 void op_rope(float* x, int tok_stride, int head_stride, int heads, const int* pos, int T, cudaStream_t st);
 /// causal attention of the window's tokens over cells 0..pos+t (at most max_cells), times sigmoid(gate)
-void op_attention(const float* qg, const float* Kc, const float* Vc, const int* pos, int max_cells, int T, float* out,
-                  cudaStream_t st);
+/// Floats of the chunk partials op_attention needs for max_cells cells.
+uint64_t attn_part_floats(int max_cells);
+/// The window's gated attention over the cache: token t (at pos + t) sees cells <= pos + t.
+void op_attention(const float* qg, const float* Kc, const float* Vc, const int* pos, int max_cells, int T, float* part,
+                  float* out, cudaStream_t st);
 /// cache rows [pos, pos + T) = src
 void op_store_rows(const float* src, float* cache, int width, const int* pos, int T, cudaStream_t st);
 /// out[r] = the index of the largest of x[r][0..n) (ties to the lower index)

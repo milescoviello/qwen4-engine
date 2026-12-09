@@ -122,6 +122,12 @@ int main(int argc, char** argv) {
     std::printf("verify GPU %.2f ms a round; windows:", vgpu / rounds);
     for (int t = 1; t <= 8; ++t) std::printf(" T%d=%d", t, vT[t]);
     std::printf("\n");
+    if (const char* dump = std::getenv("Q4_SPEC_DUMP")) {  // the plain greedy tokens, to compare builds
+        std::FILE* df = std::fopen(dump, "w");
+        if (df == nullptr) throw std::runtime_error(std::string("q4spec: cannot write ") + dump);
+        for (int i = 0; i < n; ++i) std::fprintf(df, i ? ",%d" : "%d", ref[i]);
+        std::fclose(df);
+    }
     const bool ok = same == n;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
