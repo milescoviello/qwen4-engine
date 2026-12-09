@@ -125,19 +125,31 @@ __global__ void __launch_bounds__(256)
     const int ch = blockIdx.x, kvh = blockIdx.y, s = meta[1], lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const int lo = max(0, s - WIN + 1), nctx = s - lo, nk = nctx + B, k0 = ch * ACH;
     if (k0 >= nk) return;
-    for (int i = threadIdx.x; i < ACH * HD; i += 256) {
-        const int c = i / HD, d = i % HD, k = k0 + c;
-        float kv = 0.0f, vv = 0.0f;
-        if (k < nctx) {
-            const int64_t at = ((int64_t)kvh * RING + ((lo + k) & (RING - 1))) * HD + d;
-            kv = rk[at];
-            vv = rv[at];
-        } else if (k < nk) {
-            kv = qkv[(int64_t)(k - nctx) * QKV + (NH + kvh) * HD + d];
-            vv = qkv[(int64_t)(k - nctx) * QKV + (NH + NKV + kvh) * HD + d];
+    {
+        // the chunk's K and V rows as float4, all of a thread's loads issued before the stores
+        constexpr int PER = ACH * HD / 4 / 256;
+        float4 kr[PER], vr[PER];
+#pragma unroll
+        for (int u = 0; u < PER; ++u) {
+            const int i = threadIdx.x + 256 * u, c = i / (HD / 4), d4 = i % (HD / 4), k = k0 + c;
+            const float4* ks =
+                reinterpret_cast<const float4*>(k < nctx ? rk + ((int64_t)kvh * RING + ((lo + k) & (RING - 1))) * HD
+                                                         : qkv + (int64_t)(k - nctx) * QKV + (NH + kvh) * HD);
+            const float4* vs =
+                reinterpret_cast<const float4*>(k < nctx ? rv + ((int64_t)kvh * RING + ((lo + k) & (RING - 1))) * HD
+                                                         : qkv + (int64_t)(k - nctx) * QKV + (NH + NKV + kvh) * HD);
+            const bool in = k < nk;
+            kr[u] = in ? ks[d4] : make_float4(0.f, 0.f, 0.f, 0.f);
+            vr[u] = in ? vs[d4] : make_float4(0.f, 0.f, 0.f, 0.f);
         }
-        kvs[c * ARS + d] = kv;
-        kvs[(ACH + c) * ARS + d] = vv;
+#pragma unroll
+        for (int u = 0; u < PER; ++u) {
+            const int i = threadIdx.x + 256 * u, c = i / (HD / 4), d = 4 * (i % (HD / 4));
+            float* kd = kvs + c * ARS + d;
+            float* vd = kvs + (ACH + c) * ARS + d;
+            kd[0] = kr[u].x, kd[1] = kr[u].y, kd[2] = kr[u].z, kd[3] = kr[u].w;
+            vd[0] = vr[u].x, vd[1] = vr[u].y, vd[2] = vr[u].z, vd[3] = vr[u].w;
+        }
     }
     __syncthreads();
     for (int qi = w; qi < (NH / NKV) * ARG; qi += 8) {
