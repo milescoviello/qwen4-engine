@@ -115,27 +115,32 @@ struct Engine::Impl {
 
     const float* f32(const Weight& w) const { return reinterpret_cast<const float*>(w.d); }
 
-    /// y[t][o] = W[o] . x[t] for the window
+    static bool int8_input(const Weight& w) {
+        return w.type == (int)TensorType::IQ4_XS || w.type == (int)TensorType::Q5_K || w.type == (int)TensorType::Q6_K;
+    }
+    // the window's activations in the form w's kernel reads (qa for the int8 kernels, ba for BF16)
+    void prep(const Weight& w, const float* x, int T) {
+        if (int8_input(w))
+            quantize_act(x, T, w.K, qa, st);
+        else if (w.type == (int)TensorType::BF16)
+            prep_bf16(x, T, w.K, ba, st);
+        else
+            throw std::runtime_error("engine: matmul on an unsupported type");
+    }
+    /// y[t][o] = W[o] . x[t] for the activations of the last prep
+    void apply(const Weight& w, float* y) {
+        if (w.type == (int)TensorType::IQ4_XS)
+            mmv_iq4xs(w.d, w.rows, w.K, qa, y, st);
+        else if (w.type == (int)TensorType::Q5_K)
+            mmv_q5k(w.d, w.rows, w.K, qa, y, st);
+        else if (w.type == (int)TensorType::Q6_K)
+            mmv_q6k(w.d, w.rows, w.K, qa, y, st);
+        else
+            mmv_bf16(reinterpret_cast<const uint16_t*>(w.d), w.rows, w.K, ba, y, bscratch, st);
+    }
     void matmul(const Weight& w, const float* x, int T, float* y) {
-        switch ((TensorType)w.type) {
-            case TensorType::IQ4_XS:
-            case TensorType::Q5_K:
-            case TensorType::Q6_K:
-                quantize_act(x, T, w.K, qa, st);
-                if (w.type == (int)TensorType::IQ4_XS)
-                    mmv_iq4xs(w.d, w.rows, w.K, qa, y, st);
-                else if (w.type == (int)TensorType::Q5_K)
-                    mmv_q5k(w.d, w.rows, w.K, qa, y, st);
-                else
-                    mmv_q6k(w.d, w.rows, w.K, qa, y, st);
-                return;
-            case TensorType::BF16:
-                prep_bf16(x, T, w.K, ba, st);
-                mmv_bf16(reinterpret_cast<const uint16_t*>(w.d), w.rows, w.K, ba, y, bscratch, st);
-                return;
-            default:
-                throw std::runtime_error("engine: matmul on an unsupported type");
-        }
+        prep(w, x, T);
+        apply(w, y);
     }
 
     void hc(const Weight& norm, const Weight& down, const Weight& up, int T) {
@@ -198,17 +203,19 @@ struct Engine::Impl {
     }
 
     void qsa(Layer& l, int il, int T) {
-        matmul(l.wq, mixed, T, qg);
-        matmul(l.wk, mixed, T, kk);
-        matmul(l.wv, mixed, T, vv);
+        prep(l.wq, mixed, T);
+        apply(l.wq, qg);
+        apply(l.wk, kk);
+        apply(l.wv, vv);
         op_rms_heads(qg, AH * 2 * AD, 2 * AD, AD, AH, f32(l.qn), T, st);
         op_rms_heads(kk, AKV * AD, AD, AD, AKV, f32(l.kn), T, st);
         op_rope(qg, AH * 2 * AD, 2 * AD, AH, pos_dev, T, st);
         op_rope(kk, AKV * AD, AD, AKV, pos_dev, T, st);
         op_store_rows(kk, Kc[il], AKV * AD, pos_dev, T, st);
         op_store_rows(vv, Vc[il], AKV * AD, pos_dev, T, st);
-        matmul(l.iq, mixed, T, iqb);
-        matmul(l.ik, mixed, T, ikb);
+        prep(l.iq, mixed, T);
+        apply(l.iq, iqb);
+        apply(l.ik, ikb);
         op_rms_heads(iqb, IH * ID, ID, ID, IH, f32(l.iqn), T, st);
         op_rope(iqb, IH * ID, ID, IH, pos_dev, T, st);
         op_store_rows(ikb, raw_k[il], ID, pos_dev, T, st);
@@ -309,6 +316,11 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             l.ik = I.load(b + "indexer.k_proj.weight");
             l.iqn = I.load(b + "indexer.q_norm.weight");
             l.ikn = I.load(b + "indexer.k_norm.weight");
+            // q/k/v share one quantized input, the indexer pair one BF16 input
+            if (!Impl::int8_input(l.wq) || !Impl::int8_input(l.wk) || !Impl::int8_input(l.wv) ||
+                l.iq.type != (int)TensorType::BF16 || l.ik.type != (int)TensorType::BF16 || l.wk.K != l.wq.K ||
+                l.wv.K != l.wq.K || l.ik.K != l.iq.K)
+                throw std::runtime_error("engine: unexpected attention projection types in " + b);
         }
         if (I.f.find(b + "ple_key.weight")) {
             l.ple = true;
