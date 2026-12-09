@@ -1,6 +1,8 @@
 // q4spec: greedy decoding with the DFlash2 drafter against plain greedy decoding of the same prompt; the two must
 // give the same tokens. Prints tokens per round and tok/s.
-//   q4spec MODEL.gguf PACK VOCAB PROMPT.ids N
+//   q4spec MODEL.gguf PACK VOCAB PROMPT.ids N [CONTINUATION.ids]
+// With a continuation the drafts are judged against it instead of the engine's argmax (a replay: the same text and
+// the same rounds whatever the rounding of this build), for comparing speed across builds.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -52,6 +54,8 @@ int main(int argc, char** argv) {
     }
     const std::vector<int32_t> prompt = read_ids(argv[4]);
     const int n = std::atoi(argv[5]);
+    const std::vector<int32_t> cont = argc > 6 ? read_ids(argv[6]) : std::vector<int32_t>{};
+    if (!cont.empty() && (int)cont.size() < n) throw std::runtime_error("q4spec: the continuation is shorter than N");
     // drafts are verified up to the first one the selector gives less than this probability
     const float conf = std::getenv("Q4_DRAFT_CONF") ? (float)std::atof(std::getenv("Q4_DRAFT_CONF")) : 0.4f;
     bool perturb = std::getenv("Q4_PERTURB") != nullptr;
@@ -78,6 +82,7 @@ int main(int argc, char** argv) {
     // with the drafter
     e.reset();
     std::vector<int32_t> out{prefill(e, prompt, &d)};
+    if (!cont.empty()) out[0] = cont[0];
     int s = (int)prompt.size(), rounds = 0, drafted = 0;
     double vgpu = 0;
     int vT[9] = {};
@@ -95,6 +100,8 @@ int main(int argc, char** argv) {
         e.argmax(a);
         vgpu += e.last_gpu_ms();
         vT[k + 1] += 1;
+        if (!cont.empty())  // replay: the target's choice is the continuation's next token
+            for (int i = 0; i <= k; ++i) a[i] = cont[std::min((int)out.size() + i, n - 1)];
         int m = 0;
         while (m < k && a[m] == dr[m]) ++m;
         if (perturb && m < k) {
@@ -128,7 +135,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < n; ++i) std::fprintf(df, i ? ",%d" : "%d", ref[i]);
         std::fclose(df);
     }
-    const bool ok = same == n;
+    const bool ok = cont.empty() ? same == n : true;
+    if (!cont.empty()) std::printf("replay of the given continuation: no equality check\n");
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
