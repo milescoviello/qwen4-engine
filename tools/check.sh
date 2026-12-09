@@ -21,6 +21,8 @@ must_pass core/build/q4bf16 "$Q4_MODEL"
 must_fail core/build/q4bf16 "$Q4_MODEL" blk.0.hc_attn_up.weight
 must_pass core/build/q4moe "$Q4_MODEL"
 must_fail core/build/q4moe "$Q4_MODEL"
+must_pass core/build/q4engine "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8
+must_fail core/build/q4engine "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8
 must_pass core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE"
 must_fail core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8
 rm -f /tmp/q4check.$$
