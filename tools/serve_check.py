@@ -2,13 +2,16 @@
 """End-to-end check of q4serve: starts it on a free port and tests the Anthropic Messages API it serves.
 
 Greedy replies are the same streamed and not, repeated (from the cache), and four at once in batched sessions;
-a tool call comes back as a typed tool_use block; a client that goes away frees its session.
+a tool call comes back as a typed tool_use block; a client that goes away frees its session; the panel's page, its
+request record and its chats on disk work.
 Usage: serve_check.py Q4SERVE (with Q4_MODEL, Q4_DF2 and Q4_DF2_VOCAB set).
 """
 
 import http.client
 import json
+import tempfile
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -25,7 +28,8 @@ def free_port():
 class Server:
     def __init__(self, binary):
         self.port = free_port()
-        env = dict(os.environ, Q4_PORT=str(self.port), Q4_SESSIONS="4", Q4_CTX="65536")
+        self.chats = tempfile.mkdtemp(prefix="q4chats")
+        env = dict(os.environ, Q4_PORT=str(self.port), Q4_SESSIONS="4", Q4_CTX="65536", Q4_CHATS=self.chats)
         self.proc = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         self.log = []
         threading.Thread(target=self._drain, daemon=True).start()
@@ -51,11 +55,18 @@ class Server:
         c.request("GET", path)
         return json.loads(c.getresponse().read())
 
-    def post(self, path, body):
+    def post(self, path, body, method="POST"):
         c = self.conn()
-        c.request("POST", path, json.dumps(body), {"content-type": "application/json"})
+        c.request(method, path, json.dumps(body), {"content-type": "application/json"})
         r = c.getresponse()
-        return r.status, json.loads(r.read())
+        data = r.read()
+        return r.status, json.loads(data) if data else None
+
+    def call(self, method, path):
+        c = self.conn()
+        c.request(method, path)
+        r = c.getresponse()
+        return r.status, r.read()
 
     def stream(self, body, stop_after=None):
         """The SSE events of a streamed request as (name, data); with stop_after, hangs up after that many."""
@@ -179,10 +190,24 @@ def main():
         check("a client that hangs up frees its session", not any(s["busy"] for s in srv.get("/v1/status")["sessions"]))
         st, d = srv.post("/v1/messages", req)
         check("serving after a hang-up", text_of(d["content"]) == text_of(a["content"]))
+        st, page = srv.call("GET", "/")
+        check("the panel page", st == 200 and b"<title>q4serve</title>" in page)
+        reqs = srv.get("/v1/status")["requests"]
+        ok = len(reqs) >= 8 and reqs[0]["input"] > 0 and "stop" in reqs[0]
+        check("the panel's request record", ok, str(reqs[:1]))
+        chat = {"id": "t-1", "title": "a test", "updated": 1, "messages": [{"role": "user", "content": "hi"}]}
+        st, _ = srv.post("/panel/chats/t-1", chat, "PUT")
+        check("a chat saves", st == 204 and os.path.exists(os.path.join(srv.chats, "t-1.json")))
+        lst = srv.get("/panel/chats")
+        check("the chat list", lst == [{"id": "t-1", "title": "a test", "updated": 1, "messages": 1}], str(lst))
+        check("a chat reads back", srv.get("/panel/chats/t-1") == chat)
+        check("a bad chat id is refused", srv.post("/panel/chats/..%2Fx", chat, "PUT")[0] in (400, 404))
+        check("a chat deletes", srv.call("DELETE", "/panel/chats/t-1")[0] == 204 and srv.get("/panel/chats") == [])
         log = "".join(srv.log)
         check("the log holds no message text", "lighthouse" not in log and "Paris" not in log)
     finally:
         srv.stop()
+        shutil.rmtree(srv.chats, ignore_errors=True)
     print("serve_check: ok")
 
 

@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>q4serve</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  --bg: #0e1014; --panel: #161920; --line: #262a33; --text: #d8dbe2; --dim: #8a909c; --accent: #8fb4ff;
+  --good: #7fd49b; --warn: #e6c36a; --bad: #ef7f7f; --mono: ui-monospace, "JetBrains Mono", Menlo, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+header { display: flex; align-items: center; gap: 18px; padding: 0 18px; height: 52px;
+  border-bottom: 1px solid var(--line); }
+header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .02em; }
+header .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); display: inline-block; }
+header .dot.on { background: var(--good); }
+header .stat { color: var(--dim); font-family: var(--mono); font-size: 12px; }
+header .stat b { color: var(--text); font-weight: 600; }
+nav { margin-left: auto; display: flex; gap: 4px; }
+nav button, .btn { background: none; border: 1px solid var(--line); color: var(--dim); padding: 5px 12px;
+  border-radius: 6px; cursor: pointer; font: inherit; }
+nav button.on, .btn:hover { color: var(--text); border-color: #3a404c; background: var(--panel); }
+main { padding: 16px 18px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+.card h3 { margin: 0 0 8px; font-size: 12px; color: var(--dim); font-weight: 500; text-transform: uppercase;
+  letter-spacing: .06em; display: flex; justify-content: space-between; }
+.pill { font-size: 11px; padding: 1px 8px; border-radius: 10px; text-transform: none; letter-spacing: 0;
+  background: #20242c; color: var(--dim); }
+.pill.gen { background: #1d3326; color: var(--good); }
+.pill.read { background: #332d1a; color: var(--warn); }
+.big { font-family: var(--mono); font-size: 22px; }
+.small { font-family: var(--mono); font-size: 12px; color: var(--dim); }
+.bar { height: 6px; background: #20242c; border-radius: 3px; margin: 8px 0 4px; overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--accent); width: 0; }
+section { margin-top: 16px; }
+section > h2 { font-size: 12px; color: var(--dim); font-weight: 500; text-transform: uppercase; letter-spacing: .06em;
+  margin: 0 0 8px; }
+canvas { width: 100%; height: 160px; display: block; }
+table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--line); }
+th { color: var(--dim); font-weight: 500; }
+th:first-child, td:first-child, td.l { text-align: left; }
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--dim); margin-bottom: 6px; }
+.legend i { display: inline-block; width: 10px; height: 3px; vertical-align: middle; margin-right: 5px; }
+#chat { display: none; height: calc(100vh - 52px); }
+#chat.on { display: grid; grid-template-columns: 240px 1fr; }
+#chats { border-right: 1px solid var(--line); overflow-y: auto; padding: 10px; }
+#chats .item { padding: 7px 9px; border-radius: 6px; cursor: pointer; color: var(--dim); display: flex;
+  justify-content: space-between; gap: 6px; }
+#chats .item:hover, #chats .item.on { background: var(--panel); color: var(--text); }
+#chats .item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#chats .item button { background: none; border: none; color: var(--dim); cursor: pointer; visibility: hidden; }
+#chats .item:hover button { visibility: visible; }
+#talk { display: flex; flex-direction: column; min-width: 0; }
+#msgs { flex: 1; overflow-y: auto; padding: 18px 24px; }
+.msg { max-width: 860px; margin: 0 auto 16px; white-space: pre-wrap; word-wrap: break-word; }
+.msg.user { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; }
+.msg details { color: var(--dim); margin-bottom: 8px; font-size: 13px; }
+.msg summary { cursor: pointer; }
+.msg .meta { font-family: var(--mono); font-size: 11px; color: var(--dim); margin-top: 4px; }
+.msg.err { color: var(--bad); }
+#compose { border-top: 1px solid var(--line); padding: 12px 24px; }
+#compose .row { max-width: 860px; margin: 0 auto; display: flex; gap: 8px; align-items: flex-end; }
+textarea { flex: 1; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
+  padding: 9px 12px; font: inherit; resize: none; min-height: 42px; max-height: 240px; }
+select, input[type=number] { background: var(--panel); color: var(--text); border: 1px solid var(--line);
+  border-radius: 6px; padding: 5px; font: inherit; }
+#compose .opts { max-width: 860px; margin: 6px auto 0; display: flex; gap: 12px; font-size: 12px; color: var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="dot" id="dot"></span> q4serve</h1>
+  <span class="stat" id="model"></span>
+  <span class="stat">out <b id="rate">0</b> tok/s</span>
+  <span class="stat">read <b id="rrate">0</b> tok/s</span>
+  <span class="stat">busy <b id="busy">0</b>, queued <b id="queued">0</b></span>
+  <span class="stat">up <b id="up">-</b></span>
+  <nav><button id="tab-panel" class="on">Panel</button><button id="tab-chat">Chat</button></nav>
+</header>
+<main id="panel">
+  <div class="grid" id="sessions"></div>
+  <section class="card">
+    <div class="legend"><span><i style="background:var(--accent)"></i>generated tok/s</span>
+      <span><i style="background:var(--warn)"></i>prompt read tok/s (/10)</span></div>
+    <canvas id="chart"></canvas>
+  </section>
+  <section>
+    <h2>Recent requests</h2>
+    <div class="card"><table>
+      <thead><tr><th>time</th><th>prompt</th><th>cached</th><th>read in</th><th>out</th><th>tok/s</th>
+        <th>stop</th></tr></thead>
+      <tbody id="reqs"></tbody>
+    </table></div>
+  </section>
+</main>
+<div id="chat">
+  <aside id="chats"><button class="btn" id="new" style="width:100%;margin-bottom:8px">New chat</button>
+    <div id="list"></div></aside>
+  <div id="talk">
+    <div id="msgs"></div>
+    <div id="compose">
+      <div class="row">
+        <textarea id="input" rows="1" placeholder="Message (Enter sends, Shift+Enter: new line)"></textarea>
+        <button class="btn" id="send">Send</button></div>
+      <div class="opts">
+        <label>thinking <select id="effort"><option>off</option><option>low</option>
+          <option selected>high</option><option>max</option></select></label>
+        <label>temperature
+          <input type="number" id="temp" value="1" min="0" max="2" step="0.1" style="width:64px"></label>
+        <span id="chatmeta"></span>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text; return e; };
+const k = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n);
+const dur = (s) => s < 120 ? s.toFixed(0) + " s"
+  : s < 7200 ? (s / 60).toFixed(0) + " min" : (s / 3600).toFixed(1) + " h";
+
+// panel
+const hist = [];
+let last = null;
+function sessionCard(i, s, max) {
+  const c = el("div", "card");
+  const h = el("h3", null, "session " + i);
+  const state = s.busy ? (s.reading > 0 ? "reading " + k(s.reading) : "generating") : "idle";
+  h.append(el("span", "pill" + (s.busy ? (s.reading > 0 ? " read" : " gen") : ""), state));
+  c.append(h, el("div", "big", s.busy && s.reading === 0 ? s.tok_s.toFixed(0) + " tok/s" : k(s.position)));
+  const bar = el("div", "bar"), fill = el("i");
+  fill.style.width = (100 * s.position / max).toFixed(2) + "%";
+  bar.append(fill);
+  const note = k(s.position) + " / " + k(max) + " cells" + (s.busy ? ", " + s.generated + " out" : "");
+  c.append(bar, el("div", "small", note));
+  return c;
+}
+function draw() {
+  const cv = $("chart"), r = devicePixelRatio || 1;
+  cv.width = cv.clientWidth * r; cv.height = cv.clientHeight * r;
+  const g = cv.getContext("2d"), w = cv.width, h = cv.height;
+  g.clearRect(0, 0, w, h);
+  const top = Math.max(100, ...hist.map((p) => Math.max(p.g, p.r / 10))) * 1.15;
+  g.strokeStyle = "#262a33"; g.fillStyle = "#8a909c"; g.font = 11 * r + "px monospace"; g.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = h - (h - 4 * r) * i / 4 - 2 * r;
+    g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke();
+    if (i) g.fillText(Math.round(top * i / 4), 4 * r, y + 12 * r);
+  }
+  for (const [key, color, div] of [["r", "#e6c36a", 10], ["g", "#8fb4ff", 1]]) {
+    g.strokeStyle = color; g.lineWidth = 2 * r; g.beginPath();
+    hist.forEach((p, i) => { const x = w * i / 119, y = h - (h - 4 * r) * (p[key] / div) / top - 2 * r;
+      i ? g.lineTo(x, y) : g.moveTo(x, y); });
+    g.stroke();
+  }
+}
+async function poll() {
+  try {
+    const st = await (await fetch("/v1/status")).json();
+    const t = performance.now() / 1000;
+    let gr = 0, rr = 0;
+    if (last) { const dt = t - last.t; gr = (st.generated - last.g) / dt; rr = (st.read - last.r) / dt; }
+    last = { t, g: st.generated, r: st.read };
+    hist.push({ g: gr, r: rr }); if (hist.length > 120) hist.shift();
+    $("dot").className = "dot on";
+    $("model").textContent = st.model + ", " + st.concurrency.serving + " x " + k(st.max_context) +
+      (st.vram_cells ? " (" + k(st.vram_cells) + " in VRAM)" : "");
+    $("rate").textContent = gr.toFixed(0); $("rrate").textContent = rr.toFixed(0);
+    $("busy").textContent = st.concurrency.busy; $("queued").textContent = st.concurrency.queued;
+    $("up").textContent = dur(st.uptime_s);
+    $("sessions").replaceChildren(...st.sessions.map((s, i) => sessionCard(i, s, st.max_context)));
+    $("reqs").replaceChildren(...st.requests.map((q) => {
+      const tr = el("tr");
+      const cells = [new Date(q.at_ms).toLocaleTimeString(), k(q.input),
+        (100 * q.cached / Math.max(q.input, 1)).toFixed(0) + "%", q.prefill_s.toFixed(2) + " s", q.output,
+        (q.output / Math.max(q.decode_s, 1e-3)).toFixed(0), q.stop];
+      cells.forEach((c, i) => tr.append(el("td", i === 6 ? "l" : null, String(c))));
+      return tr;
+    }));
+    draw();
+  } catch (e) { $("dot").className = "dot"; }
+}
+setInterval(poll, 1000); poll();
+
+// tabs
+for (const [btn, show] of [["tab-panel", "panel"], ["tab-chat", "chat"]]) {
+  $(btn).onclick = () => {
+    $("panel").style.display = show === "panel" ? "" : "none";
+    $("chat").className = show === "chat" ? "on" : "";
+    $("tab-panel").className = show === "panel" ? "on" : ""; $("tab-chat").className = show === "chat" ? "on" : "";
+    if (show === "chat") loadList();
+  };
+}
+
+// chat
+let chat = null, busy = null;
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+async function loadList() {
+  const list = await (await fetch("/panel/chats")).json();
+  $("list").replaceChildren(...list.map((c) => {
+    const it = el("div", "item" + (chat && chat.id === c.id ? " on" : ""));
+    const del = el("button", null, "x"); del.title = "delete";
+    del.onclick = async (ev) => { ev.stopPropagation();
+      if (!confirm("Delete this chat?")) return;
+      await fetch("/panel/chats/" + c.id, { method: "DELETE" });
+      if (chat && chat.id === c.id) startChat(); loadList(); };
+    it.append(el("span", null, c.title || "untitled"), del);
+    it.onclick = () => openChat(c.id);
+    return it;
+  }));
+}
+function startChat() { chat = { id: newId(), title: "", updated: Date.now(), messages: [] }; render(); }
+async function openChat(id) { chat = await (await fetch("/panel/chats/" + id)).json(); render(); loadList(); }
+async function save() {
+  chat.updated = Date.now();
+  await fetch("/panel/chats/" + chat.id, { method: "PUT", headers: { "content-type": "application/json" },
+    body: JSON.stringify(chat) });
+}
+function bubble(m) {
+  const d = el("div", "msg " + m.role);
+  if (typeof m.content === "string") { d.textContent = m.content; return d; }
+  for (const b of m.content) {
+    if (b.type === "thinking" && b.thinking) {
+      const det = el("details"); det.append(el("summary", null, "thinking"), el("div", null, b.thinking));
+      d.append(det);
+    } else if (b.type === "text") d.append(el("div", null, b.text));
+  }
+  if (m.meta) d.append(el("div", "meta", m.meta));
+  return d;
+}
+function render() { $("msgs").replaceChildren(...chat.messages.map(bubble)); $("msgs").scrollTop = 1e9; }
+async function send() {
+  const text = $("input").value.trim();
+  if (!text || busy) return;
+  $("input").value = ""; grow();
+  chat.messages.push({ role: "user", content: text });
+  if (!chat.title) chat.title = text.slice(0, 60);
+  const reply = { role: "assistant", content: [] };
+  const view = el("div", "msg assistant"); render(); $("msgs").append(view);
+  const effort = $("effort").value, body = { model: "q4", max_tokens: 32000, stream: true,
+    temperature: Number($("temp").value), messages: chat.messages.map(({ role, content }) => ({ role, content })) };
+  if (effort === "off") body.thinking = { type: "disabled" }; else body.output_config = { effort };
+  busy = new AbortController(); $("send").textContent = "Stop";
+  const t0 = performance.now(); let n = 0, tFirst = 0;
+  try {
+    const r = await fetch("/v1/messages", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(body), signal: busy.signal });
+    if (!r.ok) throw new Error((await r.json()).error.message);
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = "", cur = null, curEl = null;
+    for (;;) {
+      const { value, done } = await rd.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const ev = buf.slice(0, i); buf = buf.slice(i + 2);
+        const line = ev.split("\n").find((l) => l.startsWith("data: ")); if (!line) continue;
+        const d = JSON.parse(line.slice(6));
+        if (d.type === "content_block_start") {
+          cur = d.content_block.type === "thinking" ? { type: "thinking", thinking: "", signature: "q4" }
+            : { type: "text", text: "" };
+          reply.content.push(cur);
+          if (cur.type === "thinking") { const det = el("details"); det.open = true;
+            det.append(el("summary", null, "thinking")); curEl = el("div"); det.append(curEl); view.append(det); }
+          else { curEl = el("div"); view.append(curEl); }
+        } else if (d.type === "content_block_delta" && cur) {
+          const s = d.delta.thinking || d.delta.text || "";
+          if (!tFirst) tFirst = performance.now();
+          n++; cur[cur.type] += s; curEl.textContent += s;
+          $("msgs").scrollTop = 1e9;
+        } else if (d.type === "content_block_stop") {
+          if (cur && cur.type === "thinking") curEl.parentElement.open = false;
+          cur = null;
+        } else if (d.type === "message_delta") n = d.usage.output_tokens;
+        else if (d.type === "error") throw new Error(d.error.message);
+      }
+    }
+    const s = (performance.now() - (tFirst || t0)) / 1000;
+    reply.meta = n + " tokens, " + (n / Math.max(s, 1e-3)).toFixed(0) + " tok/s, first token after " +
+      (((tFirst || performance.now()) - t0) / 1000).toFixed(2) + " s";
+  } catch (e) {
+    if (e.name !== "AbortError") view.append(el("div", "msg err", String(e.message || e)));
+    reply.meta = "stopped";
+  }
+  busy = null; $("send").textContent = "Send";
+  if (reply.content.length) chat.messages.push(reply); else { chat.messages.pop(); $("input").value = text; grow(); }
+  render(); await save(); loadList();
+}
+function grow() {
+  const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 240) + "px";
+}
+$("input").addEventListener("input", grow);
+$("input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+});
+$("send").onclick = () => busy ? busy.abort() : send();
+$("new").onclick = () => { startChat(); loadList(); };
+startChat();
+</script>
+</body>
+</html>

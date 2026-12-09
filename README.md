@@ -20,7 +20,9 @@ rules for working here.
 - `crates/server` (`q4serve`): the Anthropic Messages API (streaming, thinking, tool use) for Claude Code, four
   sessions batched, each request on the session holding the longest shared prefix. `Q4_MODEL`, `Q4_DF2` and
   `Q4_DF2_VOCAB` name the files; `Q4_PORT` (8092), `Q4_SESSIONS` (4), `Q4_CTX` (cells a session, 262144) and
-  `Q4_VRAM_CELLS` set it up. `crates/q4sys` binds the C interface.
+  `Q4_VRAM_CELLS` set it up. Its control panel is at `/`: sessions, speed, recent requests (counts only) and a chat
+  whose conversations are saved in `Q4_CHATS` (default `$XDG_DATA_HOME/q4serve/chats`); other clients' requests stay
+  in memory. `crates/q4sys` binds the C interface.
 - `tools/check.sh`: the full local check; needs `Q4_MODEL` (the GGUF), `Q4_DF2` (the drafter pack), `Q4_DF2_VOCAB`
   (the drafter head's token ids), the oracle dumps (`Q4_ORACLE_DIR` and `Q4_ORACLE_LONG`, made by `oracle/run.sh`) and
   a python with PyTorch (`Q4_TRAIN_PYTHON`).

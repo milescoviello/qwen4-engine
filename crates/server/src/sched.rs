@@ -47,6 +47,9 @@ pub struct SessionStat {
 pub struct Stats {
     pub sessions: Vec<SessionStat>,
     pub queued: usize,
+    /// tokens generated and prompt tokens read since the start
+    pub generated: u64,
+    pub read: u64,
 }
 
 const FEED: usize = 512; // prompt tokens a session reads between two rounds
@@ -75,6 +78,8 @@ struct Sched {
     eos: i32,
     s: Vec<Session>,
     stats: Arc<Mutex<Stats>>,
+    generated: u64,
+    read: u64,
 }
 
 impl Sched {
@@ -158,6 +163,7 @@ impl Sched {
                 break;
             }
         }
+        self.generated += out.len() as u64;
         if a.job.tx.send(Gen::Tokens(out)).is_err() {
             stop = Some(Stop::Gone);
         }
@@ -174,6 +180,7 @@ impl Sched {
         match self.e.feed(i, &chunk, &smp) {
             Ok(next) => {
                 self.s[i].history.extend_from_slice(&chunk);
+                self.read += chunk.len() as u64;
                 let a = self.s[i].job.as_mut().unwrap();
                 a.fed = end;
                 if end + 1 == n {
@@ -232,7 +239,7 @@ impl Sched {
 
     fn publish(&self, queued: usize) {
         let mut st = self.stats.lock().unwrap();
-        st.queued = queued;
+        (st.queued, st.generated, st.read) = (queued, self.generated, self.read);
         st.sessions = (0..self.s.len())
             .map(|i| {
                 let a = self.s[i].job.as_ref();
@@ -256,8 +263,11 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>) {
         eos,
         s: (0..n).map(|_| Session::default()).collect(),
         stats,
+        generated: 0,
+        read: 0,
     };
     let mut queue: VecDeque<Job> = VecDeque::new();
+    s.publish(0);
     loop {
         // wait for work only when there is none; then take whatever else has come in
         if queue.is_empty() && s.s.iter().all(|x| x.job.is_none()) {
