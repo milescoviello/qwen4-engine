@@ -46,6 +46,13 @@ public:
     /// After a verified batched step: session s keeps the first n[s] tokens of its window (1 <= n[s] <= T[s]; 0 where
     /// it did not run).
     void accept_batch(const int* n);
+    /// The 32 largest logits of each row of the last step, largest first, to host vals and ids ([row][32]); waits.
+    void topn(float* vals, int32_t* ids);
+    /// Checkpoint `id` of session `slot`: its recurrent states, PLE history and raw indexer keys at its position, in
+    /// device memory until saved over (K/V and pooled keys are kept by position and need no copy).
+    void save(int slot, int id);
+    /// Session `slot` back to checkpoint `id` (its later cells are written again as it goes on).
+    void restore(int slot, int id);
     /// The argmax of each row of the last step's logits, to host `out` (one per row); waits for the step.
     void argmax(int32_t* out);
     /// The last step's taps ([T][taps][2048], device): the attention input of each layer in EngineOptions::taps.
@@ -60,6 +67,8 @@ public:
     int pos(int slot = 0) const;
     /// Every session back to position 0 with its states cleared.
     void reset();
+    /// Session `slot` back to position 0, its states cleared and its checkpoints dropped.
+    void reset(int slot);
 
     struct Impl;
 

@@ -1,0 +1,121 @@
+/* q4capi: the C interface from C. Greedy decoding through q4_decode must give the tokens of greedy decoding a token at
+ * a time through q4_feed; a session restored to a checkpoint must repeat its tokens; two sessions decoded together
+ * must each give what they give alone; sampling with one seed must repeat itself.
+ *   q4capi MODEL.gguf PACK VOCAB PROMPT.ids N */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "q4.h"
+
+static char err[512];
+
+static void need(int ok, const char* what) {
+    if (!ok) {
+        fprintf(stderr, "q4capi: %s: %s\n", what, err);
+        exit(1);
+    }
+}
+
+static int read_ids(const char* path, int32_t* ids, int cap) {
+    FILE* f = fopen(path, "r");
+    int n = 0;
+    long v;
+    if (f == NULL) return 0;
+    while (n < cap && fscanf(f, "%ld,", &v) == 1) ids[n++] = (int32_t)v;
+    fclose(f);
+    return n;
+}
+
+/* n tokens of session s after the prompt by drafted rounds (into out), sampling with q */
+static void decode(q4_engine* e, int s, const int32_t* p, int np, const q4_sampling* q, int32_t* out, int n) {
+    int got = 0, cnt;
+    int32_t t[8];
+    need(q4_reset(e, s, err, sizeof err) == 0, "reset");
+    need(q4_feed(e, s, p, np, q, &out[got++], err, sizeof err) == 0, "feed");
+    while (got < n) {
+        need(q4_decode(e, &s, 1, q, t, &cnt, err, sizeof err) == 0, "decode");
+        for (int i = 0; i < cnt && got < n; ++i) out[got++] = t[i];
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc != 6) {
+        fprintf(stderr, "usage: q4capi MODEL.gguf PACK VOCAB PROMPT.ids N\n");
+        return 2;
+    }
+    static int32_t prompt[65536], a[4096], b[4096], c[4096], d[4096];
+    const int np = read_ids(argv[4], prompt, 65536), n = atoi(argv[5]);
+    const int perturb = getenv("Q4_PERTURB") != NULL;
+    if (np < 8 || n < 2 || n > 4096) return 2;
+    q4_options o = {argv[1], argv[2], argv[3], 2, ((np + 3 * n + 64) / 64 + 1) * 64, 0};
+    q4_engine* e = q4_open(&o, err, sizeof err);
+    need(e != NULL, "open");
+    const q4_sampling greedy = {0.0f, 1, 1.0f, 1}, warm = {1.0f, 20, 0.95f, 42};
+    int failures = 0;
+    /* greedy a token at a time */
+    need(q4_reset(e, 0, err, sizeof err) == 0, "reset");
+    need(q4_feed(e, 0, prompt, np, &greedy, &a[0], err, sizeof err) == 0, "feed");
+    for (int i = 1; i < n; ++i) need(q4_feed(e, 0, &a[i - 1], 1, &greedy, &a[i], err, sizeof err) == 0, "feed");
+    /* drafted greedy */
+    decode(e, 0, prompt, np, &greedy, b, n);
+    if (perturb) b[n / 2] ^= 1;
+    const int same_greedy = memcmp(a, b, n * sizeof(int32_t)) == 0;
+    printf("drafted greedy against a token at a time: %s (%d tokens)\n", same_greedy ? "the same" : "DIFFERENT", n);
+    failures += !same_greedy;
+    /* a checkpoint after the prompt, decoded twice */
+    {
+        int32_t t[8], next;
+        int cnt, got = 0;
+        need(q4_reset(e, 0, err, sizeof err) == 0, "reset");
+        need(q4_feed(e, 0, prompt, np, &greedy, &next, err, sizeof err) == 0, "feed");
+        need(q4_save(e, 0, 3, err, sizeof err) == 0, "save");
+        for (int round = 0; round < 2; ++round) {
+            int32_t* dst = round == 0 ? c : d;
+            got = 0;
+            dst[got++] = next;
+            if (round == 1) need(q4_restore(e, 0, 3, err, sizeof err) == 0, "restore");
+            while (got < n) {
+                need(q4_decode(e, (const int[]){0}, 1, &greedy, t, &cnt, err, sizeof err) == 0, "decode");
+                for (int i = 0; i < cnt && got < n; ++i) dst[got++] = t[i];
+            }
+        }
+        const int ok = memcmp(c, d, n * sizeof(int32_t)) == 0 && memcmp(c, a, n * sizeof(int32_t)) == 0;
+        printf("decoded again from a checkpoint: %s\n", ok ? "the same" : "DIFFERENT");
+        failures += !ok;
+    }
+    /* two sessions in one round each give their own greedy tokens (session 1 on the prompt cut 4 shorter) */
+    {
+        int32_t ref1[4096], x[2][4096], t[16];
+        int cnt[2], got[2] = {0, 0};
+        decode(e, 1, prompt, np - 4, &greedy, ref1, n);
+        for (int s = 0; s < 2; ++s) {
+            need(q4_reset(e, s, err, sizeof err) == 0, "reset");
+            need(q4_feed(e, s, prompt, np - 4 * s, &greedy, &x[s][got[s]++], err, sizeof err) == 0, "feed");
+        }
+        while (got[0] < n || got[1] < n) {
+            const int ss[2] = {0, 1};
+            const q4_sampling qs[2] = {greedy, greedy};
+            need(q4_decode(e, ss, 2, qs, t, cnt, err, sizeof err) == 0, "decode");
+            for (int s = 0; s < 2; ++s)
+                for (int i = 0; i < cnt[s] && got[s] < n; ++i) x[s][got[s]++] = t[s * 8 + i];
+        }
+        const int ok = memcmp(x[0], a, n * sizeof(int32_t)) == 0 && memcmp(x[1], ref1, n * sizeof(int32_t)) == 0;
+        printf("two sessions decoded together: %s\n", ok ? "each the same as alone" : "DIFFERENT");
+        failures += !ok;
+    }
+    /* sampling repeats itself for a seed */
+    decode(e, 0, prompt, np, &warm, c, n);
+    decode(e, 0, prompt, np, &warm, d, n);
+    {
+        int differ = 0;
+        for (int i = 0; i < n; ++i) differ += a[i] != c[i];
+        const int ok = memcmp(c, d, n * sizeof(int32_t)) == 0;
+        printf("sampled at temperature 1 twice with one seed: %s (%d of %d tokens differ from greedy)\n",
+               ok ? "the same" : "DIFFERENT", differ, n);
+        failures += !ok;
+    }
+    q4_close(e);
+    printf("%s\n", failures ? "FAIL" : "PASS");
+    return failures ? 1 : 0;
+}

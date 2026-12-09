@@ -47,6 +47,9 @@ void op_rms_heads(float* x, int tok_stride, int head_stride, int n, int heads, c
 /// NeoX rope on the first NROT dims of each head at the row's position
 void op_rope(float* x, int tok_stride, int head_stride, int heads, const StepRows* rows, int T, cudaStream_t st);
 uint64_t argmax_scratch_floats(int rows);
+uint64_t topn_scratch_floats(int rows);
+/// vals[r][0..32) and ids[r][0..32): the 32 largest of x[r][0..n), largest first (ties to the lower index)
+void op_topn(const float* x, int n, int rows, float* scratch, float* vals, int32_t* ids, cudaStream_t st);
 /// out[r] = the index of the largest of x[r][0..n) (ties to the lower index)
 void op_argmax(const float* x, int n, int rows, float* scratch, int32_t* out, cudaStream_t st);
 /// PLE gate: per (token, stream) the signed square root of the normed key . normed query / sqrt(2048)
