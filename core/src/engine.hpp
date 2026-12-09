@@ -13,6 +13,9 @@ namespace q4 {
 struct EngineOptions {
     std::string gguf;
     int max_ctx = 2048;
+    // K/V cells each QSA layer keeps in VRAM (the newest; at least 2 MAXQT); the rest are read from pinned host memory.
+    // 0 or max_ctx and more: all of them in VRAM
+    int vram_cells = 0;
     std::vector<int> taps;  // layers whose attention input (the mixed streams) each step copies out, see taps()
 };
 

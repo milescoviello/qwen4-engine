@@ -5,8 +5,9 @@ each layer's weights at close to full memory speed on the int8 tensor cores. The
 output matching the llama.cpp reference up to rounding.
 
 Status: the whole forward pass and the DFlash2 drafter run on our own kernels and match the reference, past 2,051
-tokens too (QSA block selection). K/V is NVFP4 and the indexer keys E4M3 (the trained formats), so about 650k cells
-fit in VRAM beside the weights; the 1M window waits on K/V streamed from pinned RAM.
+tokens too (QSA block selection). K/V is NVFP4 and the indexer keys E4M3 (the trained formats); about 650k cells fit
+in VRAM beside the weights, and longer windows keep the newest cells in a VRAM ring and read the rest from pinned host
+memory (`vram_cells`).
 [DESIGN.md](DESIGN.md) has the model math, the per-step byte budget and the milestones; [AGENTS.md](AGENTS.md) the
 rules for working here.
 

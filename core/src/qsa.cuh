@@ -52,15 +52,24 @@ void op_pool_keys(const float* k, float* ring, const float* w, const int* pos, i
 /// written).
 void op_qsa_select(const float* iq, const uint8_t* pooled, const int* pos, int T, QsaScratch& s, cudaStream_t st);
 
+/// A layer's NVFP4 K and V. Cell c is at slot c % ring of k and v (device memory). With hk / hv (device pointers to
+/// mapped pinned host memory holding every cell) the ring keeps only the newest cells: a window ending at cell n reads
+/// cell c from the ring when c >= n - (ring - MAXQT), else from the host copy (the MAXQT spare slots cover cells a cut
+/// verify window wrote past the next window). Without them the ring holds every cell.
+struct KvCache {
+    uint8_t *k = nullptr, *v = nullptr, *hk = nullptr, *hv = nullptr;
+    int ring = 0;
+};
+
 /// cache rows [pos, pos + T) of K and V = k, v ([T][AKV][AD]) as NVFP4: FlashInfer's writer with global scale 1 on the
 /// bf16-rounded values (an E4M3 scale of amax / 6 per 16 values, E2M1 codes of value / scale, ties to even)
-void op_store_kv(const float* k, const float* v, uint8_t* kc, uint8_t* vc, const int* pos, int T, cudaStream_t st);
+void op_store_kv(const float* k, const float* v, const KvCache& kv, const int* pos, int T, cudaStream_t st);
 
 /// Floats of the partials op_attention needs.
 uint64_t attn_part_floats();
 /// The window's gated attention over the union: token t at p = pos + t sees cell c of pool g when c <= p and t picked
 /// g or g is its own partial pool (p + 1) / 4.
-void op_attention(const float* qg, const uint8_t* Kc, const uint8_t* Vc, const int* pos, const QsaUnion& u, int T,
-                  float* part, float* out, cudaStream_t st);
+void op_attention(const float* qg, const KvCache& kv, const int* pos, const QsaUnion& u, int T, float* part, float* out,
+                  cudaStream_t st);
 
 }  // namespace q4
