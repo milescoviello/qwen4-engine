@@ -101,6 +101,9 @@ The decode window is T = 1..9 tokens. Every weight matrix is read once per round
   shared memory (T x 2048 floats = 72 KB at T = 9).
 - Experts: the router's top-8 per token, union per layer, one work list; each SM streams whole experts
   (gate+up then down) so expert bytes are read once.
+- Hyper-connection mix: one cooperative kernel, two grid barriers. The down/inject projection runs on res * norm
+  beside the per-stream RMS (each K chunk lies in one stream, so its inverse RMS scales the partial sums), then the
+  ordered reduction with silu, then the up projection with the stream mix as its epilogue.
 - GDN state stays in fp32, read and written once per round per layer, all T tokens stepped while it is in registers.
 - QSA: indexer scores on tensor cores, top-k, sparse attention over the selected tokens.
 - Head: Q6_K GEMV over 248,320 rows for T tokens, fused argmax / sampling.
