@@ -87,8 +87,8 @@ struct Engine::Impl {
     HcScratch hcs;
     QsaScratch qsel;
     // per GDN layer the window's inputs stay until the next step, for a commit: qkv/gate rows, conv outputs, beta/alpha
-    std::vector<float*> conv_state, S, Kc, Vc, raw_k, qkvz, convout, bab;
-    std::vector<uint8_t*> pooled;
+    std::vector<float*> conv_state, S, raw_k, qkvz, convout, bab;
+    std::vector<uint8_t*> Kc, Vc, pooled;
     std::vector<int32_t> history;
 
     explicit Impl(const EngineOptions& o) : f(o.gguf), opt(o) {}
@@ -248,8 +248,7 @@ struct Engine::Impl {
         apply(l.wv, vv, s1);
         op_rms_heads(kk, AKV * AD, AD, AD, AKV, f32(l.kn), T, s1);
         op_rope(kk, AKV * AD, AD, AKV, pos_dev, T, s1);
-        op_store_rows(kk, Kc[il], AKV * AD, pos_dev, T, s1);
-        op_store_rows(vv, Vc[il], AKV * AD, pos_dev, T, s1);
+        op_store_kv(kk, vv, Kc[il], Vc[il], pos_dev, T, s1);
         apply(l.iq, iqb, s2);
         apply(l.ik, ikb, s2);
         op_rms_heads(iqb, IH * ID, ID, ID, IH, f32(l.iqn), T, s2);
@@ -538,8 +537,8 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         } else {
             I.conv_state.push_back(nullptr);
             I.S.push_back(nullptr);
-            I.Kc.push_back(dalloc<float>((size_t)o.max_ctx * AKV * AD));
-            I.Vc.push_back(dalloc<float>((size_t)o.max_ctx * AKV * AD));
+            I.Kc.push_back(dalloc<uint8_t>((size_t)o.max_ctx * AKV * qsa::KVROW));
+            I.Vc.push_back(dalloc<uint8_t>((size_t)o.max_ctx * AKV * qsa::KVROW));
             I.raw_k.push_back(dalloc<float>((size_t)qsa::RING * ID));
             I.pooled.push_back(dalloc<uint8_t>((size_t)(o.max_ctx / IGROUP + 1) * ID));
         }

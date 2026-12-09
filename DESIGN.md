@@ -112,6 +112,11 @@ The decode window is T = 1..9 tokens. Every weight matrix is read once per round
   last block takes its exact top 512 (radix rounds over the collected keys, ties to the lower group), and the
   attention reads the union of the window's picks plus its own groups, each cell visible to the tokens that picked
   its group. Below that every group is picked and the union stays implicit.
+- K/V cache in NVFP4, the format the model was trained for (FlashInfer's writer with global scale 1: bf16 values, an
+  E4M3 scale per 16, E2M1 codes; 144 bytes a cell and kv head instead of 1,024). Attention runs on the fp16 tensor
+  cores: chunks of 32 cells are dequantized into shared memory (exact in fp16), queries and probabilities are split
+  into fp16 high and low parts, and the grid is one wave of the GPU. NVFP4 K/V alone moves llama.cpp's own logits by
+  KL 0.026 against its f16 cache (oracle/long.ids), which is what the engine's gate allows for.
 - Head: Q6_K GEMV over 248,320 rows for T tokens, fused argmax / sampling.
 
 ## Verification

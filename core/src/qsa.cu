@@ -1,3 +1,5 @@
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -306,135 +308,329 @@ __global__ void __launch_bounds__(SEL_THREADS)
     if (threadIdx.x == 0) *done = 0;
 }
 
+__device__ __forceinline__ float e4m3f(uint8_t b) {
+    return __half2float(__half(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3)));
+}
+// FlashInfer's e2m1 rounding: the nearest level (0, 0.5, 1, 1.5, 2, 3, 4, 6), ties to the even one, saturating; the
+// sign bit of x in bit 3
+__device__ __forceinline__ uint32_t e2m1(float x) {
+    const float m = fabsf(x);
+    const uint32_t c = !(m > 0.25f) ? 0u
+                       : m < 0.75f  ? 1u
+                       : m <= 1.25f ? 2u
+                       : m < 1.75f  ? 3u
+                       : m <= 2.5f  ? 4u
+                       : m < 3.5f   ? 5u
+                       : m <= 5.0f  ? 6u
+                                    : 7u;
+    return (__float_as_uint(x) >> 31) << 3 | c;
+}
+
+// one thread a (K or V, token, kv head, 16 dims): FlashInfer's NVFP4 writer with global scale 1 on the bf16-rounded
+// values
+constexpr int KVG = AD / 16;
+__global__ void k_store_kv(const float* __restrict__ k, const float* __restrict__ v, uint8_t* __restrict__ kc,
+                           uint8_t* __restrict__ vc, const int* pos_dev, int T) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * T * AKV * KVG) return;
+    const int s = i % KVG, h = i / KVG % AKV, t = i / KVG / AKV % T, isv = i / KVG / AKV / T;
+    const float* x = (isv ? v : k) + ((int64_t)t * AKV + h) * AD + 16 * s;
+    uint8_t* cache = isv ? vc : kc;
+    float xb[16], amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        xb[j] = __bfloat162float(__float2bfloat16_rn(x[j]));
+        amax = fmaxf(amax, fabsf(xb[j]));
+    }
+    const uint8_t sf = e4m3(amax > 0.0f ? __fdiv_rn(amax, 6.0f) : 0.0f);
+    const float sfr = e4m3f(sf), os = amax > 0.0f && sfr > 0.0f ? __fdiv_rn(1.0f, sfr) : 0.0f;
+    uint32_t w[2] = {0u, 0u};
+#pragma unroll
+    for (int j = 0; j < 16; ++j) w[j / 8] |= e2m1(xb[j] * os) << (4 * (j % 8));
+    uint8_t* row = cache + ((int64_t)(*pos_dev + t) * AKV + h) * qsa::KVROW;
+    *reinterpret_cast<uint2*>(row + 8 * s) = make_uint2(w[0], w[1]);
+    row[AD / 2 + s] = sf;
+}
+
+__device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const __half* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((uint32_t)__cvta_generic_to_shared(p)));
+}
+__device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], const __half* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((uint32_t)__cvta_generic_to_shared(p)));
+}
+// rows of AD halves in shared memory, 16-byte chunk j of row r at chunk j ^ (r % 8): ldmatrix reads 8 rows
+// conflict-free
+__device__ __forceinline__ __half* swz(__half* base, int r, int j) {
+    return base + r * AD + ((j ^ (r & 7)) << 3);
+}
+
 // pools in the window's union: while no token sees more than TOP it is every pool to (pos + T) / 4, left implicit
 __device__ __forceinline__ int union_size(const QsaUnion& u, int pos, int T) {
     return (pos + T) / IGROUP <= TOP ? (pos + T) / IGROUP + 1 : *u.count;
 }
 
-// Attention over the union in chunks of ACH cells (ACH / 4 pools): block (b, kv head, token group) takes chunks b,
-// b + ACB, ... and keeps each of its queries' running max, sum and P V across them, written as one partial for the
-// merge. A chunk's K and V rows sit in shared memory; each warp scores its queries (the kv head's AH / AKV q heads x
-// the group's ATG tokens) a lane a cell.
-constexpr int ACH = 32, ARS = AD + 1, ATG = 4, ACB = 80, AQW = (AH / AKV) * ATG / 8, ACP = ACH / IGROUP;
-__global__ void __launch_bounds__(256)
-    k_attn_part(const float* __restrict__ qg, const float* __restrict__ Kc, const float* __restrict__ Vc,
+// Attention over the union on the fp16 tensor cores, in chunks of ACH cells (ACP pools). Block (b, kv head, token
+// group) holds the group's 2 MT tokens x the kv head's 8 q heads as MT row tiles of 16 and takes chunks b, b + nb, ...
+// (nb = gridDim.x, what one wave of the GPU holds, at most ACB). A chunk's NVFP4 K and V rows (loaded into registers
+// while the previous chunk computes) are dequantized into shared memory, exact in fp16. Warp (tile, quarter) keeps its
+// tile's queries for its quarter of the dims in registers, split into fp16 high and low parts (q = hi + lo to about 22
+// bits); the quarters' partial scores are summed through shared memory, then each warp keeps the running max, sum and P
+// V (P split the same way) of its quarter of the dims, written as one partial for the merge.
+constexpr int ACH = 32, ACB = 80, ACP = ACH / IGROUP, AQ = 4, AUNITS = 2 * ACH * (AD / 32), SPS = ACH + 8;
+template <int MT>
+__global__ void __launch_bounds__(MT * AQ * 32)
+    k_attn_part(const float* __restrict__ qg, const uint8_t* __restrict__ Kc, const uint8_t* __restrict__ Vc,
                 const int* pos_dev, QsaUnion u, int T, float* __restrict__ part) {
-    extern __shared__ float kv[];  // K then V, ACH rows of ARS, then each warp's query
+    constexpr int NT = MT * AQ * 32, TG = 16 * MT / (AH / AKV), UPT = (AUNITS + NT - 1) / NT, KS = AD / 16 / AQ;
+    extern __shared__ __align__(16) __half sh[];
+    __half *ks = sh, *vs = ks + ACH * AD;
+    float* sp = reinterpret_cast<float*>(vs + ACH * AD);  // [MT][AQ][16][SPS] partial scores
     __shared__ int c_cell[ACH], c_pool[ACH];
     __shared__ uint32_t c_mask[ACH];
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    float* qs = kv + 2 * ACH * ARS + warp * AD;
-    const int kvh = blockIdx.y, pos = *pos_dev, t0 = blockIdx.z * ATG, tn = min(T - t0, ATG);
-    const int nq = (AH / AKV) * tn, n_all = pos + T, nu = union_size(u, pos, T), nch = (nu + ACP - 1) / ACP;
+    __shared__ __half2 lut[256];  // a code byte as its two E2M1 levels
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, c4 = lane & 3;
+    const int mt = warp / AQ, dq = warp % AQ;
+    const int kvh = blockIdx.y, pos = *pos_dev, t0 = blockIdx.z * TG, tn = min(T - t0, TG);
+    const int n_all = pos + T, nu = union_size(u, pos, T), nch = (nu + ACP - 1) / ACP;
     const bool dense = (pos + T) / IGROUP <= TOP;
-    if (tn <= 0) return;
-    float m[AQW], l[AQW], o[AQW][AD / 32];
-#pragma unroll
-    for (int j = 0; j < AQW; ++j) {
-        m[j] = -INFINITY, l[j] = 0.0f;
-#pragma unroll
-        for (int k = 0; k < AD / 32; ++k) o[j][k] = 0.0f;
+    for (int i = threadIdx.x; i < 256; i += NT) {
+        auto level = [](uint32_t code) {
+            const uint32_t lv = code & 7u;
+            const float mag = lv < 4u ? 0.5f * lv : lv < 6u ? (float)lv - 2.0f : 2.0f * lv - 8.0f;
+            return code & 8u ? -mag : mag;
+        };
+        lut[i] = __floats2half2_rn(level(i & 15u), level(i >> 4));
     }
+    // a unit: 32 dims (16 code bytes, 2 scales) of one cell's K or V row
+    uint4 rc[UPT];
+    uint32_t rs2[UPT];
+    auto load = [&](int ch) {
+#pragma unroll
+        for (int x = 0; x < UPT; ++x) {
+            const int un = threadIdx.x + NT * x, j = un % (AD / 32), c = un / (AD / 32) % ACH,
+                      isv = un / (AD / 32) / ACH;
+            const int e = ch * ACP + c / IGROUP;
+            const int cell = un < AUNITS && e < nu ? IGROUP * (dense ? e : u.pools[e]) + c % IGROUP : n_all;
+            if (cell < n_all) {
+                const uint8_t* row = (isv ? Vc : Kc) + ((int64_t)cell * AKV + kvh) * qsa::KVROW;
+                rc[x] = *reinterpret_cast<const uint4*>(row + 16 * j);
+                rs2[x] = *reinterpret_cast<const uint16_t*>(row + AD / 2 + 2 * j);
+            } else {
+                rc[x] = make_uint4(0, 0, 0, 0), rs2[x] = 0;
+            }
+        }
+    };
+    if (blockIdx.x < nch) load(blockIdx.x);
+    // the A fragments of rows gid, gid + 8 for k-steps KS dq ..: tokens 2 mt and 2 mt + 1 of the group
+    const int ta = t0 + 2 * mt, tb = ta + 1;
+    const bool va = 2 * mt < tn, vb = 2 * mt + 1 < tn;
+    uint32_t qh[KS][4], ql[KS][4];
+    {
+        const int hd = kvh * (AH / AKV) + gid;
+        const float* qa = qg + (int64_t)ta * AH * 2 * AD + hd * 2 * AD;
+        const float* qb = qg + (int64_t)tb * AH * 2 * AD + hd * 2 * AD;
+#pragma unroll
+        for (int i = 0; i < KS; ++i)
+#pragma unroll
+            for (int x = 0; x < 4; ++x) {
+                const int d = 16 * (KS * dq + i) + 2 * c4 + 8 * (x >> 1);
+                const float2 v = (x & 1 ? vb : va) ? *reinterpret_cast<const float2*>((x & 1 ? qb : qa) + d)
+                                                   : make_float2(0.0f, 0.0f);
+                const __half2 h = __floats2half2_rn(v.x, v.y);
+                const float2 hf = __half22float2(h);
+                const __half2 lo = __floats2half2_rn(v.x - hf.x, v.y - hf.y);
+                qh[i][x] = *reinterpret_cast<const uint32_t*>(&h);
+                ql[i][x] = *reinterpret_cast<const uint32_t*>(&lo);
+            }
+    }
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f}, o[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
     const float scale = rsqrtf((float)AD);
+    const int mi = lane >> 3, rr = lane & 7;
+    float* spw = sp + (mt * AQ + dq) * 16 * SPS;
     for (int ch = blockIdx.x; ch < nch; ch += gridDim.x) {
         __syncthreads();
-        {
-            // the chunk's K and V rows, every load in flight at once (16 float4 a thread)
-            constexpr int PER = ACH * AD / 4 / 256;
-            float4 kr[PER], vr[PER];
 #pragma unroll
-            for (int x = 0; x < PER; ++x) {
-                const int i = threadIdx.x + 256 * x, c = i / (AD / 4), d4 = i % (AD / 4), e = ch * ACP + c / IGROUP;
-                const int cell = e < nu ? IGROUP * (dense ? e : u.pools[e]) + c % IGROUP : n_all;
-                const bool in = cell < n_all;
-                const int64_t at = ((int64_t)cell * AKV + kvh) * AD / 4 + d4;
-                kr[x] = in ? reinterpret_cast<const float4*>(Kc)[at] : make_float4(0.f, 0.f, 0.f, 0.f);
-                vr[x] = in ? reinterpret_cast<const float4*>(Vc)[at] : make_float4(0.f, 0.f, 0.f, 0.f);
-            }
-            if (threadIdx.x < ACH) {
-                const int e = ch * ACP + threadIdx.x / IGROUP, g = e >= nu ? 0 : dense ? e : u.pools[e];
-                const int cell = IGROUP * g + threadIdx.x % IGROUP;
-                c_cell[threadIdx.x] = e < nu && cell < n_all ? cell : -1;
-                c_pool[threadIdx.x] = g;
-                c_mask[threadIdx.x] = e >= nu ? 0u : dense ? 0xffffffffu : u.masks[e];
-            }
+        for (int x = 0; x < UPT; ++x) {
+            const int un = threadIdx.x + NT * x, j = un % (AD / 32), c = un / (AD / 32) % ACH,
+                      isv = un / (AD / 32) / ACH;
+            if (un >= AUNITS) break;
+            const uint32_t w[4] = {rc[x].x, rc[x].y, rc[x].z, rc[x].w};
 #pragma unroll
-            for (int x = 0; x < PER; ++x) {
-                const int i = threadIdx.x + 256 * x, c = i / (AD / 4), d = 4 * (i % (AD / 4));
-                float* k = kv + c * ARS + d;
-                float* v = kv + (ACH + c) * ARS + d;
-                k[0] = kr[x].x, k[1] = kr[x].y, k[2] = kr[x].z, k[3] = kr[x].w;
-                v[0] = vr[x].x, v[1] = vr[x].y, v[2] = vr[x].z, v[3] = vr[x].w;
+            for (int hf = 0; hf < 2; ++hf) {
+                const __half2 sf = __half2half2(__nv_cvt_fp8_to_halfraw((uint8_t)(rs2[x] >> (8 * hf)), __NV_E4M3));
+                __align__(16) __half2 v[8];
+#pragma unroll
+                for (int y = 0; y < 8; ++y) v[y] = __hmul2(lut[w[2 * hf + y / 4] >> (8 * (y % 4)) & 255u], sf);
+                __half* base = isv ? vs : ks;
+                *reinterpret_cast<uint4*>(swz(base, c, 4 * j + 2 * hf)) = *reinterpret_cast<const uint4*>(v);
+                *reinterpret_cast<uint4*>(swz(base, c, 4 * j + 2 * hf + 1)) = *reinterpret_cast<const uint4*>(v + 4);
             }
         }
+        if (threadIdx.x < ACH) {
+            const int e = ch * ACP + threadIdx.x / IGROUP, g = e >= nu ? 0 : dense ? e : u.pools[e];
+            const int cell = IGROUP * g + threadIdx.x % IGROUP;
+            c_cell[threadIdx.x] = e < nu && cell < n_all ? cell : -1;
+            c_pool[threadIdx.x] = g;
+            c_mask[threadIdx.x] = e >= nu ? 0u : dense ? 0xffffffffu : u.masks[e];
+        }
+        if (ch + (int)gridDim.x < nch) load(ch + gridDim.x);
         __syncthreads();
-        const int cell = c_cell[lane], pool = c_pool[lane];
-        const uint32_t msk = c_mask[lane];
+        // the warp's quarter of the dims of the tile's 16 rows x the chunk's 32 cells, both query parts
+        float sc[4][4];
 #pragma unroll
-        for (int j = 0; j < AQW; ++j) {
-            const int qi = warp + 8 * j;
-            if (qi >= nq) continue;
-            const int t = t0 + qi / (AH / AKV), h = kvh * (AH / AKV) + qi % (AH / AKV), p = pos + t;
-            const float* q = qg + (int64_t)t * AH * 2 * AD + h * 2 * AD;
-            __syncwarp();
+        for (int j = 0; j < 4; ++j) sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
 #pragma unroll
-            for (int k = 0; k < AD / 32; ++k) qs[lane + 32 * k] = q[lane + 32 * k];
-            __syncwarp();
-            float sc = 0.0f;
-#pragma unroll 8
-            for (int d = 0; d < AD; ++d) sc += qs[d] * kv[lane * ARS + d];
-            const bool vis = cell >= 0 && cell <= p && ((msk >> t & 1u) || pool == (p + 1) / IGROUP);
-            sc = vis ? sc * scale : -INFINITY;
-            float mn = sc;
-            for (int x = 16; x > 0; x >>= 1) mn = fmaxf(mn, __shfl_xor_sync(0xffffffffu, mn, x));
-            mn = fmaxf(mn, m[j]);
-            if (mn == -INFINITY) continue;
-            const float corr = __expf(m[j] - mn), pe = vis ? __expf(sc - mn) : 0.0f;
-            l[j] = l[j] * corr + warp_sum(pe);
+        for (int i = 0; i < KS; ++i) {
+            const int s = KS * dq + i;
 #pragma unroll
-            for (int k = 0; k < AD / 32; ++k) o[j][k] *= corr;
-            for (int c = 0; c < ACH; ++c) {
-                const float pc = __shfl_sync(0xffffffffu, pe, c);
-#pragma unroll
-                for (int k = 0; k < AD / 32; ++k) o[j][k] = fmaf(pc, kv[(ACH + c) * ARS + lane + 32 * k], o[j][k]);
+            for (int np = 0; np < 2; ++np) {
+                uint32_t b[4];
+                ldsm4(b, swz(ks, 16 * np + rr + 8 * (mi >> 1), 2 * s + (mi & 1)));
+                mma_f16(sc[2 * np], qh[i], b[0], b[1]);
+                mma_f16(sc[2 * np], ql[i], b[0], b[1]);
+                mma_f16(sc[2 * np + 1], qh[i], b[2], b[3]);
+                mma_f16(sc[2 * np + 1], ql[i], b[2], b[3]);
             }
-            m[j] = mn;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            *reinterpret_cast<float2*>(spw + gid * SPS + 8 * j + 2 * c4) = make_float2(sc[j][0], sc[j][1]);
+            *reinterpret_cast<float2*>(spw + (gid + 8) * SPS + 8 * j + 2 * c4) = make_float2(sc[j][2], sc[j][3]);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+#pragma unroll
+            for (int q = 0; q < AQ; ++q) {
+                const float* pq = sp + (mt * AQ + q) * 16 * SPS + 8 * j + 2 * c4;
+                const float2 a = *reinterpret_cast<const float2*>(pq + gid * SPS);
+                const float2 b = *reinterpret_cast<const float2*>(pq + (gid + 8) * SPS);
+                sc[j][0] += a.x, sc[j][1] += a.y, sc[j][2] += b.x, sc[j][3] += b.y;
+            }
+        }
+        // visibility, the running max and sum of rows gid (x < 2) and gid + 8
+        float mx[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int x = 0; x < 4; ++x) {
+                const int cc = 8 * j + 2 * c4 + (x & 1), cell = c_cell[cc], t = x < 2 ? ta : tb, p = pos + t;
+                const bool vis = (x < 2 ? va : vb) && cell >= 0 && cell <= p &&
+                                 ((c_mask[cc] >> t & 1u) || c_pool[cc] == (p + 1) / IGROUP);
+                sc[j][x] = vis ? sc[j][x] * scale : -INFINITY;
+                mx[x >> 1] = fmaxf(mx[x >> 1], sc[j][x]);
+            }
+        float corr[2], rsum[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 1));
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 2));
+            const float mn = fmaxf(m[r], mx[r]);
+            corr[r] = mn == -INFINITY ? 1.0f : __expf(m[r] - mn);
+            m[r] = mn;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int x = 0; x < 4; ++x) {
+                const float pe = sc[j][x] == -INFINITY ? 0.0f : __expf(sc[j][x] - m[x >> 1]);
+                sc[j][x] = pe;
+                rsum[x >> 1] += pe;
+            }
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            rsum[r] += __shfl_xor_sync(0xffffffffu, rsum[r], 1);
+            rsum[r] += __shfl_xor_sync(0xffffffffu, rsum[r], 2);
+            l[r] = l[r] * corr[r] + rsum[r];
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) o[j][0] *= corr[0], o[j][1] *= corr[0], o[j][2] *= corr[1], o[j][3] *= corr[1];
+        // P V for the warp's quarter of the dims, P = hi + lo
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            uint32_t ph[4], pl[4];
+#pragma unroll
+            for (int x = 0; x < 4; ++x) {
+                const float* sv = sc[2 * kk + (x >> 1)] + 2 * (x & 1);
+                const __half2 h = __floats2half2_rn(sv[0], sv[1]);
+                const float2 hf = __half22float2(h);
+                const __half2 lo = __floats2half2_rn(sv[0] - hf.x, sv[1] - hf.y);
+                ph[x] = *reinterpret_cast<const uint32_t*>(&h);
+                pl[x] = *reinterpret_cast<const uint32_t*>(&lo);
+            }
+#pragma unroll
+            for (int jp = 0; jp < 4; ++jp) {
+                uint32_t b[4];
+                ldsm4t(b, swz(vs, 16 * kk + rr + 8 * (mi & 1), (AD / 4 * dq + 16 * jp) / 8 + (mi >> 1)));
+                mma_f16(o[2 * jp], ph, b[0], b[1]);
+                mma_f16(o[2 * jp], pl, b[0], b[1]);
+                mma_f16(o[2 * jp + 1], ph, b[2], b[3]);
+                mma_f16(o[2 * jp + 1], pl, b[2], b[3]);
+            }
         }
     }
 #pragma unroll
-    for (int j = 0; j < AQW; ++j) {
-        const int qi = warp + 8 * j;
-        if (qi >= nq) continue;
-        const int t = t0 + qi / (AH / AKV);
-        float* out =
-            part + (((int64_t)blockIdx.x * AKV + kvh) * (AH / AKV) * MAXQT + (int64_t)(qi % (AH / AKV)) * MAXQT + t) *
-                       (AD + 2);
-        if (lane == 0) out[0] = m[j], out[1] = l[j];
+    for (int r = 0; r < 2; ++r) {
+        const int row = 16 * mt + gid + 8 * r, tl = row / (AH / AKV);
+        if (tl >= tn) continue;
+        float* out = part + (((int64_t)blockIdx.x * AKV + kvh) * (AH / AKV) * MAXQT +
+                             (int64_t)(row % (AH / AKV)) * MAXQT + t0 + tl) *
+                                (AD + 2);
+        if (dq == 0 && c4 == 0) out[0] = m[r], out[1] = l[r];
 #pragma unroll
-        for (int k = 0; k < AD / 32; ++k) out[2 + lane + 32 * k] = o[j][k];
+        for (int j = 0; j < 8; ++j) {
+            const int d = AD / 4 * dq + 8 * j + 2 * c4;
+            out[2 + d] = o[j][2 * r];
+            out[3 + d] = o[j][2 * r + 1];
+        }
     }
 }
 
-// the partials of a (token, q head) merged, times the head's gate: a block per (q head, token)
-__global__ void k_attn_merge(const float* __restrict__ qg, const float* __restrict__ part, const int* pos_dev,
-                             QsaUnion u, float* __restrict__ out) {
-    const int h = blockIdx.x, t = blockIdx.y, kvh = h / (AH / AKV), d = threadIdx.x;
-    const int nb = min(ACB, (union_size(u, *pos_dev, (int)gridDim.y) + ACP - 1) / ACP);
+// the partials of a (token, q head) merged, times the head's gate: block (q head, token), warp w takes partials w,
+// w + 8, ... for 8 dims a lane, then the warps' sums are added
+__global__ void __launch_bounds__(256) k_attn_merge(const float* __restrict__ qg, const float* __restrict__ part,
+                                                    const int* pos_dev, QsaUnion u, int nblk, float* __restrict__ out) {
+    const int h = blockIdx.x, t = blockIdx.y, kvh = h / (AH / AKV), warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nb = min(nblk, (union_size(u, *pos_dev, (int)gridDim.y) + ACP - 1) / ACP);
     auto at = [&](int b) {
         return part +
                (((int64_t)b * AKV + kvh) * (AH / AKV) * MAXQT + (int64_t)(h % (AH / AKV)) * MAXQT + t) * (AD + 2);
     };
+    static_assert(AD == 8 * 32, "a lane holds 8 dims");
+    __shared__ float sl[8], so[8][AD];
     float M = -INFINITY;
-    for (int b = 0; b < nb; ++b) M = fmaxf(M, at(b)[0]);
-    float L = 0.0f, o = 0.0f;
-    for (int b = 0; b < nb; ++b) {
+    for (int b = lane; b < nb; b += 32) M = fmaxf(M, at(b)[0]);
+    for (int o = 16; o > 0; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
+    float L = 0.0f, acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = warp; b < nb; b += 8) {
         const float* p = at(b);
         const float w = p[0] == -INFINITY ? 0.0f : __expf(p[0] - M);
         L += p[1] * w;
-        o = fmaf(p[2 + d], w, o);
+#pragma unroll
+        for (int x = 0; x < 8; ++x) acc[x] = fmaf(p[2 + 8 * lane + x], w, acc[x]);
     }
+    if (lane == 0) sl[warp] = L;
+#pragma unroll
+    for (int x = 0; x < 8; ++x) so[warp][8 * lane + x] = acc[x];
+    __syncthreads();
+    const int d = threadIdx.x;
+    float Lt = 0.0f, o = 0.0f;
+    for (int w = 0; w < 8; ++w) Lt += sl[w], o += so[w][d];
     const float g = qg[(int64_t)t * AH * 2 * AD + h * 2 * AD + AD + d];
-    out[(int64_t)t * AH * AD + h * AD + d] = o / L * sigm(g);
+    out[(int64_t)t * AH * AD + h * AD + d] = o / Lt * sigm(g);
 }
 
 template <class P>
@@ -510,16 +706,40 @@ void op_qsa_select(const float* iq, const uint8_t* pooled, const int* pos, int T
 uint64_t attn_part_floats() {
     return (uint64_t)ACB * AKV * (AH / AKV) * MAXQT * (AD + 2);
 }
-void op_attention(const float* qg, const float* Kc, const float* Vc, const int* pos, const QsaUnion& u, int T,
+void op_store_kv(const float* k, const float* v, uint8_t* kc, uint8_t* vc, const int* pos, int T, cudaStream_t st) {
+    k_store_kv<<<(2 * T * AKV * KVG + 127) / 128, 128, 0, st>>>(k, v, kc, vc, pos, T);
+    check("store_kv");
+}
+
+// launches the part kernel on one wave's worth of blocks and returns their number per (kv head, token group)
+template <int MT>
+int attention(const float* qg, const uint8_t* Kc, const uint8_t* Vc, const int* pos, const QsaUnion& u, int T,
+              float* part, cudaStream_t st) {
+    constexpr size_t smem = 2 * ACH * AD * sizeof(__half) + MT * AQ * 16 * SPS * sizeof(float);
+    static const int wave = [] {
+        int dev, sms, occ;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+            cudaFuncSetAttribute(k_attn_part<MT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) !=
+                cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_attn_part<MT>, MT * AQ * 32, smem) != cudaSuccess)
+            return 0;
+        return sms * occ;
+    }();
+    if (wave == 0) throw std::runtime_error("op_attention: cannot size the grid");
+    constexpr int TG = 16 * MT / (AH / AKV);
+    const int nz = (T + TG - 1) / TG, nb = std::max(1, std::min(ACB, wave / (AKV * nz)));
+    k_attn_part<MT><<<dim3(nb, AKV, nz), MT * AQ * 32, smem, st>>>(qg, Kc, Vc, pos, u, T, part);
+    return nb;
+}
+void op_attention(const float* qg, const uint8_t* Kc, const uint8_t* Vc, const int* pos, const QsaUnion& u, int T,
                   float* part, float* out, cudaStream_t st) {
     if (T < 1 || T > MAXQT) throw std::runtime_error("op_attention: 1 to 16 tokens");
-    constexpr size_t smem = (2 * ACH * ARS + 8 * AD) * sizeof(float);
-    static const bool attr = [] {
-        return cudaFuncSetAttribute(k_attn_part, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess;
-    }();
-    if (!attr) throw std::runtime_error("op_attention: cannot set the shared memory size");
-    k_attn_part<<<dim3(ACB, AKV, (T + ATG - 1) / ATG), 256, smem, st>>>(qg, Kc, Vc, pos, u, T, part);
-    k_attn_merge<<<dim3(AH, T), AD, 0, st>>>(qg, part, pos, u, out);
+    const int nb = T <= 2   ? attention<1>(qg, Kc, Vc, pos, u, T, part, st)
+                   : T <= 4 ? attention<2>(qg, Kc, Vc, pos, u, T, part, st)
+                   : T <= 6 ? attention<3>(qg, Kc, Vc, pos, u, T, part, st)
+                            : attention<4>(qg, Kc, Vc, pos, u, T, part, st);
+    k_attn_merge<<<dim3(AH, T), 256, 0, st>>>(qg, part, pos, u, nb, out);
     check("attention");
 }
 
