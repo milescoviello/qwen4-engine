@@ -38,6 +38,7 @@ benchmarks. It must pass.
 ## GitHub workflow
 
 - An issue for every task and bug. One branch per topic (worktrees), one PR per branch with `Fixes #N`.
+- Label every issue and PR (type, area, priority p0-p2, status) and put it in a milestone; keep labels current.
 - Conventional Commits for commits and PR titles. A commit states what changed and its measured result.
 - PR body follows the template: What, Tested, checklist.
 - Merge your own PR once `tools/check.sh` passes and the diff review is clean.
