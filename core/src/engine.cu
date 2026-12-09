@@ -60,7 +60,8 @@ struct Engine::Impl {
     std::vector<int64_t> ple_mult, ple_off, ple_vs;
     int64_t eos = 248044;
     int V = 0, position = 0;
-    cudaStream_t st = nullptr;
+    cudaStream_t st = nullptr, side[2] = {};
+    cudaEvent_t forked = nullptr, joined[2] = {};
     cudaEvent_t ev[4] = {};  // around the last step's two graphs
 
     QAct qa;
@@ -119,28 +120,39 @@ struct Engine::Impl {
         return w.type == (int)TensorType::IQ4_XS || w.type == (int)TensorType::Q5_K || w.type == (int)TensorType::Q6_K;
     }
     // the window's activations in the form w's kernel reads (qa for the int8 kernels, ba for BF16)
-    void prep(const Weight& w, const float* x, int T) {
+    void prep(const Weight& w, const float* x, int T, cudaStream_t s) {
         if (int8_input(w))
-            quantize_act(x, T, w.K, qa, st);
+            quantize_act(x, T, w.K, qa, s);
         else if (w.type == (int)TensorType::BF16)
-            prep_bf16(x, T, w.K, ba, st);
+            prep_bf16(x, T, w.K, ba, s);
         else
             throw std::runtime_error("engine: matmul on an unsupported type");
     }
     /// y[t][o] = W[o] . x[t] for the activations of the last prep
-    void apply(const Weight& w, float* y) {
+    void apply(const Weight& w, float* y, cudaStream_t s) {
         if (w.type == (int)TensorType::IQ4_XS)
-            mmv_iq4xs(w.d, w.rows, w.K, qa, y, st);
+            mmv_iq4xs(w.d, w.rows, w.K, qa, y, s);
         else if (w.type == (int)TensorType::Q5_K)
-            mmv_q5k(w.d, w.rows, w.K, qa, y, st);
+            mmv_q5k(w.d, w.rows, w.K, qa, y, s);
         else if (w.type == (int)TensorType::Q6_K)
-            mmv_q6k(w.d, w.rows, w.K, qa, y, st);
+            mmv_q6k(w.d, w.rows, w.K, qa, y, s);
         else
-            mmv_bf16(reinterpret_cast<const uint16_t*>(w.d), w.rows, w.K, ba, y, bscratch, st);
+            mmv_bf16(reinterpret_cast<const uint16_t*>(w.d), w.rows, w.K, ba, y, bscratch, s);
+    }
+    // side streams for independent work inside a step: fork() lets them start from here, join() waits for them
+    void fork() {
+        ck(cudaEventRecord(forked, st), "fork");
+        for (cudaStream_t s : side) ck(cudaStreamWaitEvent(s, forked), "fork");
+    }
+    void join() {
+        for (int i = 0; i < 2; ++i) {
+            ck(cudaEventRecord(joined[i], side[i]), "join");
+            ck(cudaStreamWaitEvent(st, joined[i]), "join");
+        }
     }
     void matmul(const Weight& w, const float* x, int T, float* y) {
-        prep(w, x, T);
-        apply(w, y);
+        prep(w, x, T, st);
+        apply(w, y, st);
     }
 
     void hc(const Weight& norm, const Weight& down, const Weight& up, int T) {
@@ -193,33 +205,41 @@ struct Engine::Impl {
         op_ple_conv(ple_gv, ple_gvn, ple_hist, reinterpret_cast<const uint16_t*>(l.pleconv.d), res, T, st);
     }
 
+    // beta/alpha (BF16) beside qkv/gate
     void gdn(Layer& l, int il, int T) {
+        fork();
+        prep(l.ba, mixed, T, side[0]);
+        apply(l.ba, bab, side[0]);
         matmul(l.qkvz, mixed, T, qkvz);
-        matmul(l.ba, mixed, T, bab);
         op_gdn_conv(qkvz, conv_state[il], f32(l.conv), convout, T, st);
+        join();
         op_gdn_step(convout, bab, f32(l.dt), f32(l.a), S[il], gdo, T, st);
         op_gdn_norm(gdo, qkvz, f32(l.snorm), T, st);
         matmul(l.sout, gdo, T, out);
     }
 
+    // three chains from the quantized (and BF16) mixed streams: q, k/v into the cache, the indexer
     void qsa(Layer& l, int il, int T) {
-        prep(l.wq, mixed, T);
-        apply(l.wq, qg);
-        apply(l.wk, kk);
-        apply(l.wv, vv);
+        const cudaStream_t s1 = side[0], s2 = side[1];
+        prep(l.wq, mixed, T, st);
+        prep(l.iq, mixed, T, st);
+        fork();
+        apply(l.wk, kk, s1);
+        apply(l.wv, vv, s1);
+        op_rms_heads(kk, AKV * AD, AD, AD, AKV, f32(l.kn), T, s1);
+        op_rope(kk, AKV * AD, AD, AKV, pos_dev, T, s1);
+        op_store_rows(kk, Kc[il], AKV * AD, pos_dev, T, s1);
+        op_store_rows(vv, Vc[il], AKV * AD, pos_dev, T, s1);
+        apply(l.iq, iqb, s2);
+        apply(l.ik, ikb, s2);
+        op_rms_heads(iqb, IH * ID, ID, ID, IH, f32(l.iqn), T, s2);
+        op_rope(iqb, IH * ID, ID, IH, pos_dev, T, s2);
+        op_store_rows(ikb, raw_k[il], ID, pos_dev, T, s2);
+        op_pool_keys(raw_k[il], f32(l.ikn), pos_dev, T, pooled[il], s2);
+        apply(l.wq, qg, st);
         op_rms_heads(qg, AH * 2 * AD, 2 * AD, AD, AH, f32(l.qn), T, st);
-        op_rms_heads(kk, AKV * AD, AD, AD, AKV, f32(l.kn), T, st);
         op_rope(qg, AH * 2 * AD, 2 * AD, AH, pos_dev, T, st);
-        op_rope(kk, AKV * AD, AD, AKV, pos_dev, T, st);
-        op_store_rows(kk, Kc[il], AKV * AD, pos_dev, T, st);
-        op_store_rows(vv, Vc[il], AKV * AD, pos_dev, T, st);
-        prep(l.iq, mixed, T);
-        apply(l.iq, iqb);
-        apply(l.ik, ikb);
-        op_rms_heads(iqb, IH * ID, ID, ID, IH, f32(l.iqn), T, st);
-        op_rope(iqb, IH * ID, ID, IH, pos_dev, T, st);
-        op_store_rows(ikb, raw_k[il], ID, pos_dev, T, st);
-        op_pool_keys(raw_k[il], f32(l.ikn), pos_dev, T, pooled[il], st);
+        join();
         op_attention(qg, Kc[il], Vc[il], pos_dev, opt.max_ctx, T, attn, st);
         matmul(l.wo, attn, T, out);
     }
@@ -285,6 +305,9 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     Impl& I = *p_;
     ck(cudaStreamCreate(&I.st), "stream");
     for (auto& e : I.ev) ck(cudaEventCreate(&e), "event");
+    for (auto& s : I.side) ck(cudaStreamCreate(&s), "stream");
+    ck(cudaEventCreateWithFlags(&I.forked, cudaEventDisableTiming), "event");
+    for (auto& e : I.joined) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
     const auto recr = I.f.get_ints("qwen4exp.attention.recurrent_layers");
     I.L.resize(40);
     for (int il = 0; il < 40; ++il) {
