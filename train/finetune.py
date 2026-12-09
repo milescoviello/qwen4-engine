@@ -51,7 +51,7 @@ class Data:
         return tok, taps, plen
 
 
-def run(model, tok, taps, plen, anchors):
+def run(model, tok, taps, anchors):
     """The block and selector losses and accuracies for the given anchor positions of one sequence."""
     kv = model.context(taps)
     s = torch.tensor(anchors, device=tok.device)
@@ -61,7 +61,8 @@ def run(model, tok, taps, plen, anchors):
 
 
 def anchors_of(n, plen):
-    return list(range(plen, n - B))
+    """The anchors whose B - 1 targets are all target tokens: positions plen .. n - B."""
+    return list(range(plen, n - B + 1))
 
 
 def evaluate(model, data, seqs, dev):
@@ -111,7 +112,7 @@ def main():
         a = anchors_of(len(tok), plen)
         pick = sorted(random.sample(a, min(NB, len(a))))
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            ce, sel, acc1, accs = run(model, tok, taps, plen, pick)
+            ce, sel, acc1, accs = run(model, tok, taps, pick)
             loss = ce + SEL_WEIGHT * sel
         opt.zero_grad(set_to_none=True)
         loss.backward()
