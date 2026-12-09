@@ -56,11 +56,15 @@ int main(int argc, char** argv) {
     int agree = 0;
     long bad = 0;
     const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
+    int argmax_diff = 0;
     for (int p = 0; p < N; p += W) {
         const int T = std::min(W, N - p);
         e.forward(toks.data() + p, T, lg.data());
+        int32_t dev[16];
+        e.argmax(dev);
         for (int t = 0; t < T; ++t) {
             float* a = lg.data() + (size_t)t * V;
+            argmax_diff += dev[t] != (int32_t)(std::max_element(a, a + V) - a);
             const float* r = ol.data() + (size_t)(p + t) * V;
             if (perturb)
                 for (int i = 0; i < V; ++i) a[i] += 3.0f * std::sin(0.37f * i + p + t);
@@ -85,7 +89,8 @@ int main(int argc, char** argv) {
         }
     }
     const double kl = kl_sum / N;
-    const bool ok = bad == 0 && agree >= 0.95 * N && kl <= 0.05;
+    const bool ok = bad == 0 && agree >= 0.95 * N && kl <= 0.05 && argmax_diff == 0;
+    std::printf("device argmax differs from the logits' argmax at %d of %d rows\n", argmax_diff, N);
     std::printf("window %d: argmax agreement %d / %d, mean KL(oracle||engine) %.5f, non-finite %ld\n", W, agree, N, kl,
                 bad);
     // one step per window size, after the prompt (all positions accepted)

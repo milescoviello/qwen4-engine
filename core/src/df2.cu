@@ -302,7 +302,7 @@ struct Drafter::Impl {
     int32_t *parti, *topt, *drafts;
     // the round's scalars on the device ([0] anchor, [1] its position, [2] the first context row's position), staged
     // through pinned memory; the drafter's own stream and the graphs of a draft and of a context update of n rows
-    int32_t *meta = nullptr, *h_meta = nullptr;
+    int32_t *meta = nullptr, *h_meta = nullptr, *h_out = nullptr;  // h_out: drafts then probs (as int32 bits)
     cudaStream_t ds = nullptr;
     cudaEvent_t in = nullptr, out = nullptr, staged = nullptr;
     cudaGraphExec_t draft_graph = nullptr, ctx_graph[MAXR + 1] = {};
@@ -325,6 +325,7 @@ struct Drafter::Impl {
             if (e != nullptr) cudaEventDestroy(e);
         if (ds != nullptr) cudaStreamDestroy(ds);
         if (h_meta != nullptr) cudaFreeHost(h_meta);
+        if (h_out != nullptr) cudaFreeHost(h_out);
         for (void* p : owned) cudaFree(p);
     }
     template <class P>
@@ -473,6 +474,7 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg) : p_(new Impl
     I.meta = I.dalloc<int32_t>(4);
     I.ctx_in = I.dalloc<float>((size_t)MAXR * NTAP * N);
     ck(cudaMallocHost(&I.h_meta, 4 * sizeof(int32_t)), "pinned");
+    ck(cudaMallocHost(&I.h_out, 2 * ND * sizeof(int32_t)), "pinned");
     ck(cudaStreamCreateWithFlags(&I.ds, cudaStreamNonBlocking), "stream");
     for (cudaEvent_t* e : {&I.in, &I.out, &I.staged}) ck(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
 }
@@ -553,15 +555,19 @@ void Drafter::Impl::record_draft() {
 }
 
 void Drafter::Impl::run(cudaGraphExec_t g, cudaStream_t st, const float* taps, int n) {
-    ck(cudaEventRecord(in, st), "order");
-    ck(cudaStreamWaitEvent(ds, in), "order");
+    if (st != ds) {
+        ck(cudaEventRecord(in, st), "order");
+        ck(cudaStreamWaitEvent(ds, in), "order");
+    }
     if (taps != nullptr)
         ck(cudaMemcpyAsync(ctx_in, taps, (size_t)n * NTAP * N * sizeof(float), cudaMemcpyDeviceToDevice, ds), "taps");
     ck(cudaMemcpyAsync(meta, h_meta, 4 * sizeof(int32_t), cudaMemcpyHostToDevice, ds), "meta");
     ck(cudaEventRecord(staged, ds), "meta");
     ck(cudaGraphLaunch(g, ds), "launch");
-    ck(cudaEventRecord(out, ds), "order");
-    ck(cudaStreamWaitEvent(st, out), "order");
+    if (st != ds) {
+        ck(cudaEventRecord(out, ds), "order");
+        ck(cudaStreamWaitEvent(st, out), "order");
+    }
 }
 
 // captures `record` on the drafter's stream into *g once
@@ -585,13 +591,22 @@ void Drafter::context(const float* taps, int n, int pos0, cudaStream_t st) {
     I.run(I.ctx_graph[n], st, taps, n);
 }
 
-void Drafter::draft(int anchor, int s, cudaStream_t st) {
+void Drafter::draft(int anchor, int s) {
     Impl& I = *p_;
     capture(I.ds, &I.draft_graph, [&] { I.record_draft(); });
     ck(cudaEventSynchronize(I.staged), "staging");
     I.h_meta[0] = anchor;
     I.h_meta[1] = s;
-    I.run(I.draft_graph, st);
+    I.run(I.draft_graph, I.ds);
+}
+
+void Drafter::read(int32_t* drafts, float* probs) {
+    Impl& I = *p_;
+    ck(cudaMemcpyAsync(I.h_out, I.drafts, ND * sizeof(int32_t), cudaMemcpyDeviceToHost, I.ds), "drafts");
+    ck(cudaMemcpyAsync(I.h_out + ND, I.probs, ND * sizeof(float), cudaMemcpyDeviceToHost, I.ds), "probs");
+    ck(cudaStreamSynchronize(I.ds), "drafts");
+    std::memcpy(drafts, I.h_out, ND * sizeof(int32_t));
+    std::memcpy(probs, I.h_out + ND, ND * sizeof(float));
 }
 
 }  // namespace q4
