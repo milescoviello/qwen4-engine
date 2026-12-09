@@ -92,16 +92,18 @@ int main(int argc, char** argv) {
     for (int T : {1, 4, 8, 9, 16}) {
         e.reset();
         e.forward(toks.data(), 16, lg.data());
-        std::vector<double> ms;
+        std::vector<double> ms, gpu;
         for (int it = 0; it < 6; ++it) {
             cudaDeviceSynchronize();
             const auto t0 = std::chrono::steady_clock::now();
             e.forward_device(toks.data() + it % 16, T);
             cudaDeviceSynchronize();
             ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            gpu.push_back(e.last_gpu_ms());
         }
         std::sort(ms.begin(), ms.end());
-        std::printf("step T=%2d: %7.2f ms (median of 6, host-timed, CUDA graph)\n", T, ms[3]);
+        std::sort(gpu.begin(), gpu.end());
+        std::printf("step T=%2d: %7.2f ms GPU, %7.2f ms with the host gather (medians of 6)\n", T, gpu[3], ms[3]);
     }
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

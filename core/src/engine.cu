@@ -60,6 +60,7 @@ struct Engine::Impl {
     int64_t eos = 248044;
     int V = 0, position = 0;
     cudaStream_t st = nullptr;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;  // around the last step's graph
 
     QAct qa;
     BAct ba;
@@ -231,7 +232,9 @@ struct Engine::Impl {
             ck(cudaGraphInstantiate(&graphs[T], g, 0), "instantiate");
             cudaGraphDestroy(g);
         }
+        ck(cudaEventRecord(ev0, st), "event");
         ck(cudaGraphLaunch(graphs[T], st), "launch");
+        ck(cudaEventRecord(ev1, st), "event");
         position += T;
     }
 
@@ -263,6 +266,8 @@ struct Engine::Impl {
 Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     Impl& I = *p_;
     ck(cudaStreamCreate(&I.st), "stream");
+    ck(cudaEventCreate(&I.ev0), "event");
+    ck(cudaEventCreate(&I.ev1), "event");
     const auto recr = I.f.get_ints("qwen4exp.attention.recurrent_layers");
     I.L.resize(40);
     for (int il = 0; il < 40; ++il) {
@@ -414,6 +419,12 @@ int Engine::pos() const {
 
 void Engine::forward_device(const int32_t* tokens, int T) {
     p_->run(tokens, T);
+}
+float Engine::last_gpu_ms() const {
+    float ms = 0.0f;
+    ck(cudaEventSynchronize(p_->ev1), "sync");
+    ck(cudaEventElapsedTime(&ms, p_->ev0, p_->ev1), "elapsed");
+    return ms;
 }
 
 void Engine::forward(const int32_t* tokens, int T, float* logits) {
