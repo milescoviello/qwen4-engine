@@ -6,8 +6,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 namespace q4 {
 
@@ -214,6 +216,33 @@ GgufFile::GgufFile(const std::string& path) : path_(path) {
     for (const auto& t : tensors_)
         if (data_start_ + t.offset + t.bytes > size_)
             throw std::runtime_error("gguf: tensor " + t.name + " runs past the file");
+}
+
+namespace {
+
+// the whole pages under [p, p + n)
+std::pair<uintptr_t, size_t> pages(const void* p, size_t n) {
+    static const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t a = (uintptr_t)p & ~(pg - 1), b = ((uintptr_t)p + n + pg - 1) & ~(pg - 1);
+    return {a, b - a};
+}
+
+}  // namespace
+
+void GgufFile::will_need(const void* p, size_t n) const {
+    const auto [a, len] = pages(p, n);
+    madvise(reinterpret_cast<void*>(a), len, MADV_WILLNEED);
+}
+
+void GgufFile::random_access(const TensorInfo& t) const {
+    const auto [a, len] = pages(data(t), t.bytes);
+    madvise(reinterpret_cast<void*>(a), len, MADV_RANDOM);
+}
+
+void GgufFile::release(const TensorInfo& t) const {
+    const auto [a, len] = pages(data(t), t.bytes);
+    madvise(reinterpret_cast<void*>(a), len, MADV_DONTNEED);
+    posix_fadvise(fd_, (off_t)(a - (uintptr_t)base_), (off_t)len, POSIX_FADV_DONTNEED);
 }
 
 GgufFile::~GgufFile() {

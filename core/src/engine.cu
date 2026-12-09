@@ -61,15 +61,20 @@ struct Engine::Impl {
     int64_t eos = 248044;
     int V = 0, position = 0;
     cudaStream_t st = nullptr;
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr;  // around the last step's graph
+    cudaEvent_t ev[4] = {};  // around the last step's two graphs
 
     QAct qa;
     BAct ba;
     float *bscratch, *res, *loinj, *mixed, *out, *qkvz, *bab, *convout, *gdo, *qg, *kk, *vv, *iqb, *ikb, *attn, *logits,
         *ple_e, *ple_k, *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist;
-    int32_t *tok, *pos_dev, *h_tok;
-    float* h_ple;
-    cudaGraphExec_t graphs[MAXT + 1] = {};
+    int32_t *tok, *pos_dev;
+    // pinned staging, two sets so a step never overwrites what the previous one is still copying
+    int32_t* h_tok[2];
+    float* h_ple[2];
+    cudaEvent_t staged[2];
+    int stage = 0, ple_first = 0;
+    // per window size: the layers before the first PLE layer, then the rest (the host gathers the PLE rows between)
+    cudaGraphExec_t graphs[2][MAXT + 1] = {};
     MoeScratch ms;
     HcScratch hcs;
     std::vector<float*> conv_state, S, Kc, Vc, raw_k, pooled;
@@ -141,9 +146,9 @@ struct Engine::Impl {
     }
 
     // the window's n-gram rows from the host table into pinned memory (depends only on the token ids)
-    void ple_gather(int T) {
-        float* e = h_ple;
+    void ple_gather(int T, float* e) {
         const uint64_t rb = (uint64_t)(ple_table->shape[0] / 32) * 22;
+        const uint8_t* rows[MAXT][16];
         const int n0 = (int)history.size() - T;
         for (int t = 0; t < T; ++t) {
             const int n = n0 + t + 1;
@@ -161,12 +166,15 @@ struct Engine::Impl {
                 for (int hh = 0; hh < 8; ++hh) {
                     const int head_i = (ng - 2) * 8 + hh;
                     const uint64_t row = mixed_id % (uint64_t)ple_vs[head_i] + (uint64_t)ple_off[head_i];
-                    const uint8_t* r = f.data(*ple_table) + row * rb;
-                    for (int j = 0; j < 128; ++j) e[(size_t)t * NE + head_i * 128 + j] = q4_elem(T_Q5_0, r, j);
+                    rows[t][head_i] = f.data(*ple_table) + row * rb;
+                    f.will_need(rows[t][head_i], rb);
                 }
             }
         }
-        ck(cudaMemcpyAsync(ple_e, h_ple, (size_t)T * NE * sizeof(float), cudaMemcpyHostToDevice, st), "ple upload");
+        for (int t = 0; t < T; ++t)
+            for (int h = 0; h < 16; ++h)
+                for (int j = 0; j < 128; ++j) e[(size_t)t * NE + h * 128 + j] = q4_elem(T_Q5_0, rows[t][h], j);
+        ck(cudaMemcpyAsync(ple_e, e, (size_t)T * NE * sizeof(float), cudaMemcpyHostToDevice, st), "ple upload");
     }
 
     void ple(Layer& l, int T) {
@@ -215,29 +223,39 @@ struct Engine::Impl {
         if (position + T > 2048 + IGROUP - 1)
             throw std::runtime_error("engine: past 2,051 cells QSA needs block selection, not in the fast path yet");
         for (int t = 0; t < T; ++t) history.push_back(tokens[t]);
-        std::memcpy(h_tok, tokens, T * sizeof(int32_t));
-        h_tok[MAXT] = position;
-        ck(cudaMemcpyAsync(tok, h_tok, T * sizeof(int32_t), cudaMemcpyHostToDevice, st), "tokens");
-        ck(cudaMemcpyAsync(pos_dev, h_tok + MAXT, sizeof(int32_t), cudaMemcpyHostToDevice, st), "position");
-        ple_gather(T);
-        if (graphs[T] == nullptr) {
-            cudaGraph_t g;
-            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
-            body(T);
-            ck(cudaStreamEndCapture(st, &g), "end capture");
-            ck(cudaGraphInstantiate(&graphs[T], g, 0), "instantiate");
-            cudaGraphDestroy(g);
-        }
-        ck(cudaEventRecord(ev0, st), "event");
-        ck(cudaGraphLaunch(graphs[T], st), "launch");
-        ck(cudaEventRecord(ev1, st), "event");
+        const int sg = stage;
+        stage ^= 1;
+        ck(cudaEventSynchronize(staged[sg]), "staging");
+        std::memcpy(h_tok[sg], tokens, T * sizeof(int32_t));
+        h_tok[sg][MAXT] = position;
+        ck(cudaMemcpyAsync(tok, h_tok[sg], T * sizeof(int32_t), cudaMemcpyHostToDevice, st), "tokens");
+        ck(cudaMemcpyAsync(pos_dev, h_tok[sg] + MAXT, sizeof(int32_t), cudaMemcpyHostToDevice, st), "position");
+        for (int part = 0; part < 2; ++part)
+            if (graphs[part][T] == nullptr) {
+                cudaGraph_t g;
+                ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
+                body(T, part);
+                ck(cudaStreamEndCapture(st, &g), "end capture");
+                ck(cudaGraphInstantiate(&graphs[part][T], g, 0), "instantiate");
+                cudaGraphDestroy(g);
+            }
+        ck(cudaEventRecord(ev[0], st), "event");
+        ck(cudaGraphLaunch(graphs[0][T], st), "launch");
+        ck(cudaEventRecord(ev[1], st), "event");
+        if (ple_table != nullptr) ple_gather(T, h_ple[sg]);
+        ck(cudaEventRecord(staged[sg], st), "event");
+        ck(cudaEventRecord(ev[2], st), "event");
+        ck(cudaGraphLaunch(graphs[1][T], st), "launch");
+        ck(cudaEventRecord(ev[3], st), "event");
         position += T;
     }
 
-    // one window step, everything on the device (captured once per T)
-    void body(int T) {
-        op_embed(embd.d, embd.type, (uint64_t)(embd.K / 256) * 136, tok, T, res, st);
-        for (int il = 0; il < (int)L.size(); ++il) {
+    // one window step, everything on the device (captured once per T): part 0 is the embedding and the layers before
+    // the first PLE layer, part 1 the rest
+    void body(int T, int part) {
+        if (part == 0) op_embed(embd.d, embd.type, (uint64_t)(embd.K / 256) * 136, tok, T, res, st);
+        const int l0 = part == 0 ? 0 : ple_first, l1 = part == 0 ? ple_first : (int)L.size();
+        for (int il = l0; il < l1; ++il) {
             Layer& l = L[il];
             if (l.ple) ple(l, T);
             hc(l.hcan, l.hcadi, l.hcaup, T);
@@ -250,6 +268,7 @@ struct Engine::Impl {
             moe_forward(l.moe, mixed, T, ms, out, st);
             op_hc_combine(res, out, loinj + LR, (int)l.hcfdi.rows, T, st);
         }
+        if (part == 0) return;
         hc(ohn, ohd, ohu, T);
         matmul(head, mixed, T, logits);
     }
@@ -258,8 +277,7 @@ struct Engine::Impl {
 Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     Impl& I = *p_;
     ck(cudaStreamCreate(&I.st), "stream");
-    ck(cudaEventCreate(&I.ev0), "event");
-    ck(cudaEventCreate(&I.ev1), "event");
+    for (auto& e : I.ev) ck(cudaEventCreate(&e), "event");
     const auto recr = I.f.get_ints("qwen4exp.attention.recurrent_layers");
     I.L.resize(40);
     for (int il = 0; il < 40; ++il) {
@@ -376,8 +394,16 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.ple_hist = dalloc<float>(9 * HCD);
     I.tok = dalloc<int32_t>(MAXT);
     I.pos_dev = dalloc<int32_t>(1);
-    ck(cudaMallocHost(&I.h_tok, (MAXT + 1) * sizeof(int32_t)), "pinned");
-    ck(cudaMallocHost(&I.h_ple, (size_t)MAXT * NE * sizeof(float)), "pinned");
+    for (int i = 0; i < 2; ++i) {
+        ck(cudaMallocHost(&I.h_tok[i], (MAXT + 1) * sizeof(int32_t)), "pinned");
+        ck(cudaMallocHost(&I.h_ple[i], (size_t)MAXT * NE * sizeof(float)), "pinned");
+        ck(cudaEventCreateWithFlags(&I.staged[i], cudaEventDisableTiming), "event");
+    }
+    while (I.ple_first < (int)I.L.size() && !I.L[I.ple_first].ple) ++I.ple_first;
+    // every tensor but the PLE table now lives on the device: free its page cache for the table's rows
+    for (const auto& t : I.f.tensors())
+        if (&t != I.ple_table) I.f.release(t);
+    if (I.ple_table != nullptr) I.f.random_access(*I.ple_table);
     I.ms = moe_alloc();
     I.hcs = hc_alloc();
     for (int il = 0; il < 40; ++il) {
@@ -412,10 +438,11 @@ void Engine::forward_device(const int32_t* tokens, int T) {
     p_->run(tokens, T);
 }
 float Engine::last_gpu_ms() const {
-    float ms = 0.0f;
-    ck(cudaEventSynchronize(p_->ev1), "sync");
-    ck(cudaEventElapsedTime(&ms, p_->ev0, p_->ev1), "elapsed");
-    return ms;
+    float a = 0.0f, b = 0.0f;
+    ck(cudaEventSynchronize(p_->ev[3]), "sync");
+    ck(cudaEventElapsedTime(&a, p_->ev[0], p_->ev[1]), "elapsed");
+    ck(cudaEventElapsedTime(&b, p_->ev[2], p_->ev[3]), "elapsed");
+    return a + b;
 }
 
 void Engine::forward(const int32_t* tokens, int T, float* logits) {

@@ -20,7 +20,7 @@ public:
     void forward(const int32_t* tokens, int T, float* logits);
     /// The same without copying logits back (for timing); the logits stay on the device.
     void forward_device(const int32_t* tokens, int T);
-    /// GPU time of the last step's kernels, without the host work before them (waits for the step).
+    /// GPU time of the last step's two graphs, without the host work before and between them (waits for the step).
     float last_gpu_ms() const;
     int n_vocab() const;
     int pos() const;
