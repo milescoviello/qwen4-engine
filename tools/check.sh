@@ -1,9 +1,10 @@
 #!/bin/bash
 # Full local check: format, -Werror build, kernel tests against the reference, reference against the llama.cpp
-# oracle, and negative controls that must fail. Needs Q4_MODEL, the oracle dumps (Q4_ORACLE_DIR) and a free GPU.
+# oracle, and negative controls that must fail. Needs Q4_MODEL, Q4_DF2, the oracle dumps (Q4_ORACLE_DIR) and a free GPU.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${Q4_MODEL:?set Q4_MODEL to the IQ4_XS GGUF}"
+: "${Q4_DF2:?set Q4_DF2 to the DFlash2 drafter pack}"
 ORACLE=${Q4_ORACLE_DIR:-oracle/d32}
 [ -f "$ORACLE/logits.f32" ] || { echo "check: no oracle dumps in $ORACLE (make them with oracle/run.sh oracle/p32.ids $ORACLE)"; exit 1; }
 SRC=$(git ls-files 'core/*.cpp' 'core/*.cu' 'core/*.cuh' 'core/*.hpp' 'oracle/*.cpp')
@@ -21,6 +22,8 @@ must_pass core/build/q4bf16 "$Q4_MODEL"
 must_fail core/build/q4bf16 "$Q4_MODEL" blk.0.hc_attn_up.weight
 must_pass core/build/q4hc "$Q4_MODEL"
 must_fail core/build/q4hc "$Q4_MODEL" blk.0.hc_attn_
+must_pass core/build/q4df2 "$Q4_DF2"
+must_fail core/build/q4df2 "$Q4_DF2" layers.0.self_attn.k_proj.weight
 must_pass core/build/q4moe "$Q4_MODEL"
 must_fail core/build/q4moe "$Q4_MODEL"
 must_pass core/build/q4engine "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8
