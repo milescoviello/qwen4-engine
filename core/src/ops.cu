@@ -203,6 +203,7 @@ __global__ void k_rope(float* x, int tok_stride, int head_stride, const int* pos
 // Attention over the cache in chunks of ACH cells: block (chunk, kv head) holds the chunk's K and V rows in shared
 // memory and scores every query that reads that kv head (its AH / AKV q heads x the window's tokens, token t seeing
 // cells <= pos + t); each warp keeps its queries' chunk max, sum and P V for the merge.
+constexpr int ARGMAX_PARTS = 64;
 constexpr int ACH = 32, ARS = AD + 1, ATG = 4;  // cells a chunk, padded row stride, tokens a block
 __global__ void __launch_bounds__(256)
     k_attn_part(const float* __restrict__ qg, const float* __restrict__ Kc, const float* __restrict__ Vc,
@@ -363,18 +364,33 @@ unsigned blocks(int64_t n, int t) {
 
 }  // namespace
 
-// the index of each row's largest value (ties to the lower index), a block per row
-__global__ void __launch_bounds__(1024) k_argmax(const float* x, int n, int32_t* out) {
-    __shared__ float wv[32];
-    __shared__ int wi[32];
-    const float* r = x + (int64_t)blockIdx.x * n;
+// The largest of each row's part (ties to the lower index): block (row, part) of gridDim.y parts writes (value,
+// index) to part[row][part]; with parts == 1 and pv / pi given, it reduces those instead and writes the index to out.
+__global__ void __launch_bounds__(256)
+    k_argmax(const float* x, int n, const float* pv, const int* pi, float* qv, int* qi, int32_t* out) {
+    __shared__ float wv[8];
+    __shared__ int wi[8];
+    const int row = blockIdx.x, part = blockIdx.y, parts = gridDim.y;
     float bv = -INFINITY;
     int bi = 0x7fffffff;
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
-        if (r[i] > bv) {
-            bv = r[i];
-            bi = i;
+    if (pv != nullptr) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const float v = pv[(int64_t)row * n + i];
+            const int j = pi[(int64_t)row * n + i];
+            if (v > bv || (v == bv && j < bi)) {
+                bv = v;
+                bi = j;
+            }
         }
+    } else {
+        const int64_t len = (n + parts - 1) / parts, lo = part * len, hi = min((int64_t)n, lo + len);
+        const float* r = x + (int64_t)row * n;
+        for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x)
+            if (r[i] > bv) {
+                bv = r[i];
+                bi = (int)i;
+            }
+    }
     for (int o = 16; o > 0; o >>= 1) {
         const float v = __shfl_xor_sync(0xffffffffu, bv, o);
         const int j = __shfl_xor_sync(0xffffffffu, bi, o);
@@ -388,13 +404,17 @@ __global__ void __launch_bounds__(1024) k_argmax(const float* x, int n, int32_t*
         wi[threadIdx.x >> 5] = bi;
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        for (int w = 1; w < (int)(blockDim.x >> 5); ++w)
-            if (wv[w] > bv || (wv[w] == bv && wi[w] < bi)) {
-                bv = wv[w];
-                bi = wi[w];
-            }
-        out[blockIdx.x] = bi;
+    if (threadIdx.x != 0) return;
+    for (int w = 1; w < (int)(blockDim.x >> 5); ++w)
+        if (wv[w] > bv || (wv[w] == bv && wi[w] < bi)) {
+            bv = wv[w];
+            bi = wi[w];
+        }
+    if (pv != nullptr)
+        out[row] = bi;
+    else {
+        qv[row * parts + part] = bv;
+        qi[row * parts + part] = bi;
     }
 }
 
@@ -484,8 +504,14 @@ void op_pool_keys(const float* raw_k, const float* w, const int* pos, int T, flo
     k_pool_keys<<<T, ID, 0, st>>>(raw_k, w, pos, pooled);
     check("pool_keys");
 }
-void op_argmax(const float* x, int n, int rows, int32_t* out, cudaStream_t st) {
-    k_argmax<<<rows, 1024, 0, st>>>(x, n, out);
+uint64_t argmax_scratch_floats(int rows) {
+    return 2ull * rows * ARGMAX_PARTS;
+}
+void op_argmax(const float* x, int n, int rows, float* scratch, int32_t* out, cudaStream_t st) {
+    float* pv = scratch;
+    int* pi = reinterpret_cast<int*>(scratch + (size_t)rows * ARGMAX_PARTS);
+    k_argmax<<<dim3(rows, ARGMAX_PARTS), 256, 0, st>>>(x, n, nullptr, nullptr, pv, pi, nullptr);
+    k_argmax<<<dim3(rows, 1), 256, 0, st>>>(nullptr, ARGMAX_PARTS, pv, pi, nullptr, nullptr, out);
     check("argmax");
 }
 void op_store_rows(const float* src, float* cache, int width, const int* pos, int T, cudaStream_t st) {

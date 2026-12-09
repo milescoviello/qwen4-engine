@@ -69,7 +69,7 @@ struct Engine::Impl {
     QAct qa;
     BAct ba;
     float *bscratch, *res, *loinj, *mixed, *out, *gdo, *qg, *kk, *vv, *iqb, *ikb, *attn, *logits, *ple_e, *ple_k,
-        *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist, *tapbuf, *apart;
+        *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist, *tapbuf, *apart, *amscr;
     int32_t *tok, *pos_dev, *n_dev, *amax, *h_n, *h_amax;
     // pinned staging, two sets so a step never overwrites what the previous one is still copying
     int32_t* h_tok[2];
@@ -465,6 +465,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.ikb = dalloc<float>(MAXT * ID);
     I.attn = dalloc<float>(MAXT * AH * AD);
     I.apart = dalloc<float>(attn_part_floats(o.max_ctx));
+    I.amscr = dalloc<float>(argmax_scratch_floats(MAXT));
     I.logits = dalloc<float>((size_t)MAXT * I.V);
     I.ple_e = dalloc<float>(MAXT * NE);
     I.ple_k = dalloc<float>(MAXT * HCD);
@@ -543,13 +544,16 @@ void Engine::accept(int n) {
 }
 void Engine::argmax(int32_t* out) {
     Impl& I = *p_;
-    op_argmax(I.logits, I.V, I.window_T, I.amax, I.st);
+    op_argmax(I.logits, I.V, I.window_T, I.amscr, I.amax, I.st);
     ck(cudaMemcpyAsync(I.h_amax, I.amax, I.window_T * sizeof(int32_t), cudaMemcpyDeviceToHost, I.st), "argmax");
     ck(cudaStreamSynchronize(I.st), "argmax");
     std::memcpy(out, I.h_amax, I.window_T * sizeof(int32_t));
 }
 const float* Engine::taps() const {
     return p_->tapbuf;
+}
+cudaStream_t Engine::stream() const {
+    return p_->st;
 }
 DeviceTable Engine::token_embedding() const {
     return DeviceTable{p_->embd.d, p_->embd.type, p_->embd_rb};

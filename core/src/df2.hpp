@@ -30,14 +30,17 @@ public:
     /// The target layers whose attention input (the mixed streams) a tap row holds, in tap order.
     const std::vector<int>& tap_layers() const;
     /// Rows [0, n) of taps ([row][tap][2048] floats, device) at positions pos0.. into each layer's K/V ring; n <= 16.
+    /// Runs after the work queued on st so far, and st's later work waits for it.
     void context(const float* taps, int n, int pos0, cudaStream_t st);
-    /// The block after `anchor` (the target's newest token, at position s): kDrafts tokens and the selector's
-    /// probability of each, in device memory once the stream reaches here.
-    void draft(int anchor, int s, cudaStream_t st);
+    /// The block after `anchor` (the target's newest token, at position s), after the drafter's earlier work only:
+    /// kDrafts tokens and the selector's probability of each.
+    void draft(int anchor, int s);
+    /// Waits for the last draft and copies its tokens and probabilities (kDrafts each) to the host.
+    void read(int32_t* drafts, float* probs);
     const int32_t* drafts() const;
     const float* probs() const;
-    /// Of the last draft, for tests (device): the final-norm rows [kBlock][2048], each draft row's 16 candidates
-    /// (logits and tokens, [kDrafts][16]) and its selector projection ([kDrafts][256]).
+    /// Of the last draft (after read), for tests (device): the final-norm rows [kBlock][2048], each draft row's 16
+    /// candidates (logits and tokens, [kDrafts][16]) and its selector projection ([kDrafts][256]).
     const float* final_rows() const;
     const float* candidate_logits() const;
     const int32_t* candidate_tokens() const;

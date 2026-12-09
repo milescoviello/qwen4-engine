@@ -36,7 +36,7 @@ int32_t prefill(q4::Engine& e, const std::vector<int32_t>& p, q4::Drafter* d) {
     for (size_t i = 0; i < p.size(); i += 16) {
         const int T = (int)std::min<size_t>(16, p.size() - i);
         e.forward_device(p.data() + i, T);
-        if (d != nullptr) d->context(e.taps(), T, (int)i, nullptr);
+        if (d != nullptr) d->context(e.taps(), T, (int)i, e.stream());
         e.argmax(a);
         if (i + T == p.size()) return a[T - 1];
     }
@@ -85,9 +85,8 @@ int main(int argc, char** argv) {
     while ((int)out.size() < n) {
         int32_t dr[q4::Drafter::kDrafts], a[q4::Drafter::kBlock];
         float pr[q4::Drafter::kDrafts];
-        d.draft(out.back(), s, nullptr);
-        cudaMemcpy(dr, d.drafts(), sizeof(dr), cudaMemcpyDeviceToHost);
-        cudaMemcpy(pr, d.probs(), sizeof(pr), cudaMemcpyDeviceToHost);
+        d.draft(out.back(), s);
+        d.read(dr, pr);
         int k = 0;
         while (k < q4::Drafter::kDrafts && pr[k] >= conf) ++k;
         int32_t w[q4::Drafter::kBlock] = {out.back()};
@@ -102,8 +101,9 @@ int main(int argc, char** argv) {
             ++m;  // the negative control: keep a draft the target rejected
             perturb = false;
         }
+        // the accepted rows' taps into the drafter, then the commit beside the next draft
+        d.context(e.taps(), m + 1, s, e.stream());
         e.accept(m + 1);
-        d.context(e.taps(), m + 1, s, nullptr);
         for (int i = 0; i < m; ++i) out.push_back(dr[i]);
         out.push_back(a[m]);
         s += m + 1;

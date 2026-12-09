@@ -1,6 +1,8 @@
 // The fast decode path: every matmul on the tensor-core kernels, the rest as batched ops, over a window of up to 16
 // tokens at a time.
 #pragma once
+#include <cuda_runtime.h>
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -37,6 +39,8 @@ public:
     void argmax(int32_t* out);
     /// The last step's taps ([T][taps][2048], device): the attention input of each layer in EngineOptions::taps.
     const float* taps() const;
+    /// The stream the engine's steps run on (for ordering other work against them).
+    cudaStream_t stream() const;
     /// The token embedding on the device (a drafter shares it).
     DeviceTable token_embedding() const;
     /// GPU time of the last step's two graphs, without the host work before and between them (waits for the step).

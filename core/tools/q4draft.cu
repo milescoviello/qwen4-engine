@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -115,13 +116,11 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&dtaps, taps.size() * 4));
     CK(cudaMemcpy(dtaps, taps.data(), taps.size() * 4, cudaMemcpyHostToDevice));
     for (int r = 0; r < nctx; r += 16) dr.context(dtaps + (size_t)r * 5 * N, std::min(16, nctx - r), r, nullptr);
-    dr.draft(anchor, s, nullptr);
-    CK(cudaDeviceSynchronize());
     std::vector<float> fn((size_t)B * N), probs(ND);
     std::vector<int32_t> drafts(ND);
+    dr.draft(anchor, s);
+    dr.read(drafts.data(), probs.data());
     CK(cudaMemcpy(fn.data(), dr.final_rows(), fn.size() * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(drafts.data(), dr.drafts(), ND * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(probs.data(), dr.probs(), ND * 4, cudaMemcpyDeviceToHost));
     if (perturb) fn[N + 5] = -fn[N + 5] + 1.0f;
 
     // the reference: context K/V, then the block
@@ -277,24 +276,19 @@ int main(int argc, char** argv) {
         rel_fn, rel_hs, worst_cand, beaten, walk_diff);
     const bool ok = std::isfinite(rel_fn) && rel_fn <= 5e-3 && rel_hs <= 5e-3 && worst_cand <= 5e-3 && beaten == 0 &&
                     walk_diff == 0;
-    // the drafter runs its own graphs: time 20 rounds of each with events (its weights do not fit in L2)
+    // the drafter runs its own graphs: 20 of each back to back, host-timed to the end of the last
     auto time_us = [&](auto f) {
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
+        std::vector<int32_t> td(ND);
+        std::vector<float> tp(ND);
         f();
-        cudaEventRecord(e0);
+        dr.read(td.data(), tp.data());
+        const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 20; ++i) f();
-        cudaEventRecord(e1);
-        cudaEventSynchronize(e1);
-        float ms = 0;
-        cudaEventElapsedTime(&ms, e0, e1);
-        cudaEventDestroy(e0);
-        cudaEventDestroy(e1);
-        return ms * 1e3 / 20;
+        dr.read(td.data(), tp.data());
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20;
     };
     const double ctx_us = time_us([&] { dr.context(dtaps, 4, nctx, nullptr); });
-    const double draft_us = time_us([&] { dr.draft(anchor, s, nullptr); });
+    const double draft_us = time_us([&] { dr.draft(anchor, s); });
     std::printf("context of 4 rows %.1f us, draft %.1f us (graphs, back to back)\n", ctx_us, draft_us);
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
