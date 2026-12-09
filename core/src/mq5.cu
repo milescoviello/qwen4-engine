@@ -97,7 +97,8 @@ __device__ __forceinline__ uint32_t spread4(uint32_t b) {
     return ((b * 0x00204081u) & 0x01010101u) << 4;
 }
 
-template <int NT, int KS>
+// HI: tokens 8..15 present (T > 8); without them the second half of the activation fragment is zeros and not read
+template <int NT, int KS, bool HI>
 __global__ void __launch_bounds__(32 * KS)
     k_mmv_q5k(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ frag,
               const float4* __restrict__ scale, int T, float* __restrict__ y) {
@@ -118,7 +119,7 @@ __global__ void __launch_bounds__(32 * KS)
         for (int ib = 0; ib < 8; ++ib) {
             const int kb = sb * 8 + ib;
             const uint4 f0 = __ldg(f0p + kb * 32);
-            const uint4 f1 = __ldg(f1p + kb * 32);
+            const uint4 f1 = HI ? __ldg(f1p + kb * 32) : make_uint4(0, 0, 0, 0);
             const float4 sc = __ldg(scp + kb * 8);
             const int a[4] = {(int)f0.x, (int)f1.x, (int)f0.y, (int)f1.y};
             const int ar[4] = {(int)f0.z, (int)f1.z, (int)f0.w, (int)f1.w};
@@ -188,7 +189,10 @@ void mmv_q5k(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cu
     if (n_out % 16 != 0 || K % 256 != 0 || a.K != K || a.T < 1 || a.T > 16)
         throw std::runtime_error("mmv_q5k: bad shape");
     const unsigned grid = (unsigned)(n_out / 16);
-    k_mmv_q5k<2, 4><<<grid, 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
+    if (a.T > 8)
+        k_mmv_q5k<2, 4, true><<<grid, 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
+    else
+        k_mmv_q5k<2, 4, false><<<grid, 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
     check("q5k");
 }
 
