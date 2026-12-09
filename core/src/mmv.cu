@@ -127,7 +127,8 @@ __device__ __forceinline__ float sub_scale(uint32_t dsh, uint32_t sl, int ib) {
 }
 
 // tiles [blockIdx.x * NT, +NT); KS warps split the super-blocks and add their sums in warp order
-template <int NT, int KS>
+// HI: tokens 8..15 present (T > 8); without them the second half of the activation fragment is zeros and not read
+template <int NT, int KS, bool HI>
 __global__ void __launch_bounds__(32 * KS)
     k_mmv_iq4xs(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ frag,
                 const float4* __restrict__ scale, int T, float* __restrict__ y, MmvBatch b) {
@@ -157,7 +158,7 @@ __global__ void __launch_bounds__(32 * KS)
         for (int ib = 0; ib < 8; ++ib) {
             const int kb = sb * 8 + ib;
             const uint4 f0 = __ldg(f0p + kb * 32);
-            const uint4 f1 = __ldg(f1p + kb * 32);
+            const uint4 f1 = HI ? __ldg(f1p + kb * 32) : make_uint4(0, 0, 0, 0);
             const float4 sc = __ldg(scp + kb * 8);
             const int a[4] = {(int)f0.x, (int)f1.x, (int)f0.y, (int)f1.y};
             const int ar[4] = {(int)f0.z, (int)f1.z, (int)f0.w, (int)f1.w};
@@ -251,7 +252,10 @@ void launch_iq4xs(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y
         throw std::runtime_error("mmv_iq4xs: K must be a multiple of 256 and match the activations");
     if (a.T < 1 || a.T > 16) throw std::runtime_error("mmv_iq4xs: 1 to 16 tokens");
     const unsigned grid = (unsigned)(rows / 8 / NT * n_slots);
-    k_mmv_iq4xs<NT, KS><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
+    if (a.T > 8)
+        k_mmv_iq4xs<NT, KS, true><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
+    else
+        k_mmv_iq4xs<NT, KS, false><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
     check("iq4xs");
 }
 
