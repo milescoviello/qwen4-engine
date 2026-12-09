@@ -32,17 +32,22 @@ void op_gdn_step(const float* conv, const float* ba, const float* dt, const floa
 void op_gdn_norm(float* o, const float* qkvz, const float* w, int T, cudaStream_t st);
 /// per-head RMS norm in place: head h of token t at x + t * tok_stride + h * head_stride, n values
 void op_rms_heads(float* x, int tok_stride, int head_stride, int n, int heads, const float* w, int T, cudaStream_t st);
+// Position-dependent ops read the window's first position from device memory (*pos), so a captured graph serves
+// every step.
 /// NeoX rope on the first NROT dims of each head at the token's position
-void op_rope(float* x, int tok_stride, int head_stride, int heads, int pos0, int T, cudaStream_t st);
-/// causal attention of the window's tokens over cells 0..pos0+t, times sigmoid(gate); out[t][h][d]
-void op_attention(const float* qg, const float* Kc, const float* Vc, int pos0, int T, float* out, cudaStream_t st);
+void op_rope(float* x, int tok_stride, int head_stride, int heads, const int* pos, int T, cudaStream_t st);
+/// causal attention of the window's tokens over cells 0..pos+t (at most max_cells), times sigmoid(gate)
+void op_attention(const float* qg, const float* Kc, const float* Vc, const int* pos, int max_cells, int T, float* out,
+                  cudaStream_t st);
+/// cache rows [pos, pos + T) = src
+void op_store_rows(const float* src, float* cache, int width, const int* pos, int T, cudaStream_t st);
 /// PLE gate: per (token, stream) the signed square root of the normed key . normed query / sqrt(2048)
 void op_ple_gate(const float* keyn, const float* queryn, float* gate, int T, cudaStream_t st);
 void op_ple_gated(const float* gate, const float* value, float* gv, int T, cudaStream_t st);
 /// res += gv + silu(dilated conv of gvn) token by token; hist holds the previous 9 normed inputs
 void op_ple_conv(const float* gv, const float* gvn, float* hist, const uint16_t* w_bf16, float* res, int T,
                  cudaStream_t st);
-/// pooled indexer key of a completed group of 4 raw keys
-void op_pool_key(const float* raw4, const float* w, int pos0, float* out, cudaStream_t st);
+/// the pooled indexer key of every group of 4 that a window token completes
+void op_pool_keys(const float* raw_k, const float* w, const int* pos, int T, float* pooled, cudaStream_t st);
 
 }  // namespace q4
