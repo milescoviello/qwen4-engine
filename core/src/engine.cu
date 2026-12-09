@@ -162,11 +162,16 @@ struct Engine::Impl {
         apply(w, y, st);
     }
 
-    void hc(const Weight& norm, const Weight& down, const Weight& up, int T) {
+    // the mix; with proj, first that projection of the int8 input in qa, added into the streams with the inject
+    // logits of the mix before (loinj rows of inj_stride)
+    void hc(const Weight& norm, const Weight& down, const Weight& up, int T, const Weight* proj = nullptr,
+            int inj_stride = 0) {
         if (down.type != (int)TensorType::BF16 || up.type != (int)TensorType::BF16)
             throw std::runtime_error("engine: hyper-connection matrices must be BF16");
+        HcProj p;
+        if (proj != nullptr) p = HcProj{proj->d, proj->K, qa.frag, qa.scale, loinj + LR, inj_stride};
         hc_mix(res, f32(norm), reinterpret_cast<const uint16_t*>(down.d), (int)down.rows,
-               reinterpret_cast<const uint16_t*>(up.d), T, hcs, loinj, mixed, st);
+               reinterpret_cast<const uint16_t*>(up.d), T, hcs, loinj, mixed, proj ? &p : nullptr, st);
     }
 
     // the window's n-gram rows from the host table into pinned memory (depends only on the token ids)
@@ -223,7 +228,7 @@ struct Engine::Impl {
         join();
         op_gdn_step(convout[il], bab[il], f32(l.dt), f32(l.a), S[il], gdo, T, mode, nullptr, st);
         op_gdn_norm(gdo, qkvz[il], f32(l.snorm), T, st);
-        matmul(l.sout, gdo, T, out);
+        prep(l.sout, gdo, T, st);  // the output projection runs inside the next mix
     }
 
     // three chains from the quantized (and BF16) mixed streams: q, k/v into the cache, the indexer
@@ -249,7 +254,7 @@ struct Engine::Impl {
         op_rope(qg, AH * 2 * AD, 2 * AD, AH, pos_dev, T, st);
         join();
         op_attention(qg, Kc[il], Vc[il], pos_dev, opt.max_ctx, T, apart, attn, st);
-        matmul(l.wo, attn, T, out);
+        prep(l.wo, attn, T, st);  // the output projection runs inside the next mix
     }
 
     void run(const int32_t* tokens, int T, Recur m) {
@@ -340,8 +345,7 @@ struct Engine::Impl {
                 gdn(l, il, T);
             else
                 qsa(l, il, T);
-            op_hc_combine(res, out, loinj + LR, (int)l.hcadi.rows, T, st);
-            hc(l.hcfn, l.hcfdi, l.hcfup, T);
+            hc(l.hcfn, l.hcfdi, l.hcfup, T, l.recr ? &l.sout : &l.wo, (int)l.hcadi.rows);
             moe_forward(l.moe, mixed, T, ms, out, st);
             op_hc_combine(res, out, loinj + LR, (int)l.hcfdi.rows, T, st);
         }
@@ -378,11 +382,15 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             l.a = I.load(b + "ssm_a");
             l.snorm = I.load(b + "ssm_norm.weight");
             l.sout = I.load(b + "ssm_out.weight");
+            if (l.sout.type != (int)TensorType::IQ4_XS || l.sout.rows != NE)
+                throw std::runtime_error("engine: the mix runs ssm_out as IQ4_XS with 2048 rows: " + b);
         } else {
             l.wq = I.load(b + "attn_q.weight");
             l.wk = I.load(b + "attn_k.weight");
             l.wv = I.load(b + "attn_v.weight");
             l.wo = I.load(b + "attn_output.weight");
+            if (l.wo.type != (int)TensorType::IQ4_XS || l.wo.rows != NE)
+                throw std::runtime_error("engine: the mix runs attn_output as IQ4_XS with 2048 rows: " + b);
             l.qn = I.load(b + "attn_q_norm.weight");
             l.kn = I.load(b + "attn_k_norm.weight");
             l.iq = I.load(b + "indexer.q_proj.weight");

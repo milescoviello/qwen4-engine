@@ -5,6 +5,7 @@
 #include <string>
 
 #include "hcmix.cuh"
+#include "int8mm.cuh"
 
 namespace q4 {
 namespace {
@@ -36,7 +37,7 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], const uint32_t (&a)[4], 
 }
 
 struct Args {
-    const float* res;
+    float* res;
     const float* norm;
     const uint16_t* down;
     int rows;
@@ -47,6 +48,7 @@ struct Args {
     uint4* lf;
     float* lo_inj;
     float* mixed;
+    HcProj proj;
 };
 
 __device__ __forceinline__ uint4 frag4(float x0, float x1, float x2, float x3) {
@@ -58,18 +60,45 @@ __device__ __forceinline__ uint4 frag4(float x0, float x1, float x2, float x3) {
 
 // Weights are the A operand (16 rows), tokens the B operand (8 per tile). Within each 16-wide K step a lane takes the
 // 4 consecutive values at 4c, so one 8-byte load per row and one 16-byte activation load serve the whole fragment.
-template <int NT>
+// PRE: first the projection y = proj.w . proj.x (IQ4_XS, NE rows) and its write into the streams,
+// res[t][s][i] += 2 sigmoid(inj[t][s] / 4) y[t][i], a block per 8-row tile with its 8 warps over K; the first down
+// unit's weights are requested before the barrier that follows.
+template <int NT, bool PRE>
 __global__ void __launch_bounds__(256, 1) k_hc_mix(Args a) {
     cg::grid_group grid = cg::this_grid();
     __shared__ float red[8][NT][2][4][32];
     __shared__ float gate[2][HC][16][NT * 8];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     const int rtiles = (a.rows + RT - 1) / RT, aunits = rtiles * BC;
+    if (PRE) {
+        // block b's tiles are b, b + grid, ...; warp w takes half w & 1 of K of tile slot w >> 1, so all of a block's
+        // tiles stream at once (4 slots: 256 tiles over at least 64 blocks)
+        const int nsb = a.proj.K / 256, slot = w >> 1, half = w & 1, tile = blockIdx.x + slot * gridDim.x;
+        float (&pr)[8][4][32] = *reinterpret_cast<float (*)[8][4][32]>(&red[0][0][0][0][0]);
+        float acc[1][4] = {};
+        if (tile < NE / 8)
+            i8::tile_sums<i8::Iq4Fmt, 1, (NT > 1)>(a.proj.w, tile, nsb, half * nsb / 2, (half + 1) * nsb / 2,
+                                                   a.proj.frag, a.proj.scale, a.proj.K / 32, lane, acc);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) pr[w][u][lane] = acc[0][u];
+        __syncthreads();
+        for (int o = threadIdx.x; o < 4 * 8 * a.T; o += 256) {
+            const int sl = o / (8 * a.T), r = o % 8, t = (o / 8) % a.T, tl = blockIdx.x + sl * gridDim.x;
+            if (tl >= NE / 8) continue;
+            const int ln = 4 * (t & 7) + r / 2, u = (r & 1) + (t >= 8 ? 2 : 0);
+            const float y = pr[2 * sl][u][ln] + pr[2 * sl + 1][u][ln];
+#pragma unroll
+            for (int s = 0; s < HC; ++s)
+                a.res[(int64_t)t * HCD + s * NE + tl * 8 + r] +=
+                    2.0f * sigm(a.proj.inj[(int64_t)t * a.proj.inj_stride + s] * (1.0f / HC)) * y;
+        }
+        __syncthreads();
+    }
     // A: the down/inject projection of res * norm, block unit = 32 rows x 1024 K (half a stream); idle warps take the
     // inverse RMS of each (token, stream)
-    for (int bu = blockIdx.x; bu < aunits; bu += gridDim.x) {
-        const int tile = bu % rtiles, bc = bu / rtiles, k0 = bc * (HCD / BC) + w * (HCD / BC / 8);
-        uint2 wt[2][2][AS];
+    uint2 wt[2][2][AS];
+    auto load_down = [&](int bu) {
+        const int tile = bu % rtiles, k0 = (bu / rtiles) * (HCD / BC) + w * (HCD / BC / 8);
 #pragma unroll
         for (int h = 0; h < 2; ++h)
 #pragma unroll
@@ -79,6 +108,14 @@ __global__ void __launch_bounds__(256, 1) k_hc_mix(Args a) {
 #pragma unroll
                 for (int s = 0; s < AS; ++s) wt[h][e][s] = row < a.rows ? __ldg(wp + 4 * s) : make_uint2(0, 0);
             }
+    };
+    if (PRE) {
+        if ((int)blockIdx.x < aunits) load_down(blockIdx.x);
+        grid.sync();
+    }
+    for (int bu = blockIdx.x; bu < aunits; bu += gridDim.x) {
+        const int tile = bu % rtiles, bc = bu / rtiles, k0 = bc * (HCD / BC) + w * (HCD / BC / 8);
+        if (!PRE || bu != (int)blockIdx.x) load_down(bu);
         {
             const int64_t lines = (int64_t)HCD * LR * 2 / 128, per = (lines + aunits * 256 - 1) / (aunits * 256);
             const char* up = reinterpret_cast<const char*>(a.up);
@@ -231,22 +268,27 @@ void hc_free(HcScratch& s) {
     s = HcScratch{};
 }
 
-void hc_mix(const float* res, const float* norm, const uint16_t* down, int down_rows, const uint16_t* up, int T,
-            HcScratch& s, float* lo_inj, float* mixed, cudaStream_t st) {
+void hc_mix(float* res, const float* norm, const uint16_t* down, int down_rows, const uint16_t* up, int T, HcScratch& s,
+            float* lo_inj, float* mixed, const HcProj* proj, cudaStream_t st) {
     if (T < 1 || T > 16 || down_rows > 512) throw std::runtime_error("hc_mix: bad shape");
-    static int grid[2] = {0, 0};
-    const int nt = T > 8 ? 1 : 0;
-    void* fn = nt ? (void*)k_hc_mix<2> : (void*)k_hc_mix<1>;
-    if (grid[nt] == 0) {
+    if (proj != nullptr && (proj->K % 512 != 0 || proj->K < 2048))
+        throw std::runtime_error("hc_mix: the projection's K must be a multiple of 512, at least 2048");
+    static int grid[4] = {0, 0, 0, 0};
+    const int nt = T > 8 ? 1 : 0, v = nt + (proj != nullptr ? 2 : 0);
+    void* const fns[4] = {(void*)k_hc_mix<1, false>, (void*)k_hc_mix<2, false>, (void*)k_hc_mix<1, true>,
+                          (void*)k_hc_mix<2, true>};
+    void* fn = fns[v];
+    if (grid[v] == 0) {
         int dev = 0, sms = 0, per = 0;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, fn, 256, 0);
-        grid[nt] = sms * per;
+        grid[v] = sms * per;
+        if (v >= 2 && grid[v] * 4 < NE / 8) throw std::runtime_error("hc_mix: too few blocks for the projection");
     }
-    Args a{res, norm, down, down_rows, up, T, s.rinv, s.part, s.lf, lo_inj, mixed};
+    Args a{res, norm, down, down_rows, up, T, s.rinv, s.part, s.lf, lo_inj, mixed, proj ? *proj : HcProj{}};
     void* args[] = {&a};
-    if (cudaLaunchCooperativeKernel(fn, grid[nt], 256, args, 0, st) != cudaSuccess) check("launch");
+    if (cudaLaunchCooperativeKernel(fn, grid[v], 256, args, 0, st) != cudaSuccess) check("launch");
     check("hc_mix");
 }
 
