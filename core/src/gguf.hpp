@@ -74,6 +74,12 @@ public:
     std::vector<int64_t> get_ints(const std::string& key) const;  // an int or bool array
     const std::map<std::string, MetaValue>& meta() const { return meta_; }
     uint64_t file_bytes() const { return size_; }
+    /// Starts reading the pages under [p, p + n) of the mapping in the background.
+    void will_need(const void* p, size_t n) const;
+    /// No read-around when t's pages fault in (for tables read a row at a time).
+    void random_access(const TensorInfo& t) const;
+    /// Drops t's pages from the mapping and the page cache (once its bytes live elsewhere).
+    void release(const TensorInfo& t) const;
 
 private:
     std::string path_;
