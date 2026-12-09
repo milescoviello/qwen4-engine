@@ -2,8 +2,10 @@
 //   q4mmv MODEL.gguf [TENSOR]
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -41,6 +43,9 @@ int main(int argc, char** argv) {
     std::vector<std::string> names;
     for (int i = 2; i < argc; ++i) names.push_back(argv[i]);
     if (names.empty()) names = {"blk.0.ffn_gate_exps.weight", "blk.0.ssm_out.weight", "blk.3.attn_q.weight"};
+    const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
+    const double max_rel = std::getenv("Q4_MAX_REL") ? std::atof(std::getenv("Q4_MAX_REL")) : 1e-4;
+    int failures = 0;
     std::mt19937 rng(1);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::printf("%-28s %8s %6s %3s %10s %10s %8s %6s\n", "tensor", "rows", "K", "T", "rel err", "us", "GB/s", "%862");
@@ -70,7 +75,7 @@ int main(int argc, char** argv) {
         std::vector<float> hx(16 * (size_t)K);
         for (auto& v : hx) v = nd(rng);
         CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
-        for (int T : {1, 4, 8, 16}) {
+        for (int T : {1, 4, 8, 9, 16}) {
             {
                 q4::quantize_act(x, T, K, a, nullptr);
                 q4::mmv_iq4xs(Wt, n_out, K, a, y, nullptr);
@@ -79,8 +84,12 @@ int main(int argc, char** argv) {
                 std::vector<float> h(T * (size_t)n_out), hr(T * (size_t)n_out);
                 CK(cudaMemcpy(h.data(), y, h.size() * 4, cudaMemcpyDeviceToHost));
                 CK(cudaMemcpy(hr.data(), yr, hr.size() * 4, cudaMemcpyDeviceToHost));
-                double num = 0, den = 0;
+                if (perturb) h[h.size() / 2] = -h[h.size() / 2] + 1.0f;
+                double num = 0, den = 0, maxd = 0;
+                long bad = 0;
                 for (size_t i = 0; i < h.size(); ++i) {
+                    bad += !std::isfinite(h[i]);
+                    maxd = std::max(maxd, (double)std::fabs(h[i] - hr[i]));
                     num += (double)(h[i] - hr[i]) * (h[i] - hr[i]);
                     den += (double)hr[i] * hr[i];
                 }
@@ -98,8 +107,11 @@ int main(int argc, char** argv) {
                 float ms = 0;
                 cudaEventElapsedTime(&ms, e0, e1);
                 const double us = 1000.0 * ms / iters, gbs = (double)t.bytes / (us * 1e3);
+                const double rel = std::sqrt(num / den), rms = std::sqrt(den / (double)h.size());
+                const bool ok = bad == 0 && rel <= max_rel && maxd <= 1e-3 * rms;
+                if (!ok) ++failures;
                 std::printf("%-28s %8lld %6d %3d %10.2e %10.1f %8.1f %5.0f%%%s\n", name.c_str(), (long long)n_out, K, T,
-                            std::sqrt(num / den), us, gbs, 100.0 * gbs / 862.0, "");
+                            rel, us, gbs, 100.0 * gbs / 862.0, ok ? "" : "  FAIL");
             }
         }
         cudaFree(W);
@@ -110,5 +122,6 @@ int main(int argc, char** argv) {
         cudaFree(a.frag);
         cudaFree(a.scale);
     }
-    return 0;
+    std::printf("%s\n", failures ? "FAIL" : "PASS");
+    return failures ? 1 : 0;
 }

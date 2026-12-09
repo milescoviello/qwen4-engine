@@ -24,6 +24,11 @@ static std::vector<float> load(const std::string& p) {
     return v;
 }
 
+static double env_or(const char* k, double v) {
+    const char* e = std::getenv(k);
+    return e ? std::atof(e) : v;
+}
+
 int main(int argc, char** argv) {
     if (argc < 4) {
         std::fprintf(stderr, "usage: q4check MODEL.gguf IDS ORACLE_DIR [N]\n");
@@ -53,6 +58,14 @@ int main(int argc, char** argv) {
         return it->second;
     };
     const std::vector<float>& ologits = ora("logits");
+    std::vector<std::string> fails;
+    if (ologits.size() < (size_t)V * N) {
+        std::fprintf(stderr, "FAIL: %s/logits.f32 holds %zu of the %d positions needed\n", od.c_str(),
+                     ologits.size() / V, N);
+        return 1;
+    }
+    const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
+    long nonfinite = 0, compared_layers = 0;
     // per (name), the worst relative L2 error over positions
     std::map<std::string, double> worst;
     std::map<std::string, double> at_last;
@@ -69,6 +82,8 @@ int main(int argc, char** argv) {
         if (r.size() < (size_t)per * (pos + 1)) return;
         host.resize(n);
         cudaMemcpy(host.data(), dev, n * 4, cudaMemcpyDeviceToHost);
+        for (int64_t i = 0; i < n; ++i) nonfinite += !std::isfinite(host[i]);
+        if (name.rfind("l_last-", 0) == 0) ++compared_layers;
         const float* ref = r.data() + (size_t)per * pos + skip;
         double num = 0, den = 0;
         for (int64_t i = 0; i < n; ++i) {
@@ -85,7 +100,10 @@ int main(int argc, char** argv) {
         if (pos == N - 1) at_last[name] = rel;
     };
     std::vector<float> lg(V);
-    FILE* ourlog = std::fopen((od + "/ours" + (o.emulate_oracle ? "_emul" : "") + ".logits.f32").c_str(), "wb");
+    FILE* ourlog = std::fopen((od + "/ours" + (o.emulate_oracle ? "_emul" : "") +
+                               (std::getenv("Q4_PERTURB") ? "_perturbed" : "") + ".logits.f32")
+                                  .c_str(),
+                              "wb");
     double kl_sum = 0;
     std::vector<std::vector<int32_t>> ids(40);
     long route_total = 0, route_same = 0;
@@ -94,6 +112,9 @@ int main(int argc, char** argv) {
     double worst_logit = 0;
     for (pos = 0; pos < N; ++pos) {
         m.forward(toks[pos], pos, lg.data(), dump);
+        if (perturb)
+            for (int i = 0; i < V; ++i) lg[i] += 3.0f * std::sin(0.37f * (float)i + (float)pos);
+        for (int i = 0; i < V; ++i) nonfinite += !std::isfinite(lg[i]);
         std::fwrite(lg.data(), 4, V, ourlog);
         const float* rl = ologits.data() + (size_t)V * pos;
         int a = 0, b = 0;
@@ -152,5 +173,23 @@ int main(int argc, char** argv) {
     std::printf("\n\n");
     std::printf("%-22s %12s %12s\n", "tensor", "worst rel", "last pos");
     for (const auto& [k, v] : worst) std::printf("%-22s %12.3e %12.3e\n", k.c_str(), v, at_last[k]);
-    return 0;
+    const double min_argmax = env_or("Q4_MIN_ARGMAX", 0.95), max_kl = env_or("Q4_MAX_KL", 0.05),
+                 min_route = env_or("Q4_MIN_ROUTE", 0.95);
+    if (nonfinite) fails.push_back(std::to_string(nonfinite) + " non-finite values");
+    if (compared_layers < 40L * N)
+        fails.push_back("only " + std::to_string(compared_layers) + " of " + std::to_string(40L * N) +
+                        " layer outputs compared (oracle files missing?)");
+    if (agree < min_argmax * N) fails.push_back("argmax agreement " + std::to_string(agree) + "/" + std::to_string(N));
+    if (kl_sum / N > max_kl) fails.push_back("mean KL " + std::to_string(kl_sum / N) + " > " + std::to_string(max_kl));
+    if (route_total == 0 || route_same < min_route * route_total)
+        fails.push_back("routing " + std::to_string(route_same) + "/" + std::to_string(route_total));
+    std::fclose(ourlog);
+    if (fails.empty()) {
+        std::printf("PASS\n");
+        return 0;
+    }
+    std::printf("FAIL:");
+    for (auto& f : fails) std::printf(" [%s]", f.c_str());
+    std::printf("\n");
+    return 1;
 }

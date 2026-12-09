@@ -1,0 +1,19 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  format:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install clang-format==22.1.8
+      - run: clang-format --dry-run -Werror $(git ls-files 'core/*.cpp' 'core/*.cu' 'core/*.cuh' 'core/*.hpp' 'oracle/*.cpp')
+  build:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:13.4.3-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update && apt-get install -y --no-install-recommends cmake ninja-build
+      - run: cmake -S core -B core/build -G Ninja && ninja -C core/build

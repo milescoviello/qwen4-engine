@@ -1,18 +1,23 @@
 #!/bin/bash
-# Format, build (warnings are errors), then the GPU tests and benchmarks when the GPU is free.
+# Full local check: format, -Werror build, kernel tests against the reference, reference against the llama.cpp
+# oracle, and negative controls that must fail. Needs Q4_MODEL, the oracle dumps (Q4_ORACLE_DIR) and a free GPU.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${Q4_MODEL:?set Q4_MODEL to the IQ4_XS GGUF}"
-MODEL=$Q4_MODEL
+ORACLE=${Q4_ORACLE_DIR:-oracle/d32}
+[ -f "$ORACLE/logits.f32" ] || { echo "check: no oracle dumps in $ORACLE (make them with oracle/run.sh oracle/p32.ids $ORACLE)"; exit 1; }
 SRC=$(git ls-files 'core/*.cpp' 'core/*.cu' 'core/*.cuh' 'core/*.hpp' 'oracle/*.cpp')
 clang-format --dry-run -Werror $SRC
 cmake -S core -B core/build -G Ninja > /dev/null
 ninja -C core/build
 if nvidia-smi --query-compute-apps=process_name --format=csv,noheader | grep -qv kwin; then
-    echo "check: GPU busy, kernel tests and benchmarks skipped"; exit 1
+    echo "check: the GPU is in use"; exit 1
 fi
-[ -x core/build/q4mmv ] && core/build/q4mmv "$MODEL"
-if [ -f oracle/d32/logits.f32 ]; then
-    core/build/q4check "$MODEL" oracle/p32.ids oracle/d32 | grep -E "agreement|routing" | cut -c1-200
-fi
+must_pass() { "$@" > /tmp/q4check.$$ 2>&1 || { tail -20 /tmp/q4check.$$; echo "check: FAILED: $*"; exit 1; }; tail -1 /tmp/q4check.$$; }
+must_fail() { if Q4_PERTURB=1 "$@" > /dev/null 2>&1; then echo "check: negative control passed: $*"; exit 1; fi; echo "negative control fails as it should: $1"; }
+must_pass core/build/q4mmv "$Q4_MODEL"
+must_fail core/build/q4mmv "$Q4_MODEL" blk.3.attn_q.weight
+must_pass core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE"
+must_fail core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8
+rm -f /tmp/q4check.$$
 echo "check: ok"
