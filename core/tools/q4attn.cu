@@ -1,9 +1,10 @@
 // q4attn: QSA block selection and the attention over the selected blocks, on synthetic queries and caches.
-// The pooled keys over a run of windows against the host's; the scores (E4M3 keys and queries) against a
-// double-precision reference; each token's picks against the exact top 512 of those scores (ties to the lower pool);
-// the union, and the scratch left zero; the attention over the union against a double-precision reference with the
-// visibility rule worked out on the host. Cases cover short windows (every pool picked), ties at the boundary, zero
-// scores, and caches to 262k cells; then the speed of both at contexts to 1M cells.
+// The NVFP4 writer against the host's quantizer, also through a ring with a host copy; the pooled keys over a run of
+// windows against the host's; the scores (E4M3 keys and queries) against a double-precision reference; each token's
+// picks against the exact top 512 of those scores (ties to the lower pool); the union, and the scratch left zero; the
+// attention over the union against a double-precision reference with the visibility rule worked out on the host, and
+// bit for bit the same over a VRAM ring with a mapped host copy. Cases cover short windows (every pool picked), ties
+// at the boundary, zero scores, and caches to 262k cells; then the speed of both at contexts to 1M cells.
 //   q4attn
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -87,12 +89,35 @@ int kv_test(bool perturb) {
     CK(cudaMalloc(&d_pos, 4));
     CK(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_pos, &pos, 4, cudaMemcpyHostToDevice));
-    q4::op_store_kv(d_x, d_x + (size_t)T * AKV * AD / 2, d_c, d_c2, d_pos, T / 2, nullptr);
+    q4::KvCache kv;
+    kv.k = d_c, kv.v = d_c2, kv.ring = pos + T;
+    q4::op_store_kv(d_x, d_x + (size_t)T * AKV * AD / 2, kv, d_pos, T / 2, nullptr);
+    // the same rows through a ring of T / 2 cells (no slot written twice) with a mapped host copy
+    q4::KvCache kr;
+    uint8_t *h_k, *h_v;
+    CK(cudaMalloc(&kr.k, (size_t)T / 2 * AKV * KR));
+    CK(cudaMalloc(&kr.v, (size_t)T / 2 * AKV * KR));
+    CK(cudaHostAlloc(&h_k, (size_t)(pos + T) * AKV * KR, cudaHostAllocMapped));
+    CK(cudaHostAlloc(&h_v, (size_t)(pos + T) * AKV * KR, cudaHostAllocMapped));
+    CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&kr.hk), h_k, 0));
+    CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&kr.hv), h_v, 0));
+    kr.ring = T / 2;
+    q4::op_store_kv(d_x, d_x + (size_t)T * AKV * AD / 2, kr, d_pos, T / 2, nullptr);
+    CK(cudaDeviceSynchronize());
     std::vector<uint8_t> got((size_t)T * AKV * KR);
     CK(cudaMemcpy(got.data(), d_c + (size_t)pos * AKV * KR, got.size() / 2, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(got.data() + got.size() / 2, d_c2 + (size_t)pos * AKV * KR, got.size() / 2, cudaMemcpyDeviceToHost));
     if (perturb) got[200] ^= 0x10;
     long bad = 0;
+    {
+        const size_t half = got.size() / 2, rb = (size_t)AKV * KR;
+        bad += std::memcmp(h_k + pos * rb, got.data(), half) != 0;
+        bad += std::memcmp(h_v + pos * rb, got.data() + half, half) != 0;
+        std::vector<uint8_t> ring(T / 2 * rb);
+        CK(cudaMemcpy(ring.data(), kr.k, ring.size(), cudaMemcpyDeviceToHost));
+        for (int c = pos; c < pos + T / 2; ++c)
+            bad += std::memcmp(ring.data() + (c % (T / 2)) * rb, got.data() + (c - pos) * rb, rb) != 0;
+    }
     for (int r = 0; r < T * AKV; ++r)
         for (int g = 0; g < AD / 16; ++g) {
             float xb[16], amax = 0.0f;
@@ -118,7 +143,9 @@ int kv_test(bool perturb) {
             }
         }
     std::printf("nvfp4 writer: %d rows, %ld values or scales off\n", T * AKV, bad);
-    for (void* p : {(void*)d_x, (void*)d_c, (void*)d_c2, (void*)d_pos}) cudaFree(p);
+    for (void* p : {(void*)d_x, (void*)d_c, (void*)d_c2, (void*)d_pos, (void*)kr.k, (void*)kr.v}) cudaFree(p);
+    cudaFreeHost(h_k);
+    cudaFreeHost(h_v);
     return bad == 0 ? 0 : 1;
 }
 
@@ -222,13 +249,31 @@ int main() {
     k_fill<<<1024, 256>>>(d_K, (int64_t)KVC * AKV * KR, KSEED);
     k_fill<<<1024, 256>>>(d_V, (int64_t)KVC * AKV * KR, VSEED);
     q4::QsaScratch s = q4::qsa_alloc(MAXC);
+    q4::KvCache kvf;
+    kvf.k = d_K, kvf.v = d_V, kvf.ring = KVC;
+    // the same cache as a RING-cell ring in VRAM over a mapped host copy of every cell
+    constexpr int RING = 4096;
+    q4::KvCache kvr;
+    uint8_t *h_K, *h_V;
+    CK(cudaHostAlloc(&h_K, (size_t)KVC * AKV * KR, cudaHostAllocMapped));
+    CK(cudaHostAlloc(&h_V, (size_t)KVC * AKV * KR, cudaHostAllocMapped));
+    CK(cudaMemcpy(h_K, d_K, (size_t)KVC * AKV * KR, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_V, d_V, (size_t)KVC * AKV * KR, cudaMemcpyDeviceToHost));
+    CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&kvr.hk), h_K, 0));
+    CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&kvr.hv), h_V, 0));
+    CK(cudaMalloc(&kvr.k, (size_t)RING * AKV * KR));
+    CK(cudaMalloc(&kvr.v, (size_t)RING * AKV * KR));
+    kvr.ring = RING;
+    float* d_O2;
+    CK(cudaMalloc(&d_O2, 16ull * AH * AD * 4));
     auto kval = [](uint64_t seed, int c, int kvh, int d) {
         const int64_t row = ((int64_t)c * AKV + kvh) * KR;
         return e2m1f(nvbyte(seed, row + d / 2) >> (4 * (d % 2)) & 15u) * e2f(nvbyte(seed, row + AD / 2 + d / 16));
     };
 
     int failures = kv_test(perturb) + pool_test(perturb);
-    std::printf("%7s %3s %4s %9s %6s %6s %10s\n", "cells", "T", "kind", "score err", "picks", "union", "attn err");
+    std::printf("%7s %3s %4s %9s %6s %6s %10s %5s\n", "cells", "T", "kind", "score err", "picks", "union", "attn err",
+                "ring");
     const Case cases[] = {{0, 1, 0},      {37, 4, 0},     {2040, 16, 0},  {2047, 1, 0},   {2048, 1, 0},
                           {2051, 9, 0},   {5000, 8, 0},   {20000, 1, 1},  {20003, 16, 1}, {30000, 4, 2},
                           {65531, 16, 0}, {262000, 8, 0}, {262143, 1, 0}, {100001, 13, 0}};
@@ -321,14 +366,26 @@ int main() {
         // the attention over the union, against the host's visibility rule
         double num = 0, den = 0;
         long bad = 0;
+        bool ring_same = true;
         if (pos + T <= KVC) {
             CK(cudaMemcpy(s.u.pools, wp.data(), wp.size() * 4, cudaMemcpyHostToDevice));
             CK(cudaMemcpy(s.u.masks, wm.data(), wm.size() * 4, cudaMemcpyHostToDevice));
             const int wn = (int)wp.size();
             CK(cudaMemcpy(s.u.count, &wn, 4, cudaMemcpyHostToDevice));
-            q4::op_attention(d_qg, d_K, d_V, d_pos, s.u, T, d_P, d_O, nullptr);
-            std::vector<float> O(16ull * AH * AD);
+            q4::op_attention(d_qg, kvf, d_pos, s.u, T, d_P, d_O, nullptr);
+            std::vector<float> O(16ull * AH * AD), O2(O.size());
             CK(cudaMemcpy(O.data(), d_O, O.size() * 4, cudaMemcpyDeviceToHost));
+            // the ring holds the newest RING - MAXQT cells (others garbage), the rest come from the host copy
+            CK(cudaMemset(kvr.k, 0xff, (size_t)RING * AKV * KR));
+            CK(cudaMemset(kvr.v, 0xff, (size_t)RING * AKV * KR));
+            for (int cl = std::max(0, pos + T - (RING - MAXQT)); cl < pos + T; ++cl) {
+                const size_t rb = (size_t)AKV * KR;
+                CK(cudaMemcpy(kvr.k + (cl % RING) * rb, d_K + cl * rb, rb, cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(kvr.v + (cl % RING) * rb, d_V + cl * rb, rb, cudaMemcpyDeviceToDevice));
+            }
+            q4::op_attention(d_qg, kvr, d_pos, s.u, T, d_P, d_O2, nullptr);
+            CK(cudaMemcpy(O2.data(), d_O2, O2.size() * 4, cudaMemcpyDeviceToHost));
+            ring_same = std::memcmp(O.data(), O2.data(), (size_t)T * AH * AD * 4) == 0;
             for (int t = 0; t < T; ++t) {
                 const int p = pos + t;
                 std::vector<int> cells;
@@ -364,10 +421,10 @@ int main() {
             }
         }
         const double rel = den > 0 ? std::sqrt(num / den) : 0.0;
-        const bool ok = picks_ok && serr <= 1e-5 && bad == 0 && rel <= 1e-5;
+        const bool ok = picks_ok && serr <= 1e-5 && bad == 0 && rel <= 1e-5 && ring_same;
         failures += !ok;
-        std::printf("%7d %3d %4d %9.1e %6s %6d %10.2e%s\n", pos + T, T, c.kind, serr, picks_ok ? "exact" : "WRONG", nu,
-                    rel, ok ? "" : "  FAIL");
+        std::printf("%7d %3d %4d %9.1e %6s %6d %10.2e %5s%s\n", pos + T, T, c.kind, serr, picks_ok ? "exact" : "WRONG",
+                    nu, rel, ring_same ? "same" : "DIFF", ok ? "" : "  FAIL");
     }
     // speed: the selection, then the attention over the union it leaves
     {
@@ -387,7 +444,7 @@ int main() {
             double at_us = 0;
             if (cells <= KVC)
                 at_us = q4bench::kernel_us(
-                    [&](cudaStream_t st) { q4::op_attention(d_qg, d_K, d_V, d_pos, s.u, T, d_P, d_O, st); });
+                    [&](cudaStream_t st) { q4::op_attention(d_qg, kvf, d_pos, s.u, T, d_P, d_O, st); });
             std::printf("%8d %3d %6d %11.1f %11.1f\n", cells, T, nu, sel_us, at_us);
         }
     std::printf("%s\n", failures ? "FAIL" : "PASS");

@@ -2,7 +2,9 @@
 // give the same tokens. Prints tokens per round and tok/s.
 //   q4spec MODEL.gguf PACK VOCAB PROMPT.ids N [CONTINUATION.ids]
 // With a continuation the drafts are judged against it instead of the engine's argmax (a replay: the same text and
-// the same rounds whatever the rounding of this build), for comparing speed across builds.
+// the same rounds whatever the rounding of this build), for comparing speed across builds. For long prompts:
+// Q4_SKIP_GREEDY=1 runs only the drafted pass (no equality check), Q4_VRAM_CELLS=N keeps N K/V cells a layer in VRAM
+// and the rest in pinned host memory; the context fits the prompt and N.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -40,6 +42,7 @@ int32_t prefill(q4::Engine& e, const std::vector<int32_t>& p, q4::Drafter* d) {
         e.forward_device(p.data() + i, T);
         if (d != nullptr) d->context(e.taps(), T, (int)i, e.stream());
         e.argmax(a);
+        if ((i + T) % 65536 < 16 && p.size() > 65536) std::fprintf(stderr, "prefill %zu / %zu\n", i + T, p.size());
         if (i + T == p.size()) return a[T - 1];
     }
     throw std::runtime_error("q4spec: empty prompt");
@@ -60,8 +63,11 @@ int main(int argc, char** argv) {
     const float conf = std::getenv("Q4_DRAFT_CONF") ? (float)std::atof(std::getenv("Q4_DRAFT_CONF")) : 0.4f;
     bool perturb = std::getenv("Q4_PERTURB") != nullptr;
     q4::Df2Pack probe(argv[2]);
+    const bool skip_greedy = std::getenv("Q4_SKIP_GREEDY") != nullptr;
     q4::EngineOptions o;
     o.gguf = argv[1];
+    o.max_ctx = std::max(2048, ((int)prompt.size() + n + 32 + 63) / 64 * 64);
+    if (const char* v = std::getenv("Q4_VRAM_CELLS")) o.vram_cells = std::atoi(v);
     for (int t : probe.cfg_ints("taps")) o.taps.push_back(t + 1);  // a tap is the next layer's attention input
     q4::Engine e(o);
     q4::GgufFile f(argv[1]);
@@ -69,9 +75,9 @@ int main(int argc, char** argv) {
     q4::Drafter d(argv[2], q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, argv[3]});
 
     // plain greedy
-    std::vector<int32_t> ref{prefill(e, prompt, nullptr)};
+    std::vector<int32_t> ref{skip_greedy ? 0 : prefill(e, prompt, nullptr)};
     const auto r0 = Clock::now();
-    while ((int)ref.size() < n) {
+    while (!skip_greedy && (int)ref.size() < n) {
         int32_t a;
         e.forward_device(&ref.back(), 1);
         e.argmax(&a);
@@ -121,22 +127,24 @@ int main(int argc, char** argv) {
     int same = 0;
     while (same < n && out[same] == ref[same]) ++same;
     const int gen = (int)out.size() - 1;
-    std::printf("plain greedy: %d tokens, %.1f tok/s\n", n, (n - 1) / ref_s);
+    if (!skip_greedy) std::printf("plain greedy: %d tokens, %.1f tok/s\n", n, (n - 1) / ref_s);
     std::printf(
         "with drafts:  %d rounds, %.2f tokens a round, %.2f drafts verified a round, %.2f ms a round, %.1f tok/s\n",
         rounds, (double)gen / rounds, (double)drafted / rounds, 1e3 * spec_s / rounds, gen / spec_s);
-    std::printf("tokens equal to plain greedy: %d of %d\n", same, n);
+    if (!skip_greedy) std::printf("tokens equal to plain greedy: %d of %d\n", same, n);
     std::printf("verify GPU %.2f ms a round; windows:", vgpu / rounds);
     for (int t = 1; t <= 8; ++t) std::printf(" T%d=%d", t, vT[t]);
     std::printf("\n");
-    if (const char* dump = std::getenv("Q4_SPEC_DUMP")) {  // the plain greedy tokens, to compare builds
+    if (const char* dump = std::getenv("Q4_SPEC_DUMP")) {  // the greedy tokens (drafted ones if skipped), to compare
+        const std::vector<int32_t>& g = skip_greedy ? out : ref;
         std::FILE* df = std::fopen(dump, "w");
         if (df == nullptr) throw std::runtime_error(std::string("q4spec: cannot write ") + dump);
-        for (int i = 0; i < n; ++i) std::fprintf(df, i ? ",%d" : "%d", ref[i]);
+        for (int i = 0; i < n; ++i) std::fprintf(df, i ? ",%d" : "%d", g[i]);
         std::fclose(df);
     }
-    const bool ok = cont.empty() ? same == n : true;
+    const bool ok = cont.empty() && !skip_greedy ? same == n : true;
     if (!cont.empty()) std::printf("replay of the given continuation: no equality check\n");
+    if (skip_greedy) std::printf("drafted pass only: no equality check\n");
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

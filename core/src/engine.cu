@@ -88,7 +88,8 @@ struct Engine::Impl {
     QsaScratch qsel;
     // per GDN layer the window's inputs stay until the next step, for a commit: qkv/gate rows, conv outputs, beta/alpha
     std::vector<float*> conv_state, S, raw_k, qkvz, convout, bab;
-    std::vector<uint8_t*> Kc, Vc, pooled;
+    std::vector<uint8_t*> pooled;
+    std::vector<KvCache> kv;
     std::vector<int32_t> history;
 
     explicit Impl(const EngineOptions& o) : f(o.gguf), opt(o) {}
@@ -248,7 +249,7 @@ struct Engine::Impl {
         apply(l.wv, vv, s1);
         op_rms_heads(kk, AKV * AD, AD, AD, AKV, f32(l.kn), T, s1);
         op_rope(kk, AKV * AD, AD, AKV, pos_dev, T, s1);
-        op_store_kv(kk, vv, Kc[il], Vc[il], pos_dev, T, s1);
+        op_store_kv(kk, vv, kv[il], pos_dev, T, s1);
         apply(l.iq, iqb, s2);
         apply(l.ik, ikb, s2);
         op_rms_heads(iqb, IH * ID, ID, ID, IH, f32(l.iqn), T, s2);
@@ -259,7 +260,7 @@ struct Engine::Impl {
         op_rms_heads(qg, AH * 2 * AD, 2 * AD, AD, AH, f32(l.qn), T, st);
         op_rope(qg, AH * 2 * AD, 2 * AD, AH, pos_dev, T, st);
         join();
-        op_attention(qg, Kc[il], Vc[il], pos_dev, qsel.u, T, apart, attn, st);
+        op_attention(qg, kv[il], pos_dev, qsel.u, T, apart, attn, st);
         prep(l.wo, attn, T, st);  // the output projection runs inside the next mix
     }
 
@@ -530,15 +531,27 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         if (r) {
             I.conv_state.push_back(dalloc<float>(3 * QKV));
             I.S.push_back(dalloc<float>((size_t)VH * HD * HD));
-            I.Kc.push_back(nullptr);
-            I.Vc.push_back(nullptr);
+            I.kv.emplace_back();
             I.raw_k.push_back(nullptr);
             I.pooled.push_back(nullptr);
         } else {
             I.conv_state.push_back(nullptr);
             I.S.push_back(nullptr);
-            I.Kc.push_back(dalloc<uint8_t>((size_t)o.max_ctx * AKV * qsa::KVROW));
-            I.Vc.push_back(dalloc<uint8_t>((size_t)o.max_ctx * AKV * qsa::KVROW));
+            KvCache c;
+            const bool host = o.vram_cells > 0 && o.vram_cells < o.max_ctx;
+            if (host && o.vram_cells < 2 * MAXT) throw std::runtime_error("engine: vram_cells under 32");
+            c.ring = host ? o.vram_cells : o.max_ctx;
+            c.k = dalloc<uint8_t>((size_t)c.ring * AKV * qsa::KVROW);
+            c.v = dalloc<uint8_t>((size_t)c.ring * AKV * qsa::KVROW);
+            if (host) {
+                const size_t bytes = (size_t)o.max_ctx * AKV * qsa::KVROW;
+                for (uint8_t** hp : {&c.hk, &c.hv}) {
+                    void* h;
+                    ck(cudaHostAlloc(&h, bytes, cudaHostAllocMapped), "pinned K/V");
+                    ck(cudaHostGetDevicePointer(reinterpret_cast<void**>(hp), h, 0), "pinned K/V");
+                }
+            }
+            I.kv.push_back(c);
             I.raw_k.push_back(dalloc<float>((size_t)qsa::RING * ID));
             I.pooled.push_back(dalloc<uint8_t>((size_t)(o.max_ctx / IGROUP + 1) * ID));
         }

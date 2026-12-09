@@ -329,13 +329,13 @@ __device__ __forceinline__ uint32_t e2m1(float x) {
 // one thread a (K or V, token, kv head, 16 dims): FlashInfer's NVFP4 writer with global scale 1 on the bf16-rounded
 // values
 constexpr int KVG = AD / 16;
-__global__ void k_store_kv(const float* __restrict__ k, const float* __restrict__ v, uint8_t* __restrict__ kc,
-                           uint8_t* __restrict__ vc, const int* pos_dev, int T) {
+__global__ void k_store_kv(const float* __restrict__ k, const float* __restrict__ v, KvCache kv, const int* pos_dev,
+                           int T) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= 2 * T * AKV * KVG) return;
     const int s = i % KVG, h = i / KVG % AKV, t = i / KVG / AKV % T, isv = i / KVG / AKV / T;
     const float* x = (isv ? v : k) + ((int64_t)t * AKV + h) * AD + 16 * s;
-    uint8_t* cache = isv ? vc : kc;
+
     float xb[16], amax = 0.0f;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
@@ -347,9 +347,15 @@ __global__ void k_store_kv(const float* __restrict__ k, const float* __restrict_
     uint32_t w[2] = {0u, 0u};
 #pragma unroll
     for (int j = 0; j < 16; ++j) w[j / 8] |= e2m1(xb[j] * os) << (4 * (j % 8));
-    uint8_t* row = cache + ((int64_t)(*pos_dev + t) * AKV + h) * qsa::KVROW;
+    const int c = *pos_dev + t;
+    uint8_t* row = (isv ? kv.v : kv.k) + ((int64_t)(c % kv.ring) * AKV + h) * qsa::KVROW;
     *reinterpret_cast<uint2*>(row + 8 * s) = make_uint2(w[0], w[1]);
     row[AD / 2 + s] = sf;
+    if (kv.hk != nullptr) {
+        uint8_t* hrow = (isv ? kv.hv : kv.hk) + ((int64_t)c * AKV + h) * qsa::KVROW;
+        *reinterpret_cast<uint2*>(hrow + 8 * s) = make_uint2(w[0], w[1]);
+        hrow[AD / 2 + s] = sf;
+    }
 }
 
 __device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -389,8 +395,8 @@ __device__ __forceinline__ int union_size(const QsaUnion& u, int pos, int T) {
 constexpr int ACH = 32, ACB = 80, ACP = ACH / IGROUP, AQ = 4, AUNITS = 2 * ACH * (AD / 32), SPS = ACH + 8;
 template <int MT>
 __global__ void __launch_bounds__(MT * AQ * 32)
-    k_attn_part(const float* __restrict__ qg, const uint8_t* __restrict__ Kc, const uint8_t* __restrict__ Vc,
-                const int* pos_dev, QsaUnion u, int T, float* __restrict__ part) {
+    k_attn_part(const float* __restrict__ qg, KvCache kv, const int* pos_dev, QsaUnion u, int T,
+                float* __restrict__ part) {
     constexpr int NT = MT * AQ * 32, TG = 16 * MT / (AH / AKV), UPT = (AUNITS + NT - 1) / NT, KS = AD / 16 / AQ;
     extern __shared__ __align__(16) __half sh[];
     __half *ks = sh, *vs = ks + ACH * AD;
@@ -403,6 +409,7 @@ __global__ void __launch_bounds__(MT * AQ * 32)
     const int kvh = blockIdx.y, pos = *pos_dev, t0 = blockIdx.z * TG, tn = min(T - t0, TG);
     const int n_all = pos + T, nu = union_size(u, pos, T), nch = (nu + ACP - 1) / ACP;
     const bool dense = (pos + T) / IGROUP <= TOP;
+    const int in_ring = kv.hk == nullptr ? 0 : n_all - (kv.ring - MAXQT);  // cells from here are in the ring
     for (int i = threadIdx.x; i < 256; i += NT) {
         auto level = [](uint32_t code) {
             const uint32_t lv = code & 7u;
@@ -422,7 +429,9 @@ __global__ void __launch_bounds__(MT * AQ * 32)
             const int e = ch * ACP + c / IGROUP;
             const int cell = un < AUNITS && e < nu ? IGROUP * (dense ? e : u.pools[e]) + c % IGROUP : n_all;
             if (cell < n_all) {
-                const uint8_t* row = (isv ? Vc : Kc) + ((int64_t)cell * AKV + kvh) * qsa::KVROW;
+                const bool r = cell >= in_ring;
+                const uint8_t* base = isv ? (r ? kv.v : kv.hv) : (r ? kv.k : kv.hk);
+                const uint8_t* row = base + ((int64_t)(r ? cell % kv.ring : cell) * AKV + kvh) * qsa::KVROW;
                 rc[x] = *reinterpret_cast<const uint4*>(row + 16 * j);
                 rs2[x] = *reinterpret_cast<const uint16_t*>(row + AD / 2 + 2 * j);
             } else {
@@ -706,15 +715,15 @@ void op_qsa_select(const float* iq, const uint8_t* pooled, const int* pos, int T
 uint64_t attn_part_floats() {
     return (uint64_t)ACB * AKV * (AH / AKV) * MAXQT * (AD + 2);
 }
-void op_store_kv(const float* k, const float* v, uint8_t* kc, uint8_t* vc, const int* pos, int T, cudaStream_t st) {
-    k_store_kv<<<(2 * T * AKV * KVG + 127) / 128, 128, 0, st>>>(k, v, kc, vc, pos, T);
+void op_store_kv(const float* k, const float* v, const KvCache& kv, const int* pos, int T, cudaStream_t st) {
+    k_store_kv<<<(2 * T * AKV * KVG + 127) / 128, 128, 0, st>>>(k, v, kv, pos, T);
     check("store_kv");
 }
 
 // launches the part kernel on one wave's worth of blocks and returns their number per (kv head, token group)
 template <int MT>
-int attention(const float* qg, const uint8_t* Kc, const uint8_t* Vc, const int* pos, const QsaUnion& u, int T,
-              float* part, cudaStream_t st) {
+int attention(const float* qg, const KvCache& kv, const int* pos, const QsaUnion& u, int T, float* part,
+              cudaStream_t st) {
     constexpr size_t smem = 2 * ACH * AD * sizeof(__half) + MT * AQ * 16 * SPS * sizeof(float);
     static const int wave = [] {
         int dev, sms, occ;
@@ -729,16 +738,16 @@ int attention(const float* qg, const uint8_t* Kc, const uint8_t* Vc, const int* 
     if (wave == 0) throw std::runtime_error("op_attention: cannot size the grid");
     constexpr int TG = 16 * MT / (AH / AKV);
     const int nz = (T + TG - 1) / TG, nb = std::max(1, std::min(ACB, wave / (AKV * nz)));
-    k_attn_part<MT><<<dim3(nb, AKV, nz), MT * AQ * 32, smem, st>>>(qg, Kc, Vc, pos, u, T, part);
+    k_attn_part<MT><<<dim3(nb, AKV, nz), MT * AQ * 32, smem, st>>>(qg, kv, pos, u, T, part);
     return nb;
 }
-void op_attention(const float* qg, const uint8_t* Kc, const uint8_t* Vc, const int* pos, const QsaUnion& u, int T,
-                  float* part, float* out, cudaStream_t st) {
+void op_attention(const float* qg, const KvCache& kv, const int* pos, const QsaUnion& u, int T, float* part, float* out,
+                  cudaStream_t st) {
     if (T < 1 || T > MAXQT) throw std::runtime_error("op_attention: 1 to 16 tokens");
-    const int nb = T <= 2   ? attention<1>(qg, Kc, Vc, pos, u, T, part, st)
-                   : T <= 4 ? attention<2>(qg, Kc, Vc, pos, u, T, part, st)
-                   : T <= 6 ? attention<3>(qg, Kc, Vc, pos, u, T, part, st)
-                            : attention<4>(qg, Kc, Vc, pos, u, T, part, st);
+    const int nb = T <= 2   ? attention<1>(qg, kv, pos, u, T, part, st)
+                   : T <= 4 ? attention<2>(qg, kv, pos, u, T, part, st)
+                   : T <= 6 ? attention<3>(qg, kv, pos, u, T, part, st)
+                            : attention<4>(qg, kv, pos, u, T, part, st);
     k_attn_merge<<<dim3(AH, T), 256, 0, st>>>(qg, part, pos, u, nb, out);
     check("attention");
 }
