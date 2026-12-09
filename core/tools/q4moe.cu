@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "bench.cuh"
 #include "gguf.hpp"
 #include "moe.cuh"
 #include "quant.cuh"
@@ -76,9 +77,6 @@ int main(int argc, char** argv) {
     const double max_rel = std::getenv("Q4_MAX_REL") ? std::atof(std::getenv("Q4_MAX_REL")) : 1e-4;
     int failures = 0;
     q4::MoeScratch s = q4::moe_alloc();
-    constexpr size_t kFlushBytes = 256ull << 20;
-    void* flush;
-    CK(cudaMalloc(&flush, kFlushBytes));
     float *x, *y;
     CK(cudaMalloc(&x, 16 * 2048 * 4));
     CK(cudaMalloc(&y, 16 * 2048 * 4));
@@ -137,33 +135,8 @@ int main(int argc, char** argv) {
                 den += out[o] * out[o];
             }
         }
-        cudaGraph_t g;
-        cudaGraphExec_t ge;
-        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-        q4::moe_forward(w, x, T, s, y, st);
-        CK(cudaStreamEndCapture(st, &g));
-        CK(cudaGraphInstantiate(&ge, g, 0));
-        // each timed run starts with the weights out of the 64 MiB L2, as in a real step
-        constexpr int kIters = 50;
-        std::vector<cudaEvent_t> ev(2 * kIters);
-        for (auto& e : ev) cudaEventCreate(&e);
-        for (int it = 0; it < kIters; ++it) {
-            CK(cudaMemsetAsync(flush, it & 0xFF, kFlushBytes, st));
-            cudaEventRecord(ev[2 * it], st);
-            CK(cudaGraphLaunch(ge, st));
-            cudaEventRecord(ev[2 * it + 1], st);
-        }
-        CK(cudaStreamSynchronize(st));
-        float ms = 0;
-        for (int it = 0; it < kIters; ++it) {
-            float m1 = 0;
-            cudaEventElapsedTime(&m1, ev[2 * it], ev[2 * it + 1]);
-            ms += m1;
-        }
-        for (auto& e : ev) cudaEventDestroy(e);
-        cudaGraphExecDestroy(ge);
-        cudaGraphDestroy(g);
-        const double us = ms * 1000.0 / kIters, rel = std::sqrt(num / den);
+        const double us = q4bench::kernel_us([&](cudaStream_t s2) { q4::moe_forward(w, x, T, s, y, s2); });
+        const double rel = std::sqrt(num / den);
         const double bytes = nu * 3.0 * 512 * 2048 * 136 / 256 + 257.0 * 2048 * 4;
         const bool ok = bad == 0 && route_diff == 0 && rel <= max_rel;
         failures += !ok;

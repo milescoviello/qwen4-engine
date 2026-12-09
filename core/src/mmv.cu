@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "mma.cuh"
 #include "mmv.cuh"
 
 namespace q4 {
@@ -54,12 +55,6 @@ __global__ void k_quant_act(const float* __restrict__ x, int T, int K, int nt, u
     }
 }
 
-__device__ __forceinline__ void mma_s8(int (&c)[4], const int (&a)[4], int b0, int b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
 // A tiled word holds the 4-bit codes of k = 4c..4c+3 in its low half and of k = 4c+16..4c+19 in its high half, one
 // per nibble, so each half is a byte_perm selector into the 16-entry IQ4_NL codebook (bit 3 picks the upper 8).
 __device__ __forceinline__ uint32_t iq4_half(uint32_t sel) {
@@ -101,11 +96,6 @@ __global__ void k_tile_iq4xs(const uint8_t* __restrict__ src, int64_t n_out, int
         *reinterpret_cast<uint2*>(t + 1024 + 8 * n) =
             row < n_out ? *reinterpret_cast<const uint2*>(s) : make_uint2(0, 0);
 }
-
-// An int32 MMA accumulator started at these bits reads as the float 1.5 * 2^23 + sum (exact for |sum| < 2^22; a
-// 32-block's int8 dot is at most 32 * 127 * 127); subtracting 1.5 * 2^23 is exact, so no int-to-float conversion.
-constexpr int kMagicBits = 0x4B400000;
-constexpr float kMagic = 12582912.0f;
 
 template <int NT>
 struct Iq4Slab {
@@ -152,7 +142,6 @@ __global__ void __launch_bounds__(32 * KS)
     frag += slot * b.frag_stride;
     scale += slot * b.scale_stride;
     y += slot * b.y_stride;
-    const bool hi = T > 8;
     float acc[NT][4];
 #pragma unroll
     for (int j = 0; j < NT; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
@@ -168,7 +157,7 @@ __global__ void __launch_bounds__(32 * KS)
         for (int ib = 0; ib < 8; ++ib) {
             const int kb = sb * 8 + ib;
             const uint4 f0 = __ldg(f0p + kb * 32);
-            const uint4 f1 = hi ? __ldg(f1p + kb * 32) : make_uint4(0, 0, 0, 0);
+            const uint4 f1 = __ldg(f1p + kb * 32);
             const float4 sc = __ldg(scp + kb * 8);
             const int a[4] = {(int)f0.x, (int)f1.x, (int)f0.y, (int)f1.y};
             const int ar[4] = {(int)f0.z, (int)f1.z, (int)f0.w, (int)f1.w};
@@ -231,7 +220,7 @@ void quantize_act(const float* x, int T, int K, QAct& a, cudaStream_t st) {
 void quantize_act_batch(const float* x, int T, int K, QAct& a, const int* count, int n_slots, int64_t x_stride,
                         bool swiglu, cudaStream_t st) {
     if (K % 32 != 0 || T < 1 || T > 16) throw std::runtime_error("quantize_act: K a multiple of 32, 1 to 16 tokens");
-    const int nt = T > 8 ? 16 : 8;
+    constexpr int nt = 16;  // both planes always: an unconditional plane-1 load schedules better than a branch
     const dim3 grid((nt * (K / 32) + 7) / 8, n_slots);
     uint8_t* f = reinterpret_cast<uint8_t*>(a.frag);
     float* sc = reinterpret_cast<float*>(a.scale);
@@ -274,8 +263,6 @@ void mmv_iq4xs_batch(const uint8_t* W, int64_t rows, int K, const QAct& a, float
                      cudaStream_t st) {
     if (K < 1024)
         launch_iq4xs<2, 1>(W, rows, K, a, y, b, n_slots, st);
-    else if (a.T > 8)
-        launch_iq4xs<2, 2>(W, rows, K, a, y, b, n_slots, st);
     else
         launch_iq4xs<2, 4>(W, rows, K, a, y, b, n_slots, st);
 }

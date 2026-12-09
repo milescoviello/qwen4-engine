@@ -67,7 +67,6 @@ __global__ void __launch_bounds__(128)
     const int64_t g = w % groups;
     const int chunk = (int)(w / groups);
     const int ns = K / 16, s0 = (int)((int64_t)ns * chunk / split), s1 = (int)((int64_t)ns * (chunk + 1) / split);
-    const bool hi = T > 8;
     const uint2* rp[NT];
     bool ok[NT];
 #pragma unroll
@@ -88,7 +87,7 @@ __global__ void __launch_bounds__(128)
             for (int j = 0; j < NT; ++j) nxt[j] = ok[j] ? __ldg(rp[j] + 4 * (s + 1)) : make_uint2(0, 0);
         }
         const uint4 a0 = __ldg(f0 + s * 32);
-        const uint4 a1 = hi ? __ldg(f1 + s * 32) : make_uint4(0, 0, 0, 0);
+        const uint4 a1 = __ldg(f1 + s * 32);
         const uint32_t ah[4] = {a0.x, a1.x, a0.y, a1.y}, al[4] = {a0.z, a1.z, a0.w, a1.w};
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
@@ -138,7 +137,8 @@ uint64_t bact_bytes(int K) {
 
 void prep_bf16(const float* x, int T, int K, BAct& a, cudaStream_t st) {
     if (K % 16 != 0 || T < 1 || T > 16) throw std::runtime_error("prep_bf16: K a multiple of 16, 1 to 16 tokens");
-    const int nt = T > 8 ? 16 : 8, n = nt * (K / 16) * 4;
+    constexpr int nt = 16;
+    const int n = nt * (K / 16) * 4;
     k_prep<<<(n + 255) / 256, 256, 0, st>>>(x, T, K, nt, a.frag);
     a.T = T;
     a.K = K;

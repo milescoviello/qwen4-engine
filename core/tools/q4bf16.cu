@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "bench.cuh"
 #include "gguf.hpp"
 #include "mmb.cuh"
 
@@ -46,9 +47,6 @@ int main(int argc, char** argv) {
     const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
     const double max_rel = std::getenv("Q4_MAX_REL") ? std::atof(std::getenv("Q4_MAX_REL")) : 1e-4;
     int failures = 0;
-    constexpr size_t kFlushBytes = 256ull << 20;
-    void* flush;
-    CK(cudaMalloc(&flush, kFlushBytes));
     std::mt19937 rng(3);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::printf("%-34s %6s %6s %3s %10s %9s %8s %6s\n", "tensor", "rows", "K", "T", "rel err", "us", "GB/s", "%862");
@@ -91,25 +89,9 @@ int main(int argc, char** argv) {
                 num += (double)(h[i] - hr[i]) * (h[i] - hr[i]);
                 den += (double)hr[i] * hr[i];
             }
-            const int iters = 20;
-            std::vector<cudaEvent_t> ev(2 * iters);
-            for (auto& e : ev) cudaEventCreate(&e);
-            for (int it = 0; it < iters; ++it) {
-                CK(cudaMemsetAsync(flush, it & 0xFF, kFlushBytes));
-                cudaEventRecord(ev[2 * it]);
-                q4::prep_bf16(x, T, K, a, nullptr);
-                q4::mmv_bf16(W, rows, K, a, y, scr, nullptr);
-                cudaEventRecord(ev[2 * it + 1]);
-            }
-            CK(cudaDeviceSynchronize());
-            float ms = 0;
-            for (int it = 0; it < iters; ++it) {
-                float m1 = 0;
-                cudaEventElapsedTime(&m1, ev[2 * it], ev[2 * it + 1]);
-                ms += m1;
-            }
-            for (auto& e : ev) cudaEventDestroy(e);
-            const double us = 1000.0 * ms / iters, gbs = (double)t.bytes / (us * 1e3);
+            q4::prep_bf16(x, T, K, a, nullptr);
+            const double us = q4bench::kernel_us([&](cudaStream_t st) { q4::mmv_bf16(W, rows, K, a, y, scr, st); });
+            const double gbs = (double)t.bytes / (us * 1e3);
             const double rel = std::sqrt(num / den), rms = std::sqrt(den / (double)h.size());
             const bool ok = bad == 0 && rel <= max_rel && maxd <= 1e-3 * rms;
             failures += !ok;
