@@ -1,7 +1,12 @@
 // q4taps: training data for the drafter. For each prompt (a line of comma-separated token ids) the engine's greedy
 // continuation of N tokens (drafted and verified, so the tokens of plain greedy decoding), and for every position the
 // engine ran, its token and the drafter's inputs (the tap layers' mixed streams, the drafter's context) in bf16.
-//   q4taps MODEL.gguf PACK VOCAB PROMPTS OUT_DIR N
+//   q4taps MODEL.gguf PACK VOCAB PROMPTS OUT_DIR N [TAIL]
+// TAIL: keep only the last TAIL positions of each prompt (the drafter attends 2,048 back, so long agent prompts need
+// no more); a sequence's positions then count from its first kept one. The start every prompt shares (an agent's
+// system prompt and tools, to a multiple of 16 so every prompt is read in the same chunks) is read once: later
+// prompts go back to a checkpoint there and get their kept rows before it, and the drafter's context of its last
+// 2,048 positions, from copies; the output equals reading each prompt alone.
 // OUT_DIR/tokens.i32: the sequences' tokens back to back; OUT_DIR/taps.bf16: [position][taps][2048] in the same order;
 // OUT_DIR/seqs.txt: a line per sequence: its first position in those files, its prompt length and its length;
 // OUT_DIR/drafts.i32: per draft the engine made, 2 + K int32: the sequence, the anchor's position, the drafts.
@@ -43,18 +48,17 @@ std::vector<std::vector<int32_t>> read_prompts(const std::string& path) {
     return out;
 }
 
-// appends n rows of the engine's taps (from row r0) to the open taps file as bf16 (round to nearest even)
+// n rows of the engine's taps (from row r0) as bf16 (round to nearest even), and the taps file they go to
 class TapWriter {
 public:
-    TapWriter(const std::string& path, int ntap) : f_(std::fopen(path.c_str(), "wb")), ntap_(ntap) {
+    TapWriter(const std::string& path, int ntap) : f_(std::fopen(path.c_str(), "wb")), row_((size_t)ntap * NE) {
         if (f_ == nullptr) throw std::runtime_error("q4taps: cannot write " + path);
     }
     ~TapWriter() { std::fclose(f_); }
-    void write(const float* taps_dev, int r0, int n) {
-        const size_t row = (size_t)ntap_ * NE;
-        buf_.resize(n * row);
-        half_.resize(n * row);
-        if (cudaMemcpy(buf_.data(), taps_dev + r0 * row, n * row * sizeof(float), cudaMemcpyDeviceToHost) !=
+    const std::vector<uint16_t>& convert(const float* taps_dev, int r0, int n) {
+        buf_.resize(n * row_);
+        half_.resize(n * row_);
+        if (cudaMemcpy(buf_.data(), taps_dev + r0 * row_, n * row_ * sizeof(float), cudaMemcpyDeviceToHost) !=
             cudaSuccess)
             throw std::runtime_error("q4taps: tap copy failed");
         for (size_t i = 0; i < buf_.size(); ++i) {
@@ -62,13 +66,17 @@ public:
             std::memcpy(&u, &buf_[i], 4);
             half_[i] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
         }
-        if (std::fwrite(half_.data(), 2, half_.size(), f_) != half_.size())
-            throw std::runtime_error("q4taps: tap write failed");
+        return half_;
     }
+    void put(const uint16_t* rows, size_t n) {
+        if (std::fwrite(rows, 2, n * row_, f_) != n * row_) throw std::runtime_error("q4taps: tap write failed");
+    }
+    void write(const float* taps_dev, int r0, int n) { put(convert(taps_dev, r0, n).data(), n); }
+    size_t row() const { return row_; }
 
 private:
     std::FILE* f_;
-    int ntap_;
+    size_t row_;
     std::vector<float> buf_;
     std::vector<uint16_t> half_;
 };
@@ -76,10 +84,11 @@ private:
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 7) {
-        std::fprintf(stderr, "usage: q4taps MODEL.gguf PACK VOCAB PROMPTS OUT_DIR N\n");
+    if (argc != 7 && argc != 8) {
+        std::fprintf(stderr, "usage: q4taps MODEL.gguf PACK VOCAB PROMPTS OUT_DIR N [TAIL]\n");
         return 2;
     }
+    const size_t tail = argc == 8 ? (size_t)std::atoll(argv[7]) : SIZE_MAX;
     const auto prompts = read_prompts(argv[4]);
     const std::string out_dir = argv[5];
     const int n = std::atoi(argv[6]);
@@ -102,29 +111,70 @@ int main(int argc, char** argv) {
     std::FILE* sf = std::fopen((out_dir + "/seqs.txt").c_str(), "w");
     std::FILE* df = std::fopen((out_dir + "/drafts.i32").c_str(), "wb");
     if (tf == nullptr || sf == nullptr || df == nullptr) throw std::runtime_error("q4taps: cannot write to " + out_dir);
+    // the start all prompts share, short of each one's last token; with a tail, its last rows are kept on the host
+    size_t shared = prompts.size() > 1 ? prompts[0].size() - 1 : 0;
+    for (const auto& p : prompts) {
+        size_t c = 0;
+        while (c < std::min(shared, p.size() - 1) && p[c] == prompts[0][c]) ++c;
+        shared = c;
+    }
+    shared = shared / 16 * 16;
+    const size_t kept_from = shared > tail ? shared - tail : 0, ctx_from = shared > 2048 ? shared - 2048 : 0;
+    std::vector<uint16_t> shared_rows;  // taps of positions [kept_from, shared)
+    float* ctx_taps = nullptr;          // and on the device, of [ctx_from, shared) for the drafter's context
+    if (shared > 0 && cudaMalloc(&ctx_taps, (shared - ctx_from) * taps.row() * sizeof(float)) != cudaSuccess)
+        throw std::runtime_error("q4taps: no device memory for the shared start's taps");
     int64_t at = 0, generated = 0;
     const auto t0 = std::chrono::steady_clock::now();
     for (size_t pi = 0; pi < prompts.size(); ++pi) {
         const auto& p = prompts[pi];
-        e.reset();
-        std::vector<int32_t> seq;  // the positions the engine ran, in order
+        std::vector<int32_t> seq;  // the positions kept, in order
+        const size_t cut = p.size() > tail ? p.size() - tail : 0;
+        size_t i = 0;
+        if (pi > 0 && shared > 0) {
+            e.restore(0, 0);
+            for (size_t j = ctx_from; j < shared; j += 16)
+                d.context(ctx_taps + (j - ctx_from) * taps.row(), 16, (int)j, e.stream());
+            i = shared;
+            if (cut < shared) {
+                taps.put(shared_rows.data() + (cut - kept_from) * taps.row(), shared - cut);
+                seq.insert(seq.end(), p.begin() + cut, p.begin() + shared);
+            }
+        } else {
+            e.reset();
+        }
         int32_t a[16];
-        for (size_t i = 0; i < p.size(); i += 16) {
-            const int T = (int)std::min<size_t>(16, p.size() - i);
+        int last = 0;  // rows of the last chunk
+        for (; i < p.size();) {
+            const size_t end = pi == 0 && i < shared ? std::min(shared, i + 16) : std::min(p.size(), i + 16);
+            const int T = last = (int)(end - i);
             e.forward_device(p.data() + i, T);
             d.context(e.taps(), T, (int)i, e.stream());
-            taps.write(e.taps(), 0, T);
+            if (pi == 0 && end <= shared && i >= ctx_from &&
+                cudaMemcpy(ctx_taps + (i - ctx_from) * taps.row(), e.taps(), T * taps.row() * sizeof(float),
+                           cudaMemcpyDeviceToDevice) != cudaSuccess)
+                throw std::runtime_error("q4taps: tap copy failed");
+            const int r0 = (int)std::min<size_t>(T, cut > i ? cut - i : 0);
+            const int s0 = (int)std::min<size_t>(T, kept_from > i ? kept_from - i : 0);
+            if (r0 < T || (pi == 0 && end <= shared && s0 < T)) {
+                const auto& rows = taps.convert(e.taps(), 0, T);
+                if (r0 < T) taps.put(rows.data() + r0 * taps.row(), T - r0);
+                if (pi == 0 && end <= shared && s0 < T)
+                    shared_rows.insert(shared_rows.end(), rows.begin() + s0 * taps.row(), rows.end());
+            }
             e.argmax(a);
-            seq.insert(seq.end(), p.begin() + i, p.begin() + i + T);
+            seq.insert(seq.end(), p.begin() + i + r0, p.begin() + end);
+            i = end;
+            if (pi == 0 && i == shared && shared > 0) e.save(0, 0);
         }
-        int32_t next = a[(p.size() - 1) % 16];
+        int32_t next = a[last - 1];
         int s = (int)p.size();
-        while ((int)seq.size() < (int)p.size() + n) {
+        while ((int)seq.size() < (int)(p.size() - cut) + n) {
             int32_t dr[K], w[K + 1];
             float pr[K];
             d.draft(next, s);
             d.read(dr, pr);
-            const int32_t rec[2] = {(int32_t)pi, s};
+            const int32_t rec[2] = {(int32_t)pi, s - (int)cut};
             if (std::fwrite(rec, 4, 2, df) != 2 || std::fwrite(dr, 4, K, df) != (size_t)K)
                 throw std::runtime_error("q4taps: write failed");
             int k = 0;
@@ -143,13 +193,14 @@ int main(int argc, char** argv) {
             s += m + 1;
         }
         if (std::fwrite(seq.data(), 4, seq.size(), tf) != seq.size()) throw std::runtime_error("q4taps: write failed");
-        std::fprintf(sf, "%lld %zu %zu\n", (long long)at, p.size(), seq.size());
+        std::fprintf(sf, "%lld %zu %zu\n", (long long)at, p.size() - cut, seq.size());
         at += (int64_t)seq.size();
-        generated += (int64_t)seq.size() - (int64_t)p.size();
+        generated += (int64_t)seq.size() - (int64_t)(p.size() - cut);
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "prompt %zu / %zu: %zu positions, %lld generated in all, %.0f tok/s\n", pi + 1,
                      prompts.size(), seq.size(), (long long)generated, generated / sec);
     }
+    cudaFree(ctx_taps);
     std::fclose(tf);
     std::fclose(sf);
     std::fclose(df);

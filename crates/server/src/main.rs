@@ -2,6 +2,8 @@
 //! Configuration from the environment: Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB (the files), Q4_PORT (8092), Q4_SESSIONS (4),
 //! Q4_CTX (cells a session, 262144), Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_MODEL_NAME,
 //! Q4_CHATS (the panel's chats). The control panel is at /. Logs carry token counts only, never message text.
+//! `q4serve render` reads one request (JSON) on stdin and prints the prompt's token ids as the server would read
+//! them, comma-separated (only Q4_MODEL is needed): the drafter's training prompts come from it.
 
 mod api;
 mod blocks;
@@ -250,8 +252,31 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
     }
 }
 
+fn render_stdin() {
+    let tok = Tokenizer::from_gguf(&need("Q4_MODEL")).unwrap_or_else(|e| {
+        eprintln!("q4serve: {e}");
+        std::process::exit(1)
+    });
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text).expect("q4serve render: stdin");
+    let body: Value = serde_json::from_str(&text).unwrap_or_else(|e| {
+        eprintln!("q4serve render: not JSON: {e}");
+        std::process::exit(1)
+    });
+    let ids = api::parse(&body, 0)
+        .and_then(|r| render(&tok, &r.messages, &r.tools, r.effort, true).map_err(|e| e.0))
+        .unwrap_or_else(|e| {
+            eprintln!("q4serve render: {e}");
+            std::process::exit(1)
+        });
+    println!("{}", ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+}
+
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("render") {
+        return render_stdin();
+    }
     let (model, drafter, vocab) = (need("Q4_MODEL"), need("Q4_DF2"), need("Q4_DF2_VOCAB"));
     let port: u16 = env("Q4_PORT", "8092").parse().expect("Q4_PORT: a port");
     let sessions: usize = env("Q4_SESSIONS", "4").parse().expect("Q4_SESSIONS: 1 to 4");

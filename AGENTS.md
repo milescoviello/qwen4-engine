@@ -15,7 +15,8 @@ rounding. Plan and byte budget: [DESIGN.md](DESIGN.md).
   CMake + Ninja, sm_120.
 - `oracle/`: llama.cpp reference dumps (`q4oracle`, built against a llama.cpp with qwen4exp support: `LLAMA_CPP_DIR`).
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
-  `core/build/q4rows`); `train/check.py` holds it to the engine's drafter.
+  `core/build/q4rows`); `train/check.py` holds it to the engine's drafter. Prompts: `train/prompts.py` (tasks and
+  files) and `train/agent_prompts.py` (agent sessions shaped like a captured request, rendered by `q4serve render`).
 - `crates/`: Rust. `tokenizer` (byte-level BPE from the GGUF and the chat template, tested against llama.cpp ids
   in `oracle/tok`), `q4sys` (the C interface; its `unsafe`), `server` (`q4serve`, tested end to end by
   `tools/serve_check.py`).
