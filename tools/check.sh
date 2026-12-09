@@ -1,6 +1,6 @@
 #!/bin/bash
-# Full local check: format, -Werror build, kernel tests against the reference, reference against the llama.cpp
-# oracle, and negative controls that must fail. Needs Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB, the oracle dumps (Q4_ORACLE_DIR),
+# Full local check: format, -Werror build, the Rust crates' tests, kernel tests against the reference, reference
+# against the llama.cpp oracle, and negative controls that must fail. Needs Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB, the oracle dumps (Q4_ORACLE_DIR),
 # the long-context oracle logits (Q4_ORACLE_LONG), a python with PyTorch (Q4_TRAIN_PYTHON) and a free GPU.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -16,11 +16,18 @@ SRC=$(git ls-files 'core/*.cpp' 'core/*.cu' 'core/*.cuh' 'core/*.hpp' 'oracle/*.
 clang-format --dry-run -Werror $SRC
 cmake -S core -B core/build -G Ninja > /dev/null
 ninja -C core/build
+must_pass() { "$@" > /tmp/q4check.$$ 2>&1 || { tail -20 /tmp/q4check.$$; echo "check: FAILED: $*"; exit 1; }; tail -1 /tmp/q4check.$$; }
+must_fail() { if Q4_PERTURB=1 "$@" > /dev/null 2>&1; then echo "check: negative control passed: $*"; exit 1; fi; echo "negative control fails as it should: $1"; }
+cargo fmt --check
+cargo clippy --release --workspace --all-targets -- -D warnings
+must_pass cargo test --release -p q4tok --test llama_ids
+must_fail cargo test --release -p q4tok --test llama_ids
+must_pass cargo test --release -p q4tok --test chat_ids
+must_fail cargo test --release -p q4tok --test chat_ids
+must_pass cargo test --release --workspace --lib --bins
 if nvidia-smi --query-compute-apps=process_name --format=csv,noheader | grep -qv kwin; then
     echo "check: the GPU is in use"; exit 1
 fi
-must_pass() { "$@" > /tmp/q4check.$$ 2>&1 || { tail -20 /tmp/q4check.$$; echo "check: FAILED: $*"; exit 1; }; tail -1 /tmp/q4check.$$; }
-must_fail() { if Q4_PERTURB=1 "$@" > /dev/null 2>&1; then echo "check: negative control passed: $*"; exit 1; fi; echo "negative control fails as it should: $1"; }
 must_pass core/build/q4mmv "$Q4_MODEL"
 must_fail core/build/q4mmv "$Q4_MODEL" blk.3.attn_q.weight
 must_pass core/build/q4bf16 "$Q4_MODEL"

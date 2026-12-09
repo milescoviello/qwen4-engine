@@ -15,7 +15,8 @@ rounding. Plan and byte budget: [DESIGN.md](DESIGN.md).
 - `oracle/`: llama.cpp reference dumps (`q4oracle`, built against a llama.cpp with qwen4exp support: `LLAMA_CPP_DIR`).
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
   `core/build/q4rows`); `train/check.py` holds it to the engine's drafter.
-- Rust crates (server, tokenizer, caching) call `core` through a C ABI.
+- `crates/`: Rust. `tokenizer` (byte-level BPE from the GGUF and the chat template, tested against llama.cpp ids
+  in `oracle/tok`); the server calls `core` through a C ABI.
 
 ## Check before every push
 

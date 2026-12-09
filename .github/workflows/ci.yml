@@ -17,3 +17,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: apt-get update && apt-get install -y --no-install-recommends cmake ninja-build
       - run: cmake -S core -B core/build -G Ninja && ninja -C core/build
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --check
+      - run: cargo clippy --release --workspace --all-targets -- -D warnings
