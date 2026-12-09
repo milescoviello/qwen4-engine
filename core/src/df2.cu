@@ -58,7 +58,8 @@ __device__ float block_max(float v) {
 }
 
 // the block's tokens: the anchor, then mask tokens
-__global__ void k_embed(const uint8_t* E, int type, uint64_t rb, int anchor, int mask, float* h) {
+__global__ void k_embed(const uint8_t* E, int type, uint64_t rb, const int* meta, int mask, float* h) {
+    const int anchor = meta[0];
     const int r = blockIdx.x;
     const uint8_t* row = E + (uint64_t)(r == 0 ? anchor : mask) * rb;
     for (int i = threadIdx.x; i < N; i += blockDim.x) h[(int64_t)r * N + i] = q4_elem(type, row, i);
@@ -107,15 +108,16 @@ __device__ void norm_rope(float* x, const float* g, int pos) {
 }
 
 // the block's q and k heads (rows of QKV: q heads, k heads, v heads), at positions s + row
-__global__ void k_qk(float* qkv, const float* qn, const float* kn, int s) {
+__global__ void k_qk(float* qkv, const float* qn, const float* kn, const int* meta) {
+    const int s = meta[1];
     const int r = blockIdx.x, h = blockIdx.y;
     float* x = qkv + (int64_t)r * QKV + h * HD;
     norm_rope(x, h < NH ? qn : kn, s + r);
 }
 
 // context rows: k (normed, roped) and v into the ring slot of each row's position; kv rows of [k heads | v heads]
-__global__ void k_ring(float* kv, const float* kn, int pos0, float* rk, float* rv) {
-    const int r = blockIdx.x, h = blockIdx.y, p = pos0 + r;
+__global__ void k_ring(float* kv, const float* kn, const int* meta, float* rk, float* rv) {
+    const int r = blockIdx.x, h = blockIdx.y, p = meta[2] + r;
     float* k = kv + (int64_t)r * 2 * NKV * HD + h * HD;
     norm_rope(k, kn, p);
     const int slot = p & (RING - 1);
@@ -126,7 +128,8 @@ __global__ void k_ring(float* kv, const float* kn, int pos0, float* rk, float* r
 // Attention of block row r (position s + r), query head h, over the context rows of the window before the block
 // (positions p in (s + r - WIN, s)) and all of the block's rows. A block of 128 per (head, row).
 __global__ void __launch_bounds__(128) k_attn(const float* __restrict__ qkv, const float* __restrict__ rk,
-                                              const float* __restrict__ rv, int s, float* __restrict__ out) {
+                                              const float* __restrict__ rv, const int* meta, float* __restrict__ out) {
+    const int s = meta[1];
     __shared__ float q[HD], p[WIN + B];
     const int h = blockIdx.x, r = blockIdx.y, kvh = h / (NH / NKV), t = threadIdx.x;
     const int lo = max(0, s + r - WIN + 1), nctx = s - lo, nk = nctx + B;
@@ -243,12 +246,12 @@ __global__ void __launch_bounds__(256)
 // succ[cand] . (pred[prev] * hp[i]), takes the best (and its softmax probability over the 16) and moves on.
 __global__ void __launch_bounds__(256)
     k_select(const float* __restrict__ hp, const float* __restrict__ val, const int32_t* __restrict__ tok,
-             const __nv_bfloat16* __restrict__ pred, const __nv_bfloat16* __restrict__ succ, int anchor,
+             const __nv_bfloat16* __restrict__ pred, const __nv_bfloat16* __restrict__ succ, const int* meta,
              int32_t* drafts, float* probs) {
     __shared__ float vp[RANK], sc[TOPK];
     __shared__ int prev;
     const int t = threadIdx.x, w = t >> 5, lane = t & 31;
-    if (t == 0) prev = anchor;
+    if (t == 0) prev = meta[0];
     __syncthreads();
     for (int i = 0; i < ND; ++i) {
         vp[t] = __bfloat162float(pred[(int64_t)prev * RANK + t]) * hp[i * RANK + t];
@@ -297,11 +300,31 @@ struct Drafter::Impl {
     QAct qt, qa;
     float *fcy, *cxn, *kvy, *h, *xn, *dyn, *xc, *qkvy, *att, *o, *gu, *mlp, *fn, *logits, *partv, *topv, *hsel, *probs;
     int32_t *parti, *topt, *drafts;
+    // the round's scalars on the device ([0] anchor, [1] its position, [2] the first context row's position), staged
+    // through pinned memory; the drafter's own stream and the graphs of a draft and of a context update of n rows
+    int32_t *meta = nullptr, *h_meta = nullptr;
+    cudaStream_t ds = nullptr;
+    cudaEvent_t in = nullptr, out = nullptr, staged = nullptr;
+    cudaGraphExec_t draft_graph = nullptr, ctx_graph[MAXR + 1] = {};
+    float* ctx_in = nullptr;  // the context rows' taps, copied in for the graph
+
+    void record_context(int n);
+    void record_draft();
+    // runs `g` on the drafter's stream after the caller's stream reaches here, with meta from h_meta (and n rows of
+    // taps copied in first when given); then the caller's stream waits for it
+    void run(cudaGraphExec_t g, cudaStream_t st, const float* taps = nullptr, int n = 0);
 
     std::vector<void*> owned;  // every device allocation, freed with the drafter
 
     explicit Impl(const std::string& path) : pack(path) {}
     ~Impl() {
+        for (auto g : ctx_graph)
+            if (g != nullptr) cudaGraphExecDestroy(g);
+        if (draft_graph != nullptr) cudaGraphExecDestroy(draft_graph);
+        for (cudaEvent_t e : {in, out, staged})
+            if (e != nullptr) cudaEventDestroy(e);
+        if (ds != nullptr) cudaStreamDestroy(ds);
+        if (h_meta != nullptr) cudaFreeHost(h_meta);
         for (void* p : owned) cudaFree(p);
     }
     template <class P>
@@ -447,6 +470,11 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg) : p_(new Impl
     I.hsel = I.dalloc<float>(ND * RANK);
     I.drafts = I.dalloc<int32_t>(ND);
     I.probs = I.dalloc<float>(ND);
+    I.meta = I.dalloc<int32_t>(4);
+    I.ctx_in = I.dalloc<float>((size_t)MAXR * NTAP * N);
+    ck(cudaMallocHost(&I.h_meta, 4 * sizeof(int32_t)), "pinned");
+    ck(cudaStreamCreateWithFlags(&I.ds, cudaStreamNonBlocking), "stream");
+    for (cudaEvent_t* e : {&I.in, &I.out, &I.staged}) ck(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
 }
 
 Drafter::~Drafter() = default;
@@ -473,58 +501,97 @@ const float* Drafter::selector_rows() const {
     return p_->hsel;
 }
 
-void Drafter::context(const float* taps, int n, int pos0, cudaStream_t st) {
-    Impl& I = *p_;
-    if (n < 1 || n > MAXR) throw std::runtime_error("drafter: 1 to 16 context rows a call");
-    quantize_act(taps, n, NTAP * N, I.qt, st);
-    mmv_q8(I.fc, N, NTAP * N, I.qt, I.fcy, st);
-    k_rms<<<n, 256, 0, st>>>(I.fcy, I.hidden_norm, I.cxn);
-    quantize_act(I.cxn, n, N, I.qa, st);
+void Drafter::Impl::record_context(int n) {
+    quantize_act(ctx_in, n, NTAP * N, qt, ds);
+    mmv_q8(fc, N, NTAP * N, qt, fcy, ds);
+    k_rms<<<n, 256, 0, ds>>>(fcy, hidden_norm, cxn);
+    quantize_act(cxn, n, N, qa, ds);
     for (int l = 0; l < L; ++l) {
-        const Impl::Layer& y = I.Ls[l];
+        const Layer& y = Ls[l];
         // the k and v rows of the stacked q/k/v matrix: tiles NH * HD / 8 onward
-        mmv_q8(y.qkv + tiled_q8_bytes(NH * HD, N), 2 * NKV * HD, N, I.qa, I.kvy, st);
-        k_ring<<<dim3(n, NKV), HD, 0, st>>>(I.kvy, y.kn, pos0, y.rk, y.rv);
+        mmv_q8(y.qkv + tiled_q8_bytes(NH * HD, N), 2 * NKV * HD, N, qa, kvy, ds);
+        k_ring<<<dim3(n, NKV), HD, 0, ds>>>(kvy, y.kn, meta, y.rk, y.rv);
     }
     check("context");
 }
 
-void Drafter::draft(int anchor, int s, cudaStream_t st) {
-    Impl& I = *p_;
-    k_embed<<<B, 256, 0, st>>>(I.embd, I.embd_type, I.embd_rb, anchor, I.mask, I.h);
-    k_rms<<<B, 256, 0, st>>>(I.h, I.Ls[0].in_ln, I.xn);
+void Drafter::Impl::record_draft() {
+    k_embed<<<B, 256, 0, ds>>>(embd, embd_type, embd_rb, meta, mask, h);
+    k_rms<<<B, 256, 0, ds>>>(h, Ls[0].in_ln, xn);
     for (int l = 0; l < L; ++l) {
-        const Impl::Layer& y = I.Ls[l];
-        const float* next = l + 1 < L ? I.Ls[l + 1].in_ln : I.norm;
-        quantize_act(I.xn, B, N, I.qa, st);
-        mmv_q8(y.akp, CS, N, I.qa, I.dyn, st);
-        k_conv<<<dim3(B, N / 256), 256, 0, st>>>(I.xn, I.dyn, 0, y.abase, nullptr, I.xc);
-        quantize_act(I.xc, B, N, I.qa, st);
-        mmv_q8(y.qkv, QKV, N, I.qa, I.qkvy, st);
-        k_qk<<<dim3(B, NH + NKV), HD, 0, st>>>(I.qkvy, y.qn, y.kn, s);
-        k_attn<<<dim3(NH, B), 128, 0, st>>>(I.qkvy, y.rk, y.rv, s, I.att);
-        quantize_act(I.att, B, NH * HD, I.qa, st);
-        mmv_q8(y.o, N, NH * HD, I.qa, I.o, st);
-        k_conv<<<dim3(B, N / 256), 256, 0, st>>>(I.o, I.dyn, CS / 2, y.abase + 2 * N, I.h, I.h);
-        k_rms<<<B, 256, 0, st>>>(I.h, y.post_ln, I.xn);
-        quantize_act(I.xn, B, N, I.qa, st);
-        mmv_q8(y.mkp, CS, N, I.qa, I.dyn, st);
-        k_conv<<<dim3(B, N / 256), 256, 0, st>>>(I.xn, I.dyn, 0, y.mbase, nullptr, I.xc);
-        quantize_act(I.xc, B, N, I.qa, st);
-        mmv_q8(y.gu, 2 * FF, N, I.qa, I.gu, st);
-        quantize_act_batch(I.gu, B, FF, I.qa, nullptr, 1, 0, true, st);
-        mmv_q8(y.down, N, FF, I.qa, I.mlp, st);
-        k_conv<<<dim3(B, N / 256), 256, 0, st>>>(I.mlp, I.dyn, CS / 2, y.mbase + 2 * N, I.h, I.h);
-        k_rms<<<B, 256, 0, st>>>(I.h, next, l + 1 < L ? I.xn : I.fn);
+        const Layer& y = Ls[l];
+        const float* next = l + 1 < L ? Ls[l + 1].in_ln : norm;
+        quantize_act(xn, B, N, qa, ds);
+        mmv_q8(y.akp, CS, N, qa, dyn, ds);
+        k_conv<<<dim3(B, N / 256), 256, 0, ds>>>(xn, dyn, 0, y.abase, nullptr, xc);
+        quantize_act(xc, B, N, qa, ds);
+        mmv_q8(y.qkv, QKV, N, qa, qkvy, ds);
+        k_qk<<<dim3(B, NH + NKV), HD, 0, ds>>>(qkvy, y.qn, y.kn, meta);
+        k_attn<<<dim3(NH, B), 128, 0, ds>>>(qkvy, y.rk, y.rv, meta, att);
+        quantize_act(att, B, NH * HD, qa, ds);
+        mmv_q8(y.o, N, NH * HD, qa, o, ds);
+        k_conv<<<dim3(B, N / 256), 256, 0, ds>>>(o, dyn, CS / 2, y.abase + 2 * N, h, h);
+        k_rms<<<B, 256, 0, ds>>>(h, y.post_ln, xn);
+        quantize_act(xn, B, N, qa, ds);
+        mmv_q8(y.mkp, CS, N, qa, dyn, ds);
+        k_conv<<<dim3(B, N / 256), 256, 0, ds>>>(xn, dyn, 0, y.mbase, nullptr, xc);
+        quantize_act(xc, B, N, qa, ds);
+        mmv_q8(y.gu, 2 * FF, N, qa, gu, ds);
+        quantize_act_batch(gu, B, FF, qa, nullptr, 1, 0, true, ds);
+        mmv_q8(y.down, N, FF, qa, mlp, ds);
+        k_conv<<<dim3(B, N / 256), 256, 0, ds>>>(mlp, dyn, CS / 2, y.mbase + 2 * N, h, h);
+        k_rms<<<B, 256, 0, ds>>>(h, next, l + 1 < L ? xn : fn);
     }
     // rows 1..7 of the final norm: the head over the draft vocabulary, its top 16, the selector
-    quantize_act(I.fn + N, ND, N, I.qa, st);
-    mmv_q6k(I.head, I.nvocab, N, I.qa, I.logits, st);
-    mmv_q8(I.hp, RANK, N, I.qa, I.hsel, st);
-    k_top16<<<dim3(ND, TOPP), 256, 0, st>>>(I.logits, nullptr, I.nvocab / TOPP, nullptr, I.partv, I.parti);
-    k_top16<<<dim3(ND, 1), 256, 0, st>>>(I.partv, I.parti, TOPP * TOPK, I.vocab, I.topv, I.topt);
-    k_select<<<1, 256, 0, st>>>(I.hsel, I.topv, I.topt, I.pred, I.succ, anchor, I.drafts, I.probs);
+    quantize_act(fn + N, ND, N, qa, ds);
+    mmv_q6k(head, nvocab, N, qa, logits, ds);
+    mmv_q8(hp, RANK, N, qa, hsel, ds);
+    k_top16<<<dim3(ND, TOPP), 256, 0, ds>>>(logits, nullptr, nvocab / TOPP, nullptr, partv, parti);
+    k_top16<<<dim3(ND, 1), 256, 0, ds>>>(partv, parti, TOPP * TOPK, vocab, topv, topt);
+    k_select<<<1, 256, 0, ds>>>(hsel, topv, topt, pred, succ, meta, drafts, probs);
     check("draft");
+}
+
+void Drafter::Impl::run(cudaGraphExec_t g, cudaStream_t st, const float* taps, int n) {
+    ck(cudaEventRecord(in, st), "order");
+    ck(cudaStreamWaitEvent(ds, in), "order");
+    if (taps != nullptr)
+        ck(cudaMemcpyAsync(ctx_in, taps, (size_t)n * NTAP * N * sizeof(float), cudaMemcpyDeviceToDevice, ds), "taps");
+    ck(cudaMemcpyAsync(meta, h_meta, 4 * sizeof(int32_t), cudaMemcpyHostToDevice, ds), "meta");
+    ck(cudaEventRecord(staged, ds), "meta");
+    ck(cudaGraphLaunch(g, ds), "launch");
+    ck(cudaEventRecord(out, ds), "order");
+    ck(cudaStreamWaitEvent(st, out), "order");
+}
+
+// captures `record` on the drafter's stream into *g once
+template <class F>
+void capture(cudaStream_t ds, cudaGraphExec_t* g, F record) {
+    if (*g != nullptr) return;
+    cudaGraph_t gr;
+    ck(cudaStreamBeginCapture(ds, cudaStreamCaptureModeThreadLocal), "capture");
+    record();
+    ck(cudaStreamEndCapture(ds, &gr), "end capture");
+    ck(cudaGraphInstantiate(g, gr, 0), "instantiate");
+    cudaGraphDestroy(gr);
+}
+
+void Drafter::context(const float* taps, int n, int pos0, cudaStream_t st) {
+    Impl& I = *p_;
+    if (n < 1 || n > MAXR) throw std::runtime_error("drafter: 1 to 16 context rows a call");
+    capture(I.ds, &I.ctx_graph[n], [&] { I.record_context(n); });
+    ck(cudaEventSynchronize(I.staged), "staging");
+    I.h_meta[2] = pos0;
+    I.run(I.ctx_graph[n], st, taps, n);
+}
+
+void Drafter::draft(int anchor, int s, cudaStream_t st) {
+    Impl& I = *p_;
+    capture(I.ds, &I.draft_graph, [&] { I.record_draft(); });
+    ck(cudaEventSynchronize(I.staged), "staging");
+    I.h_meta[0] = anchor;
+    I.h_meta[1] = s;
+    I.run(I.draft_graph, st);
 }
 
 }  // namespace q4
