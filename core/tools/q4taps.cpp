@@ -3,10 +3,10 @@
 // engine ran, its token and the drafter's inputs (the tap layers' mixed streams, the drafter's context) in bf16.
 //   q4taps MODEL.gguf PACK VOCAB PROMPTS OUT_DIR N [TAIL]
 // TAIL: keep only the last TAIL positions of each prompt (the drafter attends 2,048 back, so long agent prompts need
-// no more); a sequence's positions then count from its first kept one. The start every prompt shares (an agent's
-// system prompt and tools, to a multiple of 16 so every prompt is read in the same chunks) is read once: later
-// prompts go back to a checkpoint there and get their kept rows before it, and the drafter's context of its last
-// 2,048 positions, from copies; the output equals reading each prompt alone.
+// no more); a sequence's positions then count from its first kept one. A start that prompts in a row share (an
+// agent's system prompt and tools) is read once: the next ones go back to a checkpoint there and get their kept rows
+// before it, and the drafter's context of its last 2,048 positions, from copies; the output equals reading each
+// prompt alone.
 // OUT_DIR/tokens.i32: the sequences' tokens back to back; OUT_DIR/taps.bf16: [position][taps][2048] in the same order;
 // OUT_DIR/seqs.txt: a line per sequence: its first position in those files, its prompt length and its length;
 // OUT_DIR/drafts.i32: per draft the engine made, 2 + K int32: the sequence, the anchor's position, the drafts.
@@ -111,61 +111,67 @@ int main(int argc, char** argv) {
     std::FILE* sf = std::fopen((out_dir + "/seqs.txt").c_str(), "w");
     std::FILE* df = std::fopen((out_dir + "/drafts.i32").c_str(), "wb");
     if (tf == nullptr || sf == nullptr || df == nullptr) throw std::runtime_error("q4taps: cannot write to " + out_dir);
-    // the start all prompts share, short of each one's last token; with a tail, its last rows are kept on the host
-    size_t shared = prompts.size() > 1 ? prompts[0].size() - 1 : 0;
-    for (const auto& p : prompts) {
-        size_t c = 0;
-        while (c < std::min(shared, p.size() - 1) && p[c] == prompts[0][c]) ++c;
-        shared = c;
-    }
-    shared = shared / 16 * 16;
-    const size_t kept_from = shared > tail ? shared - tail : 0, ctx_from = shared > 2048 ? shared - 2048 : 0;
-    std::vector<uint16_t> shared_rows;  // taps of positions [kept_from, shared)
-    float* ctx_taps = nullptr;          // and on the device, of [ctx_from, shared) for the drafter's context
-    if (shared > 0 && cudaMalloc(&ctx_taps, (shared - ctx_from) * taps.row() * sizeof(float)) != cudaSuccess)
+    // a checkpoint at the start a prompt shares with the next one (to a multiple of 16, so the chunks match reading
+    // alone), reused by the prompts after it that share it; its kept rows on the host, the drafter's context rows on
+    // the device
+    std::vector<int32_t> start;  // the checkpoint's tokens
+    size_t kept_from = 0, ctx_from = 0;
+    std::vector<uint16_t> start_rows;  // taps of positions [kept_from, start.size())
+    float* ctx_taps = nullptr;         // taps of positions [ctx_from, start.size())
+    if (cudaMalloc(&ctx_taps, 2048 * taps.row() * sizeof(float)) != cudaSuccess)
         throw std::runtime_error("q4taps: no device memory for the shared start's taps");
+    auto common = [](const std::vector<int32_t>& x, const std::vector<int32_t>& y) {
+        size_t c = 0;
+        while (c < std::min(x.size(), y.size()) && x[c] == y[c]) ++c;
+        return c;
+    };
     int64_t at = 0, generated = 0;
     const auto t0 = std::chrono::steady_clock::now();
     for (size_t pi = 0; pi < prompts.size(); ++pi) {
         const auto& p = prompts[pi];
         std::vector<int32_t> seq;  // the positions kept, in order
         const size_t cut = p.size() > tail ? p.size() - tail : 0;
-        size_t i = 0;
-        if (pi > 0 && shared > 0) {
+        size_t i = 0, make = 0;  // make: the checkpoint this prompt leaves, 0 for none
+        if (!start.empty() && common(p, start) == start.size() && start.size() < p.size()) {
             e.restore(0, 0);
-            for (size_t j = ctx_from; j < shared; j += 16)
+            for (size_t j = ctx_from; j < start.size(); j += 16)
                 d.context(ctx_taps + (j - ctx_from) * taps.row(), 16, (int)j, e.stream());
-            i = shared;
-            if (cut < shared) {
-                taps.put(shared_rows.data() + (cut - kept_from) * taps.row(), shared - cut);
-                seq.insert(seq.end(), p.begin() + cut, p.begin() + shared);
+            i = start.size();
+            if (cut < i) {
+                taps.put(start_rows.data() + (cut - kept_from) * taps.row(), i - cut);
+                seq.insert(seq.end(), p.begin() + cut, p.begin() + i);
             }
         } else {
             e.reset();
+            if (pi + 1 < prompts.size()) make = std::min(common(p, prompts[pi + 1]), p.size() - 1) / 16 * 16;
+            start.assign(p.begin(), p.begin() + make);
+            start_rows.clear();
+            kept_from = make > tail ? make - tail : 0;
+            ctx_from = make > 2048 ? make - 2048 : 0;
         }
         int32_t a[16];
         int last = 0;  // rows of the last chunk
         for (; i < p.size();) {
-            const size_t end = pi == 0 && i < shared ? std::min(shared, i + 16) : std::min(p.size(), i + 16);
+            const bool before = i < make;  // reading the start this prompt leaves as a checkpoint
+            const size_t end = before ? std::min(make, i + 16) : std::min(p.size(), i + 16);
             const int T = last = (int)(end - i);
             e.forward_device(p.data() + i, T);
             d.context(e.taps(), T, (int)i, e.stream());
-            if (pi == 0 && end <= shared && i >= ctx_from &&
+            if (before && i >= ctx_from &&
                 cudaMemcpy(ctx_taps + (i - ctx_from) * taps.row(), e.taps(), T * taps.row() * sizeof(float),
                            cudaMemcpyDeviceToDevice) != cudaSuccess)
                 throw std::runtime_error("q4taps: tap copy failed");
             const int r0 = (int)std::min<size_t>(T, cut > i ? cut - i : 0);
             const int s0 = (int)std::min<size_t>(T, kept_from > i ? kept_from - i : 0);
-            if (r0 < T || (pi == 0 && end <= shared && s0 < T)) {
+            if (r0 < T || (before && s0 < T)) {
                 const auto& rows = taps.convert(e.taps(), 0, T);
                 if (r0 < T) taps.put(rows.data() + r0 * taps.row(), T - r0);
-                if (pi == 0 && end <= shared && s0 < T)
-                    shared_rows.insert(shared_rows.end(), rows.begin() + s0 * taps.row(), rows.end());
+                if (before && s0 < T) start_rows.insert(start_rows.end(), rows.begin() + s0 * taps.row(), rows.end());
             }
             e.argmax(a);
             seq.insert(seq.end(), p.begin() + i + r0, p.begin() + end);
             i = end;
-            if (pi == 0 && i == shared && shared > 0) e.save(0, 0);
+            if (make > 0 && i == make) e.save(0, 0);
         }
         int32_t next = a[last - 1];
         int s = (int)p.size();
