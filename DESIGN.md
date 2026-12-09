@@ -5,15 +5,15 @@ A single-slot decode engine for one model on one GPU: Qwen4-35B-A3B Heretic (IQ4
 
 ## Requirements
 
-- Speed: judged on BOTH the short code prompt (greedy, ~1,000 tokens) and real agent sessions (sampling, real session contexts); neither may regress against Strata. Prefill may not regress either.
-- Context: 1M tokens from day one (K/V that does not fit VRAM beside the weights is streamed from pinned RAM).
-- One session first; the data layout stays ready for several slots later.
-- Drafter: anything (precision, tuning, training a new one on real chat logs); it never changes the output.
-- Server: our own, in Rust, from the start: Anthropic Messages API and
-  OpenAI chat completions, streaming, tool calls, thinking on/off, conversation caching.
-- Weights: the current Heretic IQ4_XS GGUF (Strata on the same file is the token-for-token check).
-- Images: the vision tower (mmproj BF16) in v1.
-- Switch-over: becomes the serving default when it beats Strata on both benchmarks and passes KL, recall and refusal checks.
+- Speed: judged on both a short code prompt (greedy, ~1,000 tokens) and real agent sessions (sampling, real session
+  contexts); neither may regress against Strata, and prefill may not either.
+- Context: 1M tokens (K/V that does not fit VRAM beside the weights streams from pinned RAM).
+- One session first; the data layout stays ready for several slots.
+- Drafter: any precision, tuning or retraining; it never changes the output.
+- Server in Rust: Anthropic Messages and OpenAI chat completions, streaming, tool calls, thinking on/off, caching.
+- Weights: the Heretic IQ4_XS GGUF as published; Strata on the same file is the token-for-token check.
+- Images: the vision tower (mmproj BF16).
+- Becomes the serving default only when it beats Strata on both benchmarks and passes KL, recall and refusal checks.
 
 ## Why a new engine
 

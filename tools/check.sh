@@ -2,7 +2,8 @@
 # Format, build (warnings are errors), then the GPU tests and benchmarks when the GPU is free.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-MODEL=${MODEL:-$Q4_MODEL}
+: "${Q4_MODEL:?set Q4_MODEL to the IQ4_XS GGUF}"
+MODEL=$Q4_MODEL
 SRC=$(git ls-files 'core/*.cpp' 'core/*.cu' 'core/*.cuh' 'core/*.hpp' 'oracle/*.cpp')
 clang-format --dry-run -Werror $SRC
 cmake -S core -B core/build -G Ninja > /dev/null

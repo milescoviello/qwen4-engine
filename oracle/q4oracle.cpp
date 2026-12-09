@@ -1,5 +1,5 @@
-// q4oracle: run Qwen4 through llama.cpp (a build with qwen4exp support) one token at a time and save named intermediate tensors
-// and the logits of every position, as the reference the new engine's kernels are checked against.
+// q4oracle: run Qwen4 through llama.cpp (a build with qwen4exp support) one token at a time and save named intermediate
+// tensors and the logits of every position, as the reference the new engine's kernels are checked against.
 //
 //   q4oracle -m MODEL.gguf [llama.cpp flags...] -- IDS_FILE OUT_DIR NAME[,NAME...]
 //

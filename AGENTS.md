@@ -1,5 +1,9 @@
 # AGENTS.md
 
+**Reread this file often and never drop a rule from it.** Write everything (code, comments, docs, commits, issues,
+PRs) as if it is public: no personal names, home paths, private hosts, tokens or local setup details. Paths and
+machine settings come from environment variables or arguments.
+
 Single-slot decode engine for Qwen4-35B-A3B Heretic (IQ4_XS GGUF) on the RTX 5090 Laptop GPU (sm_120, 24 GB,
 862 GB/s measured). Goal: 600 tok/s on the code benchmark and on real agent sessions, output equal to Strata's up to
 rounding. Plan and byte budget: [DESIGN.md](DESIGN.md).
@@ -7,7 +11,7 @@ rounding. Plan and byte budget: [DESIGN.md](DESIGN.md).
 ## Layout
 
 - `core/`: CUDA C++ kernels, GGUF reader, the fp32 reference path. CMake + Ninja, sm_120.
-- `oracle/`: llama.cpp reference dumps (`q4oracle`, built against a llama.cpp with qwen4exp support).
+- `oracle/`: llama.cpp reference dumps (`q4oracle`, built against a llama.cpp with qwen4exp support: `LLAMA_CPP_DIR`).
 - Rust crates (server, tokenizer, caching) call `core` through a C ABI.
 
 ## Check before every push
@@ -49,4 +53,5 @@ benchmarks. It must pass.
 
 ## GPU use
 
-Never while another model server is running, a game runs, or another GPU app is up: check `nvidia-smi` first. Leave nothing running.
+Run GPU tests only when no other workload (a model server, a game, another GPU app) is on the GPU: check
+`nvidia-smi` first. Leave nothing running.
