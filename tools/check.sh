@@ -1,7 +1,7 @@
 #!/bin/bash
 # Full local check: format, -Werror build, kernel tests against the reference, reference against the llama.cpp
-# oracle, and negative controls that must fail. Needs Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB, the oracle dumps (Q4_ORACLE_DIR)
-# and a free GPU.
+# oracle, and negative controls that must fail. Needs Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB, the oracle dumps (Q4_ORACLE_DIR),
+# the long-context oracle logits (Q4_ORACLE_LONG) and a free GPU.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${Q4_MODEL:?set Q4_MODEL to the IQ4_XS GGUF}"
@@ -9,6 +9,8 @@ cd "$(dirname "$0")/.."
 : "${Q4_DF2_VOCAB:?set Q4_DF2_VOCAB to the token ids the drafter head scores (int32)}"
 ORACLE=${Q4_ORACLE_DIR:-oracle/d32}
 [ -f "$ORACLE/logits.f32" ] || { echo "check: no oracle dumps in $ORACLE (make them with oracle/run.sh oracle/p32.ids $ORACLE)"; exit 1; }
+LONG=${Q4_ORACLE_LONG:-oracle/dlong}
+[ -f "$LONG/logits.f32" ] || { echo "check: no long-context logits in $LONG (make them with Q4_ORACLE_FROM=2040 oracle/run.sh oracle/long.ids $LONG logits)"; exit 1; }
 SRC=$(git ls-files 'core/*.cpp' 'core/*.cu' 'core/*.cuh' 'core/*.hpp' 'oracle/*.cpp')
 clang-format --dry-run -Werror $SRC
 cmake -S core -B core/build -G Ninja > /dev/null
@@ -36,6 +38,8 @@ must_pass core/build/q4engine "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8
 must_pass core/build/q4spec "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 256
 must_fail core/build/q4spec "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128
 must_fail core/build/q4engine "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8
+must_pass env Q4_ORACLE_FROM=2040 core/build/q4engine "$Q4_MODEL" oracle/long.ids "$LONG" 8
+must_fail env Q4_ORACLE_FROM=2040 core/build/q4engine "$Q4_MODEL" oracle/long.ids "$LONG" 8
 must_pass core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE"
 must_fail core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8
 rm -f /tmp/q4check.$$
