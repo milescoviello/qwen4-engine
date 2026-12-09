@@ -110,10 +110,12 @@ The decode window is T = 1..9 tokens. Every weight matrix is read once per round
 
 ## Verification
 
-Strata is the oracle on the same GGUF: `--dump-layers` (residual after every layer, per position), `--dump-routing`,
-`--dump-logits`. Each kernel is checked layer by layer against Strata on real inputs. The engine is accepted only
-with greedy text equal to Strata's over the code and long prompts (or, where rounding order differs, KL at the noise
-floor with `lp.py`, and recall at 135k / 259k).
+The oracle is llama.cpp (qwen4exp) on the same GGUF: `oracle/q4oracle` dumps per-layer residuals, routing and logits
+for a prompt. Every kernel is checked against our double / fp32 reference on real weights (`q4mmv`, `q4bf16`, `q4hc`,
+`q4moe`, `q4df2`, `q4draft`); the reference and the fast engine against the oracle (argmax agreement and KL,
+`q4check`, `q4engine`). Speculative decoding must give exactly the tokens of plain greedy decoding (`q4spec`), since
+every kernel computes a token's rows independently of the window around it. Before the engine serves: recall at
+135k / 259k and refusal checks.
 
 ## Milestones
 

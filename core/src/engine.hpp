@@ -4,12 +4,21 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace q4 {
 
 struct EngineOptions {
     std::string gguf;
     int max_ctx = 2048;
+    std::vector<int> taps;  // layers whose attention input (the mixed streams) each step copies out, see taps()
+};
+
+/// A table of rows on the device: GGUF row type and bytes per row.
+struct DeviceTable {
+    const uint8_t* data = nullptr;
+    int type = 0;
+    uint64_t row_bytes = 0;
 };
 
 class Engine {
@@ -20,6 +29,16 @@ public:
     void forward(const int32_t* tokens, int T, float* logits);
     /// The same without copying logits back (for timing); the logits stay on the device.
     void forward_device(const int32_t* tokens, int T);
+    /// Like forward_device, but the window is a guess: the recurrent states stay as they were before it until accept().
+    void verify(const int32_t* tokens, int T);
+    /// After verify: keeps the window's first n tokens (1 <= n <= T) and drops the rest.
+    void accept(int n);
+    /// The argmax of each row of the last step's logits, to host `out` (T entries); waits for the step.
+    void argmax(int32_t* out);
+    /// The last step's taps ([T][taps][2048], device): the attention input of each layer in EngineOptions::taps.
+    const float* taps() const;
+    /// The token embedding on the device (a drafter shares it).
+    DeviceTable token_embedding() const;
     /// GPU time of the last step's two graphs, without the host work before and between them (waits for the step).
     float last_gpu_ms() const;
     int n_vocab() const;
