@@ -23,6 +23,8 @@ rules for working here.
   `Q4_VRAM_CELLS` set it up. Its control panel is at `/`: sessions, speed, recent requests (counts only) and a chat
   whose conversations are saved in `Q4_CHATS` (default `$XDG_DATA_HOME/q4serve/chats`); other clients' requests stay
   in memory. `crates/q4sys` binds the C interface.
+- `tools/quality_check.py PORT CONTEXT...`: recall (three facts deep in long contexts) and refusal checks against a
+  running `q4serve`, before it serves by default.
 - `tools/check.sh`: the full local check; needs `Q4_MODEL` (the GGUF), `Q4_DF2` (the drafter pack), `Q4_DF2_VOCAB`
   (the drafter head's token ids), the oracle dumps (`Q4_ORACLE_DIR` and `Q4_ORACLE_LONG`, made by `oracle/run.sh`) and
   a python with PyTorch (`Q4_TRAIN_PYTHON`).
