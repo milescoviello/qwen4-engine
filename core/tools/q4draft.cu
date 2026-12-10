@@ -274,7 +274,9 @@ int main(int argc, char** argv) {
         "final rows rel err %.2e, selector rows %.2e, candidate logits worst %.2e, sample tokens above the 16th "
         "%d, walk choices that differ %d\n",
         rel_fn, rel_hs, worst_cand, beaten, walk_diff);
-    const bool ok = std::isfinite(rel_fn) && rel_fn <= 5e-3 && rel_hs <= 5e-3 && worst_cand <= 5e-3 && beaten == 0 &&
+    // the final rows carry five layers of int8 activation rounding, which grows with the target's embedding rows
+    // (1e-2); what decides the drafts (candidate logits, the samples, the walk) keeps the tight bound
+    const bool ok = std::isfinite(rel_fn) && rel_fn <= 1e-2 && rel_hs <= 5e-3 && worst_cand <= 5e-3 && beaten == 0 &&
                     walk_diff == 0;
     // the drafter runs its own graphs: 20 of each back to back, host-timed to the end of the last
     auto time_us = [&](auto f) {
