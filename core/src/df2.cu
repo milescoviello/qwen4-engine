@@ -302,82 +302,73 @@ __global__ void k_attn_merge(const float* __restrict__ part, const int* bm, floa
     out[(int64_t)r * NH * HD + h * HD + d] = o / L;
 }
 
-// The 16 largest of n values (ties to the lower index) of block (row, part): values v + (row * parts + part) * n with
-// indices idx (null: part * n + i); out[(row * parts + part)][16], indices mapped through map when given.
+__device__ __forceinline__ bool better(float a, int ia, float b, int ib) {
+    return a > b || (a == b && ia < ib);
+}
+// The 16 best of a warp's sorted per-lane lists (best first) to ov, oi (indices through map when given): 16 times the
+// warp's best head, which its lane drops
+template <int P>
+__device__ __forceinline__ void warp_top16(float (&v)[P], int (&ix)[P], int lane, float* ov, int* oi,
+                                           const int32_t* map = nullptr) {
+    for (int k = 0; k < TOPK; ++k) {
+        float bv = v[0];
+        int bi = ix[0], bl = lane;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float xv = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int xi = __shfl_xor_sync(0xffffffffu, bi, o), xl = __shfl_xor_sync(0xffffffffu, bl, o);
+            if (better(xv, xi, bv, bi)) bv = xv, bi = xi, bl = xl;
+        }
+        if (lane == 0) ov[k] = bv, oi[k] = map != nullptr ? map[bi] : bi;
+        if (lane == bl) {
+#pragma unroll
+            for (int j = 0; j + 1 < P; ++j) v[j] = v[j + 1], ix[j] = ix[j + 1];
+            v[P - 1] = -INFINITY, ix[P - 1] = 0x7fffffff;
+        }
+    }
+}
+template <int P>
+__device__ __forceinline__ void insert(float (&v)[P], int (&ix)[P], float x, int xi) {
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+        if (better(x, xi, v[j], ix[j])) {
+            const float tv = v[j];
+            const int ti = ix[j];
+            v[j] = x, ix[j] = xi;
+            x = tv, xi = ti;
+        }
+}
+
+// The 16 largest of n <= 2048 values (ties to the lower index) of block (row, part): values v + (row * parts + part) *
+// n with indices idx (null: part * n + i); out[(row * parts + part)][16], indices mapped through map when given. A
+// thread sorts its 8 values, each warp takes its 16 best, then warp 0 the block's from the warps' 128.
 __global__ void __launch_bounds__(256)
     k_top16(const float* __restrict__ v, const int32_t* __restrict__ idx, int n, const int32_t* __restrict__ map,
             float* __restrict__ ov, int32_t* __restrict__ oi) {
-    __shared__ float cv[256 * TOPK];
-    __shared__ int ci[256 * TOPK];
-    __shared__ float wv[8];
-    __shared__ int wi[8];
+    __shared__ float cv[8 * TOPK];
+    __shared__ int ci[8 * TOPK];
     const int64_t blk = (int64_t)blockIdx.x * gridDim.y + blockIdx.y;
-    const int t = threadIdx.x;
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
     v += blk * n;
     if (idx != nullptr) idx += blk * n;
-    float lv[TOPK];
-    int li[TOPK];
+    float lv[8];
+    int li[8];
 #pragma unroll
-    for (int j = 0; j < TOPK; ++j) {
-        lv[j] = -INFINITY;
-        li[j] = 0x7fffffff;
-    }
-    for (int i = t; i < n; i += 256) {
-        float x = v[i];
-        int ix = idx != nullptr ? idx[i] : (int)blockIdx.y * n + i;
-        if (x < lv[TOPK - 1] || (x == lv[TOPK - 1] && ix > li[TOPK - 1])) continue;
+    for (int j = 0; j < 8; ++j) lv[j] = -INFINITY, li[j] = 0x7fffffff;
 #pragma unroll
-        for (int j = 0; j < TOPK; ++j)
-            if (x > lv[j] || (x == lv[j] && ix < li[j])) {
-                const float tv = lv[j];
-                const int ti = li[j];
-                lv[j] = x;
-                li[j] = ix;
-                x = tv;
-                ix = ti;
-            }
+    for (int u = 0; u < 8; ++u) {
+        const int i = t + 256 * u;
+        if (i < n) insert(lv, li, v[i], idx != nullptr ? idx[i] : (int)blockIdx.y * n + i);
     }
-#pragma unroll
-    for (int j = 0; j < TOPK; ++j) {
-        cv[t * TOPK + j] = lv[j];
-        ci[t * TOPK + j] = li[j];
-    }
+    warp_top16(lv, li, lane, cv + w * TOPK, ci + w * TOPK);
     __syncthreads();
-    for (int k = 0; k < TOPK; ++k) {
-        float bv = -INFINITY;
-        int bi = 0x7fffffff, bp = -1;
-        for (int i = t; i < 256 * TOPK; i += 256)
-            if (cv[i] > bv || (cv[i] == bv && ci[i] < bi)) {
-                bv = cv[i];
-                bi = ci[i];
-                bp = i;
-            }
-        for (int o = 16; o > 0; o >>= 1) {
-            const float xv = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int xi = __shfl_xor_sync(0xffffffffu, bi, o), xp = __shfl_xor_sync(0xffffffffu, bp, o);
-            if (xv > bv || (xv == bv && xi < bi)) {
-                bv = xv;
-                bi = xi;
-                bp = xp;
-            }
-        }
-        if ((t & 31) == 0) {
-            wv[t >> 5] = bv;
-            wi[t >> 5] = bp;
-        }
-        __syncthreads();
-        if (t == 0) {
-            int best = 0;
-            for (int w = 1; w < 8; ++w)
-                if (wv[w] > wv[best] || (wv[w] == wv[best] && ci[wi[w]] < ci[wi[best]])) best = w;
-            const int at = wi[best];
-            ov[blk * TOPK + k] = cv[at];
-            oi[blk * TOPK + k] = map != nullptr ? map[ci[at]] : ci[at];
-            cv[at] = -INFINITY;
-            ci[at] = 0x7fffffff;
-        }
-        __syncthreads();
-    }
+    if (w != 0) return;
+    float bv[4];
+    int bi[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) bv[j] = -INFINITY, bi[j] = 0x7fffffff;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) insert(bv, bi, cv[lane + 32 * u], ci[lane + 32 * u]);
+    warp_top16(bv, bi, lane, ov + blk * TOPK, oi + blk * TOPK, map);
 }
 
 // The selector's greedy walk over block blockIdx.x's draft rows (rows 1 .. ND of it): draft row i scores each of its 16
@@ -746,6 +737,8 @@ void Drafter::Impl::record_draft(int G) {
     else
         mmv_q6k(head, nvocab, N, qa, logits, ds);
     mm(hp, RANK, N, R, hsel);
+    static_assert(TOPP * TOPK <= 2048, "k_top16 takes at most 2048 values a block");
+    if (nvocab / TOPP > 2048) throw std::runtime_error("drafter: a draft vocabulary over 65536 tokens");
     k_top16<<<dim3(R, TOPP), 256, 0, ds>>>(logits, nullptr, nvocab / TOPP, nullptr, partv, parti);
     k_top16<<<dim3(R, 1), 256, 0, ds>>>(partv, parti, TOPP * TOPK, vocab, topv, topt);
     k_select<<<G, 256, 0, ds>>>(hsel, topv, topt, pred, succ, bm, drafts, probs);
