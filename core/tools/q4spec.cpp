@@ -26,6 +26,7 @@
 #include "df2pack.hpp"
 #include "engine.hpp"
 #include "gguf.hpp"
+#include "lookup.hpp"
 
 // libcudart's profiler range calls (not every toolkit install has cuda_profiler_api.h)
 extern "C" cudaError_t cudaProfilerStart();
@@ -68,7 +69,8 @@ int32_t prefill(q4::Engine& e, const std::vector<int32_t>& p, q4::Drafter* d) {
 }
 
 // n sessions in batched steps against each alone; returns 0 when every session gives its plain greedy tokens
-int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& prompt, int n, float conf, bool perturb) {
+int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& prompt, int n, float conf, bool perturb,
+          int lookup_min, float lookup_doubt) {
     // a row only while the chance every draft so far is kept is at least Q4_ROW_MIN (default 0.4, as q4_decode)
     const double row_min = std::getenv("Q4_ROW_MIN") ? std::atof(std::getenv("Q4_ROW_MIN")) : 0.4;
     constexpr int NTAP = 5, NE = 2048, K = q4::Drafter::kDrafts, MAXS = q4::Drafter::kMaxSessions;
@@ -87,6 +89,8 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
     // each session's prompt alone in windows of up to 16 (its rows only), the drafter's context alongside
     e.reset();
     std::vector<int> pos(ns);
+    std::vector<q4::Lookup> look(ns);
+    std::vector<double> copy_rate(ns, 0.9);
     for (int s = 0; s < ns; ++s) {
         int32_t a[16];
         for (size_t i = 0; i < pr[s].size(); i += 16) {
@@ -100,13 +104,15 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
             if (i + T == pr[s].size()) out[s] = {a[T - 1]};
         }
         pos[s] = (int)pr[s].size();
+        for (int32_t t : pr[s]) look[s].push(t);
+        look[s].push(out[s][0]);
     }
     int rounds = 0, rows = 0, gen = 0;
     double vgpu = 0;
     cudaProfilerStart();
     const auto t0 = Clock::now();
     for (;;) {
-        int32_t dr[MAXS][K], w[MAXS][K + 1], a[16];
+        int32_t dr[MAXS][15], w[MAXS][16], a[16];
         int Ts[MAXS] = {};
         const int32_t* tk[MAXS] = {};
         int live = 0, sl[MAXS], an[MAXS], at[MAXS];
@@ -114,22 +120,33 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
             if ((int)out[s].size() < n) sl[live] = s, an[live] = out[s].back(), at[live] = pos[s], ++live;
         if (live == 0) break;
         d.draft_batch(sl, an, at, live);
-        // as the server does (q4_decode): each session's drafts up to the first under conf; past the step's 16 rows,
-        // the likeliest to be kept first
-        float pr[MAXS][K] = {};
+        // as the server does (q4_decode): each session's drafts within conf and row_min, or a copy from its context;
+        // past the step's 16 rows, the likeliest kept first
+        float pr[MAXS][15] = {};
         int want[MAXS] = {}, kk[MAXS] = {};
+        bool copied[MAXS] = {};
         double kept[MAXS];
         for (int s = 0; s < ns; ++s) {
             if ((int)out[s].size() >= n) continue;
             d.read(dr[s], pr[s], s);
-            while (want[s] < K && pr[s][want[s]] >= conf) ++want[s];
+            for (double c = 1.0; want[s] < K && pr[s][want[s]] >= conf && c * pr[s][want[s]] >= row_min;)
+                c *= pr[s][want[s]++];
+            int32_t cp[15];
+            const int kc = lookup_min > 0 ? look[s].drafts(lookup_min, 15, cp) : 0;
+            int agree = 0;
+            while (agree < std::min(want[s], kc) && cp[agree] == dr[s][agree]) ++agree;
+            if (kc > want[s] && ((want[s] > 0 && agree == want[s]) || pr[s][0] < lookup_doubt)) {
+                std::copy(cp, cp + kc, dr[s]);
+                std::fill(pr[s], pr[s] + kc, (float)copy_rate[s]);
+                want[s] = kc, copied[s] = true;
+            }
             kept[s] = 1.0;
         }
         for (int budget = 16 - live; budget > 0; --budget) {
             int best = -1;
             for (int s = 0; s < ns; ++s)
                 if (kk[s] < want[s] && (best < 0 || kept[s] * pr[s][kk[s]] > kept[best] * pr[best][kk[best]])) best = s;
-            if (best < 0 || kept[best] * pr[best][kk[best]] < row_min) break;
+            if (best < 0) break;
             kept[best] *= pr[best][kk[best]];
             ++kk[best];
         }
@@ -154,6 +171,8 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
             d.context(e.taps() + (size_t)r0 * NTAP * NE, m + 1, pos[s], e.stream(), s);
             for (int i = 0; i < m; ++i) out[s].push_back(dr[s][i]);
             out[s].push_back(a[r0 + m]);
+            for (int i = 0; i <= m; ++i) look[s].push(out[s][out[s].size() - 1 - m + i]);
+            if (copied[s]) copy_rate[s] = q4::Lookup::rate_after(copy_rate[s], m, kk[s]);
             ns_[s] = m + 1;
             pos[s] += m + 1;
             gen += m + 1;
@@ -197,6 +216,10 @@ int main(int argc, char** argv) {
     // a draft verified only while the chance all drafts up to it are kept is at least Q4_ROW_MIN (default 0.3 for one
     // session, as q4_decode)
     const double row_min = std::getenv("Q4_ROW_MIN") ? std::atof(std::getenv("Q4_ROW_MIN")) : 0.3;
+    // drafts copied from the context when its last Q4_LOOKUP or more tokens appeared before (0: none) and the drafter
+    // gives its first less than Q4_LOOKUP_DOUBT or the copy agrees with its sure drafts (defaults as q4_decode)
+    const int lookup_min = std::getenv("Q4_LOOKUP") ? std::atoi(std::getenv("Q4_LOOKUP")) : 8;
+    const float lookup_doubt = std::getenv("Q4_LOOKUP_DOUBT") ? (float)std::atof(std::getenv("Q4_LOOKUP_DOUBT")) : 0.5f;
     const int ns = std::getenv("Q4_SESSIONS") ? std::atoi(std::getenv("Q4_SESSIONS")) : 1;
     q4::EngineOptions o;
     o.gguf = argv[1];
@@ -208,7 +231,7 @@ int main(int argc, char** argv) {
     q4::GgufFile f(argv[1]);
     const q4::DeviceTable emb = e.token_embedding();
     q4::Drafter d(argv[2], q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, argv[3]}, ns);
-    if (ns > 1) return multi(ns, e, d, prompt, n, conf, perturb);
+    if (ns > 1) return multi(ns, e, d, prompt, n, conf, perturb, lookup_min, lookup_doubt);
 
     // plain greedy
     std::vector<int32_t> ref{skip_greedy ? 0 : prefill(e, prompt, nullptr)};
@@ -227,18 +250,34 @@ int main(int argc, char** argv) {
     if (!cont.empty()) out[0] = cont[0];
     int s = (int)prompt.size(), rounds = 0, drafted = 0;
     double vgpu = 0;
-    int vT[9] = {}, acc[9] = {};
+    int vT[17] = {}, acc[16] = {}, looked = 0, look_kept = 0;
+    q4::Lookup look;
+    if (lookup_min > 0) {
+        for (int32_t t : prompt) look.push(t);
+        look.push(out[0]);
+    }
     cudaProfilerStart();  // the drafted rounds only, for nsys --capture-range=cudaProfilerApi
     const auto t0 = Clock::now();
     while ((int)out.size() < n) {
-        int32_t dr[q4::Drafter::kDrafts], a[q4::Drafter::kBlock];
+        int32_t dr[15], cp[15], a[16];
         float pr[q4::Drafter::kDrafts];
         d.draft(out.back(), s);
         d.read(dr, pr);
         int k = 0;
         double cum = 1.0;  // the chance every draft so far is kept
         while (k < q4::Drafter::kDrafts && pr[k] >= conf && cum * pr[k] >= row_min) cum *= pr[k++];
-        int32_t w[q4::Drafter::kBlock] = {out.back()};
+        const int kc = lookup_min > 0 ? look.drafts(lookup_min, 15, cp) : 0;
+        // a copy replaces the drafts when it agrees with every draft the drafter is sure of (or the drafter doubts its
+        // first) and runs longer
+        int agree = 0;
+        while (agree < std::min(k, kc) && cp[agree] == dr[agree]) ++agree;
+        const bool copied = kc > k && ((k > 0 && agree == k) || pr[0] < lookup_doubt);
+        if (copied) {
+            std::copy(cp, cp + kc, dr);
+            k = kc;
+        }
+        looked += copied;
+        int32_t w[16] = {out.back()};
         std::copy(dr, dr + k, w + 1);
         e.verify(w, k + 1);
         e.argmax(a);
@@ -257,6 +296,9 @@ int main(int argc, char** argv) {
         e.accept(m + 1);
         for (int i = 0; i < m; ++i) out.push_back(dr[i]);
         out.push_back(a[m]);
+        if (lookup_min > 0)
+            for (int i = 0; i <= m; ++i) look.push(out[out.size() - 1 - m + i]);
+        look_kept += copied ? m : 0;
         s += m + 1;
         drafted += k;
         ++acc[m];
@@ -273,9 +315,12 @@ int main(int argc, char** argv) {
         rounds, (double)gen / rounds, (double)drafted / rounds, 1e3 * spec_s / rounds, gen / spec_s);
     if (!skip_greedy) std::printf("tokens equal to plain greedy: %d of %d\n", same, n);
     std::printf("verify GPU %.2f ms a round; windows:", vgpu / rounds);
-    for (int t = 1; t <= 8; ++t) std::printf(" T%d=%d", t, vT[t]);
+    for (int t = 1; t <= 16; ++t)
+        if (vT[t]) std::printf(" T%d=%d", t, vT[t]);
     std::printf("; drafts kept:");
-    for (int m = 0; m <= 7; ++m) std::printf(" %d=%d", m, acc[m]);
+    for (int m = 0; m <= 15; ++m)
+        if (acc[m]) std::printf(" %d=%d", m, acc[m]);
+    if (lookup_min > 0) std::printf("; copied drafts in %d rounds, %d kept", looked, look_kept);
     std::printf("\n");
     if (const char* dump = std::getenv("Q4_SPEC_DUMP")) {  // the greedy tokens (drafted ones if skipped), to compare
         const std::vector<int32_t>& g = skip_greedy ? out : ref;

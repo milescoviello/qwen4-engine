@@ -77,6 +77,8 @@ pub struct Config<'a> {
 }
 
 const ERR: usize = 512;
+/// Q4_DECODE_MAX in q4.h: the most tokens one session gets from a decode round.
+pub const DECODE_MAX: usize = 16;
 
 fn message(buf: &[u8]) -> String {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
@@ -157,9 +159,9 @@ impl Engine {
             return Err("decode: a sampler per session".into());
         }
         let ids: Vec<c_int> = sessions.iter().map(|&x| x as c_int).collect();
-        let mut out = vec![0i32; sessions.len() * 8];
+        let mut out = vec![0i32; sessions.len() * DECODE_MAX];
         let mut n = vec![0 as c_int; sessions.len()];
-        // SAFETY: every buffer has the length the C side writes (8 tokens and one count per session).
+        // SAFETY: every buffer has the length the C side writes (DECODE_MAX tokens and one count per session).
         call(|e| unsafe {
             q4_decode(
                 self.p,
@@ -173,7 +175,7 @@ impl Engine {
             )
         })?;
         Ok((0..sessions.len())
-            .map(|i| out[i * 8..i * 8 + n[i] as usize].to_vec())
+            .map(|i| out[i * DECODE_MAX..i * DECODE_MAX + n[i] as usize].to_vec())
             .collect())
     }
 
