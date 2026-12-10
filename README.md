@@ -15,7 +15,8 @@ rules for working here.
 - `core/`: CUDA C++ (sm_120): GGUF reader, reference path, kernels, tests and benchmarks. `core/include/q4.h` is the C
   interface: sessions read tokens and decode in drafted rounds that sample exactly from the target, with checkpoints.
 - `oracle/`: reference dumps from llama.cpp, used only to check results.
-- `train/`: fine-tuning of the DFlash2 drafter on the target's own continuations (PyTorch).
+- `train/`: fine-tuning of the DFlash2 drafter on the target's own continuations (PyTorch), from task prompts, from
+  agent sessions shaped like a captured Claude Code request, and from real agent transcripts cut where the model speaks.
 - `crates/tokenizer`: the tokenizer and chat template in Rust, equal to llama.cpp's ids and the GGUF's template.
 - `crates/server` (`q4serve`): the Anthropic Messages API (streaming, thinking, tool use) for Claude Code, four
   sessions batched, each request on the session holding the longest shared prefix. `Q4_MODEL`, `Q4_DF2` and

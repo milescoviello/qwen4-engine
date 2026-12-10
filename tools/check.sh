@@ -61,6 +61,10 @@ must_pass core/build/q4rows "$Q4_MODEL" output.weight "$TC/head.bf16" "$Q4_DF2_V
 must_pass core/build/q4rows "$Q4_MODEL" token_embd.weight "$TC/embed.bf16"
 must_pass "$Q4_TRAIN_PYTHON" train/check.py "$Q4_DF2" "$TC" "$TC/embed.bf16" "$TC/head.bf16" "$Q4_DF2_VOCAB"
 must_fail "$Q4_TRAIN_PYTHON" train/check.py "$Q4_DF2" "$TC" "$TC/embed.bf16" "$TC/head.bf16" "$Q4_DF2_VOCAB"
+must_pass "$Q4_TRAIN_PYTHON" train/taps_check.py core/build/q4taps "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/long.ids \
+    "$TC/taps-check"
+must_fail "$Q4_TRAIN_PYTHON" train/taps_check.py core/build/q4taps "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/long.ids \
+    "$TC/taps-check"
 must_pass core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE"
 must_fail core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8
 cargo build --release -p q4serve
