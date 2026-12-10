@@ -431,6 +431,7 @@ struct Engine::Impl {
             R = StepRows{};
             R.T[sl] = MAXT;
             R.pos[sl] = se.position + w * MAXT;
+            R.ahead[sl] = Engine::kChunk - (w + 1) * MAXT;
             for (int s = 0, r = 0; s < MAXS; ++s) R.r0[s] = r, r += R.T[s];
             for (int t = 0; t < MAXT; ++t) R.rpos[t] = R.pos[sl] + t, R.rslot[t] = sl;
             if (ple_table != nullptr) ple_rows(R, MAXT, c.ple + (size_t)w * MAXT * 16 * ple_rb);
@@ -531,7 +532,7 @@ struct Engine::Impl {
         ck(cudaEventSynchronize(staged[sg]), "staging");
         StepRows& R = *h_rows[sg];
         for (int sl = 0, r = 0; sl < MAXS; ++sl) {
-            R.r0[sl] = r, R.T[sl] = Ts[sl], R.n[sl] = 0;
+            R.r0[sl] = r, R.T[sl] = Ts[sl], R.n[sl] = 0, R.ahead[sl] = 0;
             R.pos[sl] = sl < slots ? ses[sl].position : 0;
             for (int t = 0; t < Ts[sl]; ++t, ++r) {
                 R.rpos[r] = R.pos[sl] + t, R.rslot[r] = sl;
