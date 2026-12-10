@@ -21,6 +21,7 @@ constexpr int MAXS = 4;    // most sessions a step
 struct StepRows {
     int rpos[geo::MAXQT], rslot[geo::MAXQT];
     int r0[geo::MAXS], T[geo::MAXS], pos[geo::MAXS], n[geo::MAXS];
+    int ahead[geo::MAXS];  // cells already stored past the window (a prompt chunk's later ones), beyond MAXQT
 };
 
 /// Row r's position and session, from the sessions' row ranges (as rpos and rslot hold them for up to MAXQT rows)

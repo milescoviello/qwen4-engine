@@ -6,6 +6,7 @@
 // oracle: the last 16 rows of the prompt cut after a whole number of chunks and 16 tokens (the 4 longest such cuts),
 // read both ways, the mean KL(oracle || engine) of each; the chunked side may be worse by at most 10% of the steps' KL
 // (rounding, against the NVFP4 cache's 0.025).
+// Q4_VRAM_CELLS=n keeps n K/V cells in VRAM, the older ones read from pinned host memory.
 //   q4prefill MODEL.gguf PROMPT.ids [N [ORACLE]]
 #include <cuda_runtime.h>
 
@@ -115,6 +116,7 @@ int main(int argc, char** argv) {
     q4::EngineOptions o;
     o.gguf = argv[1];
     o.max_ctx = ((int)p.size() + n + 64 + 63) / 64 * 64;
+    if (const char* v = std::getenv("Q4_VRAM_CELLS")) o.vram_cells = std::atoi(v);
     q4::Engine e(o);
     run(e, p, true, 1);  // warm-up: graphs captured
     run(e, p, false, 1);

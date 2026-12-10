@@ -432,7 +432,9 @@ __global__ void __launch_bounds__(MT * AQ * 32)
     const int T = R->T[sl], pos = R->pos[sl], rb = R->r0[sl], kvh = blockIdx.y, t0 = z * TG, tn = min(T - t0, TG);
     const int n_all = pos + T, nu = union_size(u, pos, T), nch = (nu + ACP - 1) / ACP;
     const bool dense = (pos + T) / IGROUP <= TOP;
-    const int in_ring = kv.hk == nullptr ? 0 : n_all - (kv.ring - MAXQT);  // cells from here are in the ring
+    // cells from here are still in the ring: a slot holds the newest cell stored in it, and a window may have stored
+    // up to MAXQT cells past its end (a cut verify window), a prompt chunk all of its own
+    const int in_ring = kv.hk == nullptr ? 0 : n_all + max(MAXQT, R->ahead[sl]) - kv.ring;
     for (int i = threadIdx.x; i < 256; i += NT) {
         auto level = [](uint32_t code) {
             const uint32_t lv = code & 7u;
