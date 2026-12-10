@@ -58,6 +58,12 @@ public:
     void argmax(int32_t* out);
     /// The last step's taps ([T][taps][2048], device): the attention input of each layer in EngineOptions::taps.
     const float* taps() const;
+    /// Session `slot` reads kChunk prompt tokens a layer at a time (each expert read once for the tokens routed to it).
+    /// Afterwards argmax/topn give the chunk's last 16 rows (the last is its last token's) and chunk_taps() the taps
+    /// of all its rows ([kChunk][taps][2048]).
+    void prefill_chunk(int slot, const int32_t* tokens);
+    static constexpr int kChunk = 512;
+    const float* chunk_taps() const;
     /// The stream the engine's steps run on (for ordering other work against them).
     cudaStream_t stream() const;
     /// The token embedding on the device (a drafter shares it).

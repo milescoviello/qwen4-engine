@@ -120,6 +120,74 @@ __global__ void k_reduce(const float* __restrict__ part, int64_t rows, int T, in
     y[i] = a;
 }
 
+// k_mmb over a prompt chunk: warp (group, chunk of k16 steps, block of G windows) in the window kernel's order of
+// sums; partials to out[chunk][token][row] (or y itself when there is one chunk)
+template <int NT, int G>
+__global__ void __launch_bounds__(128)
+    k_mmbg(const uint16_t* __restrict__ W, int64_t rows, int K, const uint4* __restrict__ frag, int nwin, int split,
+           float* __restrict__ out) {
+    const int lane = threadIdx.x & 31, n = lane >> 2, c = lane & 3;
+    const int64_t w = (int64_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int64_t groups = (rows + 8 * NT - 1) / (8 * NT);
+    if (w >= groups * split) return;
+    const int64_t g = w % groups;
+    const int chunk = (int)(w / groups), w0 = blockIdx.y * G, nw = min(G, nwin - w0);
+    const int ns = K / 16, s0 = (int)((int64_t)ns * chunk / split), s1 = (int)((int64_t)ns * (chunk + 1) / split);
+    const int64_t T = (int64_t)nwin * 16;
+    const uint2* rp[NT];
+    bool ok[NT];
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        const int64_t row = (g * NT + j) * 8 + n;
+        ok[j] = row < rows;
+        rp[j] = reinterpret_cast<const uint2*>(W + (ok[j] ? row : 0) * K + 4 * c);
+    }
+    float acc[G][NT][4] = {};
+    uint2 cur[NT], nxt[NT];
+#pragma unroll
+    for (int j = 0; j < NT; ++j) cur[j] = s0 < s1 && ok[j] ? __ldg(rp[j] + 4 * s0) : make_uint2(0, 0);
+    for (int s = s0; s < s1; ++s) {
+        if (s + 1 < s1) {
+#pragma unroll
+            for (int j = 0; j < NT; ++j) nxt[j] = ok[j] ? __ldg(rp[j] + 4 * (s + 1)) : make_uint2(0, 0);
+        }
+#pragma unroll
+        for (int wi = 0; wi < G; ++wi) {
+            if (wi >= nw) break;
+            const uint4* f = frag + (uint64_t)(w0 + wi) * 2 * ns * 32 + lane;
+            const uint4 a0 = __ldg(f + s * 32);
+            const uint4 a1 = __ldg(f + (uint64_t)ns * 32 + s * 32);
+            const uint32_t ah[4] = {a0.x, a1.x, a0.y, a1.y}, al[4] = {a0.z, a1.z, a0.w, a1.w};
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                mma_bf16(acc[wi][j], ah, cur[j].x, cur[j].y);
+                mma_bf16(acc[wi][j], al, cur[j].x, cur[j].y);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NT; ++j) cur[j] = nxt[j];
+    }
+    float* o = out + (int64_t)chunk * T * rows;
+    for (int wi = 0; wi < nw; ++wi)
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int64_t t = (int64_t)(w0 + wi) * 16 + (u < 2 ? n : n + 8);
+                const int64_t row = (g * NT + j) * 8 + 2 * c + (u & 1);
+                if (row < rows) o[t * rows + row] = acc[wi][j][u];
+            }
+}
+
+// y[t][o] = the sum of the split partials of T tokens in chunk order
+__global__ void k_reduce_t(const float* __restrict__ part, int64_t rows, int64_t T, int split, float* __restrict__ y) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * rows) return;
+    float a = 0.0f;
+    for (int c = 0; c < split; ++c) a += part[(int64_t)c * T * rows + i];
+    y[i] = a;
+}
+
 constexpr int NT = 2;
 
 int split_for(int64_t rows, int K) {
@@ -148,6 +216,33 @@ void prep_bf16(const float* x, int T, int K, BAct& a, cudaStream_t st) {
 
 uint64_t mmb_scratch_floats(int64_t rows, int K) {
     return (uint64_t)split_for(rows, K) * 16 * rows;
+}
+
+void prep_bf16_chunk(const float* x, int nwin, int K, uint4* frag, cudaStream_t st) {
+    if (K % 16 != 0 || nwin < 1) throw std::runtime_error("prep_bf16_chunk: K a multiple of 16");
+    const int n = nwin * 16 * (K / 16) * 4;
+    k_prep<<<(n + 255) / 256, 256, 0, st>>>(x, nwin * 16, K, nwin * 16, frag);
+    check("prep chunk");
+}
+
+uint64_t mmbg_scratch_floats(int64_t rows, int K, int nwin) {
+    return (uint64_t)split_for(rows, K) * nwin * 16 * rows;
+}
+
+void mmg_bf16(const uint16_t* W, int64_t rows, int K, const uint4* frag, int nwin, float* y, float* scratch,
+              cudaStream_t st) {
+    constexpr int G = 8;
+    if (K % 16 != 0 || nwin < 1) throw std::runtime_error("mmg_bf16: bad shape");
+    const int split = split_for(rows, K);
+    const int64_t warps = (rows + 8 * NT - 1) / (8 * NT) * split;
+    k_mmbg<NT, G><<<dim3((unsigned)((warps + 3) / 4), (unsigned)((nwin + G - 1) / G)), 128, 0, st>>>(
+        W, rows, K, frag, nwin, split, split > 1 ? scratch : y);
+    check("mmbg");
+    if (split > 1) {
+        const int64_t n = (int64_t)nwin * 16 * rows;
+        k_reduce_t<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(scratch, rows, (int64_t)nwin * 16, split, y);
+        check("reduce chunk");
+    }
 }
 
 void mmv_bf16(const uint16_t* W, int64_t rows, int K, const BAct& a, float* y, float* scratch, cudaStream_t st) {

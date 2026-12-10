@@ -43,10 +43,20 @@ std::vector<int32_t> read_ids(const std::string& path) {
     return ids;
 }
 
-// the prompt in windows of up to 16; returns the argmax after its last token
+// the prompt in chunks, the rest in windows of up to 16; returns the argmax after its last token
 int32_t prefill(q4::Engine& e, const std::vector<int32_t>& p, q4::Drafter* d) {
+    constexpr size_t C = q4::Engine::kChunk;
+    constexpr int NTAP = 5, NE = 2048;
     int32_t a[16] = {};
-    for (size_t i = 0; i < p.size(); i += 16) {
+    size_t i = 0;
+    // whole chunks while a token is left for the steps (the drafter's context from the chunk's taps, 16 rows a call)
+    for (; i + C < p.size(); i += C) {
+        e.prefill_chunk(0, p.data() + i);
+        if (d != nullptr)
+            for (size_t r = 0; r < C; r += 16) d->context(e.chunk_taps() + r * NTAP * NE, 16, (int)(i + r), e.stream());
+        if ((i + C) % 65536 < C && p.size() > 65536) std::fprintf(stderr, "prefill %zu / %zu\n", i + C, p.size());
+    }
+    for (; i < p.size(); i += 16) {
         const int T = (int)std::min<size_t>(16, p.size() - i);
         e.forward_device(p.data() + i, T);
         if (d != nullptr) d->context(e.taps(), T, (int)i, e.stream());

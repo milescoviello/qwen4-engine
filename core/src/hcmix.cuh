@@ -45,4 +45,18 @@ void hc_free(HcScratch& s);
 void hc_mix(float* res, const float* norm, const uint16_t* down, int down_rows, const uint16_t* up, int T, HcScratch& s,
             float* lo_inj, float* mixed, const HcProj* proj, const HcMoeSum* moe, cudaStream_t st);
 
+/// Scratch of hc_mix_chunk for up to max_tokens tokens.
+struct HcChunkScratch {
+    float* rinv = nullptr;
+    float* part = nullptr;
+    uint4* lf = nullptr;
+    int max_tokens = 0;
+};
+HcChunkScratch hc_chunk_alloc(int max_tokens);
+void hc_chunk_free(HcChunkScratch& s);
+/// hc_mix (no projection, no MoE sum) over a prompt chunk of T tokens (a multiple of 16), each weight read once: the
+/// same numbers as hc_mix over each 16-token window.
+void hc_mix_chunk(const float* res, const float* norm, const uint16_t* down, int down_rows, const uint16_t* up, int T,
+                  HcChunkScratch& s, float* lo_inj, float* mixed, cudaStream_t st);
+
 }  // namespace q4

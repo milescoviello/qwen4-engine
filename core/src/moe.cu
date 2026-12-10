@@ -1,8 +1,10 @@
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
+#include "mmg.cuh"
 #include "moe.cuh"
 
 namespace q4 {
@@ -41,8 +43,87 @@ __global__ void __launch_bounds__(256)
     }
 }
 
-// warp t: softmax over 256, the 8 largest (lower id on ties), renormalized; then the union of the window's experts
-// in id order with the shared expert last, and each (token, k)'s slot in it
+// k_router over a prompt chunk of n tokens: partial[c][t][row], blockIdx.z taking 64 of them with each warp's piece
+// of its row read once for them, every token's sum as k_router forms it
+__global__ void __launch_bounds__(256)
+    k_router_chunk(const float* __restrict__ W, const float* __restrict__ x, int n, float* __restrict__ partial) {
+    __shared__ float4 xs[16][kChunk / 4];
+    const int c = blockIdx.y, row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    float4 w[4] = {};
+    if (row < kMats)
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            w[i] = __ldg(reinterpret_cast<const float4*>(W + (int64_t)row * kHidden + c * kChunk) + lane + 32 * i);
+    for (int t0 = blockIdx.z * 64; t0 < min(n, (int)(blockIdx.z + 1) * 64); t0 += 16) {
+        const int T = min(16, n - t0);
+        __syncthreads();
+        for (int i = threadIdx.x; i < T * kChunk / 4; i += blockDim.x)
+            xs[i / (kChunk / 4)][i % (kChunk / 4)] = reinterpret_cast<const float4*>(
+                x + (int64_t)(t0 + i / (kChunk / 4)) * kHidden + c * kChunk)[i % (kChunk / 4)];
+        __syncthreads();
+        if (row >= kMats) continue;
+        for (int t = 0; t < T; ++t) {
+            float a = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 v = xs[t][lane + 32 * i];
+                a += w[i].x * v.x + w[i].y * v.y + w[i].z * v.z + w[i].w * v.w;
+            }
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+            if (lane == 0) partial[((int64_t)c * kMaxChunk + t0 + t) * kMats + row] = a;
+        }
+    }
+}
+
+// token t's routing by one warp, from router partials in kRouterChunks blocks of rs rows (kMats wide): softmax over
+// 256, the 8 largest (lower id on ties) renormalized, the shared gate's sigmoid
+__device__ __forceinline__ void route_token(const float* __restrict__ partial, int rs, int t, int lane,
+                                            int (&id)[kTopK], float (&wt)[kTopK], float& shw) {
+    auto logit = [&](int e) {
+        float v = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kRouterChunks; ++c) v += partial[((int64_t)c * rs + t) * kMats + e];
+        return v;
+    };
+    float p[8];
+    float m = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m = fmaxf(m, p[i] = logit(lane + 32 * i));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    float z = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) z += (p[i] = expf(p[i] - m));
+    for (int o = 16; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
+    float sum = 0.0f;
+    for (int k = 0; k < kTopK; ++k) {
+        float bv = -1.0f;
+        int bi = 1 << 30;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            if (p[i] > bv) {
+                bv = p[i];
+                bi = lane + 32 * i;
+            }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        wt[k] = bv / z;
+        id[k] = bi;
+        sum += wt[k];
+        if ((bi & 31) == lane) p[bi >> 5] = -1.0f;
+    }
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k) wt[k] /= sum;
+    shw = 1.0f / (1.0f + expf(-logit(kExperts)));
+}
+
+// warp t: route_token; then the union of the window's experts in id order with the shared expert last, and each
+// (token, k)'s slot in it
 __global__ void k_route(const float* __restrict__ partial, int T, int* topk, float* topw, float* shw, int* ids,
                         int* count, int* slot_of) {
     __shared__ int used[kExperts], pos[kExperts], tk[16 * kTopK], wsum[kExperts / 32];
@@ -50,51 +131,15 @@ __global__ void k_route(const float* __restrict__ partial, int T, int* topk, flo
     if (threadIdx.x < kExperts) used[threadIdx.x] = 0;
     __syncthreads();
     if (t < T) {
-        auto logit = [&](int e) {
-            float v = 0.0f;
-#pragma unroll
-            for (int c = 0; c < kRouterChunks; ++c) v += partial[((int64_t)c * 16 + t) * kMats + e];
-            return v;
-        };
-        float p[8];
-        float m = -INFINITY;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) m = fmaxf(m, p[i] = logit(lane + 32 * i));
-        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-        float z = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) z += (p[i] = expf(p[i] - m));
-        for (int o = 16; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
-        float sel[kTopK], sum = 0.0f;
         int id[kTopK];
-        for (int k = 0; k < kTopK; ++k) {
-            float bv = -1.0f;
-            int bi = 1 << 30;
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-                if (p[i] > bv) {
-                    bv = p[i];
-                    bi = lane + 32 * i;
-                }
-            for (int o = 16; o > 0; o >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-                if (ov > bv || (ov == bv && oi < bi)) {
-                    bv = ov;
-                    bi = oi;
-                }
-            }
-            sel[k] = bv / z;
-            id[k] = bi;
-            sum += sel[k];
-            if ((bi & 31) == lane) p[bi >> 5] = -1.0f;
-        }
+        float wt[kTopK], sg;
+        route_token(partial, 16, t, lane, id, wt, sg);
         if (lane < kTopK) {
             topk[t * kTopK + lane] = tk[t * kTopK + lane] = id[lane];
-            topw[t * kTopK + lane] = sel[lane] / sum;
+            topw[t * kTopK + lane] = wt[lane];
             used[id[lane]] = 1;
         }
-        if (lane == 0) shw[t] = 1.0f / (1.0f + expf(-logit(kExperts)));
+        if (lane == 0) shw[t] = sg;
     }
     __syncthreads();
     const int e = threadIdx.x;
@@ -120,6 +165,20 @@ __global__ void k_route(const float* __restrict__ partial, int T, int* topk, flo
     for (int i = threadIdx.x; i < T * kTopK; i += blockDim.x) slot_of[i] = pos[tk[i]];
 }
 
+// a warp per token of a prompt chunk: its experts, their weights and the shared gate (route_token)
+__global__ void k_route_chunk(const float* __restrict__ partial, int n, int* topk, float* topw, float* shw) {
+    const int t = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (t >= n) return;
+    int id[kTopK];
+    float wt[kTopK], sg;
+    route_token(partial, kMaxChunk, t, lane, id, wt, sg);
+    if (lane < kTopK) {
+        topk[t * kTopK + lane] = id[lane];
+        topw[t * kTopK + lane] = wt[lane];
+    }
+    if (lane == 0) shw[t] = sg;
+}
+
 // y[t][i] = sum_k w[t][k] down[slot_of[t][k]][t][i] + shw[t] down[shared][t][i], k in top-k order
 __global__ void k_combine(const float* __restrict__ down, const float* __restrict__ topw,
                           const int* __restrict__ slot_of, const float* __restrict__ shw, const int* __restrict__ count,
@@ -130,6 +189,47 @@ __global__ void k_combine(const float* __restrict__ down, const float* __restric
     for (int k = 0; k < kTopK; ++k)
         a += topw[t * kTopK + k] * down[((int64_t)slot_of[t * kTopK + k] * 16 + t) * kHidden + i];
     y[(int64_t)t * kHidden + i] = a + shw[t] * down[((int64_t)(*count - 1) * 16 + t) * kHidden + i];
+}
+
+// the chunk's (token, expert) pairs into slots of up to 16 tokens per expert, the shared expert's slots for every
+// token last; a pair's place within its expert's slots follows the order of arrival (every token's sums are its own)
+__global__ void k_group(const int* __restrict__ topk, int n, int* mat, int* ntok, int* tok, int* pair, int* count) {
+    __shared__ int cnt[kMats], base[kMats + 1], fill[kMats];
+    for (int e = threadIdx.x; e < kMats; e += blockDim.x) cnt[e] = fill[e] = 0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < n * kTopK; i += blockDim.x) atomicAdd(&cnt[topk[i]], 1);
+    if (threadIdx.x == 0) cnt[kExperts] = n;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        base[0] = 0;
+        for (int e = 0; e < kMats; ++e) base[e + 1] = base[e] + (cnt[e] + 15) / 16;
+        *count = base[kMats];
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < kMats; e += blockDim.x)
+        for (int j = 0; j < (cnt[e] + 15) / 16; ++j) {
+            mat[base[e] + j] = e;
+            ntok[base[e] + j] = min(16, cnt[e] - 16 * j);
+        }
+    for (int i = threadIdx.x; i < n * (kTopK + 1); i += blockDim.x) {
+        const int g = i / (kTopK + 1), k = i % (kTopK + 1);
+        const int e = k < kTopK ? topk[g * kTopK + k] : kExperts;
+        const int p = k < kTopK ? atomicAdd(&fill[e], 1) : g;
+        const int slot = base[e] + p / 16;
+        tok[slot * 16 + p % 16] = g;
+        pair[slot * 16 + p % 16] = i;
+    }
+}
+
+// y[g][i] = sum_k w[g][k] out[g][k][i] + shw[g] out[g][8][i], k in top-k order
+__global__ void k_combine_chunk(const float* __restrict__ out, const float* __restrict__ topw,
+                                const float* __restrict__ shw, float* __restrict__ y) {
+    const int g = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    const float* o = out + (int64_t)g * (kTopK + 1) * kHidden + i;
+    float a = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k) a += topw[g * kTopK + k] * o[(int64_t)k * kHidden];
+    y[(int64_t)g * kHidden + i] = a + shw[g] * o[(int64_t)kTopK * kHidden];
 }
 
 template <class P>
@@ -222,6 +322,41 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     bd.y_stride = 16 * kHidden;
     mmv_iq4xs_batch(w.down, kHidden, kExpertFF, s.h, s.down, bd, slots, st);
     if (y != nullptr) moe_combine(s, T, y, st);
+}
+
+MoeChunk moe_chunk_alloc() {
+    MoeChunk s{};
+    s.xh = alloc<uint2>((size_t)kMaxChunk / 16 * 2 * (kHidden / 16) * 32);
+    s.logits = alloc<float>((size_t)kRouterChunks * kMaxChunk * kMats);
+    s.topk = alloc<int>(kMaxChunk * kTopK);
+    s.topw = alloc<float>(kMaxChunk * kTopK);
+    s.shw = alloc<float>(kMaxChunk);
+    s.mat = alloc<int>(kMaxChunkSlots);
+    s.ntok = alloc<int>(kMaxChunkSlots);
+    s.tok = alloc<int>(kMaxChunkSlots * 16);
+    s.pair = alloc<int>(kMaxChunkSlots * 16);
+    s.count = alloc<int>(1);
+    s.out = alloc<float>((size_t)kMaxChunk * (kTopK + 1) * kHidden);
+    return s;
+}
+
+void moe_chunk_free(MoeChunk& s) {
+    for (void* p : {(void*)s.xh, (void*)s.logits, (void*)s.topk, (void*)s.pair, (void*)s.topw, (void*)s.shw,
+                    (void*)s.mat, (void*)s.ntok, (void*)s.tok, (void*)s.count, (void*)s.out})
+        cudaFree(p);
+    s = MoeChunk{};
+}
+
+void moe_forward_chunk(const MoeWeights& w, const float* x, int n, MoeChunk& s, float* y, cudaStream_t st) {
+    if (n < 1 || n > kMaxChunk) throw std::runtime_error("moe_forward_chunk: 1 to kMaxChunk tokens");
+    k_router_chunk<<<dim3((kMats + 7) / 8, kRouterChunks, (n + 63) / 64), 256, 0, st>>>(w.router, x, n, s.logits);
+    k_route_chunk<<<(n + 7) / 8, 256, 0, st>>>(s.logits, n, s.topk, s.topw, s.shw);
+    check("chunk route");
+    prep_h(x, n, kHidden, s.xh, st);
+    k_group<<<1, 1024, 0, st>>>(s.topk, n, s.mat, s.ntok, s.tok, s.pair, s.count);
+    experts_chunk(w, s.xh, s.mat, s.count, s.ntok, s.tok, s.pair, kMaxChunkSlots, s.out, st);
+    k_combine_chunk<<<dim3(kHidden / 256, n), 256, 0, st>>>(s.out, s.topw, s.shw, y);
+    check("chunk combine");
 }
 
 void moe_combine(const MoeScratch& s, int T, float* y, cudaStream_t st) {

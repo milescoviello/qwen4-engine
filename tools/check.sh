@@ -45,6 +45,10 @@ must_fail core/build/q4moe "$Q4_MODEL"
 must_pass core/build/q4engine "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8
 must_pass core/build/q4spec "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 256
 must_fail core/build/q4spec "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128
+must_pass core/build/q4mmg "$Q4_MODEL"
+must_fail core/build/q4mmg "$Q4_MODEL"
+must_pass env Q4_ORACLE_FROM=2040 core/build/q4prefill "$Q4_MODEL" oracle/long.ids 8 "$LONG"
+must_fail env Q4_ORACLE_FROM=2040 core/build/q4prefill "$Q4_MODEL" oracle/long.ids 8 "$LONG"
 must_pass core/build/q4ckpt "$Q4_MODEL" oracle/code.ids 64
 must_fail core/build/q4ckpt "$Q4_MODEL" oracle/code.ids 64
 must_pass core/build/q4capi "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128

@@ -21,4 +21,12 @@ uint64_t mmb_scratch_floats(int64_t rows, int K);
 /// y[t][o] = W[o] . x[t] for a row-major BF16 matrix of rows x K (K a multiple of 16).
 void mmv_bf16(const uint16_t* W, int64_t rows, int K, const BAct& a, float* y, float* scratch, cudaStream_t st);
 
+/// A prompt chunk's nwin 16-token windows in the BF16 activation form, back to back (bact_bytes(K) each).
+void prep_bf16_chunk(const float* x, int nwin, int K, uint4* frag, cudaStream_t st);
+/// Partial sums scratch of mmg_bf16.
+uint64_t mmbg_scratch_floats(int64_t rows, int K, int nwin);
+/// mmv_bf16 over nwin windows: the same outputs, each weight read once a block of 8 windows.
+void mmg_bf16(const uint16_t* W, int64_t rows, int K, const uint4* frag, int nwin, float* y, float* scratch,
+              cudaStream_t st);
+
 }  // namespace q4

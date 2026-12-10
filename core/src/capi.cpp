@@ -186,16 +186,28 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
         se.seed_once(*s);
         float v[MAXROWS * TOPN];
         int32_t id[MAXROWS * TOPN];
-        for (int i = 0; i < n; i += MAXROWS) {
-            const int T = std::min(MAXROWS, n - i), p0 = E->e.pos(session);
-            const int32_t* tk[MAXS] = {};
-            int Ts[MAXS] = {};
-            tk[session] = tokens + i, Ts[session] = T;
-            E->e.step_batch(tk, Ts, false);
-            E->d->context(E->e.taps(), T, p0, E->e.stream(), session);
+        // whole chunks a layer at a time, the rest in steps; the drafter's context 16 rows at a time
+        constexpr int C = q4::Engine::kChunk;
+        for (int i = 0, T = 0; i < n; i += T) {
+            const int p0 = E->e.pos(session);
+            if (n - i >= C) {
+                T = C;
+                E->e.prefill_chunk(session, tokens + i);
+                for (int r = 0; r < C; r += MAXROWS)
+                    E->d->context(E->e.chunk_taps() + (size_t)r * E->ntap * 2048, MAXROWS, p0 + r, E->e.stream(),
+                                  session);
+            } else {
+                T = std::min(MAXROWS, n - i);
+                const int32_t* tk[MAXS] = {};
+                int Ts[MAXS] = {};
+                tk[session] = tokens + i, Ts[session] = T;
+                E->e.step_batch(tk, Ts, false);
+                E->d->context(E->e.taps(), T, p0, E->e.stream(), session);
+            }
             if (i + T == n) {
+                const int last = std::min(T, MAXROWS) - 1;  // a chunk leaves its last 16 rows
                 E->e.topn(v, id);
-                se.pending = draw(dist(v + (T - 1) * TOPN, id + (T - 1) * TOPN, *s), se.rng);
+                se.pending = draw(dist(v + last * TOPN, id + last * TOPN, *s), se.rng);
             }
         }
         *next = se.pending;

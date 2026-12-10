@@ -5,6 +5,7 @@
 #include <string>
 
 #include "mma.cuh"
+#include "mmh.cuh"
 #include "mq5.cuh"
 
 namespace q4 {
@@ -173,7 +174,45 @@ __global__ void __launch_bounds__(32 * KS)
         }
 }
 
+// Q5_K for the fp16 chunk matmul (mmh.cuh): row lane >> 2's weights d q - m of 32-block ib, its (d, m) from the lane
+// holding that row's header
+struct HQ5 {
+    template <int NT>
+    using Slab = Q5Slab<NT>;
+    template <int NT>
+    __device__ __forceinline__ static void load(Slab<NT>& s, const uint8_t* W, int64_t tile0, int nsb, int sb,
+                                                int lane) {
+        load_q5<NT>(s, W, tile0, nsb, sb, lane);
+    }
+    static constexpr bool kMin = true;
+    template <int NT>
+    __device__ __forceinline__ static void codes(const Slab<NT>& s, int j, int ib, uint32_t (&b)[4]) {
+        const uint32_t w = pick(ib < 4 ? s.q[j][0] : s.q[j][1], ib);
+        const uint32_t hb = ((ib < 4 ? s.hb[j].x : s.hb[j].y) >> (8 * (ib & 3))) & 0xFFu;
+        hgemm::u8_h2((w & 0x0F0F0F0Fu) | spread4(hb & 0xFu), b[0], b[1]);
+        hgemm::u8_h2(((w >> 4) & 0x0F0F0F0Fu) | spread4(hb >> 4), b[2], b[3]);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 scale(const Slab<NT>& s, int j, int ib) {
+        float dA, mA, dB, mB;
+        q5_scale(s.h[j][0], ib, dA, mA);
+        q5_scale(s.h[j][1], ib, dB, mB);
+        return make_float2(dA, dB);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 min(const Slab<NT>& s, int j, int ib) {
+        float dA, mA, dB, mB;
+        q5_scale(s.h[j][0], ib, dA, mA);
+        q5_scale(s.h[j][1], ib, dB, mB);
+        return make_float2(mA, mB);
+    }
+};
+
 }  // namespace
+
+void mmh_q5k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, int nwin, float* y, cudaStream_t st) {
+    hgemm::launch<HQ5, 8>(W, n_out, K, frag, nwin, y, st, "mmh q5k");
+}
 
 uint64_t tiled_q5k_bytes(int64_t n_out, int K) {
     return (uint64_t)((n_out + 7) / 8) * (K / 256) * kTile;
