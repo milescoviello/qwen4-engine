@@ -203,7 +203,7 @@ int main(int argc, char** argv) {
     if (!cont.empty()) out[0] = cont[0];
     int s = (int)prompt.size(), rounds = 0, drafted = 0;
     double vgpu = 0;
-    int vT[9] = {};
+    int vT[9] = {}, acc[9] = {};
     const auto t0 = Clock::now();
     while ((int)out.size() < n) {
         int32_t dr[q4::Drafter::kDrafts], a[q4::Drafter::kBlock];
@@ -233,6 +233,7 @@ int main(int argc, char** argv) {
         out.push_back(a[m]);
         s += m + 1;
         drafted += k;
+        ++acc[m];
         ++rounds;
     }
     const double spec_s = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -246,6 +247,8 @@ int main(int argc, char** argv) {
     if (!skip_greedy) std::printf("tokens equal to plain greedy: %d of %d\n", same, n);
     std::printf("verify GPU %.2f ms a round; windows:", vgpu / rounds);
     for (int t = 1; t <= 8; ++t) std::printf(" T%d=%d", t, vT[t]);
+    std::printf("; drafts kept:");
+    for (int m = 0; m <= 7; ++m) std::printf(" %d=%d", m, acc[m]);
     std::printf("\n");
     if (const char* dump = std::getenv("Q4_SPEC_DUMP")) {  // the greedy tokens (drafted ones if skipped), to compare
         const std::vector<int32_t>& g = skip_greedy ? out : ref;
