@@ -87,7 +87,6 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
     const auto t0 = Clock::now();
     for (;;) {
         int32_t dr[MAXS][K], w[MAXS][K + 1], a[16];
-        float pb[K];
         int Ts[MAXS] = {};
         const int32_t* tk[MAXS] = {};
         int live = 0, sl[MAXS], an[MAXS], at[MAXS];
@@ -95,16 +94,30 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
             if ((int)out[s].size() < n) sl[live] = s, an[live] = out[s].back(), at[live] = pos[s], ++live;
         if (live == 0) break;
         d.draft_batch(sl, an, at, live);
+        // as the server does (q4_decode): each session's drafts up to the first under conf; past the step's 16 rows,
+        // the likeliest to be kept first
+        float pr[MAXS][K] = {};
+        int want[MAXS] = {}, kk[MAXS] = {};
+        double kept[MAXS];
         for (int s = 0; s < ns; ++s) {
             if ((int)out[s].size() >= n) continue;
-            d.read(dr[s], pb, s);
-            int k = 0;
-            while (k < K && pb[k] >= conf) ++k;
-            // at most 16 rows in a step: 4 sessions keep at most 3 drafts each
-            k = std::min(k, 16 / ns - 1);
+            d.read(dr[s], pr[s], s);
+            while (want[s] < K && pr[s][want[s]] >= conf) ++want[s];
+            kept[s] = 1.0;
+        }
+        for (int budget = 16 - live; budget > 0; --budget) {
+            int best = -1;
+            for (int s = 0; s < ns; ++s)
+                if (kk[s] < want[s] && (best < 0 || kept[s] * pr[s][kk[s]] > kept[best] * pr[best][kk[best]])) best = s;
+            if (best < 0) break;
+            kept[best] *= pr[best][kk[best]];
+            ++kk[best];
+        }
+        for (int s = 0; s < ns; ++s) {
+            if ((int)out[s].size() >= n) continue;
             w[s][0] = out[s].back();
-            std::copy(dr[s], dr[s] + k, w[s] + 1);
-            tk[s] = w[s], Ts[s] = k + 1;
+            std::copy(dr[s], dr[s] + kk[s], w[s] + 1);
+            tk[s] = w[s], Ts[s] = kk[s] + 1;
         }
         e.step_batch(tk, Ts, true);
         e.argmax(a);
