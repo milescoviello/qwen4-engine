@@ -112,6 +112,7 @@ struct q4_engine {
         const q4::DeviceTable emb = e.token_embedding();
         d = std::make_unique<q4::Drafter>(
             o.drafter, q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, o.draft_vocab}, o.sessions);
+        if (o.vram_free_mib > 0) e.fit_vram((uint64_t)o.vram_free_mib << 20);
         ntap = (int)opts(o).taps.size();
     }
     Session& at(int s) {
@@ -140,6 +141,9 @@ int q4_n_vocab(const q4_engine* e) {
 }
 int q4_max_ctx(const q4_engine* e) {
     return e->max_ctx;
+}
+int q4_vram_cells(const q4_engine* e) {
+    return e->e.vram_cells();
 }
 int q4_sessions(const q4_engine* e) {
     return (int)e->ses.size();

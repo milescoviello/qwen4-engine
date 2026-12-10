@@ -1,6 +1,8 @@
 //! q4serve: the engine behind the Anthropic Messages API (streaming, thinking, tool use), for Claude Code.
 //! Configuration from the environment: Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB (the files), Q4_PORT (8092), Q4_SESSIONS (4),
-//! Q4_CTX (cells a session, 262144), Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_MODEL_NAME,
+//! Q4_CTX (cells a session, 262144), Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
+//! (VRAM left free once loaded, by fewer VRAM cells if needed: the desktop needs room to wake its screens; 500),
+//! Q4_MODEL_NAME,
 //! Q4_CHATS (the panel's chats). The control panel is at /. Logs carry token counts only, never message text.
 //! `q4serve render` reads one request (JSON) on stdin and prints the prompt's token ids as the server would read
 //! them, comma-separated (only Q4_MODEL is needed): the drafter's training prompts come from it.
@@ -284,6 +286,7 @@ async fn main() {
     let sessions: usize = env("Q4_SESSIONS", "4").parse().expect("Q4_SESSIONS: 1 to 4");
     let max_ctx: usize = env("Q4_CTX", "262144").parse().expect("Q4_CTX: cells a session");
     let vram: usize = env("Q4_VRAM_CELLS", "0").parse().expect("Q4_VRAM_CELLS: cells");
+    let vram_free: usize = env("Q4_VRAM_FREE_MIB", "500").parse().expect("Q4_VRAM_FREE_MIB: MiB");
     let tok = Tokenizer::from_gguf(&model).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
         std::process::exit(1)
@@ -302,11 +305,17 @@ async fn main() {
         sessions,
         max_ctx,
         vram_cells: vram,
+        vram_free_mib: vram_free,
     };
     let engine = q4sys::Engine::open(&cfg).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
         std::process::exit(1)
     });
+    let vram_cells = engine.vram_cells();
+    let asked = if vram == 0 { max_ctx } else { vram.min(max_ctx) };
+    if vram_cells < asked {
+        eprintln!("q4serve: {vram_cells} K/V cells a session in VRAM, to keep {vram_free} MiB free");
+    }
     let stats = Arc::new(Mutex::new(sched::Stats::default()));
     let (jtx, jrx) = mpsc::channel();
     let eos = tok.eos as i32;
@@ -319,7 +328,7 @@ async fn main() {
         marks,
         max_ctx,
         sessions,
-        vram_cells: vram,
+        vram_cells,
         model: env("Q4_MODEL_NAME", "qwen4-35b-a3b"),
         log: panel::Log::default(),
         t0: Instant::now(),

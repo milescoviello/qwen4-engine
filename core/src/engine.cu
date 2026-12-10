@@ -105,6 +105,37 @@ struct Engine::Impl {
     // step of cells at a time as the session grows, so a short session leaves the RAM to the page cache)
     std::vector<int> host_cells;
     static constexpr int kHostStep = 1 << 16;  // cells (a whole number of 4 KB pages of K/V rows)
+    // every QSA layer's K/V of each session: `cells` of them in VRAM (the newest), all of max_ctx in pinned host memory
+    // when that is fewer (reserved here, pinned by host_need)
+    void alloc_kv(int cells) {
+        const bool host = cells < opt.max_ctx;
+        // a prompt chunk stores all its cells before its windows' attention reads them
+        if (host && cells < kChunk + 2 * MAXT) throw std::runtime_error("engine: VRAM cells under a prompt chunk");
+        if (host && host_cells.empty()) {
+            int dev = 0, direct = 0;
+            ck(cudaGetDevice(&dev), "device");
+            ck(cudaDeviceGetAttribute(&direct, cudaDevAttrCanUseHostPointerForRegisteredMem, dev), "device");
+            if (!direct) throw std::runtime_error("engine: host K/V needs a device that reads registered host memory");
+            host_cells.assign(opt.slots, 0);
+        }
+        for (size_t il = 0; il < L.size(); ++il)
+            for (int sl = 0; sl < opt.slots && !L[il].recr; ++sl) {
+                KvCache& c = qs[il].kv[sl];
+                c.ring = host ? cells : opt.max_ctx;
+                c.k = dalloc<uint8_t>((size_t)c.ring * AKV * qsa::KVROW);
+                c.v = dalloc<uint8_t>((size_t)c.ring * AKV * qsa::KVROW);
+                if (host && c.hk == nullptr) {
+                    // address space for every cell (the device reads them at their host addresses)
+                    const size_t bytes = (size_t)opt.max_ctx * AKV * qsa::KVROW;
+                    for (uint8_t** hp : {&c.hk, &c.hv}) {
+                        void* h = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+                        if (h == MAP_FAILED) throw std::runtime_error("engine: no address space for the host K/V");
+                        *hp = static_cast<uint8_t*>(h);
+                    }
+                }
+            }
+    }
     void host_need(int sl, int cells) {
         if (host_cells.empty() || cells <= host_cells[sl]) return;
         const int to = std::min(opt.max_ctx, (cells + kHostStep - 1) / kHostStep * kHostStep);
@@ -914,17 +945,6 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.hcc = hc_chunk_alloc(kChunk);
     std::vector<QsaScratch> sc;
     for (int sl = 0; sl < o.slots; ++sl) sc.push_back(qsa_alloc(o.max_ctx));
-    const bool host = o.vram_cells > 0 && o.vram_cells < o.max_ctx;
-    if (host) {
-        int dev = 0, direct = 0;
-        ck(cudaGetDevice(&dev), "device");
-        ck(cudaDeviceGetAttribute(&direct, cudaDevAttrCanUseHostPointerForRegisteredMem, dev), "device");
-        if (!direct) throw std::runtime_error("engine: host K/V needs a device that reads registered host memory");
-        I.host_cells.assign(o.slots, 0);
-    }
-    // a prompt chunk stores all its cells before its windows' attention reads them
-    if (host && o.vram_cells < kChunk + 2 * MAXT)
-        throw std::runtime_error("engine: vram_cells under a prompt chunk and two windows");
     for (int il = 0; il < 40; ++il) {
         const bool r = I.L[il].recr;
         I.qkvz.push_back(r ? dalloc<float>(MAXT * QKVZ) : nullptr);
@@ -937,24 +957,38 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             q.sc[sl] = sc[sl];
             q.pooled[sl] = dalloc<uint8_t>((size_t)(o.max_ctx / IGROUP + 1) * ID);
             q.ring[sl] = dalloc<float>((size_t)qsa::RING * ID);
-            KvCache& c = q.kv[sl];
-            c.ring = host ? o.vram_cells : o.max_ctx;
-            c.k = dalloc<uint8_t>((size_t)c.ring * AKV * qsa::KVROW);
-            c.v = dalloc<uint8_t>((size_t)c.ring * AKV * qsa::KVROW);
-            if (host) {
-                // address space for every cell; pages pinned by host_need (the device reads them at their host
-                // addresses)
-                const size_t bytes = (size_t)o.max_ctx * AKV * qsa::KVROW;
-                for (uint8_t** hp : {&c.hk, &c.hv}) {
-                    void* h = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-                                   -1, 0);
-                    if (h == MAP_FAILED) throw std::runtime_error("engine: no address space for the host K/V");
-                    *hp = static_cast<uint8_t*>(h);
-                }
-            }
         }
         I.qs.push_back(q);
     }
+    I.alloc_kv(o.vram_cells > 0 && o.vram_cells < o.max_ctx ? o.vram_cells : o.max_ctx);
+}
+
+void Engine::fit_vram(uint64_t keep_free) {
+    Impl& I = *p_;
+    for (const auto& se : I.ses)
+        if (se.reached > 0) throw std::runtime_error("engine: fit_vram before the first step");
+    size_t fr = 0, total = 0;
+    ck(cudaMemGetInfo(&fr, &total), "memory");
+    if (fr >= keep_free) return;
+    int ring = 0, layers = 0;
+    for (size_t il = 0; il < I.L.size(); ++il)
+        if (!I.L[il].recr) ring = I.qs[il].kv[0].ring, ++layers;
+    const uint64_t per = (uint64_t)layers * I.opt.slots * 2 * AKV * qsa::KVROW;  // VRAM a cell of every session takes
+    const int64_t cells = ring - (int64_t)((keep_free - fr + per - 1) / per);
+    if (cells < kChunk + 2 * MAXT)
+        throw std::runtime_error("engine: no room for the K/V with " + std::to_string(keep_free >> 20) +
+                                 " MiB of VRAM kept free");
+    for (size_t il = 0; il < I.L.size(); ++il)
+        for (int sl = 0; sl < I.opt.slots && !I.L[il].recr; ++sl) {
+            ck(cudaFree(I.qs[il].kv[sl].k), "free");
+            ck(cudaFree(I.qs[il].kv[sl].v), "free");
+        }
+    I.alloc_kv((int)cells);
+}
+int Engine::vram_cells() const {
+    for (size_t il = 0; il < p_->L.size(); ++il)
+        if (!p_->L[il].recr) return p_->qs[il].kv[0].ring;
+    return 0;
 }
 
 Engine::~Engine() = default;

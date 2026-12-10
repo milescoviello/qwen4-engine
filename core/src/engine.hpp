@@ -70,6 +70,11 @@ public:
     DeviceTable token_embedding() const;
     /// GPU time of the last step's two graphs, without the host work before and between them (waits for the step).
     float last_gpu_ms() const;
+    /// Fewer K/V cells in VRAM (the rest in pinned host memory) until keep_free bytes of VRAM are free, as after
+    /// everything else on the GPU is loaded; before the first step.
+    void fit_vram(uint64_t keep_free);
+    /// The K/V cells a session keeps in VRAM.
+    int vram_cells() const;
     int n_vocab() const;
     int pos(int slot = 0) const;
     /// Every session back to position 0 with its states cleared.
