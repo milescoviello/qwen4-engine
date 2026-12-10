@@ -8,7 +8,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use q4sys::{Engine, Sampling};
+use q4sys::{Engine, Sampling, DECODE_MAX};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// What a request hears back.
@@ -210,7 +210,7 @@ impl Sched {
         let max = self.e.max_ctx();
         let mut go = Vec::new();
         for &i in ids {
-            if self.e.position(i) + 9 > max {
+            if self.e.position(i) + DECODE_MAX + 1 > max {
                 self.finish(i, Ok(Stop::MaxTokens));
             } else {
                 go.push(i);

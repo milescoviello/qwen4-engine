@@ -41,9 +41,13 @@ int q4_position(const q4_engine* e, int session);
  * next q4_decode reads it (a later q4_feed drops it). */
 int q4_feed(q4_engine* e, int session, const int32_t* tokens, int n, const q4_sampling* s, int32_t* next, char* err,
             size_t err_len);
-/* One round for each of sessions[0..n): it reads its pending token and the drafts after it in one batched step, and
- * keeps the drafts the sampler accepts plus one sampled token. out[i * 8 ..] gets session i's new tokens, nout[i] their
- * count (1 to 8); the last of them is the session's new pending token. s[i] samples session i. */
+/* The most tokens one session gets from a q4_decode round. */
+#define Q4_DECODE_MAX 16
+
+/* One round for each of sessions[0..n): it reads its pending token and the drafts after it (the drafter's, or a copy
+ * from the session's own context) in one batched step, and keeps the drafts the sampler accepts plus one sampled token.
+ * out[i * Q4_DECODE_MAX ..] gets session i's new tokens, nout[i] their count (1 to Q4_DECODE_MAX); the last of them is
+ * the session's new pending token. s[i] samples session i. */
 int q4_decode(q4_engine* e, const int* sessions, int n, const q4_sampling* s, int32_t* out, int* nout, char* err,
               size_t err_len);
 /* Checkpoint id of a session at its position (its pending token included); restore puts it back there. */
