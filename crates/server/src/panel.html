@@ -92,7 +92,7 @@ select, input[type=number] { background: var(--panel); color: var(--text); borde
   <section>
     <h2>Recent requests</h2>
     <div class="card"><table>
-      <thead><tr><th>time</th><th>prompt</th><th>cached</th><th>read in</th><th>out</th><th>tok/s</th>
+      <thead><tr><th>time</th><th>prompt</th><th>cached</th><th>read in</th><th>out</th><th>a round</th><th>tok/s</th>
         <th>stop</th></tr></thead>
       <tbody id="reqs"></tbody>
     </table></div>
@@ -180,8 +180,9 @@ async function poll() {
       const tr = el("tr");
       const cells = [new Date(q.at_ms).toLocaleTimeString(), k(q.input),
         (100 * q.cached / Math.max(q.input, 1)).toFixed(0) + "%", q.prefill_s.toFixed(2) + " s", q.output,
+        q.rounds ? ((q.output - 1) / q.rounds).toFixed(2) : "-",
         (q.output / Math.max(q.decode_s, 1e-3)).toFixed(0), q.stop];
-      cells.forEach((c, i) => tr.append(el("td", i === 6 ? "l" : null, String(c))));
+      cells.forEach((c, i) => tr.append(el("td", i === 7 ? "l" : null, String(c))));
       return tr;
     }));
     draw();

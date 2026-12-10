@@ -154,6 +154,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         let mut done: Result<sched::Stop, String> = Err("the engine stopped".to_string());
         let mut ended = false;
         let mut t_first = None;
+        let mut rounds = 0usize;
         let send = |etx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>, name: String, v: Value| {
             let ev = Event::default().event(name).data(v.to_string());
             let etx = etx.clone();
@@ -181,9 +182,9 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                         parser.push(t, &app.tok.token_bytes(t), &mut evs);
                     }
                 }
-                sched::Gen::Done(stop) => {
+                sched::Gen::Done(stop, r) => {
                     parser.finish(&mut evs);
-                    (done, ended) = (Ok(stop), true);
+                    (done, ended, rounds) = (Ok(stop), true, r);
                 }
                 sched::Gen::Error(e) => (done, ended) = (Err(e), true),
             }
@@ -219,7 +220,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         let stop = reason.clone().unwrap_or_else(|e| format!("error: {e}"));
         eprintln!(
             "q4serve: request: {input} prompt tokens ({cached} cached) in {prefill_s:.2} s, \
-             {output} out in {decode_s:.2} s, {stop}"
+             {output} out in {decode_s:.2} s ({rounds} rounds), {stop}"
         );
         let at_ms = now_ns() / 1_000_000;
         app.log.push(panel::Record {
@@ -227,6 +228,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
             input,
             cached,
             output,
+            rounds,
             prefill_s,
             decode_s,
             stop,
