@@ -23,6 +23,13 @@ struct StepRows {
     int r0[geo::MAXS], T[geo::MAXS], pos[geo::MAXS], n[geo::MAXS];
 };
 
+/// Row r's position and session, from the sessions' row ranges (as rpos and rslot hold them for up to MAXQT rows)
+__device__ __forceinline__ void row_of(const StepRows* R, int r, int& pos, int& slot) {
+    pos = 0, slot = 0;
+    for (int s = 0; s < geo::MAXS; ++s)
+        if (r >= R->r0[s] && r < R->r0[s] + R->T[s]) pos = R->pos[s] + r - R->r0[s], slot = s;
+}
+
 void op_embed(const uint8_t* E, int type, uint64_t row_bytes, const int32_t* tokens, int T, float* res,
               cudaStream_t st);
 /// y[t][g n + i] = x[t][g n + i] rsqrt(mean_i x^2 + eps) w[g n + i] for `groups` groups of n

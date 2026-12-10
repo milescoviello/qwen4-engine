@@ -1,0 +1,42 @@
+// The fp16 chunk matmul for IQ4_XS weights (mmh.cuh) and the windows' fp16 activations.
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <stdexcept>
+#include <string>
+
+#include "int8mm.cuh"
+#include "mmg.cuh"
+#include "mmh.cuh"
+
+namespace q4 {
+namespace {
+
+// x [T][K] to the fp16 fragments of ceil(T / 16) windows (mmh.cuh, zeros past T): a thread per (window, plane,
+// 16-step, lane)
+__global__ void k_prep_h(const float* __restrict__ x, int T, int nwin, int K, uint2* __restrict__ frag) {
+    const int ns = K / 16;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t)nwin * 2 * ns * 32) return;
+    const int lane = (int)(i % 32), s = (int)((i / 32) % ns), pl = (int)((i / 32 / ns) % 2), win = (int)(i / 64 / ns);
+    const int t = win * 16 + pl * 8 + (lane >> 2), k = 16 * s + 4 * (lane & 3);
+    const float4 v = t < T ? *reinterpret_cast<const float4*>(x + (int64_t)t * K + k) : make_float4(0.f, 0.f, 0.f, 0.f);
+    frag[i] = make_uint2(hgemm::h2(v.x, v.y), hgemm::h2(v.z, v.w));
+}
+
+}  // namespace
+
+void prep_h(const float* x, int T, int K, uint2* frag, cudaStream_t st) {
+    if (K % 16 != 0) throw std::runtime_error("prep_h: K a multiple of 16");
+    const int nwin = (T + 15) / 16;
+    const int64_t n = (int64_t)nwin * 2 * (K / 16) * 32;
+    k_prep_h<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(x, T, nwin, K, frag);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("prep_h: ") + cudaGetErrorString(e));
+}
+
+void mmh_iq4xs(const uint8_t* W, int64_t rows, int K, const uint2* frag, int nwin, float* y, cudaStream_t st) {
+    hgemm::launch<hgemm::HIq4, 8>(W, rows, K, frag, nwin, y, st, "mmh iq4xs");
+}
+
+}  // namespace q4

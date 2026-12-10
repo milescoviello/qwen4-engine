@@ -262,6 +262,163 @@ __global__ void __launch_bounds__(256, 1) k_hc_mix(Args a) {
     }
 }
 
+// The mix over a prompt chunk of T tokens (a multiple of 16): the phases of k_hc_mix<2, 0>, each block's weights
+// loaded once per unit and applied to every 16-token group in turn, so every token's numbers are k_hc_mix's
+struct ChunkArgs {
+    const float* res;
+    const float* norm;
+    const uint16_t* down;
+    int rows;
+    const uint16_t* up;
+    int T;
+    float* rinv;  // [T][4]
+    float* part;  // [K chunk][T][PS]
+    uint4* lf;    // [T / 8][LS][32]
+    float* lo_inj;
+    float* mixed;
+};
+
+// the mix over a prompt chunk in three launches, each 16-token group's arithmetic as k_hc_mix's (bit-equal): A, a block
+// per (down unit, GPB groups) with the unit's weights in registers; the inverse RMS a warp per (token, stream); B per
+// (token, 4 rows); C a block per (32 positions, GPB groups)
+constexpr int GPB = 4;
+__global__ void __launch_bounds__(256) k_hcc_down(ChunkArgs a) {
+    constexpr int NT = 2;
+    __shared__ float red[8][NT][2][4][32];
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
+    const int rtiles = (a.rows + RT - 1) / RT, bu = blockIdx.x, tile = bu % rtiles, bc = bu / rtiles;
+    const int k0 = bc * (HCD / BC) + w * (HCD / BC / 8);
+    uint2 wt[2][2][AS];
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int row = tile * RT + 16 * h + 8 * e + g;
+            const uint2* wp = reinterpret_cast<const uint2*>(a.down + (int64_t)row * HCD + k0 + 4 * c);
+#pragma unroll
+            for (int s = 0; s < AS; ++s) wt[h][e][s] = row < a.rows ? __ldg(wp + 4 * s) : make_uint2(0, 0);
+        }
+    for (int gr = blockIdx.y * GPB; gr < min((int)(blockIdx.y + 1) * GPB, a.T / 16); ++gr) {
+        const float* res = a.res + (int64_t)gr * 16 * HCD;
+        float acc[NT][2][4] = {};
+#pragma unroll
+        for (int s = 0; s < AS; ++s) {
+            const int k = k0 + 16 * s + 4 * c;
+            const float4 nw = *reinterpret_cast<const float4*>(a.norm + k);
+#pragma unroll
+            for (int tt = 0; tt < NT; ++tt) {
+                const float4 x = *reinterpret_cast<const float4*>(res + (int64_t)(tt * 8 + g) * HCD + k);
+                const uint4 f = frag4(x.x * nw.x, x.y * nw.y, x.z * nw.z, x.w * nw.w);
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const uint32_t A[4] = {wt[h][0][s].x, wt[h][1][s].x, wt[h][0][s].y, wt[h][1][s].y};
+                    mma_bf16(acc[tt][h], A, f.x, f.y);
+                    mma_bf16(acc[tt][h], A, f.z, f.w);
+                }
+            }
+        }
+#pragma unroll
+        for (int tt = 0; tt < NT; ++tt)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) red[w][tt][h][q][lane] = acc[tt][h][q];
+        __syncthreads();
+        for (int o = threadIdx.x; o < NT * 8 * RT; o += 256) {
+            const int rr = o % RT, t = o / RT, h = rr / 16, r16 = rr % 16;
+            const int q = (r16 >= 8 ? 2 : 0) + (t & 1), ln = 4 * (r16 % 8) + ((t % 8) >> 1);
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sum += red[j][t / 8][h][q][ln];
+            if (tile * RT + rr < a.rows) a.part[((int64_t)bc * a.T + gr * 16 + t) * PS + tile * RT + rr] = sum;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256) k_hcc_rms(ChunkArgs a) {
+    const int u = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (u >= a.T * HC) return;
+    const float4* x = reinterpret_cast<const float4*>(a.res + (int64_t)u * NE);
+    float ss = 0.0f;
+#pragma unroll 4
+    for (int i = lane; i < NE / 4; i += 32) {
+        const float4 v = x[i];
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if (lane == 0) a.rinv[u] = rsqrtf(ss / NE + EPS);
+}
+
+__global__ void __launch_bounds__(256) k_hcc_lo(ChunkArgs a) {
+    const int quads = (a.rows + 3) / 4, i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= a.T * quads) return;
+    const int q = i % quads, t = i / quads, r = 4 * q;
+    float v[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int bc = 0; bc < BC; ++bc) {
+        const float sc = a.rinv[t * HC + bc / (BC / HC)];
+        const float4 p = *reinterpret_cast<const float4*>(a.part + ((int64_t)bc * a.T + t) * PS + r);
+        v[0] += sc * p.x;
+        v[1] += sc * p.y;
+        v[2] += sc * p.z;
+        v[3] += sc * p.w;
+    }
+    if (r < LR)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float x = v[j] * (1.0f / HC);
+            v[j] = x * sigm(x);
+        }
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        if (r + j < a.rows) a.lo_inj[(int64_t)t * a.rows + r + j] = v[j];
+    if (r < LR) a.lf[((int64_t)(t >> 3) * LS + q / 4) * 32 + 4 * (t & 7) + q % 4] = frag4(v[0], v[1], v[2], v[3]);
+}
+
+__global__ void __launch_bounds__(256) k_hcc_up(ChunkArgs a) {
+    constexpr int NT = 2;
+    __shared__ float gate[2][HC][16][NT * 8];
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3, bp = blockIdx.x;
+    const int j = w & 3, i0 = bp * 32 + (w >> 2) * 16;
+    uint2 upw[2][LS];
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        const uint2* wp = reinterpret_cast<const uint2*>(a.up + ((int64_t)j * NE + i0 + 8 * e + g) * LR + 4 * c);
+#pragma unroll
+        for (int s = 0; s < LS; ++s) upw[e][s] = __ldg(wp + 4 * s);
+    }
+    for (int gr = blockIdx.y * GPB; gr < min((int)(blockIdx.y + 1) * GPB, a.T / 16); ++gr) {
+        float acc[NT][4] = {};
+#pragma unroll
+        for (int s = 0; s < LS; ++s) {
+            const uint32_t A[4] = {upw[0][s].x, upw[1][s].x, upw[0][s].y, upw[1][s].y};
+#pragma unroll
+            for (int tt = 0; tt < NT; ++tt) {
+                const uint4 f = a.lf[((int64_t)(gr * 2 + tt) * LS + s) * 32 + lane];
+                mma_bf16(acc[tt], A, f.x, f.y);
+                mma_bf16(acc[tt], A, f.z, f.w);
+            }
+        }
+#pragma unroll
+        for (int tt = 0; tt < NT; ++tt)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) gate[w >> 2][j][g + 8 * (q >> 1)][tt * 8 + 2 * c + (q & 1)] = sigm(acc[tt][q]);
+        __syncthreads();
+        for (int o = threadIdx.x; o < 32 * 16; o += 256) {
+            const int p = o % 32, tl = o / 32, t = gr * 16 + tl, i = bp * 32 + p;
+            float m = 0.0f;
+#pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                const int k = s * NE + i;
+                m += a.res[(int64_t)t * HCD + k] * a.norm[k] * a.rinv[t * HC + s] * gate[p / 16][s][p % 16][tl];
+            }
+            a.mixed[(int64_t)t * NE + i] = m * (1.0f / HC);
+        }
+        __syncthreads();
+    }
+}
+
 void check(const char* w) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("hcmix ") + w + ": " + cudaGetErrorString(e));
@@ -321,6 +478,36 @@ void hc_mix(float* res, const float* norm, const uint16_t* down, int down_rows, 
     void* args[] = {&a};
     if (cudaLaunchCooperativeKernel(fn, grid[v], 256, args, 0, st) != cudaSuccess) check("launch");
     check("hc_mix");
+}
+
+HcChunkScratch hc_chunk_alloc(int max_tokens) {
+    HcChunkScratch s;
+    s.max_tokens = max_tokens;
+    if (cudaMalloc(&s.rinv, (size_t)max_tokens * HC * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&s.part, (size_t)BC * max_tokens * PS * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&s.lf, (size_t)max_tokens / 8 * LS * 32 * sizeof(uint4)) != cudaSuccess)
+        throw std::runtime_error("hc_chunk_alloc: out of VRAM");
+    return s;
+}
+
+void hc_chunk_free(HcChunkScratch& s) {
+    cudaFree(s.rinv);
+    cudaFree(s.part);
+    cudaFree(s.lf);
+    s = HcChunkScratch{};
+}
+
+void hc_mix_chunk(const float* res, const float* norm, const uint16_t* down, int down_rows, const uint16_t* up, int T,
+                  HcChunkScratch& s, float* lo_inj, float* mixed, cudaStream_t st) {
+    if (T < 16 || T % 16 != 0 || T > s.max_tokens || down_rows > 512)
+        throw std::runtime_error("hc_mix_chunk: bad shape");
+    ChunkArgs a{res, norm, down, down_rows, up, T, s.rinv, s.part, s.lf, lo_inj, mixed};
+    const int groups = (T / 16 + GPB - 1) / GPB, units = (down_rows + RT - 1) / RT * BC;
+    k_hcc_down<<<dim3(units, groups), 256, 0, st>>>(a);
+    k_hcc_rms<<<(T * HC + 7) / 8, 256, 0, st>>>(a);
+    k_hcc_lo<<<(T * ((down_rows + 3) / 4) + 255) / 256, 256, 0, st>>>(a);
+    k_hcc_up<<<dim3(NE / 32, groups), 256, 0, st>>>(a);
+    check("hc_mix_chunk");
 }
 
 }  // namespace q4

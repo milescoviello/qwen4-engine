@@ -14,4 +14,8 @@ void tile_q5k(const uint8_t* src, int64_t n_out, int K, uint8_t* dst, cudaStream
 /// y[t][o] = W[o] . x[t] for a tiled Q5_K W; n_out a multiple of 16.
 void mmv_q5k(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st);
 
+/// mmv_q5k over nwin 16-token windows on the fp16 tensor cores (activations from prep_h, see mmg.cuh): equal up to
+/// rounding, the weights read once a block of 8 windows.
+void mmh_q5k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, int nwin, float* y, cudaStream_t st);
+
 }  // namespace q4

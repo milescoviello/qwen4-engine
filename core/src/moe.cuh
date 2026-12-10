@@ -42,11 +42,32 @@ struct MoeScratch {
     QAct x, h;
 };
 
+/// The MoE phase of a prompt chunk of up to kMaxChunk tokens: each expert reads its weights once for the tokens routed
+/// to it (in slots of up to 16), the shared expert for all of them.
+constexpr int kMaxChunk = 512;
+constexpr int kMaxChunkSlots = kMaxChunk * kTopK / 16 + kExperts + kMaxChunk / 16;
+struct MoeChunk {
+    uint2* xh;      // the chunk's tokens as fp16 windows (prep_h)
+    float* logits;  // router partials [4][kMaxChunk][257]
+    int* topk;      // [kMaxChunk][8]
+    float *topw, *shw;
+    int *mat, *ntok, *tok, *pair, *count;  // per slot its expert, tokens, their chunk indices and output rows
+    float* out;  // [token][9][kHidden]: each (token, expert) pair's output, the shared expert last
+};
+MoeChunk moe_chunk_alloc();
+void moe_chunk_free(MoeChunk& s);
+/// y[t] for the chunk's n tokens x[t], as moe_forward and moe_combine give a window's up to rounding (fp16 experts).
+void moe_forward_chunk(const MoeWeights& w, const float* x, int n, MoeChunk& s, float* y, cudaStream_t st);
+
 MoeScratch moe_alloc();
 void moe_free(MoeScratch& s);
 /// y[t] = sum over the token's 8 experts of w * expert(x[t]) + sigmoid(gate . x[t]) * shared(x[t]).
 /// With y null the experts' outputs stay in s for moe_combine (or a fused consumer, see HcMoeSum).
 void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, float* y, cudaStream_t st);
+/// The experts of a chunk's slots (mat, ntok, tok; *count of max_slots) on its fp16 windows, on the fp16 tensor cores:
+/// out[pair[slot][pos]].
+void experts_chunk(const MoeWeights& w, const uint2* xh, const int* mat, const int* count, const int* ntok,
+                   const int* tok, const int* pair, int max_slots, float* out, cudaStream_t st);
 /// y[t] from the experts' outputs the last moe_forward left in s.
 void moe_combine(const MoeScratch& s, int T, float* y, cudaStream_t st);
 

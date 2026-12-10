@@ -143,6 +143,54 @@ int main(int argc, char** argv) {
         std::printf("%3d %8d %8d %10.2e %10.1f %8.1f %7.0f%%%s\n", T, nu, route_diff, rel, us, bytes / (us * 1e3),
                     100.0 * bytes / (us * 1e3) / 862.0, ok ? "" : "  FAIL");
     }
+    // a prompt chunk through the chunk path (fp16 experts) against its windows through moe_forward: equal up to
+    // rounding
+    q4::MoeChunk mc = q4::moe_chunk_alloc();
+    std::printf("%5s %8s %12s %12s %10s %8s %8s\n", "chunk", "experts", "rel/worst", "windows us", "chunk us", "GB/s",
+                "%862");
+    for (int n : {37, q4::kMaxChunk}) {
+        float *cx, *cy, *wy;
+        CK(cudaMalloc(&cx, (size_t)n * 2048 * 4));
+        CK(cudaMalloc(&cy, (size_t)n * 2048 * 4));
+        CK(cudaMalloc(&wy, (size_t)n * 2048 * 4));
+        std::vector<float> hx((size_t)n * 2048);
+        for (auto& v : hx) v = nd(rng);
+        CK(cudaMemcpy(cx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+        auto windows = [&](cudaStream_t s2) {
+            for (int w0 = 0; w0 < n; w0 += 16)
+                q4::moe_forward(w, cx + (size_t)w0 * 2048, std::min(16, n - w0), s, wy + (size_t)w0 * 2048, s2);
+        };
+        auto chunk = [&](cudaStream_t s2) { q4::moe_forward_chunk(w, cx, n, mc, cy, s2); };
+        windows(st);
+        chunk(st);
+        CK(cudaStreamSynchronize(st));
+        std::vector<float> a((size_t)n * 2048), b((size_t)n * 2048);
+        std::vector<int> kt((size_t)n * 8);
+        CK(cudaMemcpy(a.data(), wy, a.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(b.data(), cy, b.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(kt.data(), mc.topk, kt.size() * 4, cudaMemcpyDeviceToHost));
+        double num = 0, den = 0, worst = 0;
+        for (size_t i = 0; i < a.size(); ++i) den += (double)a[i] * a[i];
+        const double rms = std::sqrt(den / a.size());
+        if (perturb) b[b.size() / 3] += 10.0f * (float)rms;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double d = (double)a[i] - b[i];
+            num += d * d;
+            worst = std::max(worst, std::isfinite(d) ? std::fabs(d) / rms : 1e30);
+        }
+        const double rel = std::sqrt(num / den);
+        const bool ok = std::isfinite(rel) && rel <= 3e-3 && worst <= 3e-2;
+        std::vector<char> used(256, 0);
+        for (int e : kt) used[e] = 1;
+        const int nu = std::accumulate(used.begin(), used.end(), 0) + 1;
+        const double wus = q4bench::kernel_us(windows), cus = q4bench::kernel_us(chunk);
+        const double bytes = nu * 3.0 * 512 * 2048 * 136 / 256 + 257.0 * 2048 * 4 * ((n + 15) / 16);
+        failures += !ok;
+        std::printf("%5d %8d %5.1e/%5.1e %12.1f %10.1f %8.1f %7.0f%%%s\n", n, nu, rel, worst, wus, cus,
+                    bytes / (cus * 1e3), 100.0 * bytes / (cus * 1e3) / 862.0, ok ? "" : "  FAIL");
+        for (float* p : {cx, cy, wy}) cudaFree(p);
+    }
+    q4::moe_chunk_free(mc);
     q4::moe_free(s);
     q4::moe_release(w);
     std::printf("%s\n", failures ? "FAIL" : "PASS");

@@ -211,7 +211,9 @@ __global__ void k_rope(float* x, int tok_stride, int head_stride, const StepRows
     float* xh = x + (int64_t)blockIdx.y * tok_stride + (int64_t)blockIdx.x * head_stride;
     const int i = threadIdx.x;
     if (i >= NROT / 2) return;
-    const float a = (float)R->rpos[blockIdx.y] * powf(1.0e7f, -2.0f * (float)i / (float)NROT);
+    int p, sl;
+    row_of(R, blockIdx.y, p, sl);
+    const float a = (float)p * powf(1.0e7f, -2.0f * (float)i / (float)NROT);
     const float c = cosf(a), s = sinf(a);
     const float x0 = xh[i], x1 = xh[i + NROT / 2];
     xh[i] = x0 * c - x1 * s;

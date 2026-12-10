@@ -357,8 +357,9 @@ __global__ void k_store_kv(const float* __restrict__ k, const float* __restrict_
     uint32_t w[2] = {0u, 0u};
 #pragma unroll
     for (int j = 0; j < 16; ++j) w[j / 8] |= e2m1(xb[j] * os) << (4 * (j % 8));
-    const int c = R->rpos[t];
-    const KvCache& kv = qs.kv[R->rslot[t]];
+    int c, sl;
+    row_of(R, t, c, sl);
+    const KvCache& kv = qs.kv[sl];
     uint8_t* row = (isv ? kv.v : kv.k) + ((int64_t)(c % kv.ring) * AKV + h) * qsa::KVROW;
     *reinterpret_cast<uint2*>(row + 8 * s) = make_uint2(w[0], w[1]);
     row[AD / 2 + s] = sf;
