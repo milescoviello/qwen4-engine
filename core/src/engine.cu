@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -292,13 +293,20 @@ struct Engine::Impl {
                     const int head = (ng - 2) * 8 + hh;
                     const uint64_t row = mixed_id % (uint64_t)ple_vs[head] + (uint64_t)ple_off[head];
                     src[t][head] = table + row * ple_rb;
-                    if (!warmed) f.will_need(src[t][head], ple_rb);
+                    if (!warmed || ple_slow > 0) f.will_need(src[t][head], ple_rb);
                 }
             }
         }
+        const auto t0 = std::chrono::steady_clock::now();
         for (int t = 0; t < T; ++t)
             for (int head = 0; head < 16; ++head)
                 std::memcpy(raw + ((size_t)t * 16 + head) * ple_rb, src[t][head], ple_rb);
+        // rows waited on the disk (the table partly evicted, as when a long context's pinned K/V crowds the RAM): ask
+        // for every row before the copies for the next 64 gathers, so they load together rather than a fault at a time
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(2) * (T * 16))
+            ple_slow = 64;
+        else if (ple_slow > 0)
+            --ple_slow;
     }
 
     // window w of the chunk: the buffers the window ops read and write
@@ -647,6 +655,7 @@ struct Engine::Impl {
     // prompt chunk thousands: cold, most of them waited on the disk while the GPU idled); until then each row is asked
     // for as the step needs it
     std::atomic<bool> warm_stop{false}, warmed{false};
+    int ple_slow = 0;  // gathers left that ask for their rows first (after one waited on the disk)
     std::thread warm;
     ~Impl() {
         warm_stop = true;
