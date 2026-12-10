@@ -7,9 +7,9 @@
 // and the rest in pinned host memory; the context fits the prompt and N. Q4_SESSIONS=n (2 to 4) runs n sessions on
 // the prompt cut 5 tokens shorter each: each alone by plain greedy as session 0, then all of them together in batched
 // steps (one draft and one verify a step for every session, the step's 16 rows shared as q4_decode shares them); each
-// must give its plain greedy tokens. Drafts are verified up to the first under Q4_DRAFT_CONF (0.4) and, with
-// Q4_ROW_MIN, only while the chance every draft so far is kept stays at least that. Prints how many drafts each
-// round kept.
+// must give its plain greedy tokens. Drafts are verified up to the first under Q4_DRAFT_CONF (0.4) and only while the
+// chance every draft so far is kept stays at least Q4_ROW_MIN (0.3 for one session, 0.4 for more, as q4_decode).
+// Prints how many drafts each round kept.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -55,8 +55,8 @@ int32_t prefill(q4::Engine& e, const std::vector<int32_t>& p, q4::Drafter* d) {
 
 // n sessions in batched steps against each alone; returns 0 when every session gives its plain greedy tokens
 int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& prompt, int n, float conf, bool perturb) {
-    // a row only for a draft kept with at least this probability (Q4_ROW_MIN, default 0: every row the budget allows)
-    const double row_min = std::getenv("Q4_ROW_MIN") ? std::atof(std::getenv("Q4_ROW_MIN")) : 0.0;
+    // a row only while the chance every draft so far is kept is at least Q4_ROW_MIN (default 0.4, as q4_decode)
+    const double row_min = std::getenv("Q4_ROW_MIN") ? std::atof(std::getenv("Q4_ROW_MIN")) : 0.4;
     constexpr int NTAP = 5, NE = 2048, K = q4::Drafter::kDrafts, MAXS = q4::Drafter::kMaxSessions;
     std::vector<std::vector<int32_t>> pr(ns), ref(ns), out(ns);
     for (int s = 0; s < ns; ++s) {
@@ -178,8 +178,9 @@ int main(int argc, char** argv) {
     bool perturb = std::getenv("Q4_PERTURB") != nullptr;
     q4::Df2Pack probe(argv[2]);
     const bool skip_greedy = std::getenv("Q4_SKIP_GREEDY") != nullptr;
-    // a draft verified only while the chance all drafts up to it are kept is at least Q4_ROW_MIN (default 0)
-    const double row_min = std::getenv("Q4_ROW_MIN") ? std::atof(std::getenv("Q4_ROW_MIN")) : 0.0;
+    // a draft verified only while the chance all drafts up to it are kept is at least Q4_ROW_MIN (default 0.3 for one
+    // session, as q4_decode)
+    const double row_min = std::getenv("Q4_ROW_MIN") ? std::atof(std::getenv("Q4_ROW_MIN")) : 0.3;
     const int ns = std::getenv("Q4_SESSIONS") ? std::atoi(std::getenv("Q4_SESSIONS")) : 1;
     q4::EngineOptions o;
     o.gguf = argv[1];

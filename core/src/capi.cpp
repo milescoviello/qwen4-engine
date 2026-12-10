@@ -20,7 +20,11 @@
 namespace {
 
 constexpr int TOPN = 32, MAXS = 4, MAXROWS = 16, K = q4::Drafter::kDrafts;
-constexpr float DRAFT_CONF = 0.4f;  // drafts are checked up to the first the selector gives less than this
+// drafts are checked up to the first the selector gives less than DRAFT_CONF, and only while the chance that every
+// draft so far is kept stays at least ROW_MIN (one session, more sessions): a verified row costs about half a
+// millisecond (the experts it adds), more than an unlikely draft earns
+constexpr float DRAFT_CONF = 0.4f;
+constexpr double ROW_MIN[2] = {0.3, 0.4};
 
 // xoshiro256**, seeded through splitmix64
 struct Rng {
@@ -213,14 +217,15 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             slot[i] = sessions[i], anchor[i] = se.pending, at[i] = E->e.pos(sessions[i]);
         }
         E->d->draft_batch(slot, anchor, at, n);
-        // each session's drafts up to the first under DRAFT_CONF; past the step's rows, the likeliest kept first
+        // each session's drafts within DRAFT_CONF and ROW_MIN; past the step's rows, the likeliest kept first
         int32_t dr[MAXS][K];
         float pr[MAXS][K];
         int want[MAXS] = {}, k[MAXS] = {};
         double kept[MAXS];
         for (int i = 0; i < n; ++i) {
             E->d->read(dr[i], pr[i], slot[i]);
-            while (want[i] < K && pr[i][want[i]] >= DRAFT_CONF) ++want[i];
+            for (double c = 1.0; want[i] < K && pr[i][want[i]] >= DRAFT_CONF && c * pr[i][want[i]] >= ROW_MIN[n > 1];)
+                c *= pr[i][want[i]++];
             kept[i] = 1.0;
         }
         for (int budget = MAXROWS - n; budget > 0; --budget) {
