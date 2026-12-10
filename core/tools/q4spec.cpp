@@ -6,7 +6,10 @@
 // Q4_SKIP_GREEDY=1 runs only the drafted pass (no equality check), Q4_VRAM_CELLS=N keeps N K/V cells a layer in VRAM
 // and the rest in pinned host memory; the context fits the prompt and N. Q4_SESSIONS=n (2 to 4) runs n sessions on
 // the prompt cut 5 tokens shorter each: each alone by plain greedy as session 0, then all of them together in batched
-// steps (one draft and one verify a step for every session); each must give its plain greedy tokens.
+// steps (one draft and one verify a step for every session, the step's 16 rows shared as q4_decode shares them); each
+// must give its plain greedy tokens. Drafts are verified up to the first under Q4_DRAFT_CONF (0.4) and, with
+// Q4_ROW_MIN, only while the chance every draft so far is kept stays at least that. Prints how many drafts each
+// round kept.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -52,6 +55,8 @@ int32_t prefill(q4::Engine& e, const std::vector<int32_t>& p, q4::Drafter* d) {
 
 // n sessions in batched steps against each alone; returns 0 when every session gives its plain greedy tokens
 int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& prompt, int n, float conf, bool perturb) {
+    // a row only for a draft kept with at least this probability (Q4_ROW_MIN, default 0: every row the budget allows)
+    const double row_min = std::getenv("Q4_ROW_MIN") ? std::atof(std::getenv("Q4_ROW_MIN")) : 0.0;
     constexpr int NTAP = 5, NE = 2048, K = q4::Drafter::kDrafts, MAXS = q4::Drafter::kMaxSessions;
     std::vector<std::vector<int32_t>> pr(ns), ref(ns), out(ns);
     for (int s = 0; s < ns; ++s) {
@@ -87,7 +92,6 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
     const auto t0 = Clock::now();
     for (;;) {
         int32_t dr[MAXS][K], w[MAXS][K + 1], a[16];
-        float pb[K];
         int Ts[MAXS] = {};
         const int32_t* tk[MAXS] = {};
         int live = 0, sl[MAXS], an[MAXS], at[MAXS];
@@ -95,16 +99,30 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
             if ((int)out[s].size() < n) sl[live] = s, an[live] = out[s].back(), at[live] = pos[s], ++live;
         if (live == 0) break;
         d.draft_batch(sl, an, at, live);
+        // as the server does (q4_decode): each session's drafts up to the first under conf; past the step's 16 rows,
+        // the likeliest to be kept first
+        float pr[MAXS][K] = {};
+        int want[MAXS] = {}, kk[MAXS] = {};
+        double kept[MAXS];
         for (int s = 0; s < ns; ++s) {
             if ((int)out[s].size() >= n) continue;
-            d.read(dr[s], pb, s);
-            int k = 0;
-            while (k < K && pb[k] >= conf) ++k;
-            // at most 16 rows in a step: 4 sessions keep at most 3 drafts each
-            k = std::min(k, 16 / ns - 1);
+            d.read(dr[s], pr[s], s);
+            while (want[s] < K && pr[s][want[s]] >= conf) ++want[s];
+            kept[s] = 1.0;
+        }
+        for (int budget = 16 - live; budget > 0; --budget) {
+            int best = -1;
+            for (int s = 0; s < ns; ++s)
+                if (kk[s] < want[s] && (best < 0 || kept[s] * pr[s][kk[s]] > kept[best] * pr[best][kk[best]])) best = s;
+            if (best < 0 || kept[best] * pr[best][kk[best]] < row_min) break;
+            kept[best] *= pr[best][kk[best]];
+            ++kk[best];
+        }
+        for (int s = 0; s < ns; ++s) {
+            if ((int)out[s].size() >= n) continue;
             w[s][0] = out[s].back();
-            std::copy(dr[s], dr[s] + k, w[s] + 1);
-            tk[s] = w[s], Ts[s] = k + 1;
+            std::copy(dr[s], dr[s] + kk[s], w[s] + 1);
+            tk[s] = w[s], Ts[s] = kk[s] + 1;
         }
         e.step_batch(tk, Ts, true);
         e.argmax(a);
@@ -160,6 +178,8 @@ int main(int argc, char** argv) {
     bool perturb = std::getenv("Q4_PERTURB") != nullptr;
     q4::Df2Pack probe(argv[2]);
     const bool skip_greedy = std::getenv("Q4_SKIP_GREEDY") != nullptr;
+    // a draft verified only while the chance all drafts up to it are kept is at least Q4_ROW_MIN (default 0)
+    const double row_min = std::getenv("Q4_ROW_MIN") ? std::atof(std::getenv("Q4_ROW_MIN")) : 0.0;
     const int ns = std::getenv("Q4_SESSIONS") ? std::atoi(std::getenv("Q4_SESSIONS")) : 1;
     q4::EngineOptions o;
     o.gguf = argv[1];
@@ -190,7 +210,7 @@ int main(int argc, char** argv) {
     if (!cont.empty()) out[0] = cont[0];
     int s = (int)prompt.size(), rounds = 0, drafted = 0;
     double vgpu = 0;
-    int vT[9] = {};
+    int vT[9] = {}, acc[9] = {};
     const auto t0 = Clock::now();
     while ((int)out.size() < n) {
         int32_t dr[q4::Drafter::kDrafts], a[q4::Drafter::kBlock];
@@ -198,7 +218,8 @@ int main(int argc, char** argv) {
         d.draft(out.back(), s);
         d.read(dr, pr);
         int k = 0;
-        while (k < q4::Drafter::kDrafts && pr[k] >= conf) ++k;
+        double cum = 1.0;  // the chance every draft so far is kept
+        while (k < q4::Drafter::kDrafts && pr[k] >= conf && cum * pr[k] >= row_min) cum *= pr[k++];
         int32_t w[q4::Drafter::kBlock] = {out.back()};
         std::copy(dr, dr + k, w + 1);
         e.verify(w, k + 1);
@@ -220,6 +241,7 @@ int main(int argc, char** argv) {
         out.push_back(a[m]);
         s += m + 1;
         drafted += k;
+        ++acc[m];
         ++rounds;
     }
     const double spec_s = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -233,6 +255,8 @@ int main(int argc, char** argv) {
     if (!skip_greedy) std::printf("tokens equal to plain greedy: %d of %d\n", same, n);
     std::printf("verify GPU %.2f ms a round; windows:", vgpu / rounds);
     for (int t = 1; t <= 8; ++t) std::printf(" T%d=%d", t, vT[t]);
+    std::printf("; drafts kept:");
+    for (int m = 0; m <= 7; ++m) std::printf(" %d=%d", m, acc[m]);
     std::printf("\n");
     if (const char* dump = std::getenv("Q4_SPEC_DUMP")) {  // the greedy tokens (drafted ones if skipped), to compare
         const std::vector<int32_t>& g = skip_greedy ? out : ref;

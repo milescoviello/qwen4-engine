@@ -13,5 +13,9 @@ uint64_t tiled_q6k_bytes(int64_t n_out, int K);
 void tile_q6k(const uint8_t* src, int64_t n_out, int K, uint8_t* dst, cudaStream_t st);
 /// y[t][o] = W[o] . x[t] for a tiled Q6_K W; n_out a multiple of 16.
 void mmv_q6k(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st);
+/// mmv_q6k for two windows of activations, a (16 tokens) to ya and b (up to 16 more) to yb: the same outputs as two
+/// calls, the weights read from memory once
+void mmv_q6k_pair(const uint8_t* W, int64_t n_out, int K, const QAct& a, const QAct& b, float* ya, float* yb,
+                  cudaStream_t st);
 
 }  // namespace q4

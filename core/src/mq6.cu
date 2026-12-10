@@ -94,15 +94,12 @@ __device__ __forceinline__ float sc8(const uint4& v, int g) {
 }
 
 // HI: tokens 8..15 present (T > 8); without them the second half of the activation fragment is zeros and not read
-template <int NT, int KS, bool HI>
-__global__ void __launch_bounds__(32 * KS)
-    k_mmv_q6k(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ frag,
-              const float4* __restrict__ scale, int T, float* __restrict__ y) {
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, n = lane >> 2, c = lane & 3;
-    const int nsb = K / 256, nkb = K / 32;
-    const int64_t tile0 = (int64_t)blockIdx.x * NT;
-    float acc[NT][4] = {};
-    const int s0 = (nsb * warp) / KS, s1 = (nsb * (warp + 1)) / KS;
+// one warp's sums for tiles [tile0, tile0 + NT) over super-blocks [s0, s1) against a window's int8 activations
+template <int NT, bool HI>
+__device__ __forceinline__ void q6_sums(const uint8_t* __restrict__ W, int64_t tile0, int nsb, int s0, int s1,
+                                        const uint4* __restrict__ frag, const float4* __restrict__ scale, int nkb,
+                                        int lane, float (&acc)[NT][4]) {
+    const int n = lane >> 2;
     const uint4* f0p = frag + lane;
     const uint4* f1p = frag + (uint64_t)nkb * 32 + lane;
     const float4* scp = scale + n;
@@ -155,23 +152,52 @@ __global__ void __launch_bounds__(32 * KS)
         }
         if (sb + 1 < s1) cur = nxt;
     }
-    __shared__ float red[KS][NT * 4][32];
+}
+
+// the warps' sums (red [KS][2][NT * 4][32]) of windows h < H added in warp order, window h's rows below T[h] to y[h]
+template <int NT, int KS, int H>
+__device__ __forceinline__ void q6_out(float (&red)[KS][2][NT * 4][32], int64_t tile0, int64_t n_out, const int (&T)[2],
+                                       float* const (&y)[2]) {
+    const int lane = threadIdx.x & 31, n = lane >> 2, c = lane & 3;
 #pragma unroll
-    for (int j = 0; j < NT; ++j)
+    for (int h = 0; h < H; ++h)
 #pragma unroll
-        for (int u = 0; u < 4; ++u) red[warp][j * 4 + u][lane] = acc[j][u];
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                float v = red[0][h][j * 4 + u][lane];
+                for (int w = 1; w < KS; ++w) v += red[w][h][j * 4 + u][lane];
+                const int t = u < 2 ? n : n + 8;
+                const int64_t row = (tile0 + j) * 8 + 2 * c + (u & 1);
+                if (t < T[h] && row < n_out) y[h][(int64_t)t * n_out + row] = v;
+            }
+}
+
+// H windows of activations (a, then b) on the same tiles: the second runs while the tiles are still in cache
+template <int NT, int KS, bool HI, int H>
+__global__ void __launch_bounds__(32 * KS)
+    k_mmv_q6k(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ fa,
+              const float4* __restrict__ sa, int Ta, const uint4* __restrict__ fb, const float4* __restrict__ sb,
+              int Tb, float* __restrict__ ya, float* __restrict__ yb) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int nsb = K / 256, nkb = K / 32;
+    const int64_t tile0 = (int64_t)blockIdx.x * NT;
+    const int s0 = (nsb * warp) / KS, s1 = (nsb * (warp + 1)) / KS;
+    float acc[2][NT][4] = {};
+    q6_sums<NT, HI>(W, tile0, nsb, s0, s1, fa, sa, nkb, lane, acc[0]);
+    if (H == 2) q6_sums<NT, true>(W, tile0, nsb, s0, s1, fb, sb, nkb, lane, acc[1]);
+    __shared__ float red[KS][2][NT * 4][32];
+#pragma unroll
+    for (int h = 0; h < H; ++h)
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int u = 0; u < 4; ++u) red[warp][h][j * 4 + u][lane] = acc[h][j][u];
     __syncthreads();
     if (warp != 0) return;
-#pragma unroll
-    for (int j = 0; j < NT; ++j)
-#pragma unroll
-        for (int u = 0; u < 4; ++u) {
-            float v = red[0][j * 4 + u][lane];
-            for (int w = 1; w < KS; ++w) v += red[w][j * 4 + u][lane];
-            const int t = u < 2 ? n : n + 8;
-            const int64_t row = (tile0 + j) * 8 + 2 * c + (u & 1);
-            if (t < T && row < n_out) y[(int64_t)t * n_out + row] = v;
-        }
+    const int T[2] = {Ta, Tb};
+    float* const y[2] = {ya, yb};
+    q6_out<NT, KS, H>(red, tile0, n_out, T, y);
 }
 
 }  // namespace
@@ -190,15 +216,30 @@ void mmv_q6k(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cu
     if (n_out % 16 != 0 || K % 256 != 0 || a.K != K || a.T < 1 || a.T > 16)
         throw std::runtime_error("mmv_q6k: bad shape");
     const bool hi = a.T > 8;
+    const uint4* nf = nullptr;
+    const float4* ns = nullptr;
     if (n_out % 32 == 0 && hi)
-        k_mmv_q6k<4, 4, true><<<(unsigned)(n_out / 32), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
+        k_mmv_q6k<4, 4, true, 1>
+            <<<(unsigned)(n_out / 32), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, nf, ns, 0, y, nullptr);
     else if (n_out % 32 == 0)
-        k_mmv_q6k<4, 4, false><<<(unsigned)(n_out / 32), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
+        k_mmv_q6k<4, 4, false, 1>
+            <<<(unsigned)(n_out / 32), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, nf, ns, 0, y, nullptr);
     else if (hi)
-        k_mmv_q6k<2, 4, true><<<(unsigned)(n_out / 16), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
+        k_mmv_q6k<2, 4, true, 1>
+            <<<(unsigned)(n_out / 16), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, nf, ns, 0, y, nullptr);
     else
-        k_mmv_q6k<2, 4, false><<<(unsigned)(n_out / 16), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, y);
+        k_mmv_q6k<2, 4, false, 1>
+            <<<(unsigned)(n_out / 16), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, nf, ns, 0, y, nullptr);
     check("q6k");
+}
+
+void mmv_q6k_pair(const uint8_t* W, int64_t n_out, int K, const QAct& a, const QAct& b, float* ya, float* yb,
+                  cudaStream_t st) {
+    if (n_out % 32 != 0 || K % 256 != 0 || a.K != K || b.K != K || a.T != 16 || b.T < 1 || b.T > 16)
+        throw std::runtime_error("mmv_q6k_pair: rows a multiple of 32, 16 tokens in a and 1 to 16 in b");
+    k_mmv_q6k<4, 4, true, 2>
+        <<<(unsigned)(n_out / 32), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, b.frag, b.scale, b.T, ya, yb);
+    check("q6k pair");
 }
 
 }  // namespace q4

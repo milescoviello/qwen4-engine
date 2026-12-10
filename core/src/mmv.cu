@@ -152,6 +152,43 @@ __global__ void __launch_bounds__(32 * KS)
         }
 }
 
+// k_mmv_int8 for two windows of activations on the same weights (rows 0..15 from a, then up to 16 more from b): each
+// warp runs its tiles against a, then against b while they are still in cache, so the weights stream from memory once
+template <class F, int NT, int KS>
+__global__ void __launch_bounds__(32 * KS)
+    k_mmv_int8_pair(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ fa,
+                    const float4* __restrict__ sa, int Ta, const uint4* __restrict__ fb, const float4* __restrict__ sb,
+                    int Tb, float* __restrict__ ya, float* __restrict__ yb) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, n = lane >> 2, c = lane & 3;
+    const int nsb = K / 256, nkb = K / 32;
+    const int64_t tile0 = (int64_t)blockIdx.x * NT;
+    float acc[2][NT][4] = {};
+    const int s0 = (nsb * warp) / KS, s1 = (nsb * (warp + 1)) / KS;
+    i8::tile_sums<F, NT, true>(W, tile0, nsb, s0, s1, fa, sa, nkb, lane, acc[0]);
+    i8::tile_sums<F, NT, true>(W, tile0, nsb, s0, s1, fb, sb, nkb, lane, acc[1]);
+    __shared__ float red[KS][2][NT * 4][32];
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int u = 0; u < 4; ++u) red[warp][h][j * 4 + u][lane] = acc[h][j][u];
+    __syncthreads();
+    if (warp != 0) return;
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                float v = red[0][h][j * 4 + u][lane];
+                for (int w = 1; w < KS; ++w) v += red[w][h][j * 4 + u][lane];
+                const int t = (u < 2) ? n : n + 8;
+                const int64_t row = (tile0 + j) * 8 + 2 * c + (u & 1);
+                if (t < (h ? Tb : Ta) && row < n_out) (h ? yb : ya)[(int64_t)t * n_out + row] = v;
+            }
+}
+
 void check(const char* w) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("mmv ") + w + ": " + cudaGetErrorString(e));
@@ -241,6 +278,21 @@ void tile_q8(const uint8_t* src, int64_t n_out, int K, uint8_t* dst, cudaStream_
 
 void mmv_q8(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st) {
     mmv_int8<Q8Fmt>(W, n_out, K, a, y, MmvBatch{}, 1, st);
+}
+
+void mmv_q8_pair(const uint8_t* W, int64_t n_out, int K, const QAct& a, const QAct& b, float* ya, float* yb,
+                 cudaStream_t st) {
+    constexpr int NT = 2;
+    if (n_out % (8 * NT) != 0 || K % 256 != 0 || a.K != K || b.K != K || a.T != 16 || b.T < 1 || b.T > 16)
+        throw std::runtime_error("mmv_q8_pair: rows a multiple of 16, K of 256, 16 tokens in a and 1 to 16 in b");
+    const unsigned grid = (unsigned)(n_out / 8 / NT);
+    if (K < 1024)
+        k_mmv_int8_pair<Q8Fmt, NT, 1>
+            <<<grid, 32, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, b.frag, b.scale, b.T, ya, yb);
+    else
+        k_mmv_int8_pair<Q8Fmt, NT, 4>
+            <<<grid, 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, b.frag, b.scale, b.T, ya, yb);
+    check("int8 pair");
 }
 
 }  // namespace q4

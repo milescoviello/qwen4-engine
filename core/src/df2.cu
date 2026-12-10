@@ -603,7 +603,10 @@ void Drafter::Impl::quant(const float* x, int R, int K, bool swiglu) {
     }
 }
 void Drafter::Impl::mm(const uint8_t* W, int rows, int K, int R, float* y) {
-    for (int r = 0; r < R; r += MAXR) mmv_q8(W, rows, K, r == 0 ? qa : qb, y + (int64_t)r * rows, ds);
+    if (R > MAXR)
+        mmv_q8_pair(W, rows, K, qa, qb, y, y + (int64_t)MAXR * rows, ds);
+    else
+        mmv_q8(W, rows, K, qa, y, ds);
 }
 
 // a draft of G groups (one session's block each): the blocks' rows together through every layer, the head and top 16
@@ -641,10 +644,11 @@ void Drafter::Impl::record_draft(int G) {
     }
     // every row of the final norm: the head over the draft vocabulary, its top 16, the selector projection
     quant(fn, R, N);
-    for (int r = 0; r < R; r += MAXR) {
-        mmv_q6k(head, nvocab, N, r == 0 ? qa : qb, logits + (int64_t)r * nvocab, ds);
-        mmv_q8(hp, RANK, N, r == 0 ? qa : qb, hsel + (int64_t)r * RANK, ds);
-    }
+    if (R > MAXR)
+        mmv_q6k_pair(head, nvocab, N, qa, qb, logits, logits + (int64_t)MAXR * nvocab, ds);
+    else
+        mmv_q6k(head, nvocab, N, qa, logits, ds);
+    mm(hp, RANK, N, R, hsel);
     k_top16<<<dim3(R, TOPP), 256, 0, ds>>>(logits, nullptr, nvocab / TOPP, nullptr, partv, parti);
     k_top16<<<dim3(R, 1), 256, 0, ds>>>(partv, parti, TOPP * TOPK, vocab, topv, topt);
     k_select<<<G, 256, 0, ds>>>(hsel, topv, topt, pred, succ, bm, drafts, probs);
