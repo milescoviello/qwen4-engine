@@ -62,6 +62,12 @@ class Server:
         data = r.read()
         return r.status, json.loads(data) if data else None
 
+    def raw(self, path, body):
+        c = self.conn()
+        c.request("POST", path, json.dumps(body), {"content-type": "application/json"})
+        r = c.getresponse()
+        return r.status, r.read()
+
     def call(self, method, path):
         c = self.conn()
         c.request(method, path)
@@ -142,6 +148,9 @@ def main():
         req = greedy("Count from 1 to 30, separated by spaces.")
         st, n = srv.post("/v1/messages/count_tokens", req)
         check("count_tokens", st == 200 and n["input_tokens"] > 10, str(n))
+        # a long conversation is several MB of JSON: past the window it gets the API's error, not a size limit's
+        st, raw = srv.raw("/v1/messages", greedy("word " * 700_000))
+        check("a 3.5 MB request answered in JSON", st == 400 and b"invalid_request_error" in raw, f"{st} {raw[:120]}")
         st, a = srv.post("/v1/messages", req)
         check("a reply", st == 200 and text_of(a["content"]), str(a)[:300])
         used = a["usage"]["input_tokens"] + a["usage"]["cache_read_input_tokens"]

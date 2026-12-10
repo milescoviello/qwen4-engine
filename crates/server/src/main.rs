@@ -13,7 +13,7 @@ use std::convert::Infallible;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -312,7 +312,8 @@ async fn main() {
         .route("/v1/messages", post(messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
         .with_state(app)
-        .merge(chats);
+        .merge(chats)
+        .layer(DefaultBodyLimit::max(256 << 20)); // a 1M-token conversation is MBs of JSON, more with pictures
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .expect("q4serve: cannot bind the port");
