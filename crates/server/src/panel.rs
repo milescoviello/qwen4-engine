@@ -20,6 +20,7 @@ pub struct Record {
     pub input: usize,
     pub cached: usize,
     pub output: usize,
+    pub rounds: usize,
     pub prefill_s: f64,
     pub decode_s: f64,
     pub stop: String,
@@ -44,7 +45,7 @@ impl Log {
                 .rev()
                 .map(|r| {
                     json!({"at_ms": r.at_ms, "input": r.input, "cached": r.cached, "output": r.output,
-                           "prefill_s": r.prefill_s, "decode_s": r.decode_s, "stop": r.stop})
+                           "rounds": r.rounds, "prefill_s": r.prefill_s, "decode_s": r.decode_s, "stop": r.stop})
                 })
                 .collect(),
         )

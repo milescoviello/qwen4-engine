@@ -13,9 +13,13 @@ use tokio::sync::mpsc::UnboundedSender;
 
 /// What a request hears back.
 pub enum Gen {
-    Start { input: usize, cached: usize },
+    Start {
+        input: usize,
+        cached: usize,
+    },
     Tokens(Vec<u32>),
-    Done(Stop),
+    /// the reply ended; its decode rounds (every token after the first comes from one)
+    Done(Stop, usize),
     Error(String),
 }
 
@@ -59,6 +63,7 @@ struct Active {
     fed: usize,
     pending: Option<i32>,
     generated: usize,
+    rounds: usize,
     t0: Instant,
 }
 
@@ -123,6 +128,7 @@ impl Sched {
                     fed: pos,
                     pending: None,
                     generated: 0,
+                    rounds: 0,
                     t0: Instant::now(),
                 });
             }
@@ -137,7 +143,7 @@ impl Sched {
         let Some(a) = self.s[i].job.take() else { return };
         let saved = if why.is_ok() { self.save(i) } else { Ok(()) };
         let _ = a.job.tx.send(match (why, saved) {
-            (Ok(stop), Ok(())) => Gen::Done(stop),
+            (Ok(stop), Ok(())) => Gen::Done(stop, a.rounds),
             (Err(e), _) | (_, Err(e)) => {
                 let _ = self.e.reset(i);
                 self.s[i] = Session::default();
@@ -221,6 +227,7 @@ impl Sched {
             Ok(outs) => {
                 for (&i, toks) in go.iter().zip(outs) {
                     let a = self.s[i].job.as_mut().unwrap();
+                    a.rounds += 1;
                     let old = a.pending.replace(*toks.last().unwrap()).unwrap();
                     self.s[i].history.push(old);
                     self.s[i].history.extend_from_slice(&toks[..toks.len() - 1]);
