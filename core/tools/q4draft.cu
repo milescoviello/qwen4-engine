@@ -121,7 +121,8 @@ int main(int argc, char** argv) {
     dr.draft(anchor, s);
     dr.read(drafts.data(), probs.data());
     CK(cudaMemcpy(fn.data(), dr.final_rows(), fn.size() * 4, cudaMemcpyDeviceToHost));
-    if (perturb) fn[N + 5] = -fn[N + 5] + 1.0f;
+    if (perturb)  // a whole final row negated: far past the bound however close the rest is
+        for (int i = N; i < 2 * N; ++i) fn[i] = -fn[i];
 
     // the reference: context K/V, then the block
     const Ref R{pk};
