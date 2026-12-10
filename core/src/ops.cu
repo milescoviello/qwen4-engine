@@ -218,6 +218,12 @@ __global__ void k_rope(float* x, int tok_stride, int head_stride, const StepRows
     xh[i + NROT / 2] = x1 * c + x0 * s;
 }
 
+// row h of token t (Q5_0, as stored) into e[t][h * 128, +128)
+__global__ void k_ple_rows(const uint8_t* raw, uint64_t rb, float* e) {
+    const int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
+    e[(int64_t)t * NE + h * (NE / 16) + j] = q4_elem(T_Q5_0, raw + ((int64_t)t * 16 + h) * rb, j);
+}
+
 __global__ void k_ple_gate(const float* keyn, const float* queryn, float* gate) {
     const int s = blockIdx.x, t = blockIdx.y;
     const int64_t b = (int64_t)t * HCD + s * NE;
@@ -366,6 +372,10 @@ void op_rms_heads(float* x, int tok_stride, int head_stride, int n, int heads, c
 void op_rope(float* x, int tok_stride, int head_stride, int heads, const StepRows* rows, int T, cudaStream_t st) {
     k_rope<<<dim3(heads, T), 32, 0, st>>>(x, tok_stride, head_stride, rows);
     check("rope");
+}
+void op_ple_rows(const uint8_t* raw, uint64_t row_bytes, int T, float* e, cudaStream_t st) {
+    k_ple_rows<<<dim3(16, T), NE / 16, 0, st>>>(raw, row_bytes, e);
+    check("ple_rows");
 }
 void op_ple_gate(const float* keyn, const float* queryn, float* gate, int T, cudaStream_t st) {
     k_ple_gate<<<dim3(HC, T), 256, 0, st>>>(keyn, queryn, gate);

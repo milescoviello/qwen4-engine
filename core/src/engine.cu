@@ -1,10 +1,17 @@
 #include <cuda_runtime.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 #include "engine.hpp"
 #include "gguf.hpp"
@@ -61,6 +68,7 @@ struct Engine::Impl {
     Weight embd, head, ohn, ohd, ohu;
     uint64_t embd_rb = 0;  // bytes per embedding row
     const TensorInfo* ple_table = nullptr;
+    uint64_t ple_rb = 0;  // bytes per PLE table row
     std::vector<int64_t> ple_mult, ple_off, ple_vs;
     int64_t eos = 248044;
     int V = 0;
@@ -77,7 +85,8 @@ struct Engine::Impl {
     // pinned staging, two sets so a step never overwrites what the previous one is still copying
     int32_t* h_tok[2];
     StepRows* h_rows[2];
-    float* h_ple[2];
+    uint8_t* h_ple[2];
+    uint8_t* ple_raw;  // the step's PLE rows as stored, 16 a token
     cudaEvent_t staged[2];
     int stage = 0, ple_first = 0;
     // per mode (step, verify) and window size: the layers before the first PLE layer, then the rest (the host gathers
@@ -90,6 +99,21 @@ struct Engine::Impl {
         std::vector<int32_t> history;
     };
     std::vector<Session> ses;
+    // with host K/V: the cells of each session pinned so far (the copies are reserved for max_ctx cells but pinned a
+    // step of cells at a time as the session grows, so a short session leaves the RAM to the page cache)
+    std::vector<int> host_cells;
+    static constexpr int kHostStep = 1 << 16;  // cells (a whole number of 4 KB pages of K/V rows)
+    void host_need(int sl, int cells) {
+        if (host_cells.empty() || cells <= host_cells[sl]) return;
+        const int to = std::min(opt.max_ctx, (cells + kHostStep - 1) / kHostStep * kHostStep);
+        const size_t rb = (size_t)AKV * qsa::KVROW, a = (size_t)host_cells[sl] * rb,
+                     n = (size_t)(to - host_cells[sl]) * rb;
+        for (auto& q : qs)
+            if (q.kv[sl].hk != nullptr)
+                for (uint8_t* h : {q.kv[sl].hk, q.kv[sl].hv})
+                    ck(cudaHostRegister(h + a, n, cudaHostRegisterMapped), "pinned K/V");
+        host_cells[sl] = to;
+    }
     struct Checkpoint {
         int position = 0;
         std::vector<int32_t> history;
@@ -139,6 +163,7 @@ struct Engine::Impl {
         for (size_t i = 1; i < t.shape.size(); ++i) w.rows *= t.shape[i];
         uint8_t* raw = dalloc<uint8_t>(t.bytes);
         ck(cudaMemcpy(raw, f.data(t), t.bytes, cudaMemcpyHostToDevice), name.c_str());
+        f.release(t);
         if (t.type == TensorType::IQ4_XS || t.type == TensorType::Q5_K || t.type == TensorType::Q6_K) {
             const uint64_t bytes = t.type == TensorType::IQ4_XS ? tiled_iq4xs_bytes(w.rows, w.K)
                                    : t.type == TensorType::Q5_K ? tiled_q5k_bytes(w.rows, w.K)
@@ -218,36 +243,34 @@ struct Engine::Impl {
                moe_inj_stride > 0 ? &m : nullptr, st);
     }
 
-    // the step's n-gram rows from the host table into pinned memory (depends only on each session's token ids)
-    void ple_gather(const StepRows& R, int T, float* e) {
-        const uint64_t rb = (uint64_t)(ple_table->shape[0] / 32) * 22;
-        const uint8_t* rows[MAXT][16];
+    // the step's n-gram rows, as stored, from the host table through pinned memory to the device (the next part
+    // dequantizes them). A row hashes a token with the one or two before it in its session; a token before the last
+    // end token reads as the end token, so only the end token's place among the two matters. Every row's pages are
+    // requested before the first copy, so rows not in the page cache load together.
+    void ple_gather(const StepRows& R, int T, uint8_t* raw) {
+        const uint8_t* table = f.data(*ple_table);
+        const uint8_t* src[MAXT][16];
         for (int t = 0; t < T; ++t) {
-            const std::vector<int32_t>& history = ses[R.rslot[t]].history;
+            const std::vector<int32_t>& h = ses[R.rslot[t]].history;
             const int n = R.rpos[t] + 1;
-            int seg = 0;
-            for (int i = n - 2; i >= 0; --i)
-                if (history[i] == eos) {
-                    seg = i + 1;
-                    break;
-                }
-            uint64_t tk[3];
-            for (int s = 0; s < 3; ++s) tk[s] = (n - 1 - s >= seg) ? (uint64_t)history[n - 1 - s] : (uint64_t)eos;
+            const uint64_t e = (uint64_t)eos;
+            const uint64_t tk[3] = {(uint64_t)h[n - 1], n >= 2 ? (uint64_t)h[n - 2] : e,
+                                    n >= 3 && h[n - 2] != eos ? (uint64_t)h[n - 3] : e};
             for (int ng = 2; ng <= 3; ++ng) {
                 uint64_t mixed_id = tk[0] * (uint64_t)ple_mult[0];
                 for (int p = 1; p < ng; ++p) mixed_id ^= tk[p] * (uint64_t)ple_mult[p];
                 for (int hh = 0; hh < 8; ++hh) {
-                    const int head_i = (ng - 2) * 8 + hh;
-                    const uint64_t row = mixed_id % (uint64_t)ple_vs[head_i] + (uint64_t)ple_off[head_i];
-                    rows[t][head_i] = f.data(*ple_table) + row * rb;
-                    f.will_need(rows[t][head_i], rb);
+                    const int head = (ng - 2) * 8 + hh;
+                    const uint64_t row = mixed_id % (uint64_t)ple_vs[head] + (uint64_t)ple_off[head];
+                    src[t][head] = table + row * ple_rb;
+                    if (!warmed) f.will_need(src[t][head], ple_rb);
                 }
             }
         }
         for (int t = 0; t < T; ++t)
-            for (int h = 0; h < 16; ++h)
-                for (int j = 0; j < 128; ++j) e[(size_t)t * NE + h * 128 + j] = q4_elem(T_Q5_0, rows[t][h], j);
-        ck(cudaMemcpyAsync(ple_e, e, (size_t)T * NE * sizeof(float), cudaMemcpyHostToDevice, st), "ple upload");
+            for (int head = 0; head < 16; ++head)
+                std::memcpy(raw + ((size_t)t * 16 + head) * ple_rb, src[t][head], ple_rb);
+        ck(cudaMemcpyAsync(ple_raw, raw, (size_t)T * 16 * ple_rb, cudaMemcpyHostToDevice, st), "ple upload");
     }
 
     void ple(Layer& l, int T) {
@@ -309,6 +332,7 @@ struct Engine::Impl {
             if (Ts[sl] < 0 || (sl >= slots && Ts[sl] != 0)) throw std::runtime_error("engine: no such session");
             if (ses.size() > (size_t)sl && ses[sl].position + Ts[sl] > opt.max_ctx)
                 throw std::runtime_error("engine: past max_ctx");
+            if (Ts[sl] > 0) host_need(sl, ses[sl].position + Ts[sl]);
             T += Ts[sl];
         }
         if (T < 1 || T > MAXT) throw std::runtime_error("engine: 1 to 16 rows a step");
@@ -409,6 +433,7 @@ struct Engine::Impl {
     // the first PLE layer, part 1 the rest
     void body(int T, int part) {
         if (part == 0) op_embed(embd.d, embd.type, embd_rb, tok, T, res, st);
+        if (part == 1 && ple_table != nullptr) op_ple_rows(ple_raw, ple_rb, T, ple_e, st);
         const int l0 = part == 0 ? 0 : ple_first, l1 = part == 0 ? ple_first : (int)L.size();
         for (int il = l0; il < l1; ++il) {
             Layer& l = L[il];
@@ -437,6 +462,15 @@ struct Engine::Impl {
         if (part == 0) return;
         hc(ohn, ohd, ohu, T, nullptr, 0, (int)L.back().hcfdi.rows);
         matmul(head, mixed, T, logits);
+    }
+    // the PLE table read into the page cache in the background (a step reads 16 random rows a token, a
+    // prompt chunk thousands: cold, most of them waited on the disk while the GPU idled); until then each row is asked
+    // for as the step needs it
+    std::atomic<bool> warm_stop{false}, warmed{false};
+    std::thread warm;
+    ~Impl() {
+        warm_stop = true;
+        if (warm.joinable()) warm.join();
     }
 };
 
@@ -501,6 +535,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             const TensorInfo& t = I.f.need(b + n);
             uint8_t* d = dalloc<uint8_t>(t.bytes);
             ck(cudaMemcpy(d, I.f.data(t), t.bytes, cudaMemcpyHostToDevice), n.c_str());
+            I.f.release(t);
             return d;
         };
         MoeRaw mr{};
@@ -531,6 +566,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         I.embd_rb = t.bytes / (uint64_t)t.shape[1];
         I.embd.d = dalloc<uint8_t>(t.bytes);
         ck(cudaMemcpy(I.embd.d, I.f.data(t), t.bytes, cudaMemcpyHostToDevice), "token_embd");
+        I.f.release(t);
     }
     I.head = I.load("output.weight");
     I.ohn = I.load("output_hc_norm.weight");
@@ -538,6 +574,11 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.ohu = I.load("output_hc_up.weight");
     I.V = (int)I.head.rows;
     I.ple_table = I.f.find("per_layer_token_embd.weight");
+    if (I.ple_table != nullptr) {
+        if (I.ple_table->type != TensorType::Q5_0 || I.ple_table->shape[0] * 16 != NE)
+            throw std::runtime_error("engine: the PLE table must be Q5_0 rows of 128 values");
+        I.ple_rb = (uint64_t)I.ple_table->shape[0] / 32 * 22;
+    }
     I.ple_mult = I.f.get_ints("qwen4exp.ple.layer_multipliers");
     I.ple_off = I.f.get_ints("qwen4exp.ple.head_offsets");
     I.ple_vs = I.f.get_ints("qwen4exp.ple.head_vocab_sizes");
@@ -566,6 +607,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     ck(cudaMallocHost(&I.h_topi, MAXT * 32 * sizeof(int32_t)), "pinned");
     I.logits = dalloc<float>((size_t)MAXT * I.V);
     I.ple_e = dalloc<float>(MAXT * NE);
+    I.ple_raw = dalloc<uint8_t>(std::max<size_t>(MAXT * 16 * I.ple_rb, 1));
     I.ple_k = dalloc<float>(MAXT * HCD);
     I.ple_kn = dalloc<float>(MAXT * HCD);
     I.ple_qn = dalloc<float>(MAXT * HCD);
@@ -592,19 +634,44 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     for (int i = 0; i < 2; ++i) {
         ck(cudaMallocHost(&I.h_tok[i], MAXT * sizeof(int32_t)), "pinned");
         ck(cudaMallocHost(&I.h_rows[i], sizeof(StepRows)), "pinned");
-        ck(cudaMallocHost(&I.h_ple[i], (size_t)MAXT * NE * sizeof(float)), "pinned");
+        ck(cudaMallocHost(&I.h_ple[i], std::max<size_t>(MAXT * 16 * I.ple_rb, 1)), "pinned");
         ck(cudaEventCreateWithFlags(&I.staged[i], cudaEventDisableTiming), "event");
     }
     while (I.ple_first < (int)I.L.size() && !I.L[I.ple_first].ple) ++I.ple_first;
-    // every tensor but the PLE table now lives on the device: free its page cache for the table's rows
-    for (const auto& t : I.f.tensors())
-        if (&t != I.ple_table) I.f.release(t);
-    if (I.ple_table != nullptr) I.f.random_access(*I.ple_table);
+    if (I.ple_table != nullptr) {
+        I.f.random_access(*I.ple_table);
+        I.warm = std::thread([&I] {
+            // only with room for the whole table and 4 GB besides (a table that cannot stay would just be evicted
+            // again, row by row, under the steps' feet)
+            uint64_t avail = 0;
+            if (std::FILE* m = std::fopen("/proc/meminfo", "r")) {
+                char line[128];
+                while (std::fgets(line, sizeof line, m))
+                    if (std::sscanf(line, "MemAvailable: %lu kB", &avail) == 1) break;
+                std::fclose(m);
+            }
+            if (avail * 1024 < I.ple_table->bytes + (4ull << 30)) return;
+            syscall(SYS_ioprio_set, 1, 0, 3 << 13);  // this thread's reads at idle priority, its CPU at the lowest
+            setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 19);
+            const uint8_t* p = I.f.data(*I.ple_table);
+            constexpr uint64_t kSlice = 64ull << 20;
+            for (uint64_t o = 0; o < I.ple_table->bytes && !I.warm_stop; o += kSlice)
+                I.f.cache(p + o, std::min(kSlice, I.ple_table->bytes - o));
+            I.warmed = !I.warm_stop;
+        });
+    }
     I.ms = moe_alloc();
     I.hcs = hc_alloc();
     std::vector<QsaScratch> sc;
     for (int sl = 0; sl < o.slots; ++sl) sc.push_back(qsa_alloc(o.max_ctx));
     const bool host = o.vram_cells > 0 && o.vram_cells < o.max_ctx;
+    if (host) {
+        int dev = 0, direct = 0;
+        ck(cudaGetDevice(&dev), "device");
+        ck(cudaDeviceGetAttribute(&direct, cudaDevAttrCanUseHostPointerForRegisteredMem, dev), "device");
+        if (!direct) throw std::runtime_error("engine: host K/V needs a device that reads registered host memory");
+        I.host_cells.assign(o.slots, 0);
+    }
     if (host && o.vram_cells < 2 * MAXT) throw std::runtime_error("engine: vram_cells under 32");
     for (int il = 0; il < 40; ++il) {
         const bool r = I.L[il].recr;
@@ -623,11 +690,14 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             c.k = dalloc<uint8_t>((size_t)c.ring * AKV * qsa::KVROW);
             c.v = dalloc<uint8_t>((size_t)c.ring * AKV * qsa::KVROW);
             if (host) {
+                // address space for every cell; pages pinned by host_need (the device reads them at their host
+                // addresses)
                 const size_t bytes = (size_t)o.max_ctx * AKV * qsa::KVROW;
                 for (uint8_t** hp : {&c.hk, &c.hv}) {
-                    void* h;
-                    ck(cudaHostAlloc(&h, bytes, cudaHostAllocMapped), "pinned K/V");
-                    ck(cudaHostGetDevicePointer(reinterpret_cast<void**>(hp), h, 0), "pinned K/V");
+                    void* h = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                                   -1, 0);
+                    if (h == MAP_FAILED) throw std::runtime_error("engine: no address space for the host K/V");
+                    *hp = static_cast<uint8_t*>(h);
                 }
             }
         }

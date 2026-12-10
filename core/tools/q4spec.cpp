@@ -27,6 +27,10 @@
 #include "engine.hpp"
 #include "gguf.hpp"
 
+// libcudart's profiler range calls (not every toolkit install has cuda_profiler_api.h)
+extern "C" cudaError_t cudaProfilerStart();
+extern "C" cudaError_t cudaProfilerStop();
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -89,6 +93,7 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
     }
     int rounds = 0, rows = 0, gen = 0;
     double vgpu = 0;
+    cudaProfilerStart();
     const auto t0 = Clock::now();
     for (;;) {
         int32_t dr[MAXS][K], w[MAXS][K + 1], a[16];
@@ -149,6 +154,7 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
         ++rounds;
     }
     const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+    cudaProfilerStop();
     bool ok = true;
     for (int s = 0; s < ns; ++s) {
         int same = 0;
@@ -212,6 +218,7 @@ int main(int argc, char** argv) {
     int s = (int)prompt.size(), rounds = 0, drafted = 0;
     double vgpu = 0;
     int vT[9] = {}, acc[9] = {};
+    cudaProfilerStart();  // the drafted rounds only, for nsys --capture-range=cudaProfilerApi
     const auto t0 = Clock::now();
     while ((int)out.size() < n) {
         int32_t dr[q4::Drafter::kDrafts], a[q4::Drafter::kBlock];
@@ -246,6 +253,7 @@ int main(int argc, char** argv) {
         ++rounds;
     }
     const double spec_s = std::chrono::duration<double>(Clock::now() - t0).count();
+    cudaProfilerStop();
     int same = 0;
     while (same < n && out[same] == ref[same]) ++same;
     const int gen = (int)out.size() - 1;

@@ -52,6 +52,8 @@ uint64_t topn_scratch_floats(int rows);
 void op_topn(const float* x, int n, int rows, float* scratch, float* vals, int32_t* ids, cudaStream_t st);
 /// out[r] = the index of the largest of x[r][0..n) (ties to the lower index)
 void op_argmax(const float* x, int n, int rows, float* scratch, int32_t* out, cudaStream_t st);
+/// e[t] = the 16 PLE rows of token t (Q5_0, row_bytes each, as stored in raw) as floats
+void op_ple_rows(const uint8_t* raw, uint64_t row_bytes, int T, float* e, cudaStream_t st);
 /// PLE gate: per (token, stream) the signed square root of the normed key . normed query / sqrt(2048)
 void op_ple_gate(const float* keyn, const float* queryn, float* gate, int T, cudaStream_t st);
 void op_ple_gated(const float* gate, const float* value, float* gv, int T, cudaStream_t st);

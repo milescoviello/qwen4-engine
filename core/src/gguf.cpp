@@ -6,10 +6,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace q4 {
 
@@ -232,6 +234,17 @@ std::pair<uintptr_t, size_t> pages(const void* p, size_t n) {
 void GgufFile::will_need(const void* p, size_t n) const {
     const auto [a, len] = pages(p, n);
     madvise(reinterpret_cast<void*>(a), len, MADV_WILLNEED);
+}
+
+void GgufFile::cache(const void* p, size_t n) const {
+    const auto [a, len] = pages(p, n);
+    std::vector<unsigned char> in((len + 4095) / 4096);
+    if (mincore(reinterpret_cast<void*>(a), len, in.data()) == 0 &&
+        std::all_of(in.begin(), in.end(), [](unsigned char c) { return (c & 1) != 0; }))
+        return;
+    std::vector<uint8_t> buf(4u << 20);
+    for (size_t o = 0; o < len; o += buf.size())
+        if (pread(fd_, buf.data(), std::min(buf.size(), len - o), (off_t)(a - (uintptr_t)base_ + o)) < 0) return;
 }
 
 void GgufFile::random_access(const TensorInfo& t) const {

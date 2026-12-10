@@ -37,7 +37,8 @@ State per token: a residual of hc_count = 4 streams x 2048 (8192 floats).
 Per layer (40 layers: 30 GDN "linear_attention", 10 QSA "full_attention" at every 4th layer, indices 3, 7, ..., 39):
 
 1. PLE (layer 1 only, `ple_layer_ids = [2]`): hashed 2- and 3-gram ids (16 heads, primes ~10M each) -> rows of
-   128 values from the 160M-row table (IQ4_NL, 11.5 GB, host RAM) -> key (8192) and value (2048) projections ->
+   128 values from the 160M-row table (Q5_0, 13.1 GiB, host RAM; the host copies a step's rows as stored, the GPU
+   dequantizes them) -> key (8192) and value (2048) projections ->
    per-stream gate from normalized key x normalized residual -> sigmoid-gated value per stream + a dilated (3) depthwise
    causal conv (kernel 4, silu) on its norm -> added to the residual.
 2. Attention hyper-connection (`GatedResidual`): grouped RMS norm of the 4 streams (weight 1 + w), down 8192 -> 256,
