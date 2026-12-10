@@ -122,33 +122,43 @@ __global__ void k_ring(float* kv, const float* kn, const int* meta, float* rk, f
 
 // Attention of each block's rows over the context rows of the window before the block in its session's ring (row r at
 // position s + r sees positions in (s + r - WIN, s)) and all of the block's rows, in chunks of ACH keys of the list
-// [context from s - WIN + 1, then the block], on the fp16 tensor cores. Grid block (chunk, kv head, group) holds the
-// chunk's K and V in shared memory (fp16) and takes the group's B rows x NH / NKV q heads that read that kv head: 64
-// query rows, 16 a warp (row q: block row q / 8, head q % 8); scores, the softmax over the chunk and P V by mma, one
-// partial (max, sum, P V) a query row for the merge.
+// [context from s - WIN + 1, then the block], on the fp16 tensor cores with every operand split as hi + lo (fp16 each:
+// products hi hi + lo hi + hi lo, about fp32). Grid block (chunk, kv head, group) holds the chunk's K and V in shared
+// memory and takes the group's B rows x NH / NKV q heads that read that kv head: 64 query rows, 16 a warp (row q:
+// block row q / 8, head q % 8); scores, the softmax over the chunk and P V by mma, one partial (max, sum, P V) a query
+// row for the merge.
 constexpr int ACH = 64, AMAXCH = (WIN - 1 + B + ACH - 1) / ACH, AKS = HD + 8;  // AKS: shared row stride (halves)
-constexpr int AQR = B * (NH / NKV);                                            // query rows a block
-static_assert(AQR == 64, "4 warps of 16 query rows");
+constexpr size_t ASMEM = 4 * ACH * AKS * sizeof(__half);                       // K and V, hi and lo
+static_assert(B * (NH / NKV) == 64, "4 warps of 16 query rows");
 __device__ __forceinline__ void mma_f16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-__device__ __forceinline__ uint32_t h2(float a, float b) {
-    const __half2 v = __floats2half2_rn(a, b);
+// two values as fp16 pairs: hi = round(v), lo = round(v - hi)
+__device__ __forceinline__ void split2(float a, float b, uint32_t& hi, uint32_t& lo) {
+    const __half2 h = __floats2half2_rn(a, b);
+    const float2 hf = __half22float2(h);
+    const __half2 l = __floats2half2_rn(a - hf.x, b - hf.y);
+    hi = *reinterpret_cast<const uint32_t*>(&h);
+    lo = *reinterpret_cast<const uint32_t*>(&l);
+}
+__device__ __forceinline__ uint32_t pair(const __half* p0, const __half* p1) {
+    const __half2 v = __halves2half2(*p0, *p1);
     return *reinterpret_cast<const uint32_t*>(&v);
 }
 __global__ void __launch_bounds__(128)
     k_attn_part(const float* __restrict__ qkv, Rings rings, const int* bm, float* __restrict__ part) {
-    __shared__ __align__(16) __half ks[ACH * AKS], vs[ACH * AKS];
+    extern __shared__ __align__(16) __half sm[];
+    __half *kh = sm, *kl = kh + ACH * AKS, *vh = kl + ACH * AKS, *vl = vh + ACH * AKS;
     const int g = blockIdx.z, gb = g * B, s = bm[4 * g + 2];
     const float* __restrict__ rk = rings.k[bm[4 * g]], * __restrict__ rv = rings.v[bm[4 * g]];
     const int ch = blockIdx.x, kvh = blockIdx.y, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const int gr = lane >> 2, c = lane & 3;
     const int lo = max(0, s - WIN + 1), nctx = s - lo, nk = nctx + B, k0 = ch * ACH;
     if (k0 >= nk) return;
-    // the chunk's K and V rows as fp16, all of a thread's loads issued before the stores
+    // the chunk's K and V rows, all of a thread's loads issued before the stores
     {
         constexpr int PER = ACH * HD / 4 / 128;
         float4 kr[PER], vr[PER];
@@ -165,26 +175,28 @@ __global__ void __launch_bounds__(128)
         }
 #pragma unroll
         for (int u = 0; u < PER; ++u) {
-            const int i = threadIdx.x + 128 * u, key = i / (HD / 4), d = 4 * (i % (HD / 4));
-            uint32_t* kd = reinterpret_cast<uint32_t*>(ks + key * AKS + d);
-            uint32_t* vd = reinterpret_cast<uint32_t*>(vs + key * AKS + d);
-            kd[0] = h2(kr[u].x, kr[u].y), kd[1] = h2(kr[u].z, kr[u].w);
-            vd[0] = h2(vr[u].x, vr[u].y), vd[1] = h2(vr[u].z, vr[u].w);
+            const int i = threadIdx.x + 128 * u, key = i / (HD / 4), o = key * AKS + 4 * (i % (HD / 4));
+            uint32_t *a = reinterpret_cast<uint32_t*>(kh + o), *b = reinterpret_cast<uint32_t*>(kl + o);
+            split2(kr[u].x, kr[u].y, a[0], b[0]);
+            split2(kr[u].z, kr[u].w, a[1], b[1]);
+            a = reinterpret_cast<uint32_t*>(vh + o), b = reinterpret_cast<uint32_t*>(vl + o);
+            split2(vr[u].x, vr[u].y, a[0], b[0]);
+            split2(vr[u].z, vr[u].w, a[1], b[1]);
         }
     }
     // the warp's 16 query rows (scaled by 1/sqrt(HD)) as A fragments: rows q0 + gr and q0 + gr + 8
-    const int q0 = 16 * w, qa = q0 + gr, qb = qa + 8;
+    const int qa = 16 * w + gr, qb = qa + 8;
     const float* qpa = qkv + (int64_t)(gb + qa / 8) * QKV + (kvh * (NH / NKV) + qa % 8) * HD;
     const float* qpb = qkv + (int64_t)(gb + qb / 8) * QKV + (kvh * (NH / NKV) + qb % 8) * HD;
     const float sc = rsqrtf((float)HD);
-    uint32_t qf[HD / 16][4];
+    uint32_t qh[HD / 16][4], ql[HD / 16][4];
 #pragma unroll
     for (int kk = 0; kk < HD / 16; ++kk) {
         const int d = 16 * kk + 2 * c;
-        qf[kk][0] = h2(qpa[d] * sc, qpa[d + 1] * sc);
-        qf[kk][1] = h2(qpb[d] * sc, qpb[d + 1] * sc);
-        qf[kk][2] = h2(qpa[d + 8] * sc, qpa[d + 9] * sc);
-        qf[kk][3] = h2(qpb[d + 8] * sc, qpb[d + 9] * sc);
+        split2(qpa[d] * sc, qpa[d + 1] * sc, qh[kk][0], ql[kk][0]);
+        split2(qpb[d] * sc, qpb[d + 1] * sc, qh[kk][1], ql[kk][1]);
+        split2(qpa[d + 8] * sc, qpa[d + 9] * sc, qh[kk][2], ql[kk][2]);
+        split2(qpb[d + 8] * sc, qpb[d + 9] * sc, qh[kk][3], ql[kk][3]);
     }
     __syncthreads();
     // scores: 8 n-tiles of 8 keys
@@ -192,11 +204,17 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
     for (int nt = 0; nt < ACH / 8; ++nt) {
         S[nt][0] = S[nt][1] = S[nt][2] = S[nt][3] = 0.0f;
-        const __half* kr = ks + (nt * 8 + gr) * AKS + 2 * c;
+        const int o = (nt * 8 + gr) * AKS + 2 * c;
 #pragma unroll
-        for (int kk = 0; kk < HD / 16; ++kk)
-            mma_f16(S[nt], qf[kk], *reinterpret_cast<const uint32_t*>(kr + 16 * kk),
-                    *reinterpret_cast<const uint32_t*>(kr + 16 * kk + 8));
+        for (int kk = 0; kk < HD / 16; ++kk) {
+            const uint32_t h0 = *reinterpret_cast<const uint32_t*>(kh + o + 16 * kk),
+                           h1 = *reinterpret_cast<const uint32_t*>(kh + o + 16 * kk + 8),
+                           l0 = *reinterpret_cast<const uint32_t*>(kl + o + 16 * kk),
+                           l1 = *reinterpret_cast<const uint32_t*>(kl + o + 16 * kk + 8);
+            mma_f16(S[nt], qh[kk], h0, h1);
+            mma_f16(S[nt], ql[kk], h0, h1);
+            mma_f16(S[nt], qh[kk], l0, l1);
+        }
     }
     // visibility, then each row's max and sum over the chunk (the 4 lanes of a row hold its 64 keys)
     const int ra = qa / 8, rb = qb / 8;  // block rows
@@ -240,14 +258,20 @@ __global__ void __launch_bounds__(128)
     float O[HD / 8][4] = {};
 #pragma unroll
     for (int j = 0; j < ACH / 16; ++j) {
-        const uint32_t pa[4] = {h2(S[2 * j][0], S[2 * j][1]), h2(S[2 * j][2], S[2 * j][3]),
-                                h2(S[2 * j + 1][0], S[2 * j + 1][1]), h2(S[2 * j + 1][2], S[2 * j + 1][3])};
-        const __half* v0 = vs + (16 * j + 2 * c) * AKS + gr;
+        uint32_t ph[4], pl[4];
+        split2(S[2 * j][0], S[2 * j][1], ph[0], pl[0]);
+        split2(S[2 * j][2], S[2 * j][3], ph[1], pl[1]);
+        split2(S[2 * j + 1][0], S[2 * j + 1][1], ph[2], pl[2]);
+        split2(S[2 * j + 1][2], S[2 * j + 1][3], ph[3], pl[3]);
+        const int o = (16 * j + 2 * c) * AKS + gr;
 #pragma unroll
         for (int dt = 0; dt < HD / 8; ++dt) {
-            const __half* vp = v0 + 8 * dt;
-            const __half2 b0 = __halves2half2(vp[0], vp[AKS]), b1 = __halves2half2(vp[8 * AKS], vp[9 * AKS]);
-            mma_f16(O[dt], pa, *reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+            const int x = o + 8 * dt;
+            const uint32_t h0 = pair(vh + x, vh + x + AKS), h1 = pair(vh + x + 8 * AKS, vh + x + 9 * AKS),
+                           l0 = pair(vl + x, vl + x + AKS), l1 = pair(vl + x + 8 * AKS, vl + x + 9 * AKS);
+            mma_f16(O[dt], ph, h0, h1);
+            mma_f16(O[dt], pl, h0, h1);
+            mma_f16(O[dt], ph, l0, l1);
         }
     }
     // the partials: rows qa (O[..][0..1]) and qb (O[..][2..3]), dims 8 dt + 2c, + 1
@@ -617,6 +641,7 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions)
     ck(cudaMallocHost(&I.h_bm, 4 * MAXS * sizeof(int32_t)), "pinned");
     ck(cudaMallocHost(&I.h_out, 2 * ND * sizeof(int32_t)), "pinned");
     ck(cudaStreamCreateWithFlags(&I.ds, cudaStreamNonBlocking), "stream");
+    ck(cudaFuncSetAttribute(k_attn_part, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ASMEM), "attention");
     for (cudaEvent_t* e : {&I.in, &I.out, &I.staged}) ck(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
 }
 
@@ -698,7 +723,7 @@ void Drafter::Impl::record_draft(int G) {
         quant(xc, R, N);
         mm(y.qkv, QKV, N, R, qkvy);
         k_qk<<<dim3(R, NH + NKV), HD, 0, ds>>>(qkvy, y.qn, y.kn, bm);
-        k_attn_part<<<dim3(AMAXCH, NKV, R / B), 128, 0, ds>>>(qkvy, rings, bm, apart);
+        k_attn_part<<<dim3(AMAXCH, NKV, R / B), 128, ASMEM, ds>>>(qkvy, rings, bm, apart);
         k_attn_merge<<<dim3(NH, R), HD, 0, ds>>>(apart, bm, att);
         quant(att, R, NH * HD);
         mm(y.o, N, NH * HD, R, o);
