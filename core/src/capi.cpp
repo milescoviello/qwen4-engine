@@ -112,8 +112,8 @@ struct q4_engine {
         const q4::DeviceTable emb = e.token_embedding();
         d = std::make_unique<q4::Drafter>(
             o.drafter, q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, o.draft_vocab}, o.sessions);
-        // plus what the first steps still allocate (their graphs, about 50 MiB measured)
-        if (o.vram_free_mib > 0) e.fit_vram((uint64_t)(o.vram_free_mib + 128) << 20);
+        // plus what the first steps still allocate (their graphs, about 150 MiB measured)
+        if (o.vram_free_mib > 0) e.fit_vram((uint64_t)(o.vram_free_mib + 256) << 20);
         ntap = (int)opts(o).taps.size();
     }
     Session& at(int s) {
