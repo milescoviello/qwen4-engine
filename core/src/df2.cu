@@ -371,45 +371,92 @@ __global__ void __launch_bounds__(256)
     warp_top16(bv, bi, lane, ov + blk * TOPK, oi + blk * TOPK, map);
 }
 
-// The selector's greedy walk over block blockIdx.x's draft rows (rows 1 .. ND of it): draft row i scores each of its 16
-// candidates as its logit plus succ[cand] . (pred[prev] * hp[i]), takes the best (and its softmax probability over the
-// 16) and moves on; the session's ND drafts and probabilities.
+// The selector's walk over block blockIdx.x's draft rows (rows 1 .. ND of it): draft row i scores each of its 16
+// candidates as its logit plus succ[cand] . (pred[prev] * hp[i]) and moves on with one of them. Greedy (the group's
+// seed bm[4 g + 3] zero): the best, its probability q 1. Sampled: a draw from q, the softmax of the scores at the
+// group's temperature cut to its top-k and top-p (samp[4 g ..]: temperature, top-p, top-k), with the uniform
+// hash(seed, i), after a greedy walk (gd, gp: drafts and probs that do not depend on the draws). Per session: the ND
+// drafts, probs (the best one's softmax probability at temperature 1: how sure the drafter is), q of each draft and
+// every candidate's q (cq, tokens ct; 0 off the cut).
+__device__ __forceinline__ float hash_uniform(uint32_t seed, int i) {
+    uint64_t x = ((uint64_t)seed << 32 | (uint32_t)i) + 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return (float)(x >> 40) * (1.0f / 16777216.0f);
+}
 __global__ void __launch_bounds__(256)
     k_select(const float* __restrict__ hp, const float* __restrict__ val, const int32_t* __restrict__ tok,
              const __nv_bfloat16* __restrict__ pred, const __nv_bfloat16* __restrict__ succ, const int* bm,
-             int32_t* drafts, float* probs) {
+             const float* samp, int32_t* drafts, float* probs, float* dq, int32_t* ct, float* cq, int32_t* gd,
+             float* gp) {
     __shared__ float vp[RANK], sc[TOPK];
     __shared__ int prev;
     const int t = threadIdx.x, w = t >> 5, lane = t & 31, g = blockIdx.x;
+    const uint32_t seed = (uint32_t)bm[4 * g + 3];
     hp += (int64_t)(g * B + 1) * RANK;
     val += (int64_t)(g * B + 1) * TOPK;
     tok += (int64_t)(g * B + 1) * TOPK;
-    drafts += ND * bm[4 * g];
-    probs += ND * bm[4 * g];
-    if (t == 0) prev = bm[4 * g + 1];
-    __syncthreads();
-    for (int i = 0; i < ND; ++i) {
-        vp[t] = __bfloat162float(pred[(int64_t)prev * RANK + t]) * hp[i * RANK + t];
-        __syncthreads();
-        for (int j = 2 * w; j < 2 * w + 2; ++j) {
-            const __nv_bfloat16* sr = succ + (int64_t)tok[i * TOPK + j] * RANK;
-            float a = 0.0f;
-            for (int e = lane; e < RANK; e += 32) a = fmaf(__bfloat162float(sr[e]), vp[e], a);
-            a = warp_sum(a);
-            if (lane == 0) sc[j] = val[i * TOPK + j] + a;
+    const int so = ND * bm[4 * g];
+    drafts += so, probs += so, dq += so, ct += so * TOPK, cq += so * TOPK, gd += so, gp += so;
+    for (int pass = seed == 0; pass < 2; ++pass) {
+        for (int i = 0; i < ND; ++i) {
+            if (t == 0 && i == 0) prev = bm[4 * g + 1];
+            __syncthreads();
+            vp[t] = __bfloat162float(pred[(int64_t)prev * RANK + t]) * hp[i * RANK + t];
+            __syncthreads();
+            for (int j = 2 * w; j < 2 * w + 2; ++j) {
+                const __nv_bfloat16* sr = succ + (int64_t)tok[i * TOPK + j] * RANK;
+                float a = 0.0f;
+                for (int e = lane; e < RANK; e += 32) a = fmaf(__bfloat162float(sr[e]), vp[e], a);
+                a = warp_sum(a);
+                if (lane == 0) sc[j] = val[i * TOPK + j] + a;
+            }
+            __syncthreads();
+            if (t == 0) {
+                int ord[TOPK];
+                for (int j = 0; j < TOPK; ++j) {  // the candidates by score, the best first (ties to the lower index)
+                    int k = j;
+                    for (; k > 0 && sc[ord[k - 1]] < sc[j]; --k) ord[k] = ord[k - 1];
+                    ord[k] = j;
+                }
+                const int bj = ord[0];
+                float z = 0.0f;
+                for (int j = 0; j < TOPK; ++j) z += __expf(sc[j] - sc[bj]);
+                float q[TOPK] = {};
+                int pick = bj;
+                if (pass == 0) {
+                    gd[i] = tok[i * TOPK + bj], gp[i] = 1.0f / z, prev = gd[i];
+                    continue;
+                }
+                probs[i] = 1.0f / z;
+                if (seed == 0) {
+                    q[bj] = 1.0f;
+                } else {
+                    const float temp = samp[4 * g], top_p = samp[4 * g + 1];
+                    const int top_k = min(max((int)samp[4 * g + 2], 1), TOPK);
+                    float e[TOPK], ze = 0.0f;
+                    for (int j = 0; j < top_k; ++j) ze += e[j] = __expf((sc[ord[j]] - sc[bj]) / temp);
+                    float c = 0.0f;
+                    int n = 0;
+                    while (n < top_k) {
+                        c += e[n] / ze;
+                        ++n;
+                        if (c >= top_p) break;
+                    }
+                    float u = hash_uniform(seed, i) * c;
+                    pick = ord[n - 1];
+                    for (int j = 0; j < n; ++j) {
+                        q[ord[j]] = e[j] / ze / c;
+                        if (u >= 0.0f && (u -= e[j] / ze) < 0.0f) pick = ord[j];
+                    }
+                }
+                drafts[i] = tok[i * TOPK + pick];
+                dq[i] = q[pick];
+                for (int j = 0; j < TOPK; ++j) ct[i * TOPK + j] = tok[i * TOPK + j], cq[i * TOPK + j] = q[j];
+                prev = drafts[i];
+            }
         }
-        __syncthreads();
-        if (t == 0) {
-            int bj = 0;
-            for (int j = 1; j < TOPK; ++j)
-                if (sc[j] > sc[bj]) bj = j;
-            float z = 0.0f;
-            for (int j = 0; j < TOPK; ++j) z += __expf(sc[j] - sc[bj]);
-            drafts[i] = tok[i * TOPK + bj];
-            probs[i] = 1.0f / z;
-            prev = drafts[i];
-        }
-        __syncthreads();
     }
 }
 
@@ -436,12 +483,18 @@ struct Drafter::Impl {
     float *fcy, *cxn, *kvy, *h, *xn, *dyn, *xc, *qkvy, *att, *o, *gu, *mlp, *fn, *logits, *partv, *topv, *hsel, *probs,
         *apart;
     int32_t *parti, *topt, *drafts;  // drafts and probs: ND per session
+    float *dq, *cq;                  // q of each draft, of each draft row's candidates (TOPK a row)
+    int32_t* ct;                     // each draft row's candidates
+    int32_t* gd;                     // the greedy walk's drafts (a sampled draft's), probs in gp
+    float* gp;
+    float *samp = nullptr, *h_samp = nullptr;  // each group's temperature, top-p, top-k (4 floats a group)
     // each session's round scalars on the device (4 a session: [0] anchor, [1] its position, [2] the first context
     // row's position), staged through pinned memory; the drafter's own stream and, per session, the graphs of a draft
     // and of a context update of n rows
     // and a draft's groups (bm, 4 ints a group), likewise
     int sessions = 1;
-    int32_t *meta = nullptr, *h_meta = nullptr, *h_out = nullptr;  // h_out: drafts then probs (as int32 bits)
+    // h_out: drafts, probs, then dq, ct and cq (floats as int32 bits)
+    int32_t *meta = nullptr, *h_meta = nullptr, *h_out = nullptr;
     int32_t *bm = nullptr, *h_bm = nullptr;
     cudaStream_t ds = nullptr;
     cudaEvent_t in = nullptr, out = nullptr, staged = nullptr;
@@ -473,6 +526,7 @@ struct Drafter::Impl {
         if (h_meta != nullptr) cudaFreeHost(h_meta);
         if (h_bm != nullptr) cudaFreeHost(h_bm);
         if (h_out != nullptr) cudaFreeHost(h_out);
+        if (h_samp != nullptr) cudaFreeHost(h_samp);
         for (void* p : owned) cudaFree(p);
     }
     template <class P>
@@ -625,12 +679,19 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions)
     I.hsel = I.dalloc<float>(BR * RANK);
     I.drafts = I.dalloc<int32_t>((size_t)MAXS * ND);
     I.probs = I.dalloc<float>((size_t)MAXS * ND);
+    I.dq = I.dalloc<float>((size_t)MAXS * ND);
+    I.ct = I.dalloc<int32_t>((size_t)MAXS * ND * TOPK);
+    I.cq = I.dalloc<float>((size_t)MAXS * ND * TOPK);
+    I.gd = I.dalloc<int32_t>((size_t)MAXS * ND);
+    I.gp = I.dalloc<float>((size_t)MAXS * ND);
+    I.samp = I.dalloc<float>(4 * MAXS);
     I.meta = I.dalloc<int32_t>(4 * MAXS);
     I.bm = I.dalloc<int32_t>(4 * MAXS);
     I.ctx_in = I.dalloc<float>((size_t)MAXR * NTAP * N);
     ck(cudaMallocHost(&I.h_meta, 4 * MAXS * sizeof(int32_t)), "pinned");
     ck(cudaMallocHost(&I.h_bm, 4 * MAXS * sizeof(int32_t)), "pinned");
-    ck(cudaMallocHost(&I.h_out, 2 * ND * sizeof(int32_t)), "pinned");
+    ck(cudaMallocHost(&I.h_out, (5 + 2 * TOPK) * ND * sizeof(int32_t)), "pinned");
+    ck(cudaMallocHost(&I.h_samp, 4 * MAXS * sizeof(float)), "pinned");
     ck(cudaStreamCreateWithFlags(&I.ds, cudaStreamNonBlocking), "stream");
     ck(cudaFuncSetAttribute(k_attn_part, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ASMEM), "attention");
     for (cudaEvent_t* e : {&I.in, &I.out, &I.staged}) ck(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
@@ -741,7 +802,7 @@ void Drafter::Impl::record_draft(int G) {
     if (nvocab / TOPP > 2048) throw std::runtime_error("drafter: a draft vocabulary over 65536 tokens");
     k_top16<<<dim3(R, TOPP), 256, 0, ds>>>(logits, nullptr, nvocab / TOPP, nullptr, partv, parti);
     k_top16<<<dim3(R, 1), 256, 0, ds>>>(partv, parti, TOPP * TOPK, vocab, topv, topt);
-    k_select<<<G, 256, 0, ds>>>(hsel, topv, topt, pred, succ, bm, drafts, probs);
+    k_select<<<G, 256, 0, ds>>>(hsel, topv, topt, pred, succ, bm, samp, drafts, probs, dq, ct, cq, gd, gp);
     check("draft");
 }
 
@@ -756,6 +817,8 @@ void Drafter::Impl::run(cudaGraphExec_t g, cudaStream_t st, int sl, const float*
         ck(cudaMemcpyAsync(meta + 4 * sl, h_meta + 4 * sl, 4 * sizeof(int32_t), cudaMemcpyHostToDevice, ds), "meta");
     else
         ck(cudaMemcpyAsync(bm, h_bm, 4 * MAXS * sizeof(int32_t), cudaMemcpyHostToDevice, ds), "draft groups");
+    if (sl < 0)
+        ck(cudaMemcpyAsync(samp, h_samp, 4 * MAXS * sizeof(float), cudaMemcpyHostToDevice, ds), "draft sampling");
     ck(cudaEventRecord(staged, ds), "meta");
     ck(cudaGraphLaunch(g, ds), "launch");
     if (st != ds) {
@@ -790,7 +853,7 @@ void Drafter::draft(int anchor, int s, int slot) {
     draft_batch(&slot, &anchor, &s, 1);
 }
 
-void Drafter::draft_batch(const int* slots, const int* anchors, const int* s, int G) {
+void Drafter::draft_batch(const int* slots, const int* anchors, const int* s, int G, const DraftSampling* sampling) {
     Impl& I = *p_;
     if (G < 1 || G > MAXS) throw std::runtime_error("drafter: 1 to 4 sessions a draft");
     for (int g = 0; g < G; ++g) {
@@ -804,17 +867,42 @@ void Drafter::draft_batch(const int* slots, const int* anchors, const int* s, in
         I.h_bm[4 * g] = slots[g];
         I.h_bm[4 * g + 1] = anchors[g];
         I.h_bm[4 * g + 2] = s[g];
+        const DraftSampling ds = sampling != nullptr ? sampling[g] : DraftSampling{};
+        I.h_bm[4 * g + 3] = (int32_t)(ds.temperature > 0.0f ? ds.seed | 1u : 0u);
+        I.h_samp[4 * g] = ds.temperature, I.h_samp[4 * g + 1] = ds.top_p, I.h_samp[4 * g + 2] = (float)ds.top_k;
     }
     I.run(I.draft_graph[G], I.ds, -1);
 }
 
-void Drafter::read(int32_t* drafts, float* probs, int slot) {
+void Drafter::read(int32_t* drafts, float* probs, int slot, DraftQ* q) {
     Impl& I = *p_;
-    ck(cudaMemcpyAsync(I.h_out, I.drafts + ND * slot, ND * sizeof(int32_t), cudaMemcpyDeviceToHost, I.ds), "drafts");
-    ck(cudaMemcpyAsync(I.h_out + ND, I.probs + ND * slot, ND * sizeof(float), cudaMemcpyDeviceToHost, I.ds), "probs");
+    int32_t* h = I.h_out;
+    ck(cudaMemcpyAsync(h, I.drafts + ND * slot, ND * sizeof(int32_t), cudaMemcpyDeviceToHost, I.ds), "drafts");
+    ck(cudaMemcpyAsync(h + ND, I.probs + ND * slot, ND * sizeof(float), cudaMemcpyDeviceToHost, I.ds), "probs");
+    if (q != nullptr) {
+        ck(cudaMemcpyAsync(h + 2 * ND, I.dq + ND * slot, ND * sizeof(float), cudaMemcpyDeviceToHost, I.ds), "q");
+        ck(cudaMemcpyAsync(h + 3 * ND, I.ct + ND * TOPK * slot, ND * TOPK * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                           I.ds),
+           "candidates");
+        ck(cudaMemcpyAsync(h + (3 + TOPK) * ND, I.cq + ND * TOPK * slot, ND * TOPK * sizeof(float),
+                           cudaMemcpyDeviceToHost, I.ds),
+           "candidate q");
+        ck(cudaMemcpyAsync(h + (3 + 2 * TOPK) * ND, I.gd + ND * slot, ND * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                           I.ds),
+           "greedy drafts");
+        ck(cudaMemcpyAsync(h + (4 + 2 * TOPK) * ND, I.gp + ND * slot, ND * sizeof(float), cudaMemcpyDeviceToHost, I.ds),
+           "greedy probs");
+    }
     ck(cudaStreamSynchronize(I.ds), "drafts");
-    std::memcpy(drafts, I.h_out, ND * sizeof(int32_t));
-    std::memcpy(probs, I.h_out + ND, ND * sizeof(float));
+    std::memcpy(drafts, h, ND * sizeof(int32_t));
+    std::memcpy(probs, h + ND, ND * sizeof(float));
+    if (q != nullptr) {
+        std::memcpy(q->of, h + 2 * ND, ND * sizeof(float));
+        std::memcpy(q->tok, h + 3 * ND, ND * TOPK * sizeof(int32_t));
+        std::memcpy(q->q, h + (3 + TOPK) * ND, ND * TOPK * sizeof(float));
+        std::memcpy(q->best, h + (3 + 2 * TOPK) * ND, ND * sizeof(int32_t));
+        std::memcpy(q->best_p, h + (4 + 2 * TOPK) * ND, ND * sizeof(float));
+    }
 }
 
 }  // namespace q4

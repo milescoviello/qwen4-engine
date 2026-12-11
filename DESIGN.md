@@ -66,7 +66,11 @@ After the last layer: the mixer hyper-connection (no inject) -> final norm -> he
 Drafting: DFlash2 block drafter (5 layers, block 8, reads target layers 19, 23, 27, 31, 35), verified by the target in
 one window of up to 16 tokens. A copy from the session's own context (where its last 4 tokens appeared before, at
 least 8 matching, up to 15 tokens) replaces the drafts when it agrees with every draft the drafter is sure of (or the
-drafter doubts its first) and runs longer: agent sessions repeat files, tool output and code. Drafter weights never
+drafter doubts its first) and runs longer: agent sessions repeat files, tool output and code. When a session samples,
+its drafts are drawn from the drafter's own distribution q (its 16 candidates at the session's temperature, top-k and
+top-p) and each is kept with min(1, p / q), a rejection drawn from max(0, p - q) (speculative sampling): a token is kept
+with 1 - TV(p, q) rather than p of the drafter's best, and the output follows p exactly. The copy is checked against the
+drafter's greedy walk, which the draws do not touch, so the drafts left are still draws from q. Drafter weights never
 change the output (every token is checked by the target), so the drafter may be stored in any precision. It was trained against the base model; `train/` fine-tunes it on this target's own
 greedy continuations (block cross-entropy over the draft vocabulary plus the selector's over its 16 candidates).
 
