@@ -44,7 +44,8 @@ nav button sup { color: var(--accent); font-size: 10px; margin-left: 3px; }
 .sub { font-family: var(--mono); font-size: 11px; color: var(--dim); }
 canvas.spark { width: 100%; height: 120px; display: block; margin-top: 12px; }
 #hex { width: 100%; height: 190px; display: block; margin-top: 10px; }
-.vram { display: flex; gap: 22px; margin-top: 10px; font-family: var(--mono); font-size: 12px; }
+.vram { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 10px; font-family: var(--mono); font-size: 12px; }
+.vram div { white-space: nowrap; }
 .vram div { color: var(--dim); } .vram b { color: var(--text); font-weight: 500; display: block; font-size: 15px; }
 .tabs { display: flex; gap: 22px; padding-top: 14px; border-bottom: 1px solid var(--line); }
 .tabs button { background: none; border: none; border-bottom: 2px solid transparent; color: var(--dim);
@@ -135,8 +136,8 @@ select, input[type=number] { background: var(--panel); color: var(--text); borde
       <div class="label">Experts <span>tokens routed, all 40 layers</span></div>
       <canvas id="hex"></canvas>
       <div class="sub" id="hexsub">256 experts &middot; glow: busier than their average</div>
-      <div class="vram"><div>VRAM free<b id="vfree">-</b></div><div>K/V cells in VRAM<b id="vcells">-</b></div>
-        <div>context<b id="vctx">-</b></div></div>
+      <div class="vram"><div>VRAM free<b id="vfree">-</b></div><div>K/V in VRAM<b id="vcells">-</b></div>
+        <div>context<b id="vctx">-</b></div><div>GPU<b id="gpul">-</b></div></div>
     </div>
   </div>
   <div class="tabs">
@@ -195,7 +196,7 @@ const kv = (id, rows) => $(id).replaceChildren(...rows.map(([a, b]) => { const d
 
 // console
 const dec = [], rd = [];  // tok/s over the last 2 minutes
-let last = null, lastExperts = null, heat = new Array(256).fill(0), avg = new Array(256).fill(0), smooth = 0;
+let dashChat = null, last = null, lastExperts = null, heat = new Array(256).fill(0), avg = new Array(256).fill(0), smooth = 0;
 function spark(id, data, color, top) {
   const cv = $(id), r = devicePixelRatio || 1;
   cv.width = cv.clientWidth * r; cv.height = cv.clientHeight * r;
@@ -266,9 +267,12 @@ async function poll() {
   smooth = smooth * 0.5 + gr * 0.5;
   dec.push(gr); rd.push(rr); if (dec.length > 120) { dec.shift(); rd.shift(); }
   const busy = st.concurrency.busy, n = st.concurrency.serving;
+  const down = st.engine === "down";
   $("model").textContent = st.model;
-  $("state").textContent = busy ? (st.sessions.some((s) => s.busy && s.reading === 0) ? "generating" : "reading") : "ready";
-  $("state").className = "state" + (busy ? " busy" : "");
+  $("state").textContent = down ? "stopped" : busy ? (st.sessions.some((s) => s.busy && s.reading === 0) ? "generating" : "reading") : "ready";
+  $("state").className = "state" + (down ? " down" : busy ? " busy" : "");
+  $("tab-chat").style.display = st.dash && down ? "none" : "";
+  dashChat = st.dash ? location.protocol + "//" + location.hostname + ":8092/" : null;
   $("dec").firstChild.textContent = smooth.toFixed(1);
   $("dec").className = "huge" + (smooth > 0.9 * (st.totals.best_decode || 1e9) ? " hot" : "");
   const tot = st.totals;
@@ -292,8 +296,9 @@ async function poll() {
     $("hexsub").textContent = "256 experts · " + k(all) + " tokens routed since the start · glow: busier than their average";
   }
   hexes();
-  const vm = st.vram_mib || {};
-  $("vfree").textContent = vm.total ? sep(vm.free) + " MiB" : "-";
+  const vm = st.vram_mib || {}, gp = st.gpu && !st.gpu.error ? st.gpu : null;
+  $("vfree").textContent = vm.total ? sep(vm.free) + " MiB" : gp ? sep(gp.mem_total_mib - gp.mem_used_mib) + " MiB" : "-";
+  $("gpul").textContent = gp ? gp.load_pct + "% · " + gp.power_w.toFixed(0) + " W · " + gp.temp_c + "°C" : "-";
   $("vcells").textContent = st.vram_cells ? k(st.vram_cells) + (n > 1 ? " × " + n : "") : "-";
   $("vctx").textContent = k(st.max_context) + (n > 1 ? " × " + n : "");
   $("nreq").textContent = st.requests.length ? sep(tot.requests) : "";
@@ -320,13 +325,16 @@ async function poll() {
     ["Time generating", dur(tot.decode_s)], ["Average decode", (tot.output / Math.max(tot.decode_s, 1e-3)).toFixed(1) + " tok/s"],
     ["Average read", sep((tot.input - tot.cached) / Math.max(tot.prefill_s, 1e-3)) + " tok/s"], ["Uptime", dur(st.uptime_s)]]);
   $("sessions").replaceChildren(...st.sessions.map((s, i) => sessionCard(i, s, st.max_context)));
-  kv("hw", [["VRAM free", vm.total ? sep(vm.free) + " of " + sep(vm.total) + " MiB" : "-"],
-    ["K/V cells in VRAM", st.vram_cells ? sep(st.vram_cells) + " a session" : "-"]]);
+  kv("hw", (gp ? [["GPU", gp.name], ["VRAM used", sep(gp.mem_used_mib) + " of " + sep(gp.mem_total_mib) + " MiB"],
+    ["Load", gp.load_pct + "% (memory " + gp.mem_load_pct + "%)"], ["Power", gp.power_w.toFixed(1) + " W"],
+    ["Temperature", gp.temp_c + " °C"], ["Clocks", gp.sm_mhz + " MHz SM, " + gp.mem_mhz + " MHz memory"]]
+    : [["VRAM free", vm.total ? sep(vm.free) + " of " + sep(vm.total) + " MiB" : "-"]])
+    .concat([["K/V cells in VRAM", st.vram_cells ? sep(st.vram_cells) + " a session" : "-"]]));
   kv("eng", [["Model", st.model], ["Sessions", String(n)], ["Context", sep(st.max_context) + " cells a session"],
     ["Uptime", dur(st.uptime_s)]]);
   $("logs").replaceChildren(...st.lines.map((l) => { const d = el("div"); d.append(el("b", null,
     new Date(l.at_ms).toLocaleTimeString("en-GB")), l.text); return d; }));
-  $("foot").textContent = new Date().toLocaleTimeString("en-GB") + "  server live · decode " + gr.toFixed(0) +
+  $("foot").textContent = new Date().toLocaleTimeString("en-GB") + (down ? "  engine stopped" : "  server live") + " · decode " + gr.toFixed(0) +
     " tok/s · read " + sep(rr) + " tok/s · " + busy + "/" + n + " busy";
   $("foottot").textContent = sep(tot.requests) + " requests · " + k(tot.input) + " prompt · " + k(tot.output) + " output";
 }
@@ -344,7 +352,7 @@ function view(name) {
   if (name === "chat") loadList();
 }
 $("tab-console").onclick = () => view("console"); $("tab-requests").onclick = () => view("requests");
-$("tab-chat").onclick = () => view("chat");
+$("tab-chat").onclick = () => dashChat ? (location.href = dashChat) : view("chat");
 
 // chat
 let chat = null, busy = null;
