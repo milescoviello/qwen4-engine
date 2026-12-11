@@ -825,8 +825,12 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         I.embd.K = (int)t.shape[0];
         I.embd.rows = t.shape[1];
         I.embd_rb = t.bytes / (uint64_t)t.shape[1];
-        I.embd.d = dalloc<uint8_t>(t.bytes);
-        ck(cudaMemcpy(I.embd.d, I.f.data(t), t.bytes, cudaMemcpyHostToDevice), "token_embd");
+        // in mapped pinned host memory, not VRAM: a step reads only its tokens' rows (a few KB over the bus), and
+        // the half GB goes to K/V cells instead
+        void* h = nullptr;
+        ck(cudaHostAlloc(&h, t.bytes, cudaHostAllocMapped | cudaHostAllocWriteCombined), "token_embd");
+        std::memcpy(h, I.f.data(t), t.bytes);
+        ck(cudaHostGetDevicePointer(reinterpret_cast<void**>(&I.embd.d), h, 0), "token_embd");
         I.f.release(t);
     }
     I.head = I.load("output.weight");
