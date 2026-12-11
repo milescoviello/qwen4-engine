@@ -401,66 +401,79 @@ void op_ple_conv(const float* gv, const float* gvn, float* hist, const uint16_t*
 uint64_t argmax_scratch_floats(int rows) {
     return 2ull * rows * ARGMAX_PARTS;
 }
-// The TOPN largest of each row's part (ties to the lower index): block (row, part) of gridDim.y parts keeps a sorted
-// TOPN list a thread (so no candidate is lost), merges the lists in shared memory and writes (value, index) to
-// part[row][part][TOPN]; with pv / pi given it merges those lists instead (gridDim.y 1) into out.
 constexpr int TOPN = 32;
+__device__ __forceinline__ bool tbetter(float a, int ia, float b, int ib) {
+    return a > b || (a == b && ia < ib);
+}
+// x into the sorted list (best first), the last one dropped
+template <int P>
+__device__ __forceinline__ void tinsert(float (&v)[P], int (&ix)[P], float x, int xi) {
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+        if (tbetter(x, xi, v[j], ix[j])) {
+            const float tv = v[j];
+            const int ti = ix[j];
+            v[j] = x, ix[j] = xi, x = tv, xi = ti;
+        }
+}
+// The TOPN best of a warp's sorted per-lane lists into ov, oi: TOPN times the warp's best head, which its lane drops
+template <int P>
+__device__ __forceinline__ void warp_topn(float (&v)[P], int (&ix)[P], int lane, float* ov, int* oi) {
+    for (int k = 0; k < TOPN; ++k) {
+        float bv = v[0];
+        int bi = ix[0], bl = lane;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float xv = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int xi = __shfl_xor_sync(0xffffffffu, bi, o), xl = __shfl_xor_sync(0xffffffffu, bl, o);
+            if (tbetter(xv, xi, bv, bi)) bv = xv, bi = xi, bl = xl;
+        }
+        if (lane == 0) ov[k] = bv, oi[k] = bi;
+        if (lane == bl) {
+#pragma unroll
+            for (int j = 0; j + 1 < P; ++j) v[j] = v[j + 1], ix[j] = ix[j + 1];
+            v[P - 1] = -INFINITY, ix[P - 1] = INT_MAX;
+        }
+    }
+}
+// The TOPN largest of each row's part (ties to the lower index): block (row, part) of gridDim.y parts, at most
+// 256 x TOPK_PER values; each thread sorts its own, each warp takes its TOPN best, warp 0 the block's from the warps'
+// lists; (value, index) to part[row][part][TOPN]. With pv / pi given it takes those lists instead (gridDim.y 1).
+constexpr int TOPK_PER = 16;
 __global__ void __launch_bounds__(256)
     k_topn(const float* __restrict__ x, int n, const float* __restrict__ pv, const int* __restrict__ pi,
            float* __restrict__ ov, int* __restrict__ oi) {
-    extern __shared__ float cv[];  // 256 TOPN values, then their indices
-    int* ci = reinterpret_cast<int*>(cv + 256 * TOPN);
-    const int row = blockIdx.x, part = blockIdx.y, parts = gridDim.y, t = threadIdx.x;
-    float lv[TOPN];
-    int li[TOPN];
+    __shared__ float cv[8 * TOPN];
+    __shared__ int ci[8 * TOPN];
+    const int row = blockIdx.x, part = blockIdx.y, parts = gridDim.y, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    float lv[TOPK_PER];
+    int li[TOPK_PER];
 #pragma unroll
-    for (int j = 0; j < TOPN; ++j) lv[j] = -INFINITY, li[j] = INT_MAX;
-    auto push = [&](float v, int i) {
-        if (v < lv[TOPN - 1] || (v == lv[TOPN - 1] && i > li[TOPN - 1])) return;
-#pragma unroll
-        for (int j = 0; j < TOPN; ++j)
-            if (v > lv[j] || (v == lv[j] && i < li[j])) {
-                const float tv = lv[j];
-                const int ti = li[j];
-                lv[j] = v, li[j] = i, v = tv, i = ti;
-            }
-    };
+    for (int j = 0; j < TOPK_PER; ++j) lv[j] = -INFINITY, li[j] = INT_MAX;
     if (pv == nullptr) {
         const int64_t per = (n + parts - 1) / parts, b = (int64_t)part * per, e = min((int64_t)n, b + per);
-        for (int64_t i = b + t; i < e; i += 256) push(x[(int64_t)row * n + i], (int)i);
-    } else {
-        for (int i = t; i < n; i += 256) push(pv[(int64_t)row * n + i], pi[(int64_t)row * n + i]);
-    }
 #pragma unroll
-    for (int j = 0; j < TOPN; ++j) cv[t * TOPN + j] = lv[j], ci[t * TOPN + j] = li[j];
-    __syncthreads();
-    __shared__ float wv[8];
-    __shared__ int wp[8];
-    for (int k = 0; k < TOPN; ++k) {
-        float bv = -INFINITY;
-        int bi = INT_MAX, bp = -1;
-        for (int i = t; i < 256 * TOPN; i += 256)
-            if (cv[i] > bv || (cv[i] == bv && ci[i] < bi)) bv = cv[i], bi = ci[i], bp = i;
-        for (int o = 16; o > 0; o >>= 1) {
-            const float xv = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int xi = __shfl_xor_sync(0xffffffffu, bi, o), xp = __shfl_xor_sync(0xffffffffu, bp, o);
-            if (xv > bv || (xv == bv && xi < bi)) bv = xv, bi = xi, bp = xp;
+        for (int u = 0; u < TOPK_PER; ++u) {
+            const int64_t i = b + t + 256 * u;
+            if (i < e) tinsert(lv, li, x[(int64_t)row * n + i], (int)i);
         }
-        if ((t & 31) == 0) wv[t >> 5] = bv, wp[t >> 5] = bp;
-        __syncthreads();
-        if (t == 0) {
-            int best = 0;
-            for (int w = 1; w < 8; ++w)
-                if (wp[w] >= 0 && (wp[best] < 0 || wv[w] > wv[best] || (wv[w] == wv[best] && ci[wp[w]] < ci[wp[best]])))
-                    best = w;
-            const int at = wp[best];
-            const int64_t o = ((int64_t)row * parts + part) * TOPN + k;
-            ov[o] = at >= 0 ? cv[at] : -INFINITY;
-            oi[o] = at >= 0 ? ci[at] : INT_MAX;
-            if (at >= 0) cv[at] = -INFINITY, ci[at] = INT_MAX;
+    } else {
+#pragma unroll
+        for (int u = 0; u < TOPK_PER; ++u) {
+            const int i = t + 256 * u;
+            if (i < n) tinsert(lv, li, pv[(int64_t)row * n + i], pi[(int64_t)row * n + i]);
         }
-        __syncthreads();
     }
+    warp_topn(lv, li, lane, cv + w * TOPN, ci + w * TOPN);
+    __syncthreads();
+    if (w != 0) return;
+    float bv[8];
+    int bi[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) bv[j] = -INFINITY, bi[j] = INT_MAX;
+#pragma unroll
+    for (int u = 0; u < 8; ++u) tinsert(bv, bi, cv[lane + 32 * u], ci[lane + 32 * u]);
+    const int64_t o = ((int64_t)row * parts + part) * TOPN;
+    warp_topn(bv, bi, lane, ov + o, oi + o);
 }
 
 uint64_t topn_scratch_floats(int rows) {
@@ -469,12 +482,10 @@ uint64_t topn_scratch_floats(int rows) {
 void op_topn(const float* x, int n, int rows, float* scratch, float* vals, int32_t* ids, cudaStream_t st) {
     float* pv = scratch;
     int* pi = reinterpret_cast<int*>(scratch + (size_t)rows * ARGMAX_PARTS * TOPN);
-    constexpr size_t smem = 256 * TOPN * (sizeof(float) + sizeof(int));
-    static const bool attr =
-        cudaFuncSetAttribute(k_topn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess;
-    if (!attr) throw std::runtime_error("op_topn: cannot set the shared memory size");
-    k_topn<<<dim3(rows, ARGMAX_PARTS), 256, smem, st>>>(x, n, nullptr, nullptr, pv, pi);
-    k_topn<<<dim3(rows, 1), 256, smem, st>>>(nullptr, ARGMAX_PARTS * TOPN, pv, pi, vals, ids);
+    static_assert(ARGMAX_PARTS * TOPN <= 256 * TOPK_PER, "op_topn: the merge holds every part's list");
+    if ((n + ARGMAX_PARTS - 1) / ARGMAX_PARTS > 256 * TOPK_PER) throw std::runtime_error("op_topn: rows too long");
+    k_topn<<<dim3(rows, ARGMAX_PARTS), 256, 0, st>>>(x, n, nullptr, nullptr, pv, pi);
+    k_topn<<<dim3(rows, 1), 256, 0, st>>>(nullptr, ARGMAX_PARTS * TOPN, pv, pi, vals, ids);
     check("topn");
 }
 void op_argmax(const float* x, int n, int rows, float* scratch, int32_t* out, cudaStream_t st) {
