@@ -224,7 +224,7 @@ struct Engine::Impl {
     StepRows* rows_all = nullptr;
     HcChunkScratch hcc;
     MoeChunk mc;
-    cudaGraphExec_t chunk_graph = nullptr;
+    cudaGraphExec_t chunk_graph[Engine::kChunk / 64 + 1] = {};  // by chunk size / 64
 
     explicit Impl(const EngineOptions& o) : f(o.gguf), opt(o) {}
 
@@ -378,44 +378,42 @@ struct Engine::Impl {
         rows = rows_c + w;
     }
     // x [chunk][K] quantized a window at a time (int8, the chunk matmuls' input)
-    void chunk_fp16(const float* x, int K) { prep_h(x, Engine::kChunk, K, xh, st); }
+    void chunk_fp16(const float* x, int K, int C) { prep_h(x, C, K, xh, st); }
     // y = w . x over the chunk from the activations of the last chunk_quant (IQ4_XS, Q5_K: fp16 tensor cores, equal to
     // the window kernels up to rounding) or prep_bf16_chunk (BF16)
-    void chunk_apply(const Weight& w, float* y) {
+    void chunk_apply(const Weight& w, float* y, int C) {
         if (w.type == (int)TensorType::IQ4_XS)
-            mmh_iq4xs(w.d, w.rows, w.K, xh, CW, y, st);
+            mmh_iq4xs(w.d, w.rows, w.K, xh, C / MAXT, y, st);
         else if (w.type == (int)TensorType::IQ4_NL)
-            mmh_iq4nl(w.d, w.rows, w.K, xh, CW, y, st);
+            mmh_iq4nl(w.d, w.rows, w.K, xh, C / MAXT, y, st);
         else if (w.type == (int)TensorType::Q5_K)
-            mmh_q5k(w.d, w.rows, w.K, xh, CW, y, st);
+            mmh_q5k(w.d, w.rows, w.K, xh, C / MAXT, y, st);
         else if (w.type == (int)TensorType::BF16)
-            mmg_bf16(reinterpret_cast<const uint16_t*>(w.d), w.rows, w.K, xb_f, CW, y, bscr_c, st);
+            mmg_bf16(reinterpret_cast<const uint16_t*>(w.d), w.rows, w.K, xb_f, C / MAXT, y, bscr_c, st);
         else
             throw std::runtime_error("engine: a chunk matmul on an unsupported type");
     }
-    void chunk_gdn(Layer& l, int il) {
-        constexpr int C = Engine::kChunk;
-        chunk_fp16(mixed_c, NE);
-        prep_bf16_chunk(mixed_c, CW, NE, xb_f, st);
-        chunk_apply(l.qkvz, qkvz_c);
-        chunk_apply(l.ba, bab_c);
+    void chunk_gdn(Layer& l, int il, int C) {
+        chunk_fp16(mixed_c, NE, C);
+        prep_bf16_chunk(mixed_c, C / MAXT, NE, xb_f, st);
+        chunk_apply(l.qkvz, qkvz_c, C);
+        chunk_apply(l.ba, bab_c, C);
         op_gdn_conv(qkvz_c, conv_state[il], f32(l.conv), convout_c, Recur::Step, rows_all, slots, st);
         op_gdn_step(convout_c, bab_c, f32(l.dt), f32(l.a), S[il], gdo_c, Recur::Step, rows_all, slots, st);
         op_gdn_norm(gdo_c, qkvz_c, f32(l.snorm), C, st);
-        chunk_fp16(gdo_c, VH * HD);
-        chunk_apply(l.sout, proj_c);
+        chunk_fp16(gdo_c, VH * HD, C);
+        chunk_apply(l.sout, proj_c, C);
     }
-    void chunk_qsa(Layer& l, int il) {
-        chunk_fp16(mixed_c, NE);
-        prep_bf16_chunk(mixed_c, CW, NE, xb_f, st);
-        chunk_apply(l.wq, qg_c);
-        chunk_apply(l.wk, kk_c);
-        chunk_apply(l.wv, vv_c);
-        chunk_apply(l.iq, iqb_c);
-        chunk_apply(l.ik, ikb_c);
+    void chunk_qsa(Layer& l, int il, int C) {
+        chunk_fp16(mixed_c, NE, C);
+        prep_bf16_chunk(mixed_c, C / MAXT, NE, xb_f, st);
+        chunk_apply(l.wq, qg_c, C);
+        chunk_apply(l.wk, kk_c, C);
+        chunk_apply(l.wv, vv_c, C);
+        chunk_apply(l.iq, iqb_c, C);
+        chunk_apply(l.ik, ikb_c, C);
         // per token, so the whole chunk at once: norms and rope of k, the indexer query and q, and every k/v cell (a
         // window's attention reads only cells up to its own positions)
-        constexpr int C = Engine::kChunk;
         op_rms_heads(kk_c, AKV * AD, AD, AD, AKV, f32(l.kn), C, st);
         op_rope(kk_c, AKV * AD, AD, AKV, rows_all, C, st);
         op_store_kv(kk_c, vv_c, qs[il], rows_all, C, st);
@@ -424,20 +422,20 @@ struct Engine::Impl {
         op_rms_heads(qg_c, AH * 2 * AD, 2 * AD, AD, AH, f32(l.qn), C, st);
         op_rope(qg_c, AH * 2 * AD, 2 * AD, AH, rows_all, C, st);
         // the indexer's key ring and pools, its selection and the attention a window at a time
-        for (int w = 0; w < CW; ++w) {
+        for (int w = 0; w < C / MAXT; ++w) {
             const StepRows* R = rows_c + w;
             const size_t t0 = (size_t)w * MAXT;
             op_pool_keys(ikb_c + t0 * ID, f32(l.ikn), qs[il], R, MAXT, st);
             op_qsa_select(iqb_c + t0 * IH * ID, qs[il], R, MAXT, slots, st);
             op_attention(qg_c + t0 * AH * 2 * AD, qs[il], R, MAXT, slots, apart, attn_c + t0 * AH * AD, st);
         }
-        chunk_fp16(attn_c, AH * AD);
-        chunk_apply(l.wo, proj_c);
+        chunk_fp16(attn_c, AH * AD, C);
+        chunk_apply(l.wo, proj_c, C);
     }
     // a full chunk of one session, a layer at a time: the mixes, projections, GDN and MoE over the whole chunk (each
     // weight read once), PLE and the QSA kernels a 16-token window at a time; the last window's head
-    void chunk_body() {
-        constexpr int C = Engine::kChunk;
+    void chunk_body(int C) {
+        const int cw = C / MAXT;
         float *r0 = res, *m0 = mixed, *l0 = loinj, *p0 = ple_e;
         StepRows* s0 = rows;
         const int ntap = (int)opt.taps.size();
@@ -447,7 +445,7 @@ struct Engine::Impl {
             Layer& l = L[il];
             if (il > 0) op_hc_combine(res_c, moey_c, loinj_c + LR, (int)L[il - 1].hcfdi.rows, C, st);
             if (l.ple)
-                for (int w = 0; w < CW; ++w) {
+                for (int w = 0; w < cw; ++w) {
                     chunk_window(w);
                     ple(l, MAXT);
                 }
@@ -458,69 +456,72 @@ struct Engine::Impl {
                                      NE * sizeof(float), NE * sizeof(float), C, cudaMemcpyDeviceToDevice, st),
                    "tap");
             if (l.recr)
-                chunk_gdn(l, il);
+                chunk_gdn(l, il, C);
             else
-                chunk_qsa(l, il);
+                chunk_qsa(l, il, C);
             op_hc_combine(res_c, proj_c, loinj_c + LR, (int)l.hcadi.rows, C, st);
             hc_mix_chunk(res_c, f32(l.hcfn), reinterpret_cast<const uint16_t*>(l.hcfdi.d), (int)l.hcfdi.rows,
                          reinterpret_cast<const uint16_t*>(l.hcfup.d), C, hcc, loinj_c, mixed_c, st);
             moe_forward_chunk(l.moe, mixed_c, C, mc, moey_c, st);
         }
         // the whole-chunk mixes leave each token's inject logits at a stride of the matrix's rows
-        chunk_window(CW - 1);
+        chunk_window(cw - 1);
         const int fr = (int)L.back().hcfdi.rows;
-        op_hc_combine(res, moey_c + (size_t)(CW - 1) * MAXT * NE, loinj_c + (size_t)(CW - 1) * MAXT * fr + LR, fr, MAXT,
+        op_hc_combine(res, moey_c + (size_t)(cw - 1) * MAXT * NE, loinj_c + (size_t)(cw - 1) * MAXT * fr + LR, fr, MAXT,
                       st);
         hc(ohn, ohd, ohu, MAXT);
         matmul(head, mixed, MAXT, logits);
         res = r0, mixed = m0, loinj = l0, ple_e = p0, rows = s0;
     }
 
-    // one full chunk of session sl
-    void chunk(int sl, const int32_t* tokens) {
+    // a chunk of C tokens of session sl
+    void chunk(int sl, const int32_t* tokens, int C) {
         if (mode == Recur::Verify) throw std::runtime_error("engine: accept() the verified window before a prefill");
+        if (C < Engine::kMinChunk || C > Engine::kChunk || C % 64 != 0)
+            throw std::runtime_error("engine: a chunk is a multiple of 64 tokens, kMinChunk to kChunk");
         Session& se = ses[sl];
-        if (se.position + Engine::kChunk > opt.max_ctx) throw std::runtime_error("engine: past max_ctx");
-        host_need(sl, se.position + Engine::kChunk);
+        if (se.position + C > opt.max_ctx) throw std::runtime_error("engine: past max_ctx");
+        host_need(sl, se.position + C);
+        const int cw = C / MAXT;
         ChunkStage& c = cs[cstage];
         cstage ^= 1;
         ck(cudaEventSynchronize(c.copied), "chunk staging");
         se.window_start = se.position;
-        se.history.insert(se.history.end(), tokens, tokens + Engine::kChunk);
-        std::memcpy(c.tok, tokens, Engine::kChunk * sizeof(int32_t));
-        for (int w = 0; w < CW; ++w) {
+        se.history.insert(se.history.end(), tokens, tokens + C);
+        std::memcpy(c.tok, tokens, C * sizeof(int32_t));
+        for (int w = 0; w < cw; ++w) {
             StepRows& R = c.rows[w];
             R = StepRows{};
             R.T[sl] = MAXT;
             R.pos[sl] = se.position + w * MAXT;
-            R.ahead[sl] = Engine::kChunk - (w + 1) * MAXT;
+            R.ahead[sl] = C - (w + 1) * MAXT;
             for (int s = 0, r = 0; s < MAXS; ++s) R.r0[s] = r, r += R.T[s];
             for (int t = 0; t < MAXT; ++t) R.rpos[t] = R.pos[sl] + t, R.rslot[t] = sl;
             if (ple_table != nullptr) ple_rows(R, MAXT, c.ple + (size_t)w * MAXT * 16 * ple_rb);
         }
         *c.all = StepRows{};
-        c.all->T[sl] = Engine::kChunk;
+        c.all->T[sl] = C;
         c.all->pos[sl] = se.position;
         for (int s = 0, r = 0; s < MAXS; ++s) c.all->r0[s] = r, r += c.all->T[s];
-        ck(cudaMemcpyAsync(tok_c, c.tok, Engine::kChunk * sizeof(int32_t), cudaMemcpyHostToDevice, st), "tokens");
-        ck(cudaMemcpyAsync(rows_c, c.rows, CW * sizeof(StepRows), cudaMemcpyHostToDevice, st), "rows");
+        ck(cudaMemcpyAsync(tok_c, c.tok, C * sizeof(int32_t), cudaMemcpyHostToDevice, st), "tokens");
+        ck(cudaMemcpyAsync(rows_c, c.rows, cw * sizeof(StepRows), cudaMemcpyHostToDevice, st), "rows");
         ck(cudaMemcpyAsync(rows_all, c.all, sizeof(StepRows), cudaMemcpyHostToDevice, st), "rows");
         if (ple_table != nullptr)
-            ck(cudaMemcpyAsync(ple_raw_c, c.ple, (size_t)Engine::kChunk * 16 * ple_rb, cudaMemcpyHostToDevice, st),
-               "ple upload");
+            ck(cudaMemcpyAsync(ple_raw_c, c.ple, (size_t)C * 16 * ple_rb, cudaMemcpyHostToDevice, st), "ple upload");
         ck(cudaEventRecord(c.copied, st), "chunk staging");
-        if (chunk_graph == nullptr) {
+        cudaGraphExec_t& graph = chunk_graph[C / 64];
+        if (graph == nullptr) {
             cudaGraph_t g;
             ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
-            chunk_body();
+            chunk_body(C);
             ck(cudaStreamEndCapture(st, &g), "end capture");
-            ck(cudaGraphInstantiate(&chunk_graph, g, 0), "instantiate");
+            ck(cudaGraphInstantiate(&graph, g, 0), "instantiate");
             cudaGraphDestroy(g);
         }
-        ck(cudaGraphLaunch(chunk_graph, st), "chunk");
+        ck(cudaGraphLaunch(graph, st), "chunk");
         mode = Recur::Step;
         window_T = MAXT;
-        se.position += Engine::kChunk;
+        se.position += C;
         se.reached = std::max(se.reached, se.position);
     }
 
@@ -1073,9 +1074,9 @@ void Engine::argmax(int32_t* out) {
 const float* Engine::taps() const {
     return p_->tapbuf;
 }
-void Engine::prefill_chunk(int slot, const int32_t* tokens) {
+void Engine::prefill_chunk(int slot, const int32_t* tokens, int n) {
     if (slot < 0 || slot >= p_->slots) throw std::runtime_error("engine: no such session");
-    p_->chunk(slot, tokens);
+    p_->chunk(slot, tokens, n);
 }
 const float* Engine::chunk_taps() const {
     return p_->tap_c;
