@@ -1,4 +1,4 @@
-// q4mmv: correctness and speed of the IQ4_XS, Q5_K and Q6_K tensor-core matmuls on real weights.
+// q4mmv: correctness and speed of the IQ4_XS, IQ4_NL, Q5_K and Q6_K tensor-core matmuls on real weights.
 //   q4mmv MODEL.gguf [TENSOR]
 #include <cuda_runtime.h>
 
@@ -55,28 +55,33 @@ int main(int argc, char** argv) {
     std::printf("%-28s %8s %6s %3s %10s %10s %8s %6s\n", "tensor", "rows", "K", "T", "rel err", "us", "GB/s", "%862");
     for (const auto& name : names) {
         const q4::TensorInfo& t = f.need(name);
-        const bool q5 = t.type == q4::TensorType::Q5_K, q6 = t.type == q4::TensorType::Q6_K;
-        if (t.type != q4::TensorType::IQ4_XS && !q5 && !q6) {
-            std::printf("%s is not IQ4_XS, Q5_K or Q6_K\n", name.c_str());
+        const bool q5 = t.type == q4::TensorType::Q5_K, q6 = t.type == q4::TensorType::Q6_K,
+                   nl = t.type == q4::TensorType::IQ4_NL;
+        if (t.type != q4::TensorType::IQ4_XS && !q5 && !q6 && !nl) {
+            std::printf("%s is not IQ4_XS, IQ4_NL, Q5_K or Q6_K\n", name.c_str());
             continue;
         }
         const int K = (int)t.shape[0];
         int64_t n_out = 1;
         for (size_t d = 1; d < t.shape.size(); ++d) n_out *= t.shape[d];
-        const uint64_t rb = (uint64_t)(K / 256) * (q6 ? 210 : q5 ? 176 : 136);
+        const uint64_t rb = (uint64_t)(K / 256) * (q6 ? 210 : q5 ? 176 : nl ? 144 : 136);
         uint8_t* W;
         CK(cudaMalloc(&W, t.bytes));
         CK(cudaMemcpy(W, f.data(t), t.bytes, cudaMemcpyHostToDevice));
         uint8_t* Wt;
         CK(cudaMalloc(&Wt, (q6   ? q4::tiled_q6k_bytes(n_out, K)
                             : q5 ? q4::tiled_q5k_bytes(n_out, K)
+                            : nl ? q4::tiled_iq4nl_bytes(n_out, K)
                                  : q4::tiled_iq4xs_bytes(n_out, K))));
         if (q6)
             q4::tile_q6k(W, n_out, K, Wt, nullptr);
         else if (q5)
             q4::tile_q5k(W, n_out, K, Wt, nullptr);
+        else if (nl)
+            q4::tile_iq4nl(W, n_out, K, Wt, nullptr);
         else
             q4::tile_iq4xs(W, n_out, K, Wt, nullptr);
+        const auto mm = q6 ? q4::mmv_q6k : q5 ? q4::mmv_q5k : nl ? q4::mmv_iq4nl : q4::mmv_iq4xs;
         float *x, *y, *yr;
         CK(cudaMalloc(&x, 16 * (size_t)K * 4));
         CK(cudaMalloc(&y, 16 * (size_t)n_out * 4));
@@ -90,7 +95,7 @@ int main(int argc, char** argv) {
         for (int T : {1, 4, 8, 9, 16}) {
             {
                 q4::quantize_act(x, T, K, a, nullptr);
-                (q6 ? q4::mmv_q6k : q5 ? q4::mmv_q5k : q4::mmv_iq4xs)(Wt, n_out, K, a, y, nullptr);
+                mm(Wt, n_out, K, a, y, nullptr);
                 k_ref<<<(unsigned)((n_out + 7) / 8), 256>>>(W, (int)t.type, n_out, K, rb, x, T, yr);
                 CK(cudaDeviceSynchronize());
                 std::vector<float> h(T * (size_t)n_out), hr(T * (size_t)n_out);
@@ -106,9 +111,7 @@ int main(int argc, char** argv) {
                     den += (double)hr[i] * hr[i];
                 }
                 q4::quantize_act(x, T, K, a, nullptr);
-                const double us = q4bench::kernel_us([&](cudaStream_t st) {
-                    (q6 ? q4::mmv_q6k : q5 ? q4::mmv_q5k : q4::mmv_iq4xs)(Wt, n_out, K, a, y, st);
-                });
+                const double us = q4bench::kernel_us([&](cudaStream_t st) { mm(Wt, n_out, K, a, y, st); });
                 const double gbs = (double)t.bytes / (us * 1e3);
                 const double rel = std::sqrt(num / den), rms = std::sqrt(den / (double)h.size());
                 const bool ok = bad == 0 && rel <= max_rel && maxd <= 1e-3 * rms;

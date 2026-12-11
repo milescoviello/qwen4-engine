@@ -1,8 +1,8 @@
 # qwen4-engine: design
 
-A decode engine for one model on one GPU: Qwen4-35B-A3B Heretic (IQ4_XS GGUF) on the RTX 5090 Laptop GPU (sm_120, 82
-SMs, 24 GB). Goals: about 600 tok/s on code in one session with a 1M window, and 1000 tok/s in all for four sessions of
-262k, with output equal to the current engine (Strata) up to rounding.
+A decode engine for one model on one GPU: Qwen4-35B-A3B (an uncensored fine-tune, IQ4_NL or IQ4_XS GGUF) on the RTX 5090
+Laptop GPU (sm_120, 82 SMs, 24 GB). Goals: about 600 tok/s on code in one session with a 1M window, and 1000 tok/s in
+all for four sessions of 262k, with output equal to the current engine (Strata) up to rounding.
 
 ## Requirements
 
@@ -14,7 +14,8 @@ SMs, 24 GB). Goals: about 600 tok/s on code in one session with a 1M window, and
   pass drafts every session's block (up to 32 rows) the same way.
 - Drafter: any precision, tuning or retraining; it never changes the output.
 - Server in Rust: Anthropic Messages and OpenAI chat completions, streaming, tool calls, thinking on/off, caching.
-- Weights: the Heretic IQ4_XS GGUF as published; Strata on the same file is the token-for-token check.
+- Weights: the 4-bit matrices IQ4_NL (an fp16 scale per 32 weights) or IQ4_XS (a 6-bit scale per 32 under an fp16
+  one per 256), quantized with an imatrix from a Q8_0 or BF16 release; llama.cpp on the same file is the oracle.
 - Images: the vision tower (mmproj BF16).
 - Becomes the serving default only when it beats Strata on both benchmarks and passes KL, recall and refusal checks.
 
@@ -84,10 +85,10 @@ Strata direct engine, code prompt, 1024 greedy tokens: 319 rounds, window 4.3 to
 | Dense weights (qkv/gate, out, q/k/v/o, routers, shared experts, indexer) | 1.05 |
 | Hyper-connection matrices (BF16) | 0.68 |
 | Output head (Q6_K) | 0.42 |
-| Routed experts: ~28 distinct per layer x 40 x 1.67 MB (IQ4_XS) | 1.87 |
+| Routed experts: ~28 distinct per layer x 40 x 1.77 MB (IQ4_NL; 1.67 MB IQ4_XS) | 1.98 |
 | GDN state read + write (30 x 2 x 2.1 MB) | 0.13 |
 | Drafter (Q8_0) | ~0.5 |
-| Total | ~4.7 |
+| Total | ~4.8 |
 
 At the card's measured 862 GB/s: 5.4 ms. At 92% of it: 5.9 ms.
 
@@ -108,8 +109,8 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
 - One persistent cooperative kernel per layer (or per layer half: attention side, MLP side), all SMs, grid-wide
   barriers between phases. Weights for the next phase are prefetched into L2 / shared memory while the current phase
   finishes, so the memory system never idles at a phase boundary.
-- GEMV-style phases split by output rows across all SMs, IQ4_XS / Q5_K / Q6_K decode in registers, activations in
-  shared memory (T x 2048 floats = 72 KB at T = 9).
+- GEMV-style phases split by output rows across all SMs, IQ4_NL / IQ4_XS / Q5_K / Q6_K decode in registers,
+  activations in shared memory (T x 2048 floats = 72 KB at T = 9).
 - Experts: the router's top-8 per token, union per layer, one work list; each SM streams whole experts
   (gate+up then down) so expert bytes are read once.
 - Hyper-connection mix: one cooperative kernel, two grid barriers. The down/inject projection runs on res * norm

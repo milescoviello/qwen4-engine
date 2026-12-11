@@ -62,6 +62,7 @@ struct Shared {
     }
 };
 
+template <class F>
 __global__ void __cluster_dims__(kC, 1, 1) __launch_bounds__(32 * kWarps, 2) k_expert(Args a) {
     __shared__ float gu[16][kGuRows];                   // [token][gate 128 | up 128]
     __shared__ __align__(16) uint2 act[2 * kNsF * 32];  // the down activations, both token planes
@@ -80,7 +81,7 @@ __global__ void __cluster_dims__(kC, 1, 1) __launch_bounds__(32 * kWarps, 2) k_e
             const int64_t tile0 =
                 mat * (2 * kExpertFF / 8) + (t0 < 16 ? c * 16 + t0 : kExpertFF / 8 + c * 16 + t0 - 16);
             float acc[NT][4] = {};
-            hgemm::tile_sums_h<hgemm::HIq4, NT>(a.gate_up, tile0, kHidden / 256, g, lane, acc);
+            hgemm::tile_sums_h<F, NT>(a.gate_up, tile0, kHidden / 256, g, lane, acc);
 #pragma unroll
             for (int j = 0; j < NT; ++j)
 #pragma unroll
@@ -122,7 +123,7 @@ __global__ void __cluster_dims__(kC, 1, 1) __launch_bounds__(32 * kWarps, 2) k_e
         const int t0 = warp * 8 + pass * NT;
         const int64_t tile0 = mat * (kHidden / 8) + c * (kDnRows / 8) + t0;
         float acc[NT][4] = {};
-        hgemm::tile_sums_h<hgemm::HIq4, NT>(a.down, tile0, kExpertFF / 256, sh, lane, acc);
+        hgemm::tile_sums_h<F, NT>(a.down, tile0, kExpertFF / 256, sh, lane, acc);
 #pragma unroll
         for (int j = 0; j < NT; ++j)
 #pragma unroll
@@ -138,7 +139,11 @@ __global__ void __cluster_dims__(kC, 1, 1) __launch_bounds__(32 * kWarps, 2) k_e
 
 void experts_chunk(const MoeWeights& w, const uint2* xh, const int* mat, const int* count, const int* ntok,
                    const int* tok, const int* pair, int max_slots, float* out, cudaStream_t st) {
-    k_expert<<<max_slots * kC, 32 * kWarps, 0, st>>>(Args{w.gate_up, w.down, xh, mat, count, ntok, tok, pair, out});
+    const Args a{w.gate_up, w.down, xh, mat, count, ntok, tok, pair, out};
+    if (w.nl)
+        k_expert<hgemm::HIq4Nl><<<max_slots * kC, 32 * kWarps, 0, st>>>(a);
+    else
+        k_expert<hgemm::HIq4><<<max_slots * kC, 32 * kWarps, 0, st>>>(a);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("experts_chunk: ") + cudaGetErrorString(e));
 }

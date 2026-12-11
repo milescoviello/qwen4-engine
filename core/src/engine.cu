@@ -45,7 +45,7 @@ P* dalloc(size_t n) {
     return p;
 }
 
-/// A matrix ready for its kernel: tiled for IQ4_XS / Q5_K / Q6_K, as stored for BF16 and F32.
+/// A matrix ready for its kernel: tiled for IQ4_XS / IQ4_NL / Q5_K / Q6_K, as stored for BF16 and F32.
 struct Weight {
     int type = -1;
     uint8_t* d = nullptr;
@@ -189,13 +189,16 @@ struct Engine::Impl {
         uint8_t* raw = dalloc<uint8_t>(t.bytes);
         ck(cudaMemcpy(raw, f.data(t), t.bytes, cudaMemcpyHostToDevice), name.c_str());
         f.release(t);
-        if (t.type == TensorType::IQ4_XS || t.type == TensorType::Q5_K || t.type == TensorType::Q6_K) {
-            const uint64_t bytes = t.type == TensorType::IQ4_XS ? tiled_iq4xs_bytes(w.rows, w.K)
-                                   : t.type == TensorType::Q5_K ? tiled_q5k_bytes(w.rows, w.K)
-                                                                : tiled_q6k_bytes(w.rows, w.K);
+        if (int8_input(w)) {
+            const uint64_t bytes = t.type == TensorType::IQ4_XS   ? tiled_iq4xs_bytes(w.rows, w.K)
+                                   : t.type == TensorType::IQ4_NL ? tiled_iq4nl_bytes(w.rows, w.K)
+                                   : t.type == TensorType::Q5_K   ? tiled_q5k_bytes(w.rows, w.K)
+                                                                  : tiled_q6k_bytes(w.rows, w.K);
             w.d = dalloc<uint8_t>(bytes);
             if (t.type == TensorType::IQ4_XS)
                 tile_iq4xs(raw, w.rows, w.K, w.d, st);
+            else if (t.type == TensorType::IQ4_NL)
+                tile_iq4nl(raw, w.rows, w.K, w.d, st);
             else if (t.type == TensorType::Q5_K)
                 tile_q5k(raw, w.rows, w.K, w.d, st);
             else
@@ -214,7 +217,11 @@ struct Engine::Impl {
     const float* f32(const Weight& w) const { return reinterpret_cast<const float*>(w.d); }
 
     static bool int8_input(const Weight& w) {
-        return w.type == (int)TensorType::IQ4_XS || w.type == (int)TensorType::Q5_K || w.type == (int)TensorType::Q6_K;
+        return w.type == (int)TensorType::IQ4_XS || w.type == (int)TensorType::IQ4_NL ||
+               w.type == (int)TensorType::Q5_K || w.type == (int)TensorType::Q6_K;
+    }
+    static bool four_bit(const Weight& w) {
+        return w.type == (int)TensorType::IQ4_XS || w.type == (int)TensorType::IQ4_NL;
     }
     // the window's activations in the form w's kernel reads (qa for the int8 kernels, ba for BF16)
     void prep(const Weight& w, const float* x, int T, cudaStream_t s) {
@@ -229,6 +236,8 @@ struct Engine::Impl {
     void apply(const Weight& w, float* y, cudaStream_t s) {
         if (w.type == (int)TensorType::IQ4_XS)
             mmv_iq4xs(w.d, w.rows, w.K, qa, y, s);
+        else if (w.type == (int)TensorType::IQ4_NL)
+            mmv_iq4nl(w.d, w.rows, w.K, qa, y, s);
         else if (w.type == (int)TensorType::Q5_K)
             mmv_q5k(w.d, w.rows, w.K, qa, y, s);
         else if (w.type == (int)TensorType::Q6_K)
@@ -261,7 +270,9 @@ struct Engine::Impl {
         if (down.type != (int)TensorType::BF16 || up.type != (int)TensorType::BF16)
             throw std::runtime_error("engine: hyper-connection matrices must be BF16");
         HcProj p;
-        if (proj != nullptr) p = HcProj{proj->d, proj->K, qa.frag, qa.scale, loinj + LR, inj_stride};
+        if (proj != nullptr)
+            p = HcProj{
+                proj->d, proj->K, qa.frag, qa.scale, loinj + LR, inj_stride, proj->type == (int)TensorType::IQ4_NL};
         const HcMoeSum m{ms.down, ms.topw, ms.slot_of, ms.shw, ms.count, loinj + LR, moe_inj_stride};
         hc_mix(res, f32(norm), reinterpret_cast<const uint16_t*>(down.d), (int)down.rows,
                reinterpret_cast<const uint16_t*>(up.d), T, hcs, loinj, mixed, proj ? &p : nullptr,
@@ -324,6 +335,8 @@ struct Engine::Impl {
     void chunk_apply(const Weight& w, float* y) {
         if (w.type == (int)TensorType::IQ4_XS)
             mmh_iq4xs(w.d, w.rows, w.K, xh, CW, y, st);
+        else if (w.type == (int)TensorType::IQ4_NL)
+            mmh_iq4nl(w.d, w.rows, w.K, xh, CW, y, st);
         else if (w.type == (int)TensorType::Q5_K)
             mmh_q5k(w.d, w.rows, w.K, xh, CW, y, st);
         else if (w.type == (int)TensorType::BF16)
@@ -691,15 +704,15 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             l.a = I.load(b + "ssm_a");
             l.snorm = I.load(b + "ssm_norm.weight");
             l.sout = I.load(b + "ssm_out.weight");
-            if (l.sout.type != (int)TensorType::IQ4_XS || l.sout.rows != NE)
-                throw std::runtime_error("engine: the mix runs ssm_out as IQ4_XS with 2048 rows: " + b);
+            if (!Impl::four_bit(l.sout) || l.sout.rows != NE)
+                throw std::runtime_error("engine: the mix runs ssm_out as IQ4_XS or IQ4_NL with 2048 rows: " + b);
         } else {
             l.wq = I.load(b + "attn_q.weight");
             l.wk = I.load(b + "attn_k.weight");
             l.wv = I.load(b + "attn_v.weight");
             l.wo = I.load(b + "attn_output.weight");
-            if (l.wo.type != (int)TensorType::IQ4_XS || l.wo.rows != NE)
-                throw std::runtime_error("engine: the mix runs attn_output as IQ4_XS with 2048 rows: " + b);
+            if (!Impl::four_bit(l.wo) || l.wo.rows != NE)
+                throw std::runtime_error("engine: the mix runs attn_output as IQ4_XS or IQ4_NL with 2048 rows: " + b);
             l.qn = I.load(b + "attn_q_norm.weight");
             l.kn = I.load(b + "attn_k_norm.weight");
             l.iq = I.load(b + "indexer.q_proj.weight");
@@ -729,6 +742,14 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             return d;
         };
         MoeRaw mr{};
+        {
+            const TensorType et = I.f.need(b + "ffn_gate_exps.weight").type;
+            for (const char* n : {"ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_shexp.weight",
+                                  "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
+                if (I.f.need(b + n).type != et || (et != TensorType::IQ4_XS && et != TensorType::IQ4_NL))
+                    throw std::runtime_error("engine: the experts of " + b + " are not all IQ4_XS or all IQ4_NL");
+            mr.nl = et == TensorType::IQ4_NL;
+        }
         uint8_t* g = raw("ffn_gate_exps.weight");
         uint8_t* u = raw("ffn_up_exps.weight");
         uint8_t* dn = raw("ffn_down_exps.weight");

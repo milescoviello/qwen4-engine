@@ -1,4 +1,4 @@
-// The fp16 chunk matmul for IQ4_XS weights (mmh.cuh) and the windows' fp16 activations.
+// The fp16 chunk matmul for IQ4_XS and IQ4_NL weights (mmh.cuh) and the windows' fp16 activations.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -37,6 +37,10 @@ void prep_h(const float* x, int T, int K, uint2* frag, cudaStream_t st) {
 
 void mmh_iq4xs(const uint8_t* W, int64_t rows, int K, const uint2* frag, int nwin, float* y, cudaStream_t st) {
     hgemm::launch<hgemm::HIq4, 8>(W, rows, K, frag, nwin, y, st, "mmh iq4xs");
+}
+
+void mmh_iq4nl(const uint8_t* W, int64_t rows, int K, const uint2* frag, int nwin, float* y, cudaStream_t st) {
+    hgemm::launch<hgemm::HIq4Nl, 8>(W, rows, K, frag, nwin, y, st, "mmh iq4nl");
 }
 
 }  // namespace q4

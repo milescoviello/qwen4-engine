@@ -13,6 +13,7 @@ namespace q4 {
 namespace {
 
 using i8::Iq4Fmt;
+using i8::Iq4NlFmt;
 using i8::kIq4Tile;
 using i8::kQ8Tile;
 using i8::Q8Fmt;
@@ -90,6 +91,35 @@ __global__ void k_tile_iq4xs(const uint8_t* __restrict__ src, int64_t n_out, int
     if (c == 0)
         *reinterpret_cast<uint2*>(t + 1024 + 8 * n) =
             row < n_out ? *reinterpret_cast<const uint2*>(s) : make_uint2(0, 0);
+}
+
+// Tiled IQ4_NL: the codes as tiled IQ4_XS (from 18-byte blocks: fp16 d, 16 code bytes), then 16 B a row of its 8 block
+// scales
+__global__ void k_tile_iq4nl(const uint8_t* __restrict__ src, int64_t n_out, int nsb, uint8_t* __restrict__ dst) {
+    const int64_t tile = blockIdx.x;
+    const int sb = blockIdx.y, lane = threadIdx.x, n = lane >> 2, c = lane & 3;
+    const int64_t row = tile * 8 + n;
+    const uint8_t* s = src + ((uint64_t)row * nsb + sb) * 8 * 18;
+    uint8_t* t = dst + ((uint64_t)tile * nsb + sb) * i8::kIq4NlTile;
+    uint32_t w[8];
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+        const uint8_t* q = s + 18 * ib + 2 + 4 * c;
+        w[ib] = row < n_out
+                    ? iq4_selectors((uint32_t)q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24)
+                    : 0u;
+    }
+    uint4* q = reinterpret_cast<uint4*>(t + 32 * lane);
+    q[0] = make_uint4(w[0], w[1], w[2], w[3]);
+    q[1] = make_uint4(w[4], w[5], w[6], w[7]);
+    if (c < 2) {  // lanes c 0, 1 of row n: its scales of blocks 4c .. 4c + 3
+        uint16_t d[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            d[k] = row < n_out ? (uint16_t)(s[18 * (4 * c + k)] | s[18 * (4 * c + k) + 1] << 8) : 0;
+        *reinterpret_cast<uint2*>(t + 1024 + 16 * n + 8 * c) =
+            make_uint2((uint32_t)d[0] | (uint32_t)d[1] << 16, (uint32_t)d[2] | (uint32_t)d[3] << 16);
+    }
 }
 
 __global__ void k_tile_q8(const uint8_t* __restrict__ src, int64_t n_out, int nsb, uint8_t* __restrict__ dst) {
@@ -263,6 +293,25 @@ void mmv_int8(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, co
     } else {
         launch_int8<F, 2, 4>(W, rows, K, a, y, b, n_slots, st);
     }
+}
+
+uint64_t tiled_iq4nl_bytes(int64_t n_out, int K) {
+    return (uint64_t)((n_out + 7) / 8) * (K / 256) * Iq4NlFmt::kTile;
+}
+
+void tile_iq4nl(const uint8_t* src, int64_t n_out, int K, uint8_t* dst, cudaStream_t st) {
+    if (K % 256 != 0) throw std::runtime_error("tile_iq4nl: K must be a multiple of 256");
+    k_tile_iq4nl<<<dim3((unsigned)((n_out + 7) / 8), (unsigned)(K / 256)), 32, 0, st>>>(src, n_out, K / 256, dst);
+    check("tile");
+}
+
+void mmv_iq4nl(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st) {
+    mmv_iq4nl_batch(W, n_out, K, a, y, MmvBatch{}, 1, st);
+}
+
+void mmv_iq4nl_batch(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                     cudaStream_t st) {
+    mmv_int8<Iq4NlFmt>(W, rows, K, a, y, b, n_slots, st);
 }
 
 void mmv_iq4xs(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st) {

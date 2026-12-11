@@ -33,12 +33,18 @@ void quantize_act_batch(const float* x, int T, int K, QAct& a, const int* count,
                         bool swiglu, cudaStream_t st);
 
 uint64_t tiled_iq4xs_bytes(int64_t n_out, int K);
+/// IQ4_NL: the codes as tiled IQ4_XS, then each row's fp16 block scales; mmv_iq4nl(_batch) as mmv_iq4xs(_batch).
+uint64_t tiled_iq4nl_bytes(int64_t n_out, int K);
+void tile_iq4nl(const uint8_t* src, int64_t n_out, int K, uint8_t* dst, cudaStream_t st);
 /// Reorders an IQ4_XS matrix into the tile layout mmv_iq4xs reads (same bytes).
 void tile_iq4xs(const uint8_t* src, int64_t n_out, int K, uint8_t* dst, cudaStream_t st);
 /// y[t][o] = W[o] . x[t] for a tiled W; n_out a multiple of 16.
 void mmv_iq4xs(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st);
 /// `rows` is one matrix's row count; the tensor holds the matrices back to back in tile layout.
 void mmv_iq4xs_batch(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                     cudaStream_t st);
+void mmv_iq4nl(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st);
+void mmv_iq4nl_batch(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
                      cudaStream_t st);
 
 uint64_t tiled_q8_bytes(int64_t n_out, int K);
