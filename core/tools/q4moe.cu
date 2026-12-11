@@ -26,12 +26,13 @@
 struct Host {
     const uint8_t* p;
     uint64_t row_bytes;
+    int type;
 };
 
 static double dot_row(const Host& m, int64_t row, const std::vector<double>& x) {
     const uint8_t* r = m.p + row * m.row_bytes;
     double a = 0;
-    for (size_t i = 0; i < x.size(); ++i) a += (double)q4::q4_elem(q4::T_IQ4_XS, r, (int64_t)i) * x[i];
+    for (size_t i = 0; i < x.size(); ++i) a += (double)q4::q4_elem(m.type, r, (int64_t)i) * x[i];
     return a;
 }
 
@@ -60,18 +61,21 @@ int main(int argc, char** argv) {
     raw.sh_down = up("ffn_down_shexp.weight");
     raw.router = reinterpret_cast<const float*>(up("ffn_gate_inp.weight"));
     raw.sh_router = reinterpret_cast<const float*>(up("ffn_gate_inp_shexp.weight"));
+    const int wtype = (int)f.need(b + "ffn_gate_exps.weight").type;
+    raw.nl = wtype == q4::T_IQ4_NL;
+    const uint64_t sb = raw.nl ? 8 * 18 : 136;  // bytes of 256 values
     cudaStream_t st;
     CK(cudaStreamCreate(&st));
     q4::MoeWeights w = q4::moe_prepare(raw, st);
     for (void* p : raws) cudaFree(p);
     const float* hr = reinterpret_cast<const float*>(f.data(f.need(b + "ffn_gate_inp.weight")));
     const float* hsg = reinterpret_cast<const float*>(f.data(f.need(b + "ffn_gate_inp_shexp.weight")));
-    const Host G{f.data(f.need(b + "ffn_gate_exps.weight")), 2048 / 256 * 136};
-    const Host U{f.data(f.need(b + "ffn_up_exps.weight")), 2048 / 256 * 136};
-    const Host D{f.data(f.need(b + "ffn_down_exps.weight")), 512 / 256 * 136};
-    const Host SG{f.data(f.need(b + "ffn_gate_shexp.weight")), 2048 / 256 * 136};
-    const Host SU{f.data(f.need(b + "ffn_up_shexp.weight")), 2048 / 256 * 136};
-    const Host SD{f.data(f.need(b + "ffn_down_shexp.weight")), 512 / 256 * 136};
+    const Host G{f.data(f.need(b + "ffn_gate_exps.weight")), 2048 / 256 * sb, wtype};
+    const Host U{f.data(f.need(b + "ffn_up_exps.weight")), 2048 / 256 * sb, wtype};
+    const Host D{f.data(f.need(b + "ffn_down_exps.weight")), 512 / 256 * sb, wtype};
+    const Host SG{f.data(f.need(b + "ffn_gate_shexp.weight")), 2048 / 256 * sb, wtype};
+    const Host SU{f.data(f.need(b + "ffn_up_shexp.weight")), 2048 / 256 * sb, wtype};
+    const Host SD{f.data(f.need(b + "ffn_down_shexp.weight")), 512 / 256 * sb, wtype};
 
     const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
     const double max_rel = std::getenv("Q4_MAX_REL") ? std::atof(std::getenv("Q4_MAX_REL")) : 1e-4;
@@ -137,7 +141,7 @@ int main(int argc, char** argv) {
         }
         const double us = q4bench::kernel_us([&](cudaStream_t s2) { q4::moe_forward(w, x, T, s, y, s2); });
         const double rel = std::sqrt(num / den);
-        const double bytes = nu * 3.0 * 512 * 2048 * 136 / 256 + 257.0 * 2048 * 4;
+        const double bytes = nu * 3.0 * 512 * 2048 * sb / 256 + 257.0 * 2048 * 4;
         const bool ok = bad == 0 && route_diff == 0 && rel <= max_rel;
         failures += !ok;
         std::printf("%3d %8d %8d %10.2e %10.1f %8.1f %7.0f%%%s\n", T, nu, route_diff, rel, us, bytes / (us * 1e3),
@@ -184,7 +188,7 @@ int main(int argc, char** argv) {
         for (int e : kt) used[e] = 1;
         const int nu = std::accumulate(used.begin(), used.end(), 0) + 1;
         const double wus = q4bench::kernel_us(windows), cus = q4bench::kernel_us(chunk);
-        const double bytes = nu * 3.0 * 512 * 2048 * 136 / 256 + 257.0 * 2048 * 4 * ((n + 15) / 16);
+        const double bytes = nu * 3.0 * 512 * 2048 * sb / 256 + 257.0 * 2048 * 4 * ((n + 15) / 16);
         failures += !ok;
         std::printf("%5d %8d %5.1e/%5.1e %12.1f %10.1f %8.1f %7.0f%%%s\n", n, nu, rel, worst, wus, cus,
                     bytes / (cus * 1e3), 100.0 * bytes / (cus * 1e3) / 862.0, ok ? "" : "  FAIL");

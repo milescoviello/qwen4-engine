@@ -9,7 +9,7 @@
 namespace q4::i8 {
 
 // bytes per (8-row tile, super-block of 256) of the tiled formats
-constexpr int kIq4Tile = 1088, kQ8Tile = 2176;
+constexpr int kIq4Tile = 1088, kIq4NlTile = 1152, kQ8Tile = 2176;
 
 // A tiled word holds the 4-bit codes of k = 4c..4c+3 in its low half and of k = 4c+16..4c+19 in its high half, one
 // per nibble, so each half is a byte_perm selector into the 16-entry IQ4_NL codebook (bit 3 picks the upper 8).
@@ -58,6 +58,40 @@ struct Iq4Fmt {
     template <int NT>
     __device__ static float2 scales(const Slab<NT>& s, int j, int ib) {
         return make_float2(sub_scale(s.h[j].x, s.h[j].y, ib), sub_scale(s.h[j].z, s.h[j].w, ib));
+    }
+};
+
+// Tiled IQ4_NL: the codes as tiled IQ4_XS, then each row's 8 block scales (fp16, 16 B a row): lane (n, c) reads those
+// of rows 2c and 2c + 1.
+struct Iq4NlFmt {
+    static constexpr int kTile = kIq4NlTile;
+    template <int NT>
+    struct Slab {
+        uint4 q[NT][2];
+        uint4 h[NT][2];  // the 8 scales of rows 2c and 2c + 1
+    };
+    template <int NT>
+    __device__ static void load(Slab<NT>& s, const uint8_t* __restrict__ W, int64_t tile0, int nsb, int sb, int lane) {
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            const uint8_t* t = W + ((uint64_t)(tile0 + j) * nsb + sb) * kTile;
+            s.q[j][0] = __ldg(reinterpret_cast<const uint4*>(t + 32 * lane));
+            s.q[j][1] = __ldg(reinterpret_cast<const uint4*>(t + 32 * lane) + 1);
+            s.h[j][0] = __ldg(reinterpret_cast<const uint4*>(t + 1024 + 32 * (lane & 3)));
+            s.h[j][1] = __ldg(reinterpret_cast<const uint4*>(t + 1024 + 32 * (lane & 3)) + 1);
+        }
+    }
+    template <int NT>
+    __device__ static int2 codes(const Slab<NT>& s, int j, int ib) {
+        return iq4_lut(word(s.q[j][ib >> 2], ib & 3));
+    }
+    template <int NT>
+    __device__ static float2 scales(const Slab<NT>& s, int j, int ib) {
+        auto at = [ib](const uint4& v) {
+            const uint32_t w = word(v, ib >> 1);
+            return __half2float(__ushort_as_half((unsigned short)((ib & 1) ? w >> 16 : w & 0xFFFFu)));
+        };
+        return make_float2(at(s.h[j][0]), at(s.h[j][1]));
     }
 };
 

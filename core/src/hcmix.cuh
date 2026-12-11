@@ -14,7 +14,8 @@ struct HcScratch {
     uint4* lf = nullptr;    // silu(lo / 4) as bf16 fragments
 };
 
-/// A projection the mix runs first: y = w . x over the window (w tiled IQ4_XS, 2048 rows of K; x its int8 input),
+/// A projection the mix runs first: y = w . x over the window (w tiled IQ4_XS, or IQ4_NL with nl; 2048 rows of K; x its
+/// int8 input),
 /// added into the streams as res[t][s][i] += 2 sigmoid(inj[t][s] / 4) y[t][i] (inj rows of inj_stride).
 struct HcProj {
     const uint8_t* w = nullptr;
@@ -23,6 +24,7 @@ struct HcProj {
     const float4* scale = nullptr;
     const float* inj = nullptr;
     int inj_stride = 0;
+    bool nl = false;
 };
 
 /// The MoE phase's last sum the mix runs first instead: y[t] = sum_k topw[t][k] down[slot_of[t][k]][t] + shw[t]

@@ -1,6 +1,6 @@
-// q4mmg: the chunk matmuls against the window matmuls on real weights over many windows: IQ4_XS and Q5_K (fp16 tensor
-// cores) equal up to rounding, BF16 and the mixes equal for each window; and the speed of both. With Q4_PERTURB one
-// output is changed.
+// q4mmg: the chunk matmuls against the window matmuls on real weights over many windows: IQ4_XS, IQ4_NL and Q5_K (fp16
+// tensor cores) equal up to rounding, BF16 and the mixes equal for each window; and the speed of both. With Q4_PERTURB
+// one output is changed.
 //   q4mmg MODEL.gguf
 #include <cuda_runtime.h>
 
@@ -43,18 +43,22 @@ int main(int argc, char** argv) {
     for (const char* name :
          {"blk.0.ssm_out.weight", "blk.3.attn_q.weight", "blk.0.ffn_down_shexp.weight", "blk.0.attn_qkv_gate.weight"}) {
         const q4::TensorInfo& t = f.need(name);
-        const bool q5 = t.type == q4::TensorType::Q5_K;
-        if (!q5 && t.type != q4::TensorType::IQ4_XS)
-            throw std::runtime_error(std::string(name) + ": not IQ4_XS or Q5_K");
+        const bool q5 = t.type == q4::TensorType::Q5_K, nl = t.type == q4::TensorType::IQ4_NL;
+        if (!q5 && !nl && t.type != q4::TensorType::IQ4_XS)
+            throw std::runtime_error(std::string(name) + ": not IQ4_XS, IQ4_NL or Q5_K");
         const int K = (int)t.shape[0];
-        const int64_t rows = (int64_t)(t.bytes / (K / 256 * (q5 ? 176 : 136)));
-        const uint64_t wbytes = q5 ? q4::tiled_q5k_bytes(rows, K) : q4::tiled_iq4xs_bytes(rows, K);
+        const int64_t rows = (int64_t)(t.bytes / (K / 256 * (q5 ? 176 : nl ? 144 : 136)));
+        const uint64_t wbytes = q5   ? q4::tiled_q5k_bytes(rows, K)
+                                : nl ? q4::tiled_iq4nl_bytes(rows, K)
+                                     : q4::tiled_iq4xs_bytes(rows, K);
         uint8_t *raw, *W;
         CK(cudaMalloc(&raw, t.bytes));
         CK(cudaMemcpy(raw, f.data(t), t.bytes, cudaMemcpyHostToDevice));
         CK(cudaMalloc(&W, wbytes));
         if (q5)
             q4::tile_q5k(raw, rows, K, W, nullptr);
+        else if (nl)
+            q4::tile_iq4nl(raw, rows, K, W, nullptr);
         else
             q4::tile_iq4xs(raw, rows, K, W, nullptr);
         CK(cudaDeviceSynchronize());
@@ -85,6 +89,8 @@ int main(int argc, char** argv) {
                 q4::QAct q{frag + w * fw, scale + w * sw, 16, K};
                 if (q5)
                     q4::mmv_q5k(W, rows, K, q, yw + (size_t)w * 16 * rows, s);
+                else if (nl)
+                    q4::mmv_iq4nl(W, rows, K, q, yw + (size_t)w * 16 * rows, s);
                 else
                     q4::mmv_iq4xs(W, rows, K, q, yw + (size_t)w * 16 * rows, s);
             }
@@ -92,6 +98,8 @@ int main(int argc, char** argv) {
         auto chunk = [&](cudaStream_t s) {
             if (q5)
                 q4::mmh_q5k(W, rows, K, half, nwin, yc, s);
+            else if (nl)
+                q4::mmh_iq4nl(W, rows, K, half, nwin, yc, s);
             else
                 q4::mmh_iq4xs(W, rows, K, half, nwin, yc, s);
         };
