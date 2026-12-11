@@ -288,6 +288,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "q4prompts"
+version = "0.1.0"
+dependencies = [
+ "q4tok",
+ "serde_json",
+]
+
+[[package]]
 name = "q4serve"
 version = "0.1.0"
 dependencies = [
