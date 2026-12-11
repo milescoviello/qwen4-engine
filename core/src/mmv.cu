@@ -251,10 +251,18 @@ void launch_int8(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y,
 template <class F>
 void mmv_int8(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
               cudaStream_t st) {
-    if (K < 1024)
+    // the experts of a window of up to 8 tokens: a tile a warp (more blocks for the few rows each expert has);
+    // otherwise two
+    if (n_slots > 1 && a.T <= 8) {
+        if (K < 1024)
+            launch_int8<F, 1, 1>(W, rows, K, a, y, b, n_slots, st);
+        else
+            launch_int8<F, 1, 4>(W, rows, K, a, y, b, n_slots, st);
+    } else if (K < 1024) {
         launch_int8<F, 2, 1>(W, rows, K, a, y, b, n_slots, st);
-    else
+    } else {
         launch_int8<F, 2, 4>(W, rows, K, a, y, b, n_slots, st);
+    }
 }
 
 void mmv_iq4xs(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st) {
