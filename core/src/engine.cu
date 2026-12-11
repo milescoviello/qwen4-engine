@@ -105,6 +105,7 @@ struct Engine::Impl {
     // step of cells at a time as the session grows, so a short session leaves the RAM to the page cache)
     std::vector<int> host_cells;
     static constexpr int kHostStep = 1 << 16;  // cells (a whole number of 4 KB pages of K/V rows)
+    uint8_t* kv_mem = nullptr;                 // the VRAM of every ring
     // every QSA layer's K/V of each session: `cells` of them in VRAM (the newest), all of max_ctx in pinned host memory
     // when that is fewer (reserved here, pinned by host_need)
     void alloc_kv(int cells) {
@@ -118,12 +119,20 @@ struct Engine::Impl {
             if (!direct) throw std::runtime_error("engine: host K/V needs a device that reads registered host memory");
             host_cells.assign(opt.slots, 0);
         }
+        // one allocation for all of them: cudaMalloc rounds each up to whole 2 MiB pages
+        const int ring = host ? cells : opt.max_ctx;
+        const size_t half = (size_t)ring * AKV * qsa::KVROW;
+        size_t n = 0;
+        for (const auto& l : L) n += l.recr ? 0 : 2 * opt.slots;
+        kv_mem = dalloc<uint8_t>(n * half);
+        uint8_t* at = kv_mem;
         for (size_t il = 0; il < L.size(); ++il)
             for (int sl = 0; sl < opt.slots && !L[il].recr; ++sl) {
                 KvCache& c = qs[il].kv[sl];
-                c.ring = host ? cells : opt.max_ctx;
-                c.k = dalloc<uint8_t>((size_t)c.ring * AKV * qsa::KVROW);
-                c.v = dalloc<uint8_t>((size_t)c.ring * AKV * qsa::KVROW);
+                c.ring = ring;
+                c.k = at;
+                c.v = at + half;
+                at += 2 * half;
                 if (host && c.hk == nullptr) {
                     // address space for every cell (the device reads them at their host addresses)
                     const size_t bytes = (size_t)opt.max_ctx * AKV * qsa::KVROW;
@@ -980,18 +989,14 @@ void Engine::fit_vram(uint64_t keep_free, int up_to) {
     for (const auto& se : I.ses)
         if (se.reached > 0) throw std::runtime_error("engine: fit_vram before the first step");
     int layers = 0;
-    for (size_t il = 0; il < I.L.size(); ++il)
-        if (!I.L[il].recr) {
-            ++layers;
-            for (int sl = 0; sl < I.opt.slots; ++sl) {
-                ck(cudaFree(I.qs[il].kv[sl].k), "free");
-                ck(cudaFree(I.qs[il].kv[sl].v), "free");
-            }
-        }
+    for (const auto& l : I.L) layers += l.recr ? 0 : 1;
+    ck(cudaFree(I.kv_mem), "free");
+    I.kv_mem = nullptr;
     size_t fr = 0, total = 0;
     ck(cudaMemGetInfo(&fr, &total), "memory");
     const uint64_t per = (uint64_t)layers * I.opt.slots * 2 * AKV * qsa::KVROW;  // VRAM a cell of every session takes
-    const int64_t room = fr > keep_free ? (int64_t)((fr - keep_free) / per) : 0;
+    const uint64_t keep = keep_free + (2u << 20);                                // and the allocation's last page
+    const int64_t room = fr > keep ? (int64_t)((fr - keep) / per) : 0;
     const int cells = (int)std::min<int64_t>({room, (int64_t)up_to, (int64_t)I.opt.max_ctx});
     if (cells < kMinVramCells)
         throw std::runtime_error("engine: no room for the K/V with " + std::to_string(keep_free >> 20) +
