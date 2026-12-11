@@ -162,12 +162,15 @@ struct Engine::Impl {
                     ck(cudaHostRegister(h + a, n, cudaHostRegisterMapped), "pinned K/V");
         host_cells[sl] = to;
     }
+    // a checkpoint's recurrent states (about 63 MiB) in pinned host memory, not in the VRAM kept free; the buffers of
+    // dropped ones are kept for the next (pinning them is slow)
     struct Checkpoint {
         int position = 0;
         std::vector<int32_t> history;
         float* buf = nullptr;
     };
     std::map<std::pair<int, int>, Checkpoint> ckpt;
+    std::vector<float*> spare_ckpt;
     float *topv = nullptr, *topscr = nullptr, *h_topv = nullptr;
     int32_t *topi = nullptr, *h_topi = nullptr;
 
@@ -187,7 +190,7 @@ struct Engine::Impl {
     void copy_state(int sl, float* buf, bool out) {
         size_t at = 0;
         for (auto [p, n] : state_of(sl)) {
-            ck(cudaMemcpyAsync(out ? buf + at : p, out ? p : buf + at, n * sizeof(float), cudaMemcpyDeviceToDevice, st),
+            ck(cudaMemcpyAsync(out ? buf + at : p, out ? p : buf + at, n * sizeof(float), cudaMemcpyDefault, st),
                "checkpoint");
             at += n;
         }
@@ -1019,10 +1022,13 @@ void Engine::save(int slot, int id) {
     if (slot < 0 || slot >= I.slots) throw std::runtime_error("engine: no such session");
     if (I.mode == Recur::Verify) throw std::runtime_error("engine: accept() before a checkpoint");
     Impl::Checkpoint& c = I.ckpt[{slot, id}];
-    if (c.buf == nullptr) {
+    if (c.buf == nullptr && !I.spare_ckpt.empty()) {
+        c.buf = I.spare_ckpt.back();
+        I.spare_ckpt.pop_back();
+    } else if (c.buf == nullptr) {
         size_t n = 0;
         for (auto [p, k] : I.state_of(slot)) n += k;
-        c.buf = dalloc<float>(n);
+        ck(cudaMallocHost(&c.buf, n * sizeof(float)), "checkpoint");
     }
     I.copy_state(slot, c.buf, true);
     c.position = I.ses[slot].position;
@@ -1105,7 +1111,7 @@ void Engine::reset(int slot) {
     ck(cudaStreamSynchronize(I.st), "reset");
     for (auto it = I.ckpt.begin(); it != I.ckpt.end();)
         if (it->first.first == slot) {
-            cudaFree(it->second.buf);
+            I.spare_ckpt.push_back(it->second.buf);
             it = I.ckpt.erase(it);
         } else {
             ++it;
