@@ -1,5 +1,5 @@
-//! q4dash: the console page, up whether the engine runs or not. Its status is the engine's own (from Q4_ENGINE,
-//! 127.0.0.1:8092) when the engine answers, else an empty one marked "engine": "down"; both carry the GPU's reading
+//! q4dash: the console page, up whether the engine runs or not. Its status is the engine's own (the first of
+//! Q4_ENGINE's comma-separated addresses that answers, 127.0.0.1:8092 by default) when an engine answers, else an empty one marked "engine": "down"; both carry the GPU's reading
 //! (NVML). It never loads CUDA or the model: a few MB, and idle while no page asks. Q4_DASH_HOST (127.0.0.1) and
 //! Q4_DASH_PORT (8090) set where it listens.
 
@@ -50,7 +50,14 @@ fn down() -> Value {
 }
 
 async fn status(State(a): State<Arc<App>>) -> Json<Value> {
-    let mut st = engine_status(&a.engine).await.unwrap_or_else(down);
+    let mut st = None;
+    for addr in a.engine.split(',') {
+        st = engine_status(addr.trim()).await;
+        if st.is_some() {
+            break;
+        }
+    }
+    let mut st = st.unwrap_or_else(down);
     st["dash"] = json!(true);
     st["gpu"] = match a.gpu.as_ref().map(|g| g.read()) {
         Some(Ok(r)) => json!({"name": r.name, "mem_used_mib": r.mem_used_mib, "mem_total_mib": r.mem_total_mib,
