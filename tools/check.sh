@@ -75,7 +75,7 @@ must_fail "$Q4_TRAIN_PYTHON" train/taps_check.py core/build/q4taps "$Q4_MODEL" "
     "$TC/taps-check"
 must_pass core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE"
 must_fail core/build/q4check "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8
-cargo build --release -p q4serve
-must_pass python3 -I tools/serve_check.py target/release/q4serve
+cargo build --release -p q4serve -p q4checks
+must_pass target/release/q4servecheck target/release/q4serve
 rm -f /tmp/q4check.$$
 echo "check: ok"
