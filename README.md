@@ -1,9 +1,10 @@
 # qwen4-engine
 
-A decode engine for Qwen4-35B-A3B Heretic (IQ4_XS GGUF) on an RTX 5090 Laptop GPU, for one session or up to four batched
-in each step. The decode path streams each layer's weights at close to full memory speed on the int8 tensor cores. The
-goals: about 600 tok/s on code in one session with a 1M window, 1000 tok/s in all across four sessions of 262k,
-10,000 tok/s sustained cold prompt reading, with output matching the llama.cpp reference up to rounding.
+A decode engine for Qwen4-35B-A3B (an uncensored fine-tune, IQ4_NL or IQ4_XS GGUF) on an RTX 5090 Laptop GPU, for one
+session or up to four batched in each step. The decode path streams each layer's weights at close to full memory speed
+on the int8 tensor cores. The goals: about 600 tok/s on code in one session with a 1M window, 1000 tok/s in all across
+four sessions of 262k, 10,000 tok/s sustained cold prompt reading, with output matching the llama.cpp reference up to
+rounding.
 
 Status: the whole forward pass and the DFlash2 drafter run on our own kernels and match the reference, past 2,051
 tokens too (QSA block selection). K/V is NVFP4 and the indexer keys E4M3 (the trained formats); about 650k cells fit
