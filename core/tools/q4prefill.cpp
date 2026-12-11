@@ -3,9 +3,10 @@
 // the steps' top 32 against the chunks' logits for those tokens, and their argmaxes; the greedy continuations shown;
 // and the speed of both. With Q4_PERTURB the chunked side's last row is changed, which must fail.
 // With ORACLE (logits.f32 from position Q4_ORACLE_FROM on, as q4engine reads them) both are also compared with the
-// oracle: the last 16 rows of the prompt cut after a whole number of chunks and 16 tokens (the 4 longest such cuts),
-// read both ways, the mean KL(oracle || engine) of each; the chunked side may be worse by at most 10% of the steps' KL
-// (rounding, against the NVFP4 cache's 0.025).
+// oracle: the last 16 rows of the prompt cut after a whole number of chunks and 16, 144, 272 or 400 tokens (every such
+// cut the oracle covers), read both ways, the mean KL(oracle || engine) of each; the chunked side may be worse by at
+// most 10% of the steps' KL plus two standard errors of the per-row differences (both sides round differently from the
+// oracle: over 64 rows either one drifts by +-15%).
 // Q4_VRAM_CELLS=n keeps n K/V cells in VRAM, the older ones read from pinned host memory.
 //   q4prefill MODEL.gguf PROMPT.ids [N [ORACLE]]
 #include <cuda_runtime.h>
@@ -166,30 +167,35 @@ int main(int argc, char** argv) {
     if (argc > 4) {
         const std::vector<float> ol = load(std::string(argv[4]) + "/logits.f32");
         const int from = std::getenv("Q4_ORACLE_FROM") ? std::atoi(std::getenv("Q4_ORACLE_FROM")) : 0, V = e.n_vocab();
-        double ks = 0, kc = 0;
-        int cuts = 0;
-        for (int nc = (int)((p.size() - 16) / q4::Engine::kChunk); nc >= 1 && cuts < 4; --nc) {
-            const size_t len = (size_t)nc * q4::Engine::kChunk + 16;
-            if (len > p.size() || (int)len - 16 < from || ol.size() < (len - from) * (size_t)V) continue;
-            const std::vector<float> ls = last_logits(e, p, len, false), lc0 = last_logits(e, p, len, true);
-            std::vector<float> lc = lc0;
-            if (std::getenv("Q4_PERTURB"))
-                for (size_t i = 0; i < lc.size(); ++i) lc[i] += 3.0f * std::sin(0.37f * (float)(i % V));
-            for (int t = 0; t < 16; ++t) {
-                const float* r = ol.data() + (len - 16 + t - from) * V;
-                ks += kl_row(r, ls.data() + (size_t)t * V, V);
-                kc += kl_row(r, lc.data() + (size_t)t * V, V);
+        std::vector<double> ks, kc;
+        for (int nc = (int)((p.size() - 16) / q4::Engine::kChunk); nc >= 1; --nc)
+            for (size_t tail = 16; tail < (size_t)q4::Engine::kChunk; tail += 128) {
+                const size_t len = (size_t)nc * q4::Engine::kChunk + tail;
+                if (len > p.size() || (int)len - 16 < from || ol.size() < (len - from) * (size_t)V) continue;
+                const std::vector<float> ls = last_logits(e, p, len, false), lc0 = last_logits(e, p, len, true);
+                std::vector<float> lc = lc0;
+                if (std::getenv("Q4_PERTURB"))
+                    for (size_t i = 0; i < lc.size(); ++i) lc[i] += 3.0f * std::sin(0.37f * (float)(i % V));
+                for (int t = 0; t < 16; ++t) {
+                    const float* r = ol.data() + (len - 16 + t - from) * V;
+                    ks.push_back(kl_row(r, ls.data() + (size_t)t * V, V));
+                    kc.push_back(kl_row(r, lc.data() + (size_t)t * V, V));
+                }
             }
-            ++cuts;
-        }
-        if (cuts == 0) {
+        const size_t m = ks.size();
+        if (m < 2) {
             std::printf("no oracle rows for the cuts\nFAIL\n");
             return 1;
         }
-        ks /= 16 * cuts, kc /= 16 * cuts;
-        std::printf("against the oracle, %d rows: mean KL(oracle || steps) %.5f, KL(oracle || chunks) %.5f (%+.1f%%)\n",
-                    16 * cuts, ks, kc, 100 * (kc / ks - 1));
-        ok = ok && kc <= 1.1 * ks;
+        double ms = 0, mc = 0, var = 0;
+        for (size_t i = 0; i < m; ++i) ms += ks[i] / m, mc += kc[i] / m;
+        for (size_t i = 0; i < m; ++i) var += (kc[i] - ks[i] - (mc - ms)) * (kc[i] - ks[i] - (mc - ms)) / (m - 1);
+        const double se = std::sqrt(var / m);
+        std::printf(
+            "against the oracle, %zu rows: mean KL(oracle || steps) %.5f, KL(oracle || chunks) %.5f (%+.1f%%, standard "
+            "error %.1f%%)\n",
+            m, ms, mc, 100 * (mc / ms - 1), 100 * se / ms);
+        ok = ok && mc <= 1.1 * ms + 2 * se;
     } else {
         ok = ok && kl <= 5e-3;
     }
