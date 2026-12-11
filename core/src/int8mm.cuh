@@ -115,8 +115,24 @@ __device__ __forceinline__ void tile_sums(const uint8_t* __restrict__ W, int64_t
         for (int ib = 0; ib < 8; ++ib) {
             const int kb = sb * 8 + ib;
             const uint4 f0 = __ldg(f0p + kb * 32);
-            const uint4 f1 = HI ? __ldg(f1p + kb * 32) : make_uint4(0, 0, 0, 0);
             const float4 sc = __ldg(scp + kb * 8);
+            if constexpr (!HI) {
+                // up to 8 tokens: the tile's rows 8-15 carry their residual terms, so one MMA gives both parts
+                const int ap[4] = {(int)f0.x, (int)f0.z, (int)f0.y, (int)f0.w};
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    const int2 bv = F::codes(cur, j, ib);
+                    const float2 sw = F::scales(cur, j, ib);
+                    int c[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
+                    mma_s8(c, ap, bv.x, bv.y);
+                    const float v0 = __int_as_float(c[0]) - kMagic, v1 = __int_as_float(c[1]) - kMagic,
+                                r0 = __int_as_float(c[2]) - kMagic, r1 = __int_as_float(c[3]) - kMagic;
+                    acc[j][0] = fmaf(sw.x, fmaf(v0, sc.x, r0 * sc.y), acc[j][0]);
+                    acc[j][1] = fmaf(sw.y, fmaf(v1, sc.x, r1 * sc.y), acc[j][1]);
+                }
+                continue;
+            }
+            const uint4 f1 = __ldg(f1p + kb * 32);
             const int a[4] = {(int)f0.x, (int)f1.x, (int)f0.y, (int)f1.y};
             const int ar[4] = {(int)f0.z, (int)f1.z, (int)f0.w, (int)f1.w};
 #pragma unroll
