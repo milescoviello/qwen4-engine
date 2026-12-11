@@ -20,7 +20,7 @@ up to rounding. Plan and byte budget: [DESIGN.md](DESIGN.md).
   files) and `train/agent_prompts.py` (agent sessions shaped like a captured request, rendered by `q4serve render`).
 - `crates/`: Rust. `tokenizer` (byte-level BPE from the GGUF and the chat template, tested against llama.cpp ids
   in `oracle/tok`), `q4sys` (the C interface; its `unsafe`), `server` (`q4serve`, tested end to end by
-  `tools/serve_check.py`).
+  `q4servecheck`), `checks` (`q4servecheck`, `q4quality`, `q4kl`).
 
 ## Check before every push
 

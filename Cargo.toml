@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tokenizer", "crates/q4sys", "crates/server"]
+members = ["crates/tokenizer", "crates/q4sys", "crates/server", "crates/checks"]
 resolver = "2"
 
 [workspace.package]

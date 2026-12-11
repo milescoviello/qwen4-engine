@@ -1,0 +1,284 @@
+//! End-to-end check of q4serve: starts it on a free port and tests the Anthropic Messages API it serves. Greedy
+//! replies are the same streamed and not, repeated (from the cache), and four at once in batched sessions; a tool call
+//! comes back as a typed tool_use block; a client that goes away frees its session; the panel's page, its request
+//! record and its chats on disk work; the log holds no message text.
+//!   q4servecheck Q4SERVE   (with Q4_MODEL, Q4_DF2 and Q4_DF2_VOCAB set)
+
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use q4checks::{greedy, request, stream, text_of};
+use serde_json::{json, Value};
+
+static SERVER_PID: AtomicU32 = AtomicU32::new(0);
+
+struct Server {
+    port: u16,
+    chats: std::path::PathBuf,
+    proc: Child,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    fn start(binary: &str) -> Server {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let chats = std::env::temp_dir().join(format!("q4chats-{}-{port}", std::process::id()));
+        std::fs::create_dir_all(&chats).unwrap();
+        let mut proc = Command::new(binary)
+            .env("Q4_PORT", port.to_string())
+            .env("Q4_SESSIONS", "4")
+            .env("Q4_CTX", "65536")
+            .env("Q4_CHATS", &chats)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| fail("start", &e.to_string()));
+        SERVER_PID.store(proc.id(), Ordering::SeqCst);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (err, l) = (proc.stderr.take().unwrap(), log.clone());
+        std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                l.lock().unwrap().push(line);
+            }
+        });
+        let srv = Server { port, chats, proc, log };
+        for _ in 0..600 {
+            if let Ok(r) = request(port, "GET", "/health", None) {
+                if r.json()["status"] == "ok" {
+                    return srv;
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let log = srv.log.lock().unwrap().join("\n");
+        fail("the server did not come up", &log)
+    }
+    fn get(&self, path: &str) -> Value {
+        request(self.port, "GET", path, None)
+            .map(|r| r.json())
+            .unwrap_or(Value::Null)
+    }
+    fn post(&self, path: &str, body: &Value) -> (u16, Value) {
+        request(self.port, "POST", path, Some(body))
+            .map(|r| (r.status, r.json()))
+            .unwrap_or((0, Value::Null))
+    }
+}
+
+// a failure stops the server it started too
+fn fail(name: &str, detail: &str) -> ! {
+    eprintln!("serve_check: FAIL: {name} {detail}");
+    let pid = SERVER_PID.load(Ordering::SeqCst);
+    if pid != 0 {
+        let _ = Command::new("kill").arg(pid.to_string()).status();
+    }
+    std::process::exit(1)
+}
+
+fn check(name: &str, cond: bool, detail: impl Fn() -> String) {
+    if !cond {
+        fail(name, &detail());
+    }
+    println!("ok: {name}");
+}
+
+/// The text of a stream, after checking the order of its events.
+fn streamed_text(events: &[(String, Value)]) -> String {
+    let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
+    let ok = names.first() == Some(&"message_start") && names.ends_with(&["message_delta", "message_stop"]);
+    check("stream events in order", ok, || format!("{names:?}"));
+    let (mut open, mut out) = (None, String::new());
+    for (n, d) in &events[1..events.len() - 2] {
+        match n.as_str() {
+            "content_block_start" => {
+                check("no block inside another", open.is_none(), String::new);
+                open = Some(d["index"].clone());
+            }
+            "content_block_delta" => {
+                check(
+                    "a delta of the open block",
+                    open.as_ref() == Some(&d["index"]),
+                    String::new,
+                );
+                out += d["delta"]["text"].as_str().unwrap_or("");
+            }
+            "content_block_stop" => {
+                check("the open block stops", open.as_ref() == Some(&d["index"]), String::new);
+                open = None;
+            }
+            _ => fail("unexpected event", n),
+        }
+    }
+    check("no block left open", open.is_none(), String::new);
+    out
+}
+
+fn run(srv: &Server) {
+    check(
+        "status serves four sessions",
+        srv.get("/v1/status")["concurrency"]["serving"] == 4,
+        String::new,
+    );
+    check(
+        "models lists one",
+        srv.get("/v1/models")["data"].as_array().map_or(0, |a| a.len()) == 1,
+        String::new,
+    );
+    let req = greedy("Count from 1 to 30, separated by spaces.", 48);
+    let (st, n) = srv.post("/v1/messages/count_tokens", &req);
+    check(
+        "count_tokens",
+        st == 200 && n["input_tokens"].as_u64().unwrap_or(0) > 10,
+        || n.to_string(),
+    );
+    // a long conversation is several MB of JSON: past the window it gets the API's error, not a size limit's
+    let big = request(
+        srv.port,
+        "POST",
+        "/v1/messages",
+        Some(&greedy(&"word ".repeat(700_000), 48)),
+    )
+    .unwrap();
+    let ok = big.status == 400 && String::from_utf8_lossy(&big.body).contains("invalid_request_error");
+    check("a 3.5 MB request answered in JSON", ok, || format!("{}", big.status));
+    let (st, a) = srv.post("/v1/messages", &req);
+    let ta = text_of(&a["content"]);
+    check("a reply", st == 200 && !ta.is_empty(), || a.to_string());
+    let u = &a["usage"];
+    let used = u["input_tokens"].as_u64().unwrap_or(0) + u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "input tokens as counted",
+        used == n["input_tokens"].as_u64().unwrap_or(1),
+        || format!("{used} vs {n}"),
+    );
+    let (_, b) = srv.post("/v1/messages", &req);
+    check("the same reply again", text_of(&b["content"]) == ta, String::new);
+    let cached = b["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check("read from the cache", cached + 1 >= used, || b["usage"].to_string());
+    let s = streamed_text(&stream(srv.port, &json_stream(&req), None).unwrap_or_else(|e| fail("stream", &e)));
+    check("streamed equals not streamed", s == ta, String::new);
+    let prompts = [
+        "Name the planets of the solar system in order.",
+        "Write a Python function that reverses a string.",
+        "List five prime numbers above 100.",
+        "Count from 1 to 30, separated by spaces.",
+    ];
+    let alone: Vec<String> = prompts
+        .iter()
+        .map(|p| text_of(&srv.post("/v1/messages", &greedy(p, 96)).1["content"]))
+        .collect();
+    let port = srv.port;
+    let together: Vec<String> = prompts
+        .iter()
+        .map(|p| {
+            let body = json_stream(&greedy(p, 96));
+            std::thread::spawn(move || stream(port, &body, None))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|h| streamed_text(&h.join().unwrap().unwrap_or_else(|e| fail("stream", &e))))
+        .collect();
+    check("four at once equal each alone", together == alone, || {
+        format!("{alone:?} {together:?}")
+    });
+    let tool = json!({"name": "get_weather", "description": "The current weather in a city.",
+        "input_schema": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+                         "required": ["city"]}});
+    let mut call = greedy("What is the weather in Paris for the next 3 days? Use the tool.", 256);
+    call["tools"] = json!([tool]);
+    let (_, c) = srv.post("/v1/messages", &call);
+    let uses: Vec<&Value> = c["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|x| x["type"] == "tool_use")
+        .collect();
+    let called = c["stop_reason"] == "tool_use" && uses.first().is_some_and(|u| u["name"] == "get_weather");
+    check("a tool call", called, || c.to_string());
+    check("typed tool input", uses[0]["input"]["city"].is_string(), || {
+        uses[0]["input"].to_string()
+    });
+    let _ = stream(
+        srv.port,
+        &json_stream(&greedy("Write a long story about a lighthouse.", 4000)),
+        Some(8),
+    );
+    let busy = || {
+        srv.get("/v1/status")["sessions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|s| s["busy"] == true))
+    };
+    for _ in 0..100 {
+        if !busy() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    check("a client that hangs up frees its session", !busy(), String::new);
+    let (_, d) = srv.post("/v1/messages", &req);
+    check("serving after a hang-up", text_of(&d["content"]) == ta, String::new);
+    let page = request(srv.port, "GET", "/", None).unwrap();
+    let ok = page.status == 200 && String::from_utf8_lossy(&page.body).contains("<title>q4serve</title>");
+    check("the panel page", ok, String::new);
+    let reqs = srv.get("/v1/status")["requests"].clone();
+    let ok = reqs
+        .as_array()
+        .is_some_and(|r| r.len() >= 8 && r[0]["input"].as_u64().unwrap_or(0) > 0 && r[0].get("stop").is_some());
+    check("the panel's request record", ok, || reqs.to_string());
+    let chat = json!({"id": "t-1", "title": "a test", "updated": 1, "messages": [{"role": "user", "content": "hi"}]});
+    let put = request(srv.port, "PUT", "/panel/chats/t-1", Some(&chat)).unwrap();
+    check(
+        "a chat saves",
+        put.status == 204 && srv.chats.join("t-1.json").exists(),
+        || format!("{}", put.status),
+    );
+    let list = srv.get("/panel/chats");
+    let want = json!([{"id": "t-1", "title": "a test", "updated": 1, "messages": 1}]);
+    check("the chat list", list == want, || list.to_string());
+    check("a chat reads back", srv.get("/panel/chats/t-1") == chat, String::new);
+    let bad = request(srv.port, "PUT", "/panel/chats/..%2Fx", Some(&chat))
+        .map(|r| r.status)
+        .unwrap_or(0);
+    check("a bad chat id is refused", bad == 400 || bad == 404, || {
+        format!("{bad}")
+    });
+    let del = request(srv.port, "DELETE", "/panel/chats/t-1", None)
+        .map(|r| r.status)
+        .unwrap_or(0);
+    check(
+        "a chat deletes",
+        del == 204 && srv.get("/panel/chats") == json!([]),
+        String::new,
+    );
+    let log = srv.log.lock().unwrap().join("\n");
+    check(
+        "the log holds no message text",
+        !log.contains("lighthouse") && !log.contains("Paris"),
+        String::new,
+    );
+}
+
+fn json_stream(body: &Value) -> Value {
+    let mut b = body.clone();
+    b["stream"] = json!(true);
+    b
+}
+
+fn main() {
+    let binary = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| fail("usage", "q4servecheck Q4SERVE"));
+    let mut srv = Server::start(&binary);
+    run(&srv);
+    let _ = srv.proc.kill();
+    let _ = srv.proc.wait();
+    let _ = std::fs::remove_dir_all(&srv.chats);
+    println!("serve_check: ok");
+}
