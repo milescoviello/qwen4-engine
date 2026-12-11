@@ -100,6 +100,7 @@ struct Engine::Impl {
     std::vector<int> host_cells;
     static constexpr int kHostStep = 1 << 16;  // cells (a whole number of 4 KB pages of K/V rows)
     uint8_t* kv_mem = nullptr;                 // the VRAM of every ring
+    uint32_t* hits = nullptr;                  // tokens routed to each (layer, expert) since load
     // every QSA layer's K/V of each session: `cells` of them in VRAM (the newest), all of max_ctx in pinned host memory
     // when that is fewer (reserved here, pinned by host_need)
     void alloc_kv(int cells) {
@@ -810,6 +811,8 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         mr.router = reinterpret_cast<const float*>(rt);
         mr.sh_router = reinterpret_cast<const float*>(srt);
         l.moe = moe_prepare(mr, I.st);
+        if (I.hits == nullptr) I.hits = dalloc<uint32_t>((size_t)I.L.size() * kExperts);
+        l.moe.hits = I.hits + (size_t)il * kExperts;
         for (uint8_t* p : {g, u, dn, sg, su, sd, rt, srt}) cudaFree(p);
     }
     {
@@ -975,6 +978,12 @@ void Engine::fit_vram(uint64_t keep_free, int up_to) {
                                  " MiB of VRAM kept free");
     if (cells == I.opt.max_ctx) I.drop_host_kv();
     I.alloc_kv(cells);
+}
+std::vector<uint32_t> Engine::expert_hits() const {
+    std::vector<uint32_t> h((size_t)p_->L.size() * kExperts);
+    ck(cudaMemcpyAsync(h.data(), p_->hits, h.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, p_->st), "hits");
+    ck(cudaStreamSynchronize(p_->st), "hits");
+    return h;
 }
 int Engine::vram_cells() const {
     for (size_t il = 0; il < p_->L.size(); ++il)

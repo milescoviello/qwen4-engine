@@ -14,8 +14,11 @@ use serde_json::{json, Value};
 
 const PAGE: &str = include_str!("panel.html");
 const KEEP: usize = 64; // requests the panel shows
+const LINES: usize = 200; // log lines it keeps
 
 pub struct Record {
+    pub id: u64, // set by Log::push: requests served before it
+    pub session: usize,
     pub at_ms: u64,
     pub input: usize,
     pub cached: usize,
@@ -26,27 +29,96 @@ pub struct Record {
     pub stop: String,
 }
 
+/// Totals since the server started, and the best single request's speeds (64+ tokens out; 512+ read)
 #[derive(Default)]
-pub struct Log(Mutex<VecDeque<Record>>);
+struct Totals {
+    requests: u64,
+    input: u64,
+    cached: u64,
+    output: u64,
+    rounds: u64,
+    prefill_s: f64,
+    decode_s: f64,
+    best_decode: f64,
+    best_read: f64,
+}
+
+#[derive(Default)]
+struct Inner {
+    recent: VecDeque<Record>,
+    totals: Totals,
+    lines: VecDeque<(u64, String)>,
+}
+
+#[derive(Default)]
+pub struct Log(Mutex<Inner>);
 
 impl Log {
-    pub fn push(&self, r: Record) {
-        let mut q = self.0.lock().unwrap();
-        if q.len() == KEEP {
-            q.pop_front();
+    pub fn push(&self, mut r: Record) {
+        let mut g = self.0.lock().unwrap();
+        let t = &mut g.totals;
+        r.id = t.requests;
+        t.requests += 1;
+        (t.input, t.cached, t.output) = (
+            t.input + r.input as u64,
+            t.cached + r.cached as u64,
+            t.output + r.output as u64,
+        );
+        (t.rounds, t.prefill_s, t.decode_s) = (
+            t.rounds + r.rounds as u64,
+            t.prefill_s + r.prefill_s,
+            t.decode_s + r.decode_s,
+        );
+        if r.output >= 64 && r.decode_s > 0.0 {
+            t.best_decode = t.best_decode.max(r.output as f64 / r.decode_s);
         }
-        q.push_back(r);
+        if r.input - r.cached >= 512 && r.prefill_s > 0.0 {
+            t.best_read = t.best_read.max((r.input - r.cached) as f64 / r.prefill_s);
+        }
+        if g.recent.len() == KEEP {
+            g.recent.pop_front();
+        }
+        g.recent.push_back(r);
+    }
+
+    /// a line for the panel's log (the last LINES kept)
+    pub fn line(&self, at_ms: u64, text: &str) {
+        let mut g = self.0.lock().unwrap();
+        if g.lines.len() == LINES {
+            g.lines.pop_front();
+        }
+        g.lines.push_back((at_ms, text.to_string()));
     }
 
     pub fn json(&self) -> Value {
-        let q = self.0.lock().unwrap();
+        let g = self.0.lock().unwrap();
         Value::Array(
-            q.iter()
+            g.recent
+                .iter()
                 .rev()
                 .map(|r| {
-                    json!({"at_ms": r.at_ms, "input": r.input, "cached": r.cached, "output": r.output,
-                           "rounds": r.rounds, "prefill_s": r.prefill_s, "decode_s": r.decode_s, "stop": r.stop})
+                    json!({"id": r.id, "session": r.session, "at_ms": r.at_ms, "input": r.input, "cached": r.cached,
+                           "output": r.output, "rounds": r.rounds, "prefill_s": r.prefill_s, "decode_s": r.decode_s,
+                           "stop": r.stop})
                 })
+                .collect(),
+        )
+    }
+
+    pub fn totals(&self) -> Value {
+        let t = &self.0.lock().unwrap().totals;
+        json!({"requests": t.requests, "input": t.input, "cached": t.cached, "output": t.output, "rounds": t.rounds,
+               "prefill_s": t.prefill_s, "decode_s": t.decode_s, "best_decode": t.best_decode,
+               "best_read": t.best_read})
+    }
+
+    pub fn lines(&self) -> Value {
+        let g = self.0.lock().unwrap();
+        Value::Array(
+            g.lines
+                .iter()
+                .rev()
+                .map(|(at, l)| json!({"at_ms": at, "text": l}))
                 .collect(),
         )
     }

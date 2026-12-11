@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use q4sys::{Engine, Sampling, DECODE_MAX};
 use tokio::sync::mpsc::UnboundedSender;
@@ -16,6 +16,7 @@ pub enum Gen {
     Start {
         input: usize,
         cached: usize,
+        session: usize,
     },
     Tokens(Vec<u32>),
     /// the reply ended; its decode rounds (every token after the first comes from one)
@@ -54,6 +55,10 @@ pub struct Stats {
     /// tokens generated and prompt tokens read since the start
     pub generated: u64,
     pub read: u64,
+    /// tokens routed to each expert since the start, summed over the layers (refreshed twice a second)
+    pub experts: Vec<u64>,
+    /// free and total VRAM, MiB
+    pub vram_mib: (usize, usize),
 }
 
 const FEED: usize = 512; // prompt tokens a session reads between two rounds
@@ -85,6 +90,7 @@ struct Sched {
     stats: Arc<Mutex<Stats>>,
     generated: u64,
     read: u64,
+    probed: Instant, // when the expert counters and VRAM were last read
 }
 
 impl Sched {
@@ -122,7 +128,11 @@ impl Sched {
                 // a later checkpoint is of tokens this job writes over
                 s.ckpts.retain(|c| c.0 <= pos);
                 s.history.truncate(pos);
-                let _ = job.tx.send(Gen::Start { input: n, cached: pos });
+                let _ = job.tx.send(Gen::Start {
+                    input: n,
+                    cached: pos,
+                    session: i,
+                });
                 s.job = Some(Active {
                     job,
                     fed: pos,
@@ -244,8 +254,40 @@ impl Sched {
         }
     }
 
-    fn publish(&self, queued: usize) {
+    fn publish(&mut self, queued: usize) {
+        let probe = self.probed.elapsed() >= Duration::from_millis(500);
+        let experts = if probe {
+            self.probed = Instant::now();
+            match self.e.expert_hits() {
+                Ok(h) => {
+                    let mut sum = vec![0u64; 256];
+                    for (k, v) in h.iter().enumerate() {
+                        sum[k % 256] += *v as u64;
+                    }
+                    Some(sum)
+                }
+                Err(e) => {
+                    eprintln!("q4serve: the panel's expert counts: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let vram = if probe {
+            q4sys::vram_info()
+                .map_err(|e| eprintln!("q4serve: the panel's VRAM figures: {e}"))
+                .ok()
+        } else {
+            None
+        };
         let mut st = self.stats.lock().unwrap();
+        if let Some(x) = experts {
+            st.experts = x;
+        }
+        if let Some(v) = vram {
+            st.vram_mib = v;
+        }
         (st.queued, st.generated, st.read) = (queued, self.generated, self.read);
         st.sessions = (0..self.s.len())
             .map(|i| {
@@ -272,6 +314,7 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>) {
         stats,
         generated: 0,
         read: 0,
+        probed: Instant::now() - Duration::from_secs(1),
     };
     let mut queue: VecDeque<Job> = VecDeque::new();
     s.publish(0);

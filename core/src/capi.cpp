@@ -149,6 +149,22 @@ int q4_max_ctx(const q4_engine* e) {
 int q4_vram_cells(const q4_engine* e) {
     return e->e.vram_cells();
 }
+int q4_expert_hits(const q4_engine* e, uint32_t* out, int cap) {
+    try {
+        const std::vector<uint32_t> h = e->e.expert_hits();
+        std::copy(h.begin(), h.begin() + std::min<size_t>(h.size(), (size_t)std::max(cap, 0)), out);
+        return (int)h.size();
+    } catch (const std::exception&) {
+        return -1;
+    }
+}
+int q4_vram_info(int* free_mib, int* total_mib) {
+    size_t f = 0, t = 0;
+    if (cudaMemGetInfo(&f, &t) != cudaSuccess) return -1;
+    *free_mib = (int)(f >> 20);
+    *total_mib = (int)(t >> 20);
+    return 0;
+}
 int q4_sessions(const q4_engine* e) {
     return (int)e->ses.size();
 }

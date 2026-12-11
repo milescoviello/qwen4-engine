@@ -19,6 +19,7 @@ struct MoeWeights {
     uint8_t* gate_up = nullptr;
     uint8_t* down = nullptr;
     bool nl = false;
+    uint32_t* hits = nullptr;  // the tokens routed to each expert so far (kExperts counters), when set
 };
 
 /// Raw GGUF tensors on the device: gate/up/down_exps (256 stacked), the shared expert's three, both router vectors.

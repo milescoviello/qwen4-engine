@@ -125,7 +125,7 @@ __device__ __forceinline__ void route_token(const float* __restrict__ partial, i
 // warp t: route_token; then the union of the window's experts in id order with the shared expert last, and each
 // (token, k)'s slot in it
 __global__ void k_route(const float* __restrict__ partial, int T, int* topk, float* topw, float* shw, int* ids,
-                        int* count, int* slot_of) {
+                        int* count, int* slot_of, uint32_t* hits) {
     __shared__ int used[kExperts], pos[kExperts], tk[16 * kTopK], wsum[kExperts / 32];
     const int t = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (threadIdx.x < kExperts) used[threadIdx.x] = 0;
@@ -138,6 +138,7 @@ __global__ void k_route(const float* __restrict__ partial, int T, int* topk, flo
             topk[t * kTopK + lane] = tk[t * kTopK + lane] = id[lane];
             topw[t * kTopK + lane] = wt[lane];
             used[id[lane]] = 1;
+            if (hits != nullptr) atomicAdd(hits + id[lane], 1u);
         }
         if (lane == 0) shw[t] = sg;
     }
@@ -166,7 +167,8 @@ __global__ void k_route(const float* __restrict__ partial, int T, int* topk, flo
 }
 
 // a warp per token of a prompt chunk: its experts, their weights and the shared gate (route_token)
-__global__ void k_route_chunk(const float* __restrict__ partial, int n, int* topk, float* topw, float* shw) {
+__global__ void k_route_chunk(const float* __restrict__ partial, int n, int* topk, float* topw, float* shw,
+                              uint32_t* hits) {
     const int t = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (t >= n) return;
     int id[kTopK];
@@ -175,6 +177,7 @@ __global__ void k_route_chunk(const float* __restrict__ partial, int n, int* top
     if (lane < kTopK) {
         topk[t * kTopK + lane] = id[lane];
         topw[t * kTopK + lane] = wt[lane];
+        if (hits != nullptr) atomicAdd(hits + id[lane], 1u);
     }
     if (lane == 0) shw[t] = sg;
 }
@@ -311,7 +314,7 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     if (T < 1 || T > 16) throw std::runtime_error("moe_forward: 1 to 16 tokens");
     const int slots = T * kTopK + 1;
     k_router<<<dim3((kMats + 7) / 8, kRouterChunks), 256, 0, st>>>(w.router, x, T, s.logits);
-    k_route<<<1, 512, 0, st>>>(s.logits, T, s.topk, s.topw, s.shw, s.ids, s.count, s.slot_of);
+    k_route<<<1, 512, 0, st>>>(s.logits, T, s.topk, s.topw, s.shw, s.ids, s.count, s.slot_of, w.hits);
     check("route");
     quantize_act(x, T, kHidden, s.x, st);
     MmvBatch b{};
@@ -355,7 +358,7 @@ void moe_chunk_free(MoeChunk& s) {
 void moe_forward_chunk(const MoeWeights& w, const float* x, int n, MoeChunk& s, float* y, cudaStream_t st) {
     if (n < 1 || n > kMaxChunk) throw std::runtime_error("moe_forward_chunk: 1 to kMaxChunk tokens");
     k_router_chunk<<<dim3((kMats + 7) / 8, kRouterChunks, (n + 63) / 64), 256, 0, st>>>(w.router, x, n, s.logits);
-    k_route_chunk<<<(n + 7) / 8, 256, 0, st>>>(s.logits, n, s.topk, s.topw, s.shw);
+    k_route_chunk<<<(n + 7) / 8, 256, 0, st>>>(s.logits, n, s.topk, s.topw, s.shw, w.hits);
     check("chunk route");
     prep_h(x, n, kHidden, s.xh, st);
     k_group<<<1, 1024, 0, st>>>(s.topk, n, s.mat, s.ntok, s.tok, s.pair, s.count);
