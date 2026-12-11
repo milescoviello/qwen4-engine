@@ -1,18 +1,12 @@
 #include <cuda_runtime.h>
 #include <sys/mman.h>
-#include <sys/resource.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <cstdio>
 #include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
-#include <thread>
 
 #include "engine.hpp"
 #include "gguf.hpp"
@@ -105,6 +99,58 @@ struct Engine::Impl {
     // step of cells at a time as the session grows, so a short session leaves the RAM to the page cache)
     std::vector<int> host_cells;
     static constexpr int kHostStep = 1 << 16;  // cells (a whole number of 4 KB pages of K/V rows)
+    uint8_t* kv_mem = nullptr;                 // the VRAM of every ring
+    // every QSA layer's K/V of each session: `cells` of them in VRAM (the newest), all of max_ctx in pinned host memory
+    // when that is fewer (reserved here, pinned by host_need)
+    void alloc_kv(int cells) {
+        const bool host = cells < opt.max_ctx;
+        // a prompt chunk stores all its cells before its windows' attention reads them
+        if (host && cells < kChunk + 2 * MAXT) throw std::runtime_error("engine: VRAM cells under a prompt chunk");
+        if (host && host_cells.empty()) {
+            int dev = 0, direct = 0;
+            ck(cudaGetDevice(&dev), "device");
+            ck(cudaDeviceGetAttribute(&direct, cudaDevAttrCanUseHostPointerForRegisteredMem, dev), "device");
+            if (!direct) throw std::runtime_error("engine: host K/V needs a device that reads registered host memory");
+            host_cells.assign(opt.slots, 0);
+        }
+        // one allocation for all of them: cudaMalloc rounds each up to whole 2 MiB pages
+        const int ring = host ? cells : opt.max_ctx;
+        const size_t half = (size_t)ring * AKV * qsa::KVROW;
+        size_t n = 0;
+        for (const auto& l : L) n += l.recr ? 0 : 2 * opt.slots;
+        kv_mem = dalloc<uint8_t>(n * half);
+        uint8_t* at = kv_mem;
+        for (size_t il = 0; il < L.size(); ++il)
+            for (int sl = 0; sl < opt.slots && !L[il].recr; ++sl) {
+                KvCache& c = qs[il].kv[sl];
+                c.ring = ring;
+                c.k = at;
+                c.v = at + half;
+                at += 2 * half;
+                if (host && c.hk == nullptr) {
+                    // address space for every cell (the device reads them at their host addresses)
+                    const size_t bytes = (size_t)opt.max_ctx * AKV * qsa::KVROW;
+                    for (uint8_t** hp : {&c.hk, &c.hv}) {
+                        void* h = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+                        if (h == MAP_FAILED) throw std::runtime_error("engine: no address space for the host K/V");
+                        *hp = static_cast<uint8_t*>(h);
+                    }
+                }
+            }
+    }
+    // every cell fits in VRAM: no host copies (their address space given back)
+    void drop_host_kv() {
+        const size_t bytes = (size_t)opt.max_ctx * AKV * qsa::KVROW;
+        for (auto& q : qs)
+            for (int sl = 0; sl < opt.slots; ++sl)
+                for (uint8_t** hp : {&q.kv[sl].hk, &q.kv[sl].hv})
+                    if (*hp != nullptr) {
+                        munmap(*hp, bytes);
+                        *hp = nullptr;
+                    }
+        host_cells.clear();
+    }
     void host_need(int sl, int cells) {
         if (host_cells.empty() || cells <= host_cells[sl]) return;
         const int to = std::min(opt.max_ctx, (cells + kHostStep - 1) / kHostStep * kHostStep);
@@ -116,12 +162,15 @@ struct Engine::Impl {
                     ck(cudaHostRegister(h + a, n, cudaHostRegisterMapped), "pinned K/V");
         host_cells[sl] = to;
     }
+    // a checkpoint's recurrent states (about 63 MiB) in pinned host memory, not in the VRAM kept free; the buffers of
+    // dropped ones are kept for the next (pinning them is slow)
     struct Checkpoint {
         int position = 0;
         std::vector<int32_t> history;
         float* buf = nullptr;
     };
     std::map<std::pair<int, int>, Checkpoint> ckpt;
+    std::vector<float*> spare_ckpt;
     float *topv = nullptr, *topscr = nullptr, *h_topv = nullptr;
     int32_t *topi = nullptr, *h_topi = nullptr;
 
@@ -141,7 +190,7 @@ struct Engine::Impl {
     void copy_state(int sl, float* buf, bool out) {
         size_t at = 0;
         for (auto [p, n] : state_of(sl)) {
-            ck(cudaMemcpyAsync(out ? buf + at : p, out ? p : buf + at, n * sizeof(float), cudaMemcpyDeviceToDevice, st),
+            ck(cudaMemcpyAsync(out ? buf + at : p, out ? p : buf + at, n * sizeof(float), cudaMemcpyDefault, st),
                "checkpoint");
             at += n;
         }
@@ -304,7 +353,7 @@ struct Engine::Impl {
                     const int head = (ng - 2) * 8 + hh;
                     const uint64_t row = mixed_id % (uint64_t)ple_vs[head] + (uint64_t)ple_off[head];
                     src[t][head] = table + row * ple_rb;
-                    if (!warmed || ple_slow > 0) f.will_need(src[t][head], ple_rb);
+                    if (ple_slow > 0) f.will_need(src[t][head], ple_rb);
                 }
             }
         }
@@ -665,16 +714,9 @@ struct Engine::Impl {
         hc(ohn, ohd, ohu, T, nullptr, 0, (int)L.back().hcfdi.rows);
         matmul(head, mixed, T, logits);
     }
-    // the PLE table read into the page cache in the background (a step reads 16 random rows a token, a
-    // prompt chunk thousands: cold, most of them waited on the disk while the GPU idled); until then each row is asked
-    // for as the step needs it
-    std::atomic<bool> warm_stop{false}, warmed{false};
-    int ple_slow = 0;  // gathers left that ask for their rows first (after one waited on the disk)
-    std::thread warm;
-    ~Impl() {
-        warm_stop = true;
-        if (warm.joinable()) warm.join();
-    }
+    // gathers left that ask for their rows first: the table (14 GB) stays on the disk but for the rows read lately, so
+    // the first gathers and those after one waited on the disk ask for every row before the copies
+    int ple_slow = 64;
 };
 
 Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
@@ -851,25 +893,6 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     while (I.ple_first < (int)I.L.size() && !I.L[I.ple_first].ple) ++I.ple_first;
     if (I.ple_table != nullptr) {
         I.f.random_access(*I.ple_table);
-        I.warm = std::thread([&I] {
-            // only with room for the whole table and 4 GB besides (a table that cannot stay would just be evicted
-            // again, row by row, under the steps' feet)
-            uint64_t avail = 0;
-            if (std::FILE* m = std::fopen("/proc/meminfo", "r")) {
-                char line[128];
-                while (std::fgets(line, sizeof line, m))
-                    if (std::sscanf(line, "MemAvailable: %lu kB", &avail) == 1) break;
-                std::fclose(m);
-            }
-            if (avail * 1024 < I.ple_table->bytes + (4ull << 30)) return;
-            syscall(SYS_ioprio_set, 1, 0, 3 << 13);  // this thread's reads at idle priority, its CPU at the lowest
-            setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 19);
-            const uint8_t* p = I.f.data(*I.ple_table);
-            constexpr uint64_t kSlice = 64ull << 20;
-            for (uint64_t o = 0; o < I.ple_table->bytes && !I.warm_stop; o += kSlice)
-                I.f.cache(p + o, std::min(kSlice, I.ple_table->bytes - o));
-            I.warmed = !I.warm_stop;
-        });
     }
     I.ms = moe_alloc();
     I.hcs = hc_alloc();
@@ -914,17 +937,6 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.hcc = hc_chunk_alloc(kChunk);
     std::vector<QsaScratch> sc;
     for (int sl = 0; sl < o.slots; ++sl) sc.push_back(qsa_alloc(o.max_ctx));
-    const bool host = o.vram_cells > 0 && o.vram_cells < o.max_ctx;
-    if (host) {
-        int dev = 0, direct = 0;
-        ck(cudaGetDevice(&dev), "device");
-        ck(cudaDeviceGetAttribute(&direct, cudaDevAttrCanUseHostPointerForRegisteredMem, dev), "device");
-        if (!direct) throw std::runtime_error("engine: host K/V needs a device that reads registered host memory");
-        I.host_cells.assign(o.slots, 0);
-    }
-    // a prompt chunk stores all its cells before its windows' attention reads them
-    if (host && o.vram_cells < kChunk + 2 * MAXT)
-        throw std::runtime_error("engine: vram_cells under a prompt chunk and two windows");
     for (int il = 0; il < 40; ++il) {
         const bool r = I.L[il].recr;
         I.qkvz.push_back(r ? dalloc<float>(MAXT * QKVZ) : nullptr);
@@ -937,24 +949,36 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             q.sc[sl] = sc[sl];
             q.pooled[sl] = dalloc<uint8_t>((size_t)(o.max_ctx / IGROUP + 1) * ID);
             q.ring[sl] = dalloc<float>((size_t)qsa::RING * ID);
-            KvCache& c = q.kv[sl];
-            c.ring = host ? o.vram_cells : o.max_ctx;
-            c.k = dalloc<uint8_t>((size_t)c.ring * AKV * qsa::KVROW);
-            c.v = dalloc<uint8_t>((size_t)c.ring * AKV * qsa::KVROW);
-            if (host) {
-                // address space for every cell; pages pinned by host_need (the device reads them at their host
-                // addresses)
-                const size_t bytes = (size_t)o.max_ctx * AKV * qsa::KVROW;
-                for (uint8_t** hp : {&c.hk, &c.hv}) {
-                    void* h = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-                                   -1, 0);
-                    if (h == MAP_FAILED) throw std::runtime_error("engine: no address space for the host K/V");
-                    *hp = static_cast<uint8_t*>(h);
-                }
-            }
         }
         I.qs.push_back(q);
     }
+    I.alloc_kv(o.vram_cells > 0 && o.vram_cells < o.max_ctx ? o.vram_cells : o.max_ctx);
+}
+
+void Engine::fit_vram(uint64_t keep_free, int up_to) {
+    Impl& I = *p_;
+    for (const auto& se : I.ses)
+        if (se.reached > 0) throw std::runtime_error("engine: fit_vram before the first step");
+    int layers = 0;
+    for (const auto& l : I.L) layers += l.recr ? 0 : 1;
+    ck(cudaFree(I.kv_mem), "free");
+    I.kv_mem = nullptr;
+    size_t fr = 0, total = 0;
+    ck(cudaMemGetInfo(&fr, &total), "memory");
+    const uint64_t per = (uint64_t)layers * I.opt.slots * 2 * AKV * qsa::KVROW;  // VRAM a cell of every session takes
+    const uint64_t keep = keep_free + (2u << 20);                                // and the allocation's last page
+    const int64_t room = fr > keep ? (int64_t)((fr - keep) / per) : 0;
+    const int cells = (int)std::min<int64_t>({room, (int64_t)up_to, (int64_t)I.opt.max_ctx});
+    if (cells < kMinVramCells)
+        throw std::runtime_error("engine: no room for the K/V with " + std::to_string(keep_free >> 20) +
+                                 " MiB of VRAM kept free");
+    if (cells == I.opt.max_ctx) I.drop_host_kv();
+    I.alloc_kv(cells);
+}
+int Engine::vram_cells() const {
+    for (size_t il = 0; il < p_->L.size(); ++il)
+        if (!p_->L[il].recr) return p_->qs[il].kv[0].ring;
+    return 0;
 }
 
 Engine::~Engine() = default;
@@ -998,10 +1022,13 @@ void Engine::save(int slot, int id) {
     if (slot < 0 || slot >= I.slots) throw std::runtime_error("engine: no such session");
     if (I.mode == Recur::Verify) throw std::runtime_error("engine: accept() before a checkpoint");
     Impl::Checkpoint& c = I.ckpt[{slot, id}];
-    if (c.buf == nullptr) {
+    if (c.buf == nullptr && !I.spare_ckpt.empty()) {
+        c.buf = I.spare_ckpt.back();
+        I.spare_ckpt.pop_back();
+    } else if (c.buf == nullptr) {
         size_t n = 0;
         for (auto [p, k] : I.state_of(slot)) n += k;
-        c.buf = dalloc<float>(n);
+        ck(cudaMallocHost(&c.buf, n * sizeof(float)), "checkpoint");
     }
     I.copy_state(slot, c.buf, true);
     c.position = I.ses[slot].position;
@@ -1084,7 +1111,7 @@ void Engine::reset(int slot) {
     ck(cudaStreamSynchronize(I.st), "reset");
     for (auto it = I.ckpt.begin(); it != I.ckpt.end();)
         if (it->first.first == slot) {
-            cudaFree(it->second.buf);
+            I.spare_ckpt.push_back(it->second.buf);
             it = I.ckpt.erase(it);
         } else {
             ++it;

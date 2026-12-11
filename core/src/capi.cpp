@@ -104,7 +104,8 @@ struct q4_engine {
         eo.gguf = o.model;
         eo.slots = o.sessions;
         eo.max_ctx = o.max_ctx;
-        eo.vram_cells = o.vram_cells;
+        // with a VRAM margin the K/V is sized after the drafter loads (fit_vram), up to the cells asked
+        eo.vram_cells = o.vram_free_mib > 0 ? q4::Engine::kMinVramCells : o.vram_cells;
         for (int t : probe.cfg_ints("taps")) eo.taps.push_back(t + 1);  // a tap is the next layer's attention input
         return eo;
     }
@@ -112,6 +113,10 @@ struct q4_engine {
         const q4::DeviceTable emb = e.token_embedding();
         d = std::make_unique<q4::Drafter>(
             o.drafter, q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, o.draft_vocab}, o.sessions);
+        // plus what the first steps still allocate (their graphs, about 150 MiB measured)
+        if (o.vram_free_mib > 0)
+            e.fit_vram((uint64_t)(o.vram_free_mib + 256) << 20,
+                       o.vram_cells > 0 && o.vram_cells < o.max_ctx ? o.vram_cells : o.max_ctx);
         ntap = (int)opts(o).taps.size();
     }
     Session& at(int s) {
@@ -140,6 +145,9 @@ int q4_n_vocab(const q4_engine* e) {
 }
 int q4_max_ctx(const q4_engine* e) {
     return e->max_ctx;
+}
+int q4_vram_cells(const q4_engine* e) {
+    return e->e.vram_cells();
 }
 int q4_sessions(const q4_engine* e) {
     return (int)e->ses.size();

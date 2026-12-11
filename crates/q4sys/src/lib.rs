@@ -10,6 +10,7 @@ struct Options {
     sessions: c_int,
     max_ctx: c_int,
     vram_cells: c_int,
+    vram_free_mib: c_int,
 }
 
 /// How a session samples: temperature 0 is greedy; top_k 1 to 32.
@@ -32,6 +33,7 @@ extern "C" {
     fn q4_close(e: *mut RawEngine);
     fn q4_n_vocab(e: *const RawEngine) -> c_int;
     fn q4_max_ctx(e: *const RawEngine) -> c_int;
+    fn q4_vram_cells(e: *const RawEngine) -> c_int;
     fn q4_sessions(e: *const RawEngine) -> c_int;
     fn q4_position(e: *const RawEngine, session: c_int) -> c_int;
     fn q4_feed(
@@ -74,6 +76,8 @@ pub struct Config<'a> {
     pub sessions: usize,
     pub max_ctx: usize,
     pub vram_cells: usize,
+    /// VRAM left free once loaded (fewer VRAM cells if needed; 0: no limit).
+    pub vram_free_mib: usize,
 }
 
 const ERR: usize = 512;
@@ -106,6 +110,7 @@ impl Engine {
             sessions: c.sessions as c_int,
             max_ctx: c.max_ctx as c_int,
             vram_cells: c.vram_cells as c_int,
+            vram_free_mib: c.vram_free_mib as c_int,
         };
         let mut buf = [0u8; ERR];
         // SAFETY: the strings outlive the call; buf has ERR bytes.
@@ -124,6 +129,11 @@ impl Engine {
     pub fn max_ctx(&self) -> usize {
         // SAFETY: p is a live engine.
         unsafe { q4_max_ctx(self.p) as usize }
+    }
+    /// The K/V cells a session keeps in VRAM (fewer than asked when vram_free_mib needed the room).
+    pub fn vram_cells(&self) -> usize {
+        // SAFETY: p is a live engine.
+        unsafe { q4_vram_cells(self.p) as usize }
     }
     pub fn sessions(&self) -> usize {
         // SAFETY: p is a live engine.

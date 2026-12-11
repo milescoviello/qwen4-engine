@@ -20,6 +20,7 @@ typedef struct {
     int sessions;            /* 1 to 4 */
     int max_ctx;             /* cells a session */
     int vram_cells;          /* K/V cells a session keeps in VRAM, the rest in pinned host memory (0: all in VRAM) */
+    int vram_free_mib;       /* VRAM left free once loaded, by fewer VRAM cells if needed (0: no limit) */
 } q4_options;
 
 typedef struct {
@@ -33,6 +34,7 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t err_len);
 void q4_close(q4_engine* e);
 int q4_n_vocab(const q4_engine* e);
 int q4_max_ctx(const q4_engine* e);
+int q4_vram_cells(const q4_engine* e); /* the K/V cells a session keeps in VRAM, after vram_free_mib */
 int q4_sessions(const q4_engine* e);
 /* the cells a session has read */
 int q4_position(const q4_engine* e, int session);
