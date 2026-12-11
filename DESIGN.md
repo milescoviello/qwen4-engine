@@ -134,7 +134,9 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
   alone moves llama.cpp's own logits by KL 0.026 against its f16 cache (oracle/long.ids), which is what the engine's
   gate allows for. Past VRAM, each layer keeps a ring of the newest cells and reads older ones from pinned host memory.
 - Head: Q6_K GEMV over 248,320 rows for T tokens, fused argmax / sampling.
-- Prompts: 512 tokens of one session a layer at a time. The projections and experts run on the fp16 tensor cores:
+- Prompts: chunks of one session a layer at a time, 512 tokens or a tail of 128 to 448 (a multiple of 64; a chunk
+  reads most experts whatever its size, so shorter tails go in 16-token steps). The projections and experts run on
+  the fp16 tensor cores:
   weights dequantized to fp16 in registers, activations fp16, fp32 accumulation over all of K (the two-level int8
   path's per-32-block rescaling bound it), so the chunk equals 16-token steps up to rounding, held to KL against them
   and to the recall and refusal checks. The projections are a tiled GEMM (8 warps of weight tiles by 8 windows, the

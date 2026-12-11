@@ -166,13 +166,12 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
         for (int i = 0; i < n; ++i) se.look.push(tokens[i]);
         float v[MAXROWS * TOPN];
         int32_t id[MAXROWS * TOPN];
-        // whole chunks a layer at a time, the rest in steps; the drafter's context 16 rows at a time
-        constexpr int C = q4::Engine::kChunk;
+        // chunks a layer at a time, the rest in steps; the drafter's context 16 rows at a time
         for (int i = 0, T = 0; i < n; i += T) {
-            const int p0 = E->e.pos(session);
-            if (n - i >= C) {
+            const int p0 = E->e.pos(session), C = q4::Engine::chunk_size(n - i);
+            if (C > 0) {
                 T = C;
-                E->e.prefill_chunk(session, tokens + i);
+                E->e.prefill_chunk(session, tokens + i, C);
                 for (int r = 0; r < C; r += MAXROWS)
                     E->d->context(E->e.chunk_taps() + (size_t)r * E->ntap * 2048, MAXROWS, p0 + r, E->e.stream(),
                                   session);

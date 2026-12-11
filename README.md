@@ -9,8 +9,9 @@ rounding.
 Status: the whole forward pass and the DFlash2 drafter run on our own kernels and match the reference, past 2,051
 tokens too (QSA block selection). K/V is NVFP4 and the indexer keys E4M3 (the trained formats); about 650k cells fit
 in VRAM beside the weights, and longer windows keep the newest cells in a VRAM ring and read the rest from pinned host
-memory (`vram_cells`). Prompts are read 512 tokens at a time a layer at a time, each weight read once per chunk, the
-projections and experts on the fp16 tensor cores (equal to 16-token steps up to rounding).
+memory (`vram_cells`). Prompts are read in chunks of up to 512 tokens (a tail of 128 or more as one shorter chunk) a
+layer at a time, each weight read once per chunk, the projections and experts on the fp16 tensor cores (equal to
+16-token steps up to rounding).
 [DESIGN.md](DESIGN.md) has the model math, the per-step byte budget and the milestones; [AGENTS.md](AGENTS.md) the
 rules for working here.
 

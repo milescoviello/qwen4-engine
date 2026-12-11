@@ -1,12 +1,12 @@
-// q4prefill: a prompt read in chunks (Engine::prefill_chunk, the rest in steps) against the same prompt read in
-// 16-token steps (the chunks' matmuls on fp16 tensor cores: equal up to rounding): over the last 16 rows the mean KL of
-// the steps' top 32 against the chunks' logits for those tokens, and their argmaxes; the greedy continuations shown;
-// and the speed of both. With Q4_PERTURB the chunked side's last row is changed, which must fail.
+// q4prefill: a prompt read in chunks (Engine::prefill_chunk, as chunk_size picks them; the rest in steps) against the
+// same prompt read in 16-token steps (the chunks' matmuls on fp16 tensor cores: equal up to rounding): over the last 16
+// rows the mean KL of the steps' top 32 against the chunks' logits for those tokens, and their argmaxes; the greedy
+// continuations shown; and the speed of both. With Q4_PERTURB the chunked side's last row is changed, which must fail.
 // With ORACLE (logits.f32 from position Q4_ORACLE_FROM on, as q4engine reads them) both are also compared with the
-// oracle: the last 16 rows of the prompt cut after a whole number of chunks and 16, 144, 272 or 400 tokens (every such
-// cut the oracle covers), read both ways, the mean KL(oracle || engine) of each; the chunked side may be worse by at
-// most 10% of the steps' KL plus two standard errors of the per-row differences (both sides round differently from the
-// oracle: over 64 rows either one drifts by +-15%).
+// oracle: the last 16 rows of the prompt cut after a whole number of chunks and 16, 144, 272 or 400 tokens (the longer
+// tails read as one shorter chunk; every such cut the oracle covers), read both ways, the mean KL(oracle || engine) of
+// each; the chunked side may be worse by at most 10% of the steps' KL plus two standard errors of the per-row
+// differences (both sides round differently from the oracle: over 64 rows either one drifts by +-15%).
 // Q4_VRAM_CELLS=n keeps n K/V cells in VRAM, the older ones read from pinned host memory.
 //   q4prefill MODEL.gguf PROMPT.ids [N [ORACLE]]
 #include <cuda_runtime.h>
@@ -61,7 +61,7 @@ std::vector<float> last_logits(q4::Engine& e, const std::vector<int32_t>& p, siz
     e.reset();
     size_t i = 0;
     if (chunked)
-        for (; i + q4::Engine::kChunk + 16 <= n; i += q4::Engine::kChunk) e.prefill_chunk(0, p.data() + i);
+        for (int C; (C = q4::Engine::chunk_size(n - 16 - i)) > 0; i += C) e.prefill_chunk(0, p.data() + i, C);
     for (; i + 16 < n; i += 16) e.forward_device(p.data() + i, (int)std::min<size_t>(16, n - 16 - i));
     std::vector<float> lg((size_t)16 * e.n_vocab());
     e.forward(p.data() + n - 16, 16, lg.data());
@@ -81,7 +81,7 @@ Result run(q4::Engine& e, const std::vector<int32_t>& p, bool chunked, int n) {
     const auto t0 = std::chrono::steady_clock::now();
     size_t i = 0;
     if (chunked)
-        for (; i + q4::Engine::kChunk <= p.size(); i += q4::Engine::kChunk) e.prefill_chunk(0, p.data() + i);
+        for (int C; (C = q4::Engine::chunk_size(p.size() - i)) > 0; i += C) e.prefill_chunk(0, p.data() + i, C);
     int last = 0;
     for (; i < p.size(); i += last) {
         last = (int)std::min<size_t>(16, p.size() - i);
@@ -155,8 +155,9 @@ int main(int argc, char** argv) {
     kl /= rows;
     int same = 0;
     while (same < n && c.cont[same] == s.cont[same]) ++same;
-    const int chunks = (int)p.size() / q4::Engine::kChunk;
-    std::printf("prompt %zu tokens (%d chunks of %d)\n", p.size(), chunks, q4::Engine::kChunk);
+    std::string sizes;
+    for (size_t i = 0, C; (C = q4::Engine::chunk_size(p.size() - i)) > 0; i += C) sizes += " " + std::to_string(C);
+    std::printf("prompt %zu tokens (chunks:%s)\n", p.size(), sizes.c_str());
     std::printf("in steps: %.0f tok/s; chunked: %.0f tok/s (%.2fx)\n", p.size() / s.seconds, p.size() / c.seconds,
                 s.seconds / c.seconds);
     std::printf(
