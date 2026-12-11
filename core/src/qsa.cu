@@ -114,6 +114,11 @@ __global__ void __launch_bounds__(SC_THREADS)
     k_qsa_score(const float* __restrict__ iq, QsaSessions qs, const StepRows* R) {
     const int sl = blockIdx.y, T = R->T[sl], pos = R->pos[sl], gB = (pos + T) / IGROUP, ld = qs.sc[sl].ld;
     if (T == 0 || gB <= TOP) return;
+    // only the blocks the pools need (SC_UN groups of 8 a warp), the rest gone before their setup: the grid is sized
+    // for the deepest context, a step's graph for every depth
+    const int ngr = (gB + 7) / 8,
+              nb = min((int)gridDim.x, (ngr + SC_UN * (SC_THREADS / 32) - 1) / (SC_UN * (SC_THREADS / 32)));
+    if ((int)blockIdx.x >= nb) return;
     const uint8_t* __restrict__ pooled = qs.pooled[sl];
     float* __restrict__ score = qs.sc[sl].score;
     uint32_t* __restrict__ hist = qs.sc[sl].hist;
@@ -138,7 +143,7 @@ __global__ void __launch_bounds__(SC_THREADS)
         }
     __syncthreads();
     const float scale = rsqrtf((float)ID);
-    const int ngr = (gB + 7) / 8, nw = gridDim.x * (SC_THREADS / 32);
+    const int nw = nb * (SC_THREADS / 32);
     for (int gr0 = blockIdx.x * (SC_THREADS / 32) + warp; gr0 < ngr; gr0 += SC_UN * nw) {
         uint4 kv[SC_UN][2];
 #pragma unroll
