@@ -1,18 +1,12 @@
 #include <cuda_runtime.h>
 #include <sys/mman.h>
-#include <sys/resource.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <cstdio>
 #include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
-#include <thread>
 
 #include "engine.hpp"
 #include "gguf.hpp"
@@ -356,7 +350,7 @@ struct Engine::Impl {
                     const int head = (ng - 2) * 8 + hh;
                     const uint64_t row = mixed_id % (uint64_t)ple_vs[head] + (uint64_t)ple_off[head];
                     src[t][head] = table + row * ple_rb;
-                    if (!warmed || ple_slow > 0) f.will_need(src[t][head], ple_rb);
+                    if (ple_slow > 0) f.will_need(src[t][head], ple_rb);
                 }
             }
         }
@@ -717,16 +711,9 @@ struct Engine::Impl {
         hc(ohn, ohd, ohu, T, nullptr, 0, (int)L.back().hcfdi.rows);
         matmul(head, mixed, T, logits);
     }
-    // the PLE table read into the page cache in the background (a step reads 16 random rows a token, a
-    // prompt chunk thousands: cold, most of them waited on the disk while the GPU idled); until then each row is asked
-    // for as the step needs it
-    std::atomic<bool> warm_stop{false}, warmed{false};
-    int ple_slow = 0;  // gathers left that ask for their rows first (after one waited on the disk)
-    std::thread warm;
-    ~Impl() {
-        warm_stop = true;
-        if (warm.joinable()) warm.join();
-    }
+    // gathers left that ask for their rows first: the table (14 GB) stays on the disk but for the rows read lately, so
+    // the first gathers and those after one waited on the disk ask for every row before the copies
+    int ple_slow = 64;
 };
 
 Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
@@ -903,25 +890,6 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     while (I.ple_first < (int)I.L.size() && !I.L[I.ple_first].ple) ++I.ple_first;
     if (I.ple_table != nullptr) {
         I.f.random_access(*I.ple_table);
-        I.warm = std::thread([&I] {
-            // only with room for the whole table and 4 GB besides (a table that cannot stay would just be evicted
-            // again, row by row, under the steps' feet)
-            uint64_t avail = 0;
-            if (std::FILE* m = std::fopen("/proc/meminfo", "r")) {
-                char line[128];
-                while (std::fgets(line, sizeof line, m))
-                    if (std::sscanf(line, "MemAvailable: %lu kB", &avail) == 1) break;
-                std::fclose(m);
-            }
-            if (avail * 1024 < I.ple_table->bytes + (4ull << 30)) return;
-            syscall(SYS_ioprio_set, 1, 0, 3 << 13);  // this thread's reads at idle priority, its CPU at the lowest
-            setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 19);
-            const uint8_t* p = I.f.data(*I.ple_table);
-            constexpr uint64_t kSlice = 64ull << 20;
-            for (uint64_t o = 0; o < I.ple_table->bytes && !I.warm_stop; o += kSlice)
-                I.f.cache(p + o, std::min(kSlice, I.ple_table->bytes - o));
-            I.warmed = !I.warm_stop;
-        });
     }
     I.ms = moe_alloc();
     I.hcs = hc_alloc();

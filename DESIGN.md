@@ -9,6 +9,8 @@ all for four sessions of 262k, with output equal to the current engine (Strata) 
 - Speed: judged on both a short code prompt (greedy, ~1,000 tokens) and real agent sessions (sampling, real session
   contexts); neither may regress against Strata, and prefill may not either.
 - Context: 1M tokens (K/V that does not fit VRAM beside the weights streams from pinned RAM).
+- RAM: at most 12 GB of system RAM for the engine, pinned K/V copies included. The PLE table is not read in ahead:
+  its rows come from the file as steps ask for them and stay only as long as the page cache keeps them.
 - Up to four sessions batched in one step: every row-wise kernel reads the weights once for all of them; the
   recurrent states, K/V, selection and drafter ring are per session, located through the step's row table. One drafter
   pass drafts every session's block (up to 32 rows) the same way.
