@@ -109,6 +109,35 @@ select, input[type=number] { background: var(--panel); color: var(--text); borde
 #compose .opts { max-width: 860px; margin: 6px auto 0; display: flex; gap: 12px; font-size: 12px; color: var(--dim); }
 .btn { background: none; border: 1px solid var(--line); color: var(--dim); padding: 5px 12px; border-radius: 6px; cursor: pointer; font: inherit; }
 .btn:hover { color: var(--text); background: var(--panel); }
+
+/* narrow screens: one column, smaller figures, tables scroll sideways */
+@media (max-width: 1000px) {
+  .top { grid-template-columns: 1fr 1fr; }
+  .top > div:last-child { grid-column: 1 / -1; padding-left: 0; border-top: 1px solid var(--line); }
+  .cols { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 640px) {
+  header { height: auto; flex-wrap: wrap; gap: 6px 14px; padding: 10px 14px; }
+  .model { border-left: none; padding-left: 0; width: 100%; order: 3; font-size: 12px; }
+  nav { margin-left: auto; gap: 14px; }
+  #console { padding: 0 14px; }
+  .top { grid-template-columns: 1fr; }
+  .top > div, .top > div + div { padding: 16px 0 12px; border-top: 1px solid var(--line); }
+  .top > div:first-child { border-top: none; }
+  .huge { font-size: 52px; margin: 10px 0 6px; }
+  .mid { font-size: 28px; margin: 10px 0 6px; }
+  canvas.spark { height: 80px; }
+  #hex { height: 150px; }
+  .tabs { gap: 16px; overflow-x: auto; white-space: nowrap; }
+  .cols { grid-template-columns: 1fr; gap: 18px; }
+  .cols > div:first-child { overflow-x: auto; }
+  table { font-size: 11px; }
+  th, td { padding: 5px 4px; }
+  footer { height: auto; flex-wrap: wrap; padding: 6px 14px; gap: 4px 10px; }
+  footer .right { margin-left: 0; }
+  #chat.on { grid-template-columns: 1fr; }
+  #chats { display: none; }
+}
 </style>
 </head>
 <body>
@@ -260,6 +289,8 @@ async function poll() {
   let st;
   try { st = await (await fetch("/v1/status")).json(); }
   catch (e) { $("state").textContent = "down"; $("state").className = "state down"; return; }
+  st.totals = st.totals || {}; st.requests = st.requests || []; st.lines = st.lines || [];
+  st.sessions = st.sessions || []; st.experts = st.experts || [];
   const t = performance.now() / 1000;
   let gr = 0, rr = 0;
   if (last) { const dt = t - last.t; gr = (st.generated - last.g) / dt; rr = (st.read - last.r) / dt; }
@@ -268,7 +299,7 @@ async function poll() {
   dec.push(gr); rd.push(rr); if (dec.length > 120) { dec.shift(); rd.shift(); }
   const busy = st.concurrency.busy, n = st.concurrency.serving;
   const down = st.engine === "down";
-  $("model").textContent = st.model;
+  $("model").textContent = down ? "engine" : st.model;
   $("state").textContent = down ? "stopped" : busy ? (st.sessions.some((s) => s.busy && s.reading === 0) ? "generating" : "reading") : "ready";
   $("state").className = "state" + (down ? " down" : busy ? " busy" : "");
   $("tab-chat").style.display = st.dash && down ? "none" : "";

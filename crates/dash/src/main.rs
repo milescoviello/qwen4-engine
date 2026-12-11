@@ -57,7 +57,18 @@ async fn status(State(a): State<Arc<App>>) -> Json<Value> {
             break;
         }
     }
-    let mut st = st.unwrap_or_else(down);
+    // an engine's status over the empty one, so fields an older engine lacks read as empty
+    let mut st = match st {
+        Some(Value::Object(m)) => {
+            let mut base = down();
+            base["engine"] = json!("up");
+            for (k, v) in m {
+                base[k.as_str()] = v;
+            }
+            base
+        }
+        _ => down(),
+    };
     st["dash"] = json!(true);
     st["gpu"] = match a.gpu.as_ref().map(|g| g.read()) {
         Some(Ok(r)) => json!({"name": r.name, "mem_used_mib": r.mem_used_mib, "mem_total_mib": r.mem_total_mib,
