@@ -136,6 +136,18 @@ struct Engine::Impl {
                 }
             }
     }
+    // every cell fits in VRAM: no host copies (their address space given back)
+    void drop_host_kv() {
+        const size_t bytes = (size_t)opt.max_ctx * AKV * qsa::KVROW;
+        for (auto& q : qs)
+            for (int sl = 0; sl < opt.slots; ++sl)
+                for (uint8_t** hp : {&q.kv[sl].hk, &q.kv[sl].hv})
+                    if (*hp != nullptr) {
+                        munmap(*hp, bytes);
+                        *hp = nullptr;
+                    }
+        host_cells.clear();
+    }
     void host_need(int sl, int cells) {
         if (host_cells.empty() || cells <= host_cells[sl]) return;
         const int to = std::min(opt.max_ctx, (cells + kHostStep - 1) / kHostStep * kHostStep);
@@ -963,27 +975,29 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.alloc_kv(o.vram_cells > 0 && o.vram_cells < o.max_ctx ? o.vram_cells : o.max_ctx);
 }
 
-void Engine::fit_vram(uint64_t keep_free) {
+void Engine::fit_vram(uint64_t keep_free, int up_to) {
     Impl& I = *p_;
     for (const auto& se : I.ses)
         if (se.reached > 0) throw std::runtime_error("engine: fit_vram before the first step");
+    int layers = 0;
+    for (size_t il = 0; il < I.L.size(); ++il)
+        if (!I.L[il].recr) {
+            ++layers;
+            for (int sl = 0; sl < I.opt.slots; ++sl) {
+                ck(cudaFree(I.qs[il].kv[sl].k), "free");
+                ck(cudaFree(I.qs[il].kv[sl].v), "free");
+            }
+        }
     size_t fr = 0, total = 0;
     ck(cudaMemGetInfo(&fr, &total), "memory");
-    if (fr >= keep_free) return;
-    int ring = 0, layers = 0;
-    for (size_t il = 0; il < I.L.size(); ++il)
-        if (!I.L[il].recr) ring = I.qs[il].kv[0].ring, ++layers;
     const uint64_t per = (uint64_t)layers * I.opt.slots * 2 * AKV * qsa::KVROW;  // VRAM a cell of every session takes
-    const int64_t cells = ring - (int64_t)((keep_free - fr + per - 1) / per);
-    if (cells < kChunk + 2 * MAXT)
+    const int64_t room = fr > keep_free ? (int64_t)((fr - keep_free) / per) : 0;
+    const int cells = (int)std::min<int64_t>({room, (int64_t)up_to, (int64_t)I.opt.max_ctx});
+    if (cells < kMinVramCells)
         throw std::runtime_error("engine: no room for the K/V with " + std::to_string(keep_free >> 20) +
                                  " MiB of VRAM kept free");
-    for (size_t il = 0; il < I.L.size(); ++il)
-        for (int sl = 0; sl < I.opt.slots && !I.L[il].recr; ++sl) {
-            ck(cudaFree(I.qs[il].kv[sl].k), "free");
-            ck(cudaFree(I.qs[il].kv[sl].v), "free");
-        }
-    I.alloc_kv((int)cells);
+    if (cells == I.opt.max_ctx) I.drop_host_kv();
+    I.alloc_kv(cells);
 }
 int Engine::vram_cells() const {
     for (size_t il = 0; il < p_->L.size(); ++il)
