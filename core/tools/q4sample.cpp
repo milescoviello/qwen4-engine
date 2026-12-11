@@ -1,0 +1,96 @@
+// q4sample: drafted tokens must follow the target's distribution p exactly. For pairs of a target p and a drafter q
+// (near, far, partly outside p, p a single token), draws a draft from q (or fixes it), verifies it, and compares the
+// tokens out with p by a chi-square test; Q4_PERTURB verifies with a q other than the one drawn from, which must fail.
+//   q4sample
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+#include "sample.hpp"
+
+namespace {
+
+constexpr int NQ = 16, TRIALS = 2000000;
+
+// the chi-square statistic of counts against p, over p's support, and its degrees of freedom
+bool fits(const q4::Dist& p, const std::vector<long>& count, const char* what) {
+    double chi = 0.0;
+    for (size_t j = 0; j < p.ids.size(); ++j) {
+        const double e = p.p[j] * TRIALS;
+        chi += (count[j] - e) * (count[j] - e) / e;
+    }
+    long outside = count.back();
+    const double df = std::max<double>(1.0, (double)p.ids.size() - 1.0), bound = df + 6.0 * std::sqrt(2.0 * df);
+    const bool ok = outside == 0 && chi < bound;
+    std::printf("%-28s chi2 %8.1f (df %2.0f, bound %5.1f) outside %ld  %s\n", what, chi, df, bound, outside,
+                ok ? "ok" : "FAIL");
+    return ok;
+}
+
+std::vector<long> tally(const q4::Dist& p, int32_t t, std::vector<long> c) {
+    size_t j = 0;
+    while (j < p.ids.size() && p.ids[j] != t) ++j;
+    ++c[j];
+    return c;
+}
+
+}  // namespace
+
+int main() {
+    const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
+    q4::Rng r;
+    r.seed(7);
+    int failures = 0;
+    struct Case {
+        const char* name;
+        double p_spread, q_spread;
+        int q_shift, q_step;  // q's c-th likeliest candidate is p's (q_shift + c * q_step) % 16-th
+        int np;
+    };
+    const Case cases[] = {{"q near p", 0.6, 0.55, 0, 1, 20},
+                          {"q far from p", 0.9, 0.2, 3, 7, 20},
+                          {"q partly outside p", 0.7, 0.6, 2, 1, 14},
+                          {"p one token", 1.0, 0.4, 0, 1, 1}};
+    for (const Case& cs : cases) {
+        q4::Dist p;
+        double z = 0.0;
+        for (int j = 0; j < cs.np; ++j) {
+            p.ids.push_back(100 + j);
+            p.p.push_back(std::pow(cs.p_spread, j));
+            z += p.p.back();
+        }
+        for (auto& v : p.p) v /= z;
+        int32_t qt[NQ];
+        float qp[NQ], qw[NQ];
+        double zq = 0.0;
+        for (int c = 0; c < NQ; ++c) {
+            qt[c] = 100 + cs.q_shift + (c * cs.q_step) % NQ;
+            qp[c] = (float)std::pow(cs.q_spread, c);
+            zq += qp[c];
+        }
+        for (int c = 0; c < NQ; ++c) qp[c] = (float)(qp[c] / zq), qw[c] = perturb ? 1.0f / NQ : qp[c];
+        std::vector<long> drawn(p.ids.size() + 1), fixed(p.ids.size() + 1);
+        long kept = 0;
+        for (int t = 0; t < TRIALS; ++t) {
+            double u = r.uniform();
+            int c = 0;
+            while (c < NQ - 1 && (u -= qp[c]) >= 0.0) ++c;
+            const int32_t d = qt[c], o = q4::verify_drawn(p, qt, qw, NQ, d, qw[c], r);
+            kept += o < 0;
+            drawn = tally(p, o < 0 ? d : o, std::move(drawn));
+            const int32_t f = q4::verify_fixed(p, qt[0], r);
+            fixed = tally(p, f < 0 ? (perturb ? p.ids.back() : qt[0]) : f, std::move(fixed));
+        }
+        double tv = 0.0;
+        for (int c = 0; c < NQ; ++c) tv += std::max(0.0, (double)qp[c] - p.of(qt[c]));
+        char what[64];
+        std::snprintf(what, sizeof what, "%s, drawn", cs.name);
+        failures += !fits(p, drawn, what);
+        std::printf("%-28s kept %.4f, 1 - TV(p, q) %.4f\n", "", (double)kept / TRIALS, 1.0 - tv);
+        std::snprintf(what, sizeof what, "%s, fixed", cs.name);
+        failures += !fits(p, fixed, what);
+    }
+    std::printf("%s\n", failures ? "FAIL" : "pass");
+    return failures != 0;
+}

@@ -22,9 +22,26 @@ struct DrafterTarget {
     std::string vocab_file;  // int32 token ids: the head rows the drafter scores
 };
 
+/// How a draft's tokens are chosen: seed 0 the selector's best (greedy), else a draw from its scores' softmax at this
+/// temperature, cut to the top-k and top-p (as the target's sampling), with a hash of the seed.
+struct DraftSampling {
+    float temperature = 0.0f, top_p = 1.0f;
+    int top_k = 16;
+    uint32_t seed = 0;
+};
+/// A draft's distributions, for speculative sampling: q of each draft and each draft row's 16 candidates with their q.
+struct DraftQ {
+    float of[7];
+    int32_t tok[7][16];
+    float q[7][16];
+    int32_t best[7];  // the greedy walk's drafts and their probs: what does not depend on the draws
+    float best_p[7];
+};
+
 class Drafter {
 public:
     static constexpr int kBlock = 8, kDrafts = kBlock - 1, kMaxRows = 16, kMaxSessions = 4;
+    static_assert(kDrafts == 7, "DraftQ holds 7 drafts");
     /// The weights once; a K/V ring and a draft's outputs per session (1 to kMaxSessions).
     Drafter(const std::string& pack, const DrafterTarget& target, int sessions = 1);
     ~Drafter();
@@ -38,9 +55,11 @@ public:
     void draft(int anchor, int s, int slot = 0);
     /// One draft of G sessions' blocks together (session slots[g] after anchors[g] at position s[g]), the weights read
     /// once for all of them; read() then gives each session's drafts.
-    void draft_batch(const int* slots, const int* anchors, const int* s, int G);
-    /// Waits for the drafter's work and copies the session's last draft (kDrafts tokens and probabilities) to the host.
-    void read(int32_t* drafts, float* probs, int slot = 0);
+    void draft_batch(const int* slots, const int* anchors, const int* s, int G,
+                     const DraftSampling* sampling = nullptr);
+    /// Waits for the drafter's work and copies the session's last draft (kDrafts tokens and how sure the drafter is of
+    /// each) to the host; with q, also its distributions.
+    void read(int32_t* drafts, float* probs, int slot = 0, DraftQ* q = nullptr);
     const int32_t* drafts() const;
     const float* probs() const;
     /// Of the last draft (after read), for tests (device): the final-norm rows [kBlock][2048], each draft row's 16

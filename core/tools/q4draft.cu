@@ -1,5 +1,5 @@
 // q4draft: the drafter's context update and block against a double-precision reference of the same math, on random
-// taps; then its speed.
+// taps; its sampled drafts against the distributions it reports; then its speed.
 //   q4draft PACK MODEL.gguf VOCAB
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -277,8 +277,54 @@ int main(int argc, char** argv) {
         rel_fn, rel_hs, worst_cand, beaten, walk_diff);
     // the final rows carry five layers of int8 activation rounding, which grows with the target's embedding rows
     // (1e-2); what decides the drafts (candidate logits, the samples, the walk) keeps the tight bound
+    // sampled drafts: row 0's q (the anchor's, the same every draw) must be what its draws follow, every row's q a
+    // distribution holding its draft, and the greedy walk beside them the greedy drafts
+    const int NS = 4000;
+    std::vector<long> seen(TOPK);
+    int bad_q = 0, walk_moved = 0;
+    double qsum_err = 0.0;
+    q4::DraftQ q0{};
+    for (int k = 0; k < NS; ++k) {
+        const int slot0 = 0, an = anchor, at0 = s;
+        const q4::DraftSampling ds{1.0f, 0.95f, TOPK, (uint32_t)(2 * k + 1)};
+        dr.draft_batch(&slot0, &an, &at0, 1, &ds);
+        std::vector<int32_t> sd(ND);
+        std::vector<float> sp(ND);
+        q4::DraftQ q{};
+        dr.read(sd.data(), sp.data(), 0, &q);
+        if (k == 0) q0 = q;
+        for (int j = 0; j < TOPK; ++j) {
+            bad_q += q.tok[0][j] != q0.tok[0][j] || q.q[0][j] != q0.q[0][j];
+            seen[j] += q.tok[0][j] == sd[0];
+        }
+        for (int i = 0; i < ND; ++i) {
+            double sum = 0.0, of = -1.0;
+            for (int j = 0; j < TOPK; ++j) {
+                sum += q.q[i][j];
+                if (q.tok[i][j] == sd[i]) of = q.q[i][j];
+            }
+            qsum_err = std::max(qsum_err, std::fabs(sum - 1.0));
+            bad_q += of <= 0.0 || of != q.of[i];
+            walk_moved += q.best[i] != drafts[i] || q.best_p[i] != probs[i];
+        }
+    }
+    double chi = 0.0;
+    int df = -1;
+    for (int j = 0; j < TOPK; ++j)
+        if (q0.q[0][j] > 0.0f) {
+            const double e = q0.q[0][j] * NS;
+            chi += (seen[j] - e) * (seen[j] - e) / e;
+            ++df;
+        } else {
+            bad_q += seen[j] != 0;
+        }
+    const double chi_bound = std::max(df, 1) + 6.0 * std::sqrt(2.0 * std::max(df, 1));
+    std::printf(
+        "sampled drafts (%d draws, temperature 1, top-p 0.95): row 0 chi2 %.1f over %d candidates (bound %.1f), q "
+        "sums off by %.1e, bad q %d, greedy walk off %d\n",
+        NS, chi, df + 1, chi_bound, qsum_err, bad_q, walk_moved);
     const bool ok = std::isfinite(rel_fn) && rel_fn <= 1e-2 && rel_hs <= 5e-3 && worst_cand <= 5e-3 && beaten == 0 &&
-                    walk_diff == 0;
+                    walk_diff == 0 && chi < chi_bound && qsum_err < 1e-4 && bad_q == 0 && walk_moved == 0;
     // the drafter runs its own graphs: 20 of each back to back, host-timed to the end of the last
     auto time_us = [&](auto f) {
         std::vector<int32_t> td(ND);

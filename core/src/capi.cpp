@@ -18,10 +18,15 @@
 #include "gguf.hpp"
 #include "lookup.hpp"
 #include "q4.h"
+#include "sample.hpp"
 
 namespace {
 
-constexpr int TOPN = 32, MAXS = 4, MAXROWS = 16, K = q4::Drafter::kDrafts;
+using q4::Dist;
+using q4::draw;
+using q4::Rng;
+
+constexpr int TOPN = 32, MAXS = 4, MAXROWS = 16, K = q4::Drafter::kDrafts, TOPK_DRAFT = 16;
 // drafts are checked up to the first the selector gives less than DRAFT_CONF, and only while the chance that every
 // draft so far is kept stays at least ROW_MIN (one session, more sessions): a verified row costs about half a
 // millisecond (the experts it adds), more than an unlikely draft earns
@@ -33,36 +38,6 @@ constexpr double ROW_MIN[2] = {0.3, 0.4};
 // long copy is mostly kept whole
 constexpr int LOOKUP_MIN = 8, MAXD = Q4_DECODE_MAX - 1;
 constexpr float LOOKUP_DOUBT = 0.5f;
-
-// xoshiro256**, seeded through splitmix64
-struct Rng {
-    uint64_t s[4] = {};
-    void seed(uint64_t x) {
-        for (auto& v : s) {
-            x += 0x9E3779B97F4A7C15ull;
-            uint64_t z = x;
-            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-            v = z ^ (z >> 31);
-        }
-    }
-    uint64_t next() {
-        const uint64_t r = ((s[1] * 5) << 7 | (s[1] * 5) >> 57) * 9, t = s[1] << 17;
-        s[2] ^= s[0], s[3] ^= s[1], s[1] ^= s[2], s[0] ^= s[3], s[2] ^= t, s[3] = s[3] << 45 | s[3] >> 19;
-        return r;
-    }
-    double uniform() { return (next() >> 11) * 0x1.0p-53; }
-};
-
-struct Dist {
-    std::vector<int32_t> ids;
-    std::vector<double> p;
-    double of(int32_t t) const {
-        for (size_t i = 0; i < ids.size(); ++i)
-            if (ids[i] == t) return p[i];
-        return 0.0;
-    }
-};
 
 // a row's distribution from its top TOPN logits (largest first)
 Dist dist(const float* v, const int32_t* id, const q4_sampling& s) {
@@ -85,20 +60,6 @@ Dist dist(const float* v, const int32_t* id, const q4_sampling& s) {
     }
     for (auto& p : d.p) p /= c;
     return d;
-}
-
-// a draw from d, optionally without token `without`
-int32_t draw(const Dist& d, Rng& r, int32_t without = -1) {
-    double z = 0.0;
-    for (size_t i = 0; i < d.ids.size(); ++i) z += d.ids[i] == without ? 0.0 : d.p[i];
-    double u = r.uniform() * z;
-    int32_t last = d.ids[0];
-    for (size_t i = 0; i < d.ids.size(); ++i) {
-        if (d.ids[i] == without) continue;
-        last = d.ids[i];
-        if ((u -= d.p[i]) < 0.0) return d.ids[i];
-    }
-    return last;
 }
 
 struct Session {
@@ -239,25 +200,43 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             se.seed_once(s[i]);
             slot[i] = sessions[i], anchor[i] = se.pending, at[i] = E->e.pos(sessions[i]);
         }
-        E->d->draft_batch(slot, anchor, at, n);
+        // a sampling session's drafts are drawn from the drafter's distribution q (speculative sampling: each kept
+        // with min(1, p / q), a rejection drawn from max(0, p - q)), so the output follows the target's sampling
+        // exactly
+        q4::DraftSampling dsamp[MAXS];
+        for (int i = 0; i < n; ++i)
+            if (s[i].temperature > 0.0f)
+                dsamp[i] = q4::DraftSampling{s[i].temperature, s[i].top_p, std::min(s[i].top_k, TOPK_DRAFT),
+                                             (uint32_t)E->ses[slot[i]].rng.next()};
+        E->d->draft_batch(slot, anchor, at, n, dsamp);
         // each session's drafts within DRAFT_CONF and ROW_MIN, or a copy from its context; past the step's rows, the
         // likeliest kept first
         int32_t dr[MAXS][MAXD];
         float pr[MAXS][MAXD];
+        q4::DraftQ dq[MAXS];
         int want[MAXS] = {}, k[MAXS] = {};
         bool copied[MAXS] = {};
         double kept[MAXS];
         for (int i = 0; i < n; ++i) {
             Session& se = E->ses[slot[i]];
-            E->d->read(dr[i], pr[i], slot[i]);
-            for (double c = 1.0; want[i] < K && pr[i][want[i]] >= DRAFT_CONF && c * pr[i][want[i]] >= ROW_MIN[n > 1];)
-                c *= pr[i][want[i]++];
+            const bool sampled = s[i].temperature > 0.0f;
+            E->d->read(dr[i], pr[i], slot[i], sampled ? &dq[i] : nullptr);
+            const auto sure = [&](const float* p) {
+                int w = 0;
+                for (double c = 1.0; w < K && p[w] >= DRAFT_CONF && c * p[w] >= ROW_MIN[n > 1];) c *= p[w++];
+                return w;
+            };
+            want[i] = sure(pr[i]);
+            // the copy is checked against the greedy walk: a choice made on drawn drafts would bias the ones left
+            const int32_t* gd = sampled ? dq[i].best : dr[i];
+            const float* gp = sampled ? dq[i].best_p : pr[i];
+            const int gw = sampled ? sure(gp) : want[i];
             se.look.push(anchor[i]);
             int32_t cp[MAXD];
             const int kc = se.look.drafts(LOOKUP_MIN, MAXD, cp);
             int agree = 0;
-            while (agree < std::min(want[i], kc) && cp[agree] == dr[i][agree]) ++agree;
-            if (kc > want[i] && ((want[i] > 0 && agree == want[i]) || pr[i][0] < LOOKUP_DOUBT)) {
+            while (agree < std::min(gw, kc) && cp[agree] == gd[agree]) ++agree;
+            if (kc > gw && ((gw > 0 && agree == gw) || gp[0] < LOOKUP_DOUBT)) {
                 std::copy(cp, cp + kc, dr[i]);
                 std::fill(pr[i], pr[i] + kc, (float)se.copy_rate);
                 want[i] = kc, copied[i] = true;
@@ -291,13 +270,13 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             const int base = r0[slot[i]];
             int m = 0;
             int32_t nt = -1;
-            for (; m < k[i]; ++m) {
+            const bool sampled = s[i].temperature > 0.0f && !copied[i];
+            for (; m < k[i] && nt < 0; ++m) {
                 const Dist pd = dist(v + (base + m) * TOPN, id + (base + m) * TOPN, s[i]);
-                if (se.rng.uniform() >= pd.of(dr[i][m])) {
-                    nt = draw(pd, se.rng, dr[i][m]);
-                    break;
-                }
+                nt = sampled ? q4::verify_drawn(pd, dq[i].tok[m], dq[i].q[m], TOPK_DRAFT, dr[i][m], dq[i].of[m], se.rng)
+                             : q4::verify_fixed(pd, dr[i][m], se.rng);
             }
+            if (nt >= 0) --m;
             if (nt < 0) nt = draw(dist(v + (base + m) * TOPN, id + (base + m) * TOPN, s[i]), se.rng);
             for (int j = 0; j < m; ++j) out[i * Q4_DECODE_MAX + j] = dr[i][j];
             out[i * Q4_DECODE_MAX + m] = nt;
