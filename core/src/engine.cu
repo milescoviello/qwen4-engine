@@ -554,15 +554,16 @@ struct Engine::Impl {
         hc(ohn, ohd, ohu, MAXT);
         matmul(head, mixed, MAXT, logits);
     }
-    // g full chunks a layer at a time: each layer's work up to the MoE for every chunk while the copy stream brings the
-    // layer's host experts into staging, then every chunk's MoE from there (the host experts cross PCIe once for the
-    // group); the last chunk's head
-    void group_body(int g) {
+    // g chunks a layer at a time (whole ones, then one of `last` tokens): each layer's work up to the MoE for every
+    // chunk while the copy stream brings the layer's host experts into staging, then every chunk's MoE from there (the
+    // host experts cross PCIe once for the group); the last chunk's head
+    void group_body(int g, int last) {
+        auto size = [&](int k) { return k + 1 < g ? kChunk : last; };
         float *r0 = res, *m0 = mixed, *l0 = loinj, *p0 = ple_e;
         StepRows* s0 = rows;
         for (int k = 0; k < g; ++k) {
             use_chunk(k);
-            chunk_begin(kChunk);
+            chunk_begin(size(k));
         }
         for (int il = 0; il < (int)L.size(); ++il) {
             const MoeWeights& w = L[il].moe;
@@ -575,17 +576,17 @@ struct Engine::Impl {
             }
             for (int k = 0; k < g; ++k) {
                 use_chunk(k);
-                chunk_pre(il, kChunk);
+                chunk_pre(il, size(k));
             }
             if (staged) ck(cudaStreamWaitEvent(st, stage_ready, 0), "stage");
             const MoeWeights v = staged ? moe_staged(w) : w;
             for (int k = 0; k < g; ++k) {
                 use_chunk(k);
-                moe_forward_chunk(v, mixed_c, kChunk, mc, moey_c, st);
+                moe_forward_chunk(v, mixed_c, size(k), mc, moey_c, st);
             }
         }
         use_chunk(g - 1);
-        chunk_end(kChunk);
+        chunk_end(last);
         use_chunk(0);
         res = r0, mixed = m0, loinj = l0, ple_e = p0, rows = s0;
     }
@@ -655,13 +656,13 @@ struct Engine::Impl {
         se.reached = std::max(se.reached, se.position);
     }
 
-    // g full chunks of session sl as one prompt group (group_body)
-    void group(int sl, const int32_t* tokens, int g) {
+    // n tokens of session sl as one prompt group (group_body): whole chunks, then one of the rest
+    void group(int sl, const int32_t* tokens, int n) {
         if (mode == Recur::Verify) throw std::runtime_error("engine: accept() the verified window before a prefill");
-        if (g < 2 || g > (int)gb.size())
-            throw std::runtime_error("engine: a prompt group is 2 to prefill_chunks chunks");
+        if (Engine::group_size(n, (int)gb.size()) != n || staging == nullptr)
+            throw std::runtime_error("engine: a prompt group is up to prefill_chunks chunks (group_size)");
+        const int g = (n + kChunk - 1) / kChunk, last = n - (g - 1) * kChunk;
         Session& se = ses[sl];
-        const int n = g * kChunk;
         if (se.position + n > ctx_of(sl)) throw std::runtime_error("engine: past the session's cells");
         revoke_loans();
         host_need(sl, se.position + n);
@@ -671,15 +672,16 @@ struct Engine::Impl {
         se.window_start = se.position;
         se.history.insert(se.history.end(), tokens, tokens + n);
         for (int k = 0; k < g; ++k) {
-            stage_chunk(gs.c[k], sl, se.position + k * kChunk, tokens + (size_t)k * kChunk, kChunk);
+            const int C = k + 1 < g ? kChunk : last;
+            stage_chunk(gs.c[k], sl, se.position + k * kChunk, tokens + (size_t)k * kChunk, C);
             use_chunk(k);
-            upload_chunk(gs.c[k], kChunk);
+            upload_chunk(gs.c[k], C);
         }
         use_chunk(0);
         ck(cudaEventRecord(gs.copied, st), "group staging");
         // launched as it goes, not as a graph: a group's graph holds about 100 MiB of VRAM for each size (tens of
         // thousands of nodes), and the launches cost little beside the second or so a group takes
-        group_body(g);
+        group_body(g, last);
         mode = Recur::Step;
         window_T = MAXT;
         se.position += n;
@@ -1404,11 +1406,10 @@ const float* Engine::chunk_taps() const {
 }
 void Engine::prefill_group(int slot, const int32_t* tokens, int n) {
     if (slot < 0 || slot >= p_->slots) throw std::runtime_error("engine: no such session");
-    if (n % kChunk != 0) throw std::runtime_error("engine: a prompt group is whole chunks");
-    p_->group(slot, tokens, n / kChunk);
+    p_->group(slot, tokens, n);
 }
 int Engine::group_chunks() const {
-    return (int)p_->gb.size();
+    return p_->staging == nullptr ? 1 : (int)p_->gb.size();
 }
 const float* Engine::group_taps(int k) const {
     return p_->gb.at(k).tap;

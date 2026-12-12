@@ -87,11 +87,18 @@ public:
         return left < (size_t)kMinChunk ? 0 : (int)std::min<size_t>(kChunk, left / 64 * 64);
     }
     const float* chunk_taps() const;
-    /// n tokens (2 to group_chunks() whole chunks) as one prompt group: the same results as prefill_chunk over each
-    /// chunk in turn. Afterwards argmax/topn give the last chunk's last 16 rows, group_taps(k) chunk k's taps.
+    /// n tokens (group_size) as one prompt group: the same results as prefill_chunk over its chunks in turn (whole
+    /// ones, then one of the rest). Afterwards argmax/topn give the last chunk's last 16 rows, group_taps(k) chunk k's
+    /// taps. group_chunks() is the most chunks a group takes (1: no groups, without experts in host memory).
     void prefill_group(int slot, const int32_t* tokens, int n);
     int group_chunks() const;
     const float* group_taps(int k) const;
+    /// The tokens of `left` a group of at most `chunks` chunks reads: a multiple of 64 whose last chunk holds
+    /// kMinChunk or more; 0 below kMinChunk (16-token steps then).
+    static constexpr int group_size(size_t left, int chunks) {
+        const size_t n = std::min<size_t>(left, (size_t)chunks * kChunk) / 64 * 64;
+        return n < (size_t)kMinChunk ? 0 : (int)(n % kChunk != 0 && n % kChunk < (size_t)kMinChunk ? n - 64 : n);
+    }
     /// The stream the engine's steps run on (for ordering other work against them).
     cudaStream_t stream() const;
     /// The token embedding on the device (a drafter shares it).

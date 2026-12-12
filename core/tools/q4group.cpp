@@ -38,14 +38,13 @@ struct Read {
 
 // the prompt in groups (when grouped) or chunks, then 16-token steps; the last rows' top 32; n greedy tokens
 Read read(q4::Engine& e, const std::vector<int32_t>& p, bool grouped, int n) {
-    constexpr int K = q4::Engine::kChunk;
     Read r;
     e.reset();
     cudaDeviceSynchronize();
     const auto t0 = std::chrono::steady_clock::now();
     size_t i = 0;
-    for (int g; grouped && (g = std::min<int>(e.group_chunks(), (int)((p.size() - i) / K))) >= 2; i += (size_t)g * K)
-        e.prefill_group(0, p.data() + i, g * K);
+    for (int n; grouped && (n = q4::Engine::group_size(p.size() - i, e.group_chunks())) > 0; i += n)
+        e.prefill_group(0, p.data() + i, n);
     for (int C; (C = q4::Engine::chunk_size(p.size() - i)) > 0; i += C) e.prefill_chunk(0, p.data() + i, C);
     for (int T; i < p.size(); i += T) {
         T = (int)std::min<size_t>(16, p.size() - i);
@@ -80,8 +79,8 @@ int main(int argc, char** argv) {
     q4::expert_options_from_env(o);
     o.max_ctx = (int)((p.size() + n + 64 + 63) / 64 * 64);
     q4::Engine e(o);
-    if (e.group_chunks() < 2 || p.size() < 2 * (size_t)q4::Engine::kChunk) {
-        std::printf("needs Q4_PREFILL_CHUNKS above 1 and a prompt of two chunks or more\nFAIL\n");
+    if (e.group_chunks() < 2 || p.size() < (size_t)q4::Engine::kMinChunk) {
+        std::printf("needs Q4_PREFILL_CHUNKS above 1 and a prompt of a chunk or more\nFAIL\n");
         return 1;
     }
     if (std::getenv("Q4_GROUP_ONLY") != nullptr) {

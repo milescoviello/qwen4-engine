@@ -185,12 +185,12 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
         // chunks a layer at a time, the rest in steps; the drafter's context 16 rows at a time
         for (int i = 0, T = 0; i < n; i += T) {
             const int p0 = E->e.pos(session), C = q4::Engine::chunk_size(n - i);
-            const int g = std::min(E->e.group_chunks(), (n - i) / q4::Engine::kChunk);
-            if (g >= 2) {
-                T = g * q4::Engine::kChunk;
+            const int G = E->e.group_chunks(), gn = G > 1 ? q4::Engine::group_size(n - i, G) : 0;
+            if (gn > 0) {
+                T = gn;
                 E->e.prefill_group(session, tokens + i, T);
-                for (int k = 0; k < g && E->d; ++k)
-                    for (int r = 0; r < q4::Engine::kChunk; r += MAXROWS)
+                for (int k = 0; k * q4::Engine::kChunk < T && E->d; ++k)
+                    for (int r = 0; r < std::min(q4::Engine::kChunk, T - k * q4::Engine::kChunk); r += MAXROWS)
                         if (p0 + k * q4::Engine::kChunk + r + MAXROWS > keep)
                             E->d->context(E->e.group_taps(k) + (size_t)r * E->ntap * 2048, MAXROWS,
                                           p0 + k * q4::Engine::kChunk + r, E->e.stream(), session);
