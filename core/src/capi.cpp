@@ -106,6 +106,7 @@ struct q4_engine {
         // with a VRAM margin the K/V is sized after the drafter loads (fit_vram), up to the cells asked
         eo.vram_cells = o.vram_free_mib > 0 ? q4::Engine::kMinVramCells : o.vram_cells;
         eo.expert_vram_mib = o.expert_vram_mib;
+        eo.count_experts = o.count_experts != 0;
         if (o.expert_profile != nullptr) eo.expert_profile = o.expert_profile;
         if (o.drafter != nullptr)
             for (int t : q4::Df2Pack(o.drafter).cfg_ints("taps"))
@@ -325,6 +326,13 @@ int q4_restore(q4_engine* E, int session, int id, char* err, size_t len) {
         E->e.restore(session, id);
         se.pending = it->second.first;
         se.look.truncate(it->second.second);
+    });
+}
+int q4_expert_counts(q4_engine* E, uint64_t* out, size_t n, char* err, size_t len) {
+    return guard(err, len, [&] {
+        const std::vector<uint64_t> c = E->e.expert_counts();
+        if (out == nullptr || n < c.size()) throw std::runtime_error("q4_expert_counts: room for 10240 counts needed");
+        std::copy(c.begin(), c.end(), out);
     });
 }
 int q4_reset(q4_engine* E, int session, char* err, size_t len) {

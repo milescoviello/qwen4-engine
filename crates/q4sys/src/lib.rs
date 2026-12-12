@@ -13,6 +13,7 @@ struct Options {
     vram_free_mib: c_int,
     expert_vram_mib: c_int,
     expert_profile: *const c_char,
+    count_experts: c_int,
 }
 
 /// How a session samples: temperature 0 is greedy; top_k 1 to 32.
@@ -61,6 +62,7 @@ extern "C" {
     fn q4_save(e: *mut RawEngine, s: c_int, id: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_restore(e: *mut RawEngine, s: c_int, id: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_reset(e: *mut RawEngine, s: c_int, err: *mut c_char, len: usize) -> c_int;
+    fn q4_expert_counts(e: *mut RawEngine, out: *mut u64, n: usize, err: *mut c_char, len: usize) -> c_int;
 }
 
 pub struct Engine {
@@ -83,6 +85,8 @@ pub struct Config<'a> {
     /// VRAM for routed experts, the rest in pinned host memory (0: all in VRAM), ranked by the profile.
     pub expert_vram_mib: usize,
     pub expert_profile: Option<&'a str>,
+    /// Count each layer's routed experts (expert_counts).
+    pub count_experts: bool,
 }
 
 const ERR: usize = 512;
@@ -122,6 +126,7 @@ impl Engine {
             vram_free_mib: c.vram_free_mib as c_int,
             expert_vram_mib: c.expert_vram_mib as c_int,
             expert_profile: ptr(&prof),
+            count_experts: c.count_experts as c_int,
         };
         let mut buf = [0u8; ERR];
         // SAFETY: the strings outlive the call; buf has ERR bytes.
@@ -211,6 +216,13 @@ impl Engine {
     pub fn reset(&mut self, session: usize) -> Result<(), String> {
         // SAFETY: p is a live engine; the error buffer is ERR bytes.
         call(|e| unsafe { q4_reset(self.p, session as c_int, e, ERR) })
+    }
+    /// With count_experts: how often each (layer, expert) was routed since open, [layer][256].
+    pub fn expert_counts(&mut self) -> Result<Vec<u64>, String> {
+        let mut out = vec![0u64; 40 * 256];
+        // SAFETY: p is a live engine; out has room for the 10240 counts; the error buffer is ERR bytes.
+        call(|e| unsafe { q4_expert_counts(self.p, out.as_mut_ptr(), out.len(), e, ERR) })?;
+        Ok(out)
     }
 }
 

@@ -85,6 +85,7 @@ struct Sched {
     stats: Arc<Mutex<Stats>>,
     generated: u64,
     read: u64,
+    counts: Option<String>,
 }
 
 impl Sched {
@@ -141,6 +142,11 @@ impl Sched {
     // ends session i's job; the session keeps what it read and a checkpoint there
     fn finish(&mut self, i: usize, why: Result<Stop, String>) {
         let Some(a) = self.s[i].job.take() else { return };
+        if let Some(path) = &self.counts {
+            if let Err(e) = self.e.expert_counts().and_then(|c| write_profile(path, &c)) {
+                eprintln!("q4serve: expert counts: {e}");
+            }
+        }
         let saved = if why.is_ok() { self.save(i) } else { Ok(()) };
         let _ = a.job.tx.send(match (why, saved) {
             (Ok(stop), Ok(())) => Gen::Done(stop, a.rounds),
@@ -263,7 +269,8 @@ impl Sched {
 }
 
 /// Runs the engine until every sender of `rx` is gone.
-pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>) {
+/// With `counts`, each layer's routed expert counts go to that file (an expert profile) after every job.
+pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>, counts: Option<String>) {
     let n = e.sessions();
     let mut s = Sched {
         e,
@@ -272,6 +279,7 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>) {
         stats,
         generated: 0,
         read: 0,
+        counts,
     };
     let mut queue: VecDeque<Job> = VecDeque::new();
     s.publish(0);
@@ -312,4 +320,16 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>) {
         }
         s.publish(queue.len());
     }
+}
+
+// one line of 256 counts a layer (the engine's expert profile), written whole by a rename
+fn write_profile(path: &str, c: &[u64]) -> Result<(), String> {
+    let text: String = c
+        .chunks(256)
+        .map(|l| l.iter().map(u64::to_string).collect::<Vec<_>>().join(" ") + "\n")
+        .collect();
+    let tmp = format!("{path}.tmp");
+    std::fs::write(&tmp, text)
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|e| e.to_string())
 }

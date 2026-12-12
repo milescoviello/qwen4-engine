@@ -23,6 +23,7 @@ typedef struct {
     int vram_free_mib;          /* VRAM left free once loaded, by fewer VRAM cells if needed (0: no limit) */
     int expert_vram_mib;        /* VRAM for routed experts, the rest in pinned host memory (0: all in VRAM) */
     const char* expert_profile; /* the expert usage profile that ranks them (NULL: an equal share of each layer) */
+    int count_experts;          /* count each layer's routed experts (q4_expert_counts) */
 } q4_options;
 
 typedef struct {
@@ -59,6 +60,8 @@ int q4_save(q4_engine* e, int session, int id, char* err, size_t err_len);
 int q4_restore(q4_engine* e, int session, int id, char* err, size_t err_len);
 /* A session back to position 0, its checkpoints dropped. */
 int q4_reset(q4_engine* e, int session, char* err, size_t err_len);
+/* With count_experts: how often each (layer, expert) was routed since open, 40 x 256 counts into out (n >= 10240). */
+int q4_expert_counts(q4_engine* e, uint64_t* out, size_t n, char* err, size_t err_len);
 
 #ifdef __cplusplus
 }
