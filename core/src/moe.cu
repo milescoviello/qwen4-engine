@@ -254,8 +254,9 @@ uint64_t dn_bytes(bool nl) {
 }
 
 // moves the experts outside in_vram from w's tiled tensors into one pinned, mapped host block (each expert's gate/up
-// then its down), the rest into VRAM tensors of only them, and gives every matrix its address
-void place(MoeWeights& w, const bool* in_vram, cudaStream_t st) {
+// then its down), the rest into VRAM tensors of only them, and gives every matrix its address (and with staging, its
+// address when the host block is copied there)
+void place(MoeWeights& w, const bool* in_vram, uint8_t* staging, cudaStream_t st) {
     const uint64_t gb = gu_bytes(w.nl), db = dn_bytes(w.nl);
     int nv = 1;  // the shared expert
     for (int e = 0; e < kExperts; ++e) nv += in_vram[e] ? 1 : 0;
@@ -266,7 +267,7 @@ void place(MoeWeights& w, const bool* in_vram, cudaStream_t st) {
     if (cudaHostAlloc(&host, std::max<uint64_t>(hb, 1), cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer(&hdev, host, 0) != cudaSuccess)
         throw std::runtime_error("moe: no pinned host memory for " + std::to_string(hb >> 20) + " MiB of experts");
-    std::vector<const uint8_t*> at(2 * kMats);
+    std::vector<const uint8_t*> at(2 * kMats), sat(2 * kMats);
     std::vector<uint8_t> in_host(kMats);
     for (int e = 0, iv = 0, ih = 0; e < kMats; ++e) {
         const bool v = e == kExperts || in_vram[e];
@@ -277,12 +278,19 @@ void place(MoeWeights& w, const bool* in_vram, cudaStream_t st) {
         cudaMemcpyAsync(d, w.down + e * db, db, cudaMemcpyDefault, st);
         at[e] = v ? g : hdev + (g - host);
         at[kMats + e] = v ? d : hdev + (d - host);
+        sat[e] = v ? g : staging + (g - host);
+        sat[kMats + e] = v ? d : staging + (d - host);
         ++(v ? iv : ih);
     }
     const uint8_t** tab = alloc<const uint8_t*>(2 * kMats);
     cudaMemcpyAsync(tab, at.data(), at.size() * sizeof(at[0]), cudaMemcpyHostToDevice, st);
     uint8_t* flags = alloc<uint8_t>(kMats);
     cudaMemcpyAsync(flags, in_host.data(), kMats, cudaMemcpyHostToDevice, st);
+    const uint8_t** stab = nullptr;
+    if (staging != nullptr) {
+        stab = alloc<const uint8_t*>(2 * kMats);
+        cudaMemcpyAsync(stab, sat.data(), sat.size() * sizeof(sat[0]), cudaMemcpyHostToDevice, st);
+    }
     cudaStreamSynchronize(st);
     check("place");
     cudaFree(w.gate_up);
@@ -293,6 +301,11 @@ void place(MoeWeights& w, const bool* in_vram, cudaStream_t st) {
     w.dn_at = tab + kMats;
     w.in_host = flags;
     w.host_mem = host;
+    w.host_bytes = hb;
+    if (stab != nullptr) {
+        w.gu_stage = stab;
+        w.dn_stage = stab + kMats;
+    }
 }
 
 }  // namespace
@@ -306,7 +319,7 @@ void moe_count(const int* topk, int n, unsigned long long* counts, cudaStream_t 
     check("count");
 }
 
-MoeWeights moe_prepare(const MoeRaw& r, cudaStream_t st, const bool* in_vram) {
+MoeWeights moe_prepare(const MoeRaw& r, cudaStream_t st, const bool* in_vram, uint8_t* staging) {
     const uint64_t sb = r.nl ? 8 * 18 : 136;  // bytes of 256 values
     const uint64_t rb_h = kHidden / 256 * sb, rb_f = kExpertFF / 256 * sb;
     const uint64_t mat_h = (uint64_t)kExpertFF * rb_h, mat_f = (uint64_t)kHidden * rb_f;
@@ -336,8 +349,16 @@ MoeWeights moe_prepare(const MoeRaw& r, cudaStream_t st, const bool* in_vram) {
     cudaFree(dn_raw);
     check("prepare");
     if (in_vram != nullptr && !std::all_of(in_vram, in_vram + kExperts, [](bool v) { return v; }))
-        place(w, in_vram, st);
+        place(w, in_vram, staging, st);
     return w;
+}
+
+MoeWeights moe_staged(const MoeWeights& w) {
+    if (w.gu_stage == nullptr) throw std::runtime_error("moe_staged: no staging tables");
+    MoeWeights v = w;
+    v.gu_at = w.gu_stage;
+    v.dn_at = w.dn_stage;
+    return v;
 }
 
 void moe_release(MoeWeights& w) {
@@ -345,6 +366,7 @@ void moe_release(MoeWeights& w) {
     cudaFree(w.gate_up);
     cudaFree(w.down);
     cudaFree(const_cast<const uint8_t**>(w.gu_at));
+    cudaFree(const_cast<const uint8_t**>(w.gu_stage));
     cudaFree(const_cast<uint8_t*>(w.in_host));
     cudaFreeHost(w.host_mem);
     w = MoeWeights{};

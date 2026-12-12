@@ -16,14 +16,19 @@ constexpr int kMaxSlots = 16 * kTopK + 1;
 /// [gate 512 | up 512] rows of 2048. down: the same, 257 x [2048] rows of 512. With some experts in host memory,
 /// gate_up and down hold the ones in VRAM and gu_at / dn_at (device tables, null otherwise) give every matrix's
 /// address, in VRAM or in the pinned, mapped host block, and in_host (device, per matrix) which of them are in it.
+/// With a staging buffer, gu_stage / dn_stage are the same tables with the host block's experts at their place in a
+/// VRAM copy of it (a prompt group copies host_bytes there once for all its chunks).
 struct MoeWeights {
     float* router = nullptr;
     uint8_t* gate_up = nullptr;
     uint8_t* down = nullptr;
     const uint8_t* const* gu_at = nullptr;
     const uint8_t* const* dn_at = nullptr;
+    const uint8_t* const* gu_stage = nullptr;
+    const uint8_t* const* dn_stage = nullptr;
     const uint8_t* in_host = nullptr;
     uint8_t* host_mem = nullptr;
+    uint64_t host_bytes = 0;
     bool nl = false;
 };
 
@@ -35,8 +40,10 @@ struct MoeRaw {
 };
 
 /// in_vram[e] for each routed expert: kept in VRAM, or in pinned host memory the kernels read over PCIe (the shared
-/// expert stays in VRAM). Null: all in VRAM.
-MoeWeights moe_prepare(const MoeRaw& raw, cudaStream_t st, const bool* in_vram = nullptr);
+/// expert stays in VRAM). Null: all in VRAM. With staging (VRAM for the layer's host block) the stage tables too.
+MoeWeights moe_prepare(const MoeRaw& raw, cudaStream_t st, const bool* in_vram = nullptr, uint8_t* staging = nullptr);
+/// The same weights reading the host block's experts from the staging buffer (after a copy of host_bytes there).
+MoeWeights moe_staged(const MoeWeights& w);
 void moe_release(MoeWeights& w);
 /// VRAM bytes of one routed expert (gate, up and down) as moe_prepare keeps it.
 uint64_t moe_expert_bytes(bool nl);

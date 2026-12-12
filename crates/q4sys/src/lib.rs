@@ -14,6 +14,7 @@ struct Options {
     expert_vram_mib: c_int,
     expert_profile: *const c_char,
     count_experts: c_int,
+    prefill_chunks: c_int,
 }
 
 /// How a session samples: temperature 0 is greedy; top_k 1 to 32.
@@ -87,6 +88,8 @@ pub struct Config<'a> {
     pub expert_profile: Option<&'a str>,
     /// Count each layer's routed experts (expert_counts).
     pub count_experts: bool,
+    /// With experts in host memory: prompt chunks read a layer at a time together (1: one).
+    pub prefill_chunks: usize,
 }
 
 const ERR: usize = 512;
@@ -127,6 +130,7 @@ impl Engine {
             expert_vram_mib: c.expert_vram_mib as c_int,
             expert_profile: ptr(&prof),
             count_experts: c.count_experts as c_int,
+            prefill_chunks: c.prefill_chunks as c_int,
         };
         let mut buf = [0u8; ERR];
         // SAFETY: the strings outlive the call; buf has ERR bytes.

@@ -107,6 +107,7 @@ struct q4_engine {
         eo.vram_cells = o.vram_free_mib > 0 ? q4::Engine::kMinVramCells : o.vram_cells;
         eo.expert_vram_mib = o.expert_vram_mib;
         eo.count_experts = o.count_experts != 0;
+        eo.prefill_chunks = std::max(1, o.prefill_chunks);
         if (o.expert_profile != nullptr) eo.expert_profile = o.expert_profile;
         if (o.drafter != nullptr)
             for (int t : q4::Df2Pack(o.drafter).cfg_ints("taps"))
@@ -176,7 +177,15 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
         // chunks a layer at a time, the rest in steps; the drafter's context 16 rows at a time
         for (int i = 0, T = 0; i < n; i += T) {
             const int p0 = E->e.pos(session), C = q4::Engine::chunk_size(n - i);
-            if (C > 0) {
+            const int g = std::min(E->e.group_chunks(), (n - i) / q4::Engine::kChunk);
+            if (g >= 2) {
+                T = g * q4::Engine::kChunk;
+                E->e.prefill_group(session, tokens + i, T);
+                for (int k = 0; k < g && E->d; ++k)
+                    for (int r = 0; r < q4::Engine::kChunk; r += MAXROWS)
+                        E->d->context(E->e.group_taps(k) + (size_t)r * E->ntap * 2048, MAXROWS,
+                                      p0 + k * q4::Engine::kChunk + r, E->e.stream(), session);
+            } else if (C > 0) {
                 T = C;
                 E->e.prefill_chunk(session, tokens + i, C);
                 for (int r = 0; r < C && E->d; r += MAXROWS)

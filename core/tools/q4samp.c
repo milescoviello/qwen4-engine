@@ -38,7 +38,8 @@ int main(int argc, char** argv) {
                     0,
                     getenv("Q4_EXPERT_VRAM_MIB") ? atoi(getenv("Q4_EXPERT_VRAM_MIB")) : 0,
                     getenv("Q4_EXPERT_PROFILE"),
-                    0};
+                    0,
+                    getenv("Q4_PREFILL_CHUNKS") ? atoi(getenv("Q4_PREFILL_CHUNKS")) : 1};
     q4_engine* e = q4_open(&o, err, sizeof err);
     if (e == NULL) {
         fprintf(stderr, "q4samp: %s\n", err);

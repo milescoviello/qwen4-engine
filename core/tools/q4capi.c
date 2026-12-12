@@ -57,7 +57,8 @@ int main(int argc, char** argv) {
                     0,
                     getenv("Q4_EXPERT_VRAM_MIB") ? atoi(getenv("Q4_EXPERT_VRAM_MIB")) : 0,
                     getenv("Q4_EXPERT_PROFILE"),
-                    0};
+                    0,
+                    getenv("Q4_PREFILL_CHUNKS") ? atoi(getenv("Q4_PREFILL_CHUNKS")) : 1};
     q4_engine* e = q4_open(&o, err, sizeof err);
     need(e != NULL, "open");
     const q4_sampling greedy = {0.0f, 1, 1.0f, 1}, warm = {1.0f, 20, 0.95f, 42};

@@ -24,10 +24,14 @@ struct EngineOptions {
     // the rest are read from pinned host memory over PCIe. 0: every expert in VRAM
     int expert_vram_mib = 0;
     std::string expert_profile;
+    // with experts in host memory: a prompt's full chunks run this many at a time a layer at a time (prefill_group),
+    // each layer's host experts copied to VRAM once for all of them
+    int prefill_chunks = 1;
     bool count_experts = false;  // count each layer's experts routed in decode windows, see expert_counts()
 };
 
-/// expert_vram_mib and expert_profile from Q4_EXPERT_VRAM_MIB and Q4_EXPERT_PROFILE where set.
+/// expert_vram_mib, expert_profile and prefill_chunks from Q4_EXPERT_VRAM_MIB, Q4_EXPERT_PROFILE and
+/// Q4_PREFILL_CHUNKS where set.
 void expert_options_from_env(EngineOptions& o);
 
 /// A table of rows on the device: GGUF row type and bytes per row.
@@ -78,6 +82,11 @@ public:
         return left < (size_t)kMinChunk ? 0 : (int)std::min<size_t>(kChunk, left / 64 * 64);
     }
     const float* chunk_taps() const;
+    /// n tokens (2 to group_chunks() whole chunks) as one prompt group: the same results as prefill_chunk over each
+    /// chunk in turn. Afterwards argmax/topn give the last chunk's last 16 rows, group_taps(k) chunk k's taps.
+    void prefill_group(int slot, const int32_t* tokens, int n);
+    int group_chunks() const;
+    const float* group_taps(int k) const;
     /// The stream the engine's steps run on (for ordering other work against them).
     cudaStream_t stream() const;
     /// The token embedding on the device (a drafter shares it).

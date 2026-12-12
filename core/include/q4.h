@@ -24,6 +24,7 @@ typedef struct {
     int expert_vram_mib;        /* VRAM for routed experts, the rest in pinned host memory (0: all in VRAM) */
     const char* expert_profile; /* the expert usage profile that ranks them (NULL: an equal share of each layer) */
     int count_experts;          /* count each layer's experts routed in decode rounds (q4_expert_counts) */
+    int prefill_chunks; /* with experts in host memory: prompt chunks read a layer at a time together (0, 1: one) */
 } q4_options;
 
 typedef struct {
