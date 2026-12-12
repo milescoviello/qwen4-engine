@@ -212,6 +212,7 @@ int q4_feed_marked(q4_engine* E, int session, const int32_t* tokens, int n, cons
                 int taken = 0;
                 while (taken < ns && snaps[taken] <= T) ++taken;
                 E->e.prefill_group(session, tokens + i, T, snaps, ids + mi, taken);
+                if (i + T < n) E->e.prestage_group(session, tokens + i + T, n - i - T);
                 for (; taken > 0; --taken) saved(mi++);
                 for (int r = 0; r < T && E->d; r += MAXROWS)
                     if (p0 + r + MAXROWS > keep)

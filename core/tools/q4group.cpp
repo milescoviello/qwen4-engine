@@ -40,20 +40,23 @@ struct Read {
 };
 
 // p[from..to) after the session's position, as groups (group_plan with the snapshot points snaps, relative to from;
-// checkpoint ids + i at snaps[i]) or as the same chunks one by one, then 16-token steps; the rows the last one leaves
+// checkpoint ids + i at snaps[i]; each next group's PLE rows prestaged) or as the same chunks one by one, then
+// 16-token steps; the rows the last one leaves
 int feed(q4::Engine& e, const std::vector<int32_t>& p, size_t from, size_t to, bool grouped,
          const std::vector<int>& snaps = {}, int ids = 100) {
     size_t i = from;
     for (int n;; i += n) {
-        std::vector<int> s, id, at(e.group_chunks() + 1);
+        std::vector<int> s, id;
         for (size_t k = 0; k < snaps.size(); ++k)
             if (from + snaps[k] > i) s.push_back((int)(from + snaps[k] - i)), id.push_back(ids + (int)k);
+        std::vector<int> at(e.group_chunks() + s.size() + 1);
         if ((n = q4::Engine::group_plan(to - i, e.group_chunks(), s.data(), (int)s.size(), at.data())) == 0) break;
         int taken = 0;
         while (taken < (int)s.size() && s[taken] <= n) ++taken;
-        if (grouped)
+        if (grouped) {
             e.prefill_group(0, p.data() + i, n, s.data(), id.data(), taken);
-        else
+            if (i + n < to) e.prestage_group(0, p.data() + i + n, (int)(to - i - n));
+        } else
             for (int k = 0; at[k] < n; ++k) e.prefill_chunk(0, p.data() + i + at[k], at[k + 1] - at[k]);
     }
     int T = 16;  // a group's last chunk leaves its last 16 rows

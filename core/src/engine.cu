@@ -8,6 +8,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 #include "engine.hpp"
 #include "gguf.hpp"
@@ -299,27 +300,38 @@ struct Engine::Impl {
     HcChunkScratch hcc;
     MoeChunk mc;
     cudaGraphExec_t chunk_graph[Engine::kChunk / 16 + 1] = {};  // by chunk size / 16
-    // prompt groups (experts in host memory, opt.prefill_chunks > 1): each chunk's buffers that live across layers
-    // (gb[0] the chunk's own), the VRAM copy of a layer's host experts and the stream that brings it, the host side of
-    // two groups (one staged while the other runs)
+    // prompt groups (experts in host memory, opt.prefill_chunks > 1): the buffers that live across layers hold gcap
+    // chunks' tokens in a row (a group's chunks one after another, of any sizes; a lone chunk at the start) and a
+    // whole-chunk StepRows for each of up to gcap + kSplits chunks; the VRAM copy of a layer's host experts and the
+    // stream that brings it; the host side of two groups (one staged while the other runs)
+    static constexpr int kSplits = 8;  // snapshot points a group takes
     struct ChunkBufs {
         int32_t* tok;
         StepRows *rows, *all;
         uint8_t* ple_raw;
         float *res, *mixed, *loinj, *moey, *ple, *tap;
-    };
-    std::vector<ChunkBufs> gb;
-    std::vector<int> gat;  // the last group's chunk starts and end
+    } cb{};
+    int gcap = 1;
+    std::vector<int> gat = {0};  // the last group's chunk starts and end
     uint8_t* staging = nullptr;
     cudaStream_t copy_st = nullptr;
     cudaEvent_t stage_free = nullptr, stage_ready = nullptr;
+    // a group's host side: its chunks' tokens and rows, and the PLE rows of all its tokens in order (from a thread
+    // started while the group before ran, when it holds pre_n tokens of session pre_sl from pre_pos)
     struct GroupStage {
         std::vector<ChunkStage> c;
+        uint8_t* ple = nullptr;
         cudaEvent_t copied = nullptr;
+        std::thread pre;
+        int pre_sl = -1, pre_pos = -1, pre_n = 0;
     } gstage[2];
     int gsel = 0;
 
     explicit Impl(const EngineOptions& o) : f(o.gguf), opt(o) {}
+    ~Impl() {
+        for (GroupStage& g : gstage)
+            if (g.pre.joinable()) g.pre.join();
+    }
     int ctx_of(int sl) const { return sl == 0 || opt.aux_ctx <= 0 ? opt.max_ctx : std::min(opt.aux_ctx, opt.max_ctx); }
 
     // the routed experts each layer keeps in VRAM; empty: all of them
@@ -441,24 +453,12 @@ struct Engine::Impl {
     // its session; a token before the last end token reads as the end token, so only the end token's place among the
     // two matters. Every row's pages are requested before the first copy, so rows not in the page cache load together.
     void ple_rows(const StepRows& R, int T, uint8_t* raw) {
-        const uint8_t* table = f.data(*ple_table);
         const uint8_t* src[MAXT][16];
         for (int t = 0; t < T; ++t) {
             const std::vector<int32_t>& h = ses[R.rslot[t]].history;
             const int n = R.rpos[t] + 1;
-            const uint64_t e = (uint64_t)eos;
-            const uint64_t tk[3] = {(uint64_t)h[n - 1], n >= 2 ? (uint64_t)h[n - 2] : e,
-                                    n >= 3 && h[n - 2] != eos ? (uint64_t)h[n - 3] : e};
-            for (int ng = 2; ng <= 3; ++ng) {
-                uint64_t mixed_id = tk[0] * (uint64_t)ple_mult[0];
-                for (int p = 1; p < ng; ++p) mixed_id ^= tk[p] * (uint64_t)ple_mult[p];
-                for (int hh = 0; hh < 8; ++hh) {
-                    const int head = (ng - 2) * 8 + hh;
-                    const uint64_t row = mixed_id % (uint64_t)ple_vs[head] + (uint64_t)ple_off[head];
-                    src[t][head] = table + row * ple_rb;
-                    if (ple_slow > 0) f.will_need(src[t][head], ple_rb);
-                }
-            }
+            ple_srcs(h[n - 1], n >= 2 ? h[n - 2] : -1, n >= 3 ? h[n - 3] : -1, src[t]);
+            for (int head = 0; head < 16 && ple_slow > 0; ++head) f.will_need(src[t][head], ple_rb);
         }
         const auto t0 = std::chrono::steady_clock::now();
         for (int t = 0; t < T; ++t)
@@ -470,6 +470,56 @@ struct Engine::Impl {
             ple_slow = 64;
         else if (ple_slow > 0)
             --ple_slow;
+    }
+
+    // a token's 16 n-gram rows in the table, from it and the two tokens before it (-1: none)
+    void ple_srcs(int32_t t0, int32_t t1, int32_t t2, const uint8_t** src) const {
+        const uint8_t* table = f.data(*ple_table);
+        const uint64_t e = (uint64_t)eos;
+        const uint64_t tk[3] = {(uint64_t)t0, t1 >= 0 ? (uint64_t)t1 : e,
+                                t1 >= 0 && t2 >= 0 && t1 != eos ? (uint64_t)t2 : e};
+        for (int ng = 2; ng <= 3; ++ng) {
+            uint64_t mixed_id = tk[0] * (uint64_t)ple_mult[0];
+            for (int p = 1; p < ng; ++p) mixed_id ^= tk[p] * (uint64_t)ple_mult[p];
+            for (int hh = 0; hh < 8; ++hh) {
+                const int head = (ng - 2) * 8 + hh;
+                src[head] = table + (mixed_id % (uint64_t)ple_vs[head] + (uint64_t)ple_off[head]) * ple_rb;
+            }
+        }
+    }
+    // the n-gram rows of toks[2..n + 2) (toks[0..2): the two tokens before them, -1 for none) into raw in order; a
+    // batch whose rows waited on the disk asks for every row of the next one first (as ple_rows does)
+    void ple_flat(const int32_t* toks, int n, uint8_t* raw) const {
+        constexpr int kBatch = 64;
+        const uint8_t* src[kBatch][16];
+        bool slow = false;
+        for (int b = 0; b < n; b += kBatch) {
+            const int m = std::min(kBatch, n - b);
+            for (int t = 0; t < m; ++t) {
+                ple_srcs(toks[b + t + 2], toks[b + t + 1], toks[b + t], src[t]);
+                for (int head = 0; head < 16 && slow; ++head) f.will_need(src[t][head], ple_rb);
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int t = 0; t < m; ++t)
+                for (int head = 0; head < 16; ++head)
+                    std::memcpy(raw + ((size_t)(b + t) * 16 + head) * ple_rb, src[t][head], ple_rb);
+            slow = std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(2) * (m * 16);
+        }
+    }
+    // the PLE rows of the n tokens after session sl's position, gathered on a thread into the next group's stage
+    void prestage(int sl, const int32_t* tokens, int n) {
+        if (ple_table == nullptr || staging == nullptr) return;
+        GroupStage& gs = gstage[gsel];
+        if (gs.pre.joinable()) gs.pre.join();
+        n = std::min(n, gcap * kChunk);
+        const Session& se = ses[sl];
+        std::vector<int32_t> toks(n + 2);
+        toks[0] = se.position >= 2 ? se.history[se.position - 2] : -1;
+        toks[1] = se.position >= 1 ? se.history[se.position - 1] : -1;
+        std::copy(tokens, tokens + n, toks.begin() + 2);
+        ck(cudaEventSynchronize(gs.copied), "group staging");  // its last group's uploads are done
+        gs.pre_sl = sl, gs.pre_pos = se.position, gs.pre_n = n;
+        gs.pre = std::thread([this, &gs, toks = std::move(toks), n] { ple_flat(toks.data(), n, gs.ple); });
     }
 
     // window w of the chunk: the buffers the window ops read and write
@@ -625,14 +675,17 @@ struct Engine::Impl {
         use_chunk(0);
         res = r0, mixed = m0, loinj = l0, ple_e = p0, rows = s0;
     }
+    // the buffers of the last group's chunk k: its tokens' rows from gat[k]
     void use_chunk(int k) {
-        const ChunkBufs& b = gb[k];
-        tok_c = b.tok, rows_c = b.rows, rows_all = b.all, ple_raw_c = b.ple_raw;
-        res_c = b.res, mixed_c = b.mixed, loinj_c = b.loinj, moey_c = b.moey, ple_c = b.ple, tap_c = b.tap;
+        const size_t t = gat[k];
+        tok_c = cb.tok + t, rows_c = cb.rows + t / MAXT, rows_all = cb.all + k;
+        ple_raw_c = cb.ple_raw + t * 16 * ple_rb;
+        res_c = cb.res + t * HCD, mixed_c = cb.mixed + t * NE, loinj_c = cb.loinj + t * 512, moey_c = cb.moey + t * NE;
+        ple_c = cb.ple + t * NE, tap_c = cb.tap + t * std::max<size_t>(opt.taps.size(), 1) * NE;
     }
     // the host side of a chunk of C tokens of session sl at position pos: its tokens, a StepRows per window and one
-    // for the whole chunk, its PLE rows
-    void stage_chunk(ChunkStage& c, int sl, int pos, const int32_t* tokens, int C) {
+    // for the whole chunk, with ple its PLE rows
+    void stage_chunk(ChunkStage& c, int sl, int pos, const int32_t* tokens, int C, bool ple = true) {
         const int cw = C / MAXT;
         std::memcpy(c.tok, tokens, C * sizeof(int32_t));
         for (int w = 0; w < cw; ++w) {
@@ -643,20 +696,20 @@ struct Engine::Impl {
             R.ahead[sl] = C - (w + 1) * MAXT;
             for (int s = 0, r = 0; s < MAXS; ++s) R.r0[s] = r, r += R.T[s];
             for (int t = 0; t < MAXT; ++t) R.rpos[t] = R.pos[sl] + t, R.rslot[t] = sl;
-            if (ple_table != nullptr) ple_rows(R, MAXT, c.ple + (size_t)w * MAXT * 16 * ple_rb);
+            if (ple_table != nullptr && ple) ple_rows(R, MAXT, c.ple + (size_t)w * MAXT * 16 * ple_rb);
         }
         *c.all = StepRows{};
         c.all->T[sl] = C;
         c.all->pos[sl] = pos;
         for (int s = 0, r = 0; s < MAXS; ++s) c.all->r0[s] = r, r += c.all->T[s];
     }
-    // into the current chunk's buffers (use_chunk)
-    void upload_chunk(const ChunkStage& c, int C) {
+    // into the current chunk's buffers (use_chunk), the PLE rows from ple
+    void upload_chunk(const ChunkStage& c, int C, const uint8_t* ple) {
         ck(cudaMemcpyAsync(tok_c, c.tok, C * sizeof(int32_t), cudaMemcpyHostToDevice, st), "tokens");
         ck(cudaMemcpyAsync(rows_c, c.rows, C / MAXT * sizeof(StepRows), cudaMemcpyHostToDevice, st), "rows");
         ck(cudaMemcpyAsync(rows_all, c.all, sizeof(StepRows), cudaMemcpyHostToDevice, st), "rows");
         if (ple_table != nullptr)
-            ck(cudaMemcpyAsync(ple_raw_c, c.ple, (size_t)C * 16 * ple_rb, cudaMemcpyHostToDevice, st), "ple upload");
+            ck(cudaMemcpyAsync(ple_raw_c, ple, (size_t)C * 16 * ple_rb, cudaMemcpyHostToDevice, st), "ple upload");
     }
 
     // a chunk of C tokens of session sl
@@ -673,7 +726,7 @@ struct Engine::Impl {
         se.window_start = se.position;
         se.history.insert(se.history.end(), tokens, tokens + C);
         stage_chunk(c, sl, se.position, tokens, C);
-        upload_chunk(c, C);
+        upload_chunk(c, C, c.ple);
         ck(cudaEventRecord(c.copied, st), "chunk staging");
         cudaGraphExec_t& graph = chunk_graph[C / MAXT];
         if (graph == nullptr) {
@@ -695,8 +748,9 @@ struct Engine::Impl {
     // ids[i] at snapshot point snaps[i]
     void group(int sl, const int32_t* tokens, int n, const int* snaps, const int* ids, int ns) {
         if (mode == Recur::Verify) throw std::runtime_error("engine: accept() the verified window before a prefill");
-        std::vector<int> at(gb.size() + 1);
-        if (staging == nullptr || Engine::group_plan(n, (int)gb.size(), snaps, ns, at.data()) != n)
+        if (ns > kSplits) throw std::runtime_error("engine: up to 8 snapshot points a group");
+        std::vector<int> at(gcap + ns + 1);
+        if (staging == nullptr || Engine::group_plan(n, gcap, snaps, ns, at.data()) != n)
             throw std::runtime_error("engine: a prompt group is up to prefill_chunks chunks (group_plan)");
         at.resize(std::find(at.begin(), at.end(), n) - at.begin() + 1);
         const int g = (int)at.size() - 1;
@@ -714,20 +768,29 @@ struct Engine::Impl {
         host_need(sl, se.position + n);
         GroupStage& gs = gstage[gsel];
         gsel ^= 1;
+        if (gs.pre.joinable()) gs.pre.join();
         ck(cudaEventSynchronize(gs.copied), "group staging");
+        if (ple_table != nullptr && !(gs.pre_sl == sl && gs.pre_pos == pos0 && gs.pre_n >= n)) {
+            std::vector<int32_t> toks(n + 2);
+            toks[0] = pos0 >= 2 ? se.history[pos0 - 2] : -1;
+            toks[1] = pos0 >= 1 ? se.history[pos0 - 1] : -1;
+            std::copy(tokens, tokens + n, toks.begin() + 2);
+            ple_flat(toks.data(), n, gs.ple);
+        }
+        gs.pre_sl = -1;
         se.window_start = se.position;
         se.history.insert(se.history.end(), tokens, tokens + n);
+        gat = at;  // the chunks' buffers (use_chunk)
         for (int k = 0; k < g; ++k) {
             const int C = at[k + 1] - at[k];
-            stage_chunk(gs.c[k], sl, pos0 + at[k], tokens + at[k], C);
+            stage_chunk(gs.c[k], sl, pos0 + at[k], tokens + at[k], C, false);
             use_chunk(k);
-            upload_chunk(gs.c[k], C);
+            upload_chunk(gs.c[k], C, gs.ple + (size_t)at[k] * 16 * ple_rb);
         }
         use_chunk(0);
         ck(cudaEventRecord(gs.copied, st), "group staging");
         // launched as it goes, not as a graph: a group's graph holds about 100 MiB of VRAM for each size (tens of
         // thousands of nodes), and the launches cost little beside the second or so a group takes
-        gat = at;
         group_body(at, snap, sl);
         for (int i = 0; i < ns; ++i) {
             Checkpoint& c = ckpt[{sl, ids[i]}];
@@ -1134,9 +1197,14 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     if (o.count_experts || o.adapt_experts) I.counts = dalloc<unsigned long long>(I.L.size() * kExperts);
     I.hcs = hc_alloc();
     I.mc = moe_chunk_alloc();
-    I.tok_c = dalloc<int32_t>(kChunk);
-    I.rows_c = dalloc<StepRows>(Impl::CW);
-    I.ple_raw_c = dalloc<uint8_t>(std::max<size_t>((size_t)kChunk * 16 * I.ple_rb, 1));
+    const size_t P = std::max(o.prefill_chunks, 1), ntap = std::max<size_t>(o.taps.size(), 1);
+    I.gcap = (int)P;
+    I.cb = {dalloc<int32_t>(P * kChunk),         dalloc<StepRows>(P * Impl::CW),
+            dalloc<StepRows>(P + Impl::kSplits), dalloc<uint8_t>(std::max<size_t>(P * kChunk * 16 * I.ple_rb, 1)),
+            dalloc<float>(P * kChunk * HCD),     dalloc<float>(P * kChunk * NE),
+            dalloc<float>(P * kChunk * 512),     dalloc<float>(P * kChunk * NE),
+            dalloc<float>(P * kChunk * NE),      dalloc<float>(P * kChunk * ntap * NE)};
+    I.use_chunk(0);
     for (auto& c : I.cs) {
         ck(cudaMallocHost(&c.tok, kChunk * sizeof(int32_t)), "pinned");
         ck(cudaMallocHost(&c.rows, Impl::CW * sizeof(StepRows)), "pinned");
@@ -1144,12 +1212,6 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         ck(cudaMallocHost(&c.ple, std::max<size_t>((size_t)kChunk * 16 * I.ple_rb, 1)), "pinned");
         ck(cudaEventCreateWithFlags(&c.copied, cudaEventDisableTiming), "event");
     }
-    I.res_c = dalloc<float>((size_t)kChunk * HCD);
-    I.mixed_c = dalloc<float>((size_t)kChunk * NE);
-    I.loinj_c = dalloc<float>((size_t)kChunk * 512);
-    I.moey_c = dalloc<float>((size_t)kChunk * NE);
-    I.ple_c = dalloc<float>((size_t)kChunk * NE);
-    I.tap_c = dalloc<float>((size_t)kChunk * std::max<size_t>(o.taps.size(), 1) * NE);
     I.qkvz_c = dalloc<float>((size_t)kChunk * QKVZ);
     I.convout_c = dalloc<float>((size_t)kChunk * QKV);
     I.bab_c = dalloc<float>((size_t)kChunk * 2 * VH);
@@ -1170,26 +1232,17 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     }
     I.xh = dalloc<uint2>((size_t)Impl::CW * 2 * (4096 / 16) * 32);
     I.xb_f = dalloc<uint4>(Impl::CW * bact_bytes(NE) / 16);
-    I.rows_all = dalloc<StepRows>(1);
     I.hcc = hc_chunk_alloc(kChunk);
-    I.gb.push_back(
-        {I.tok_c, I.rows_c, I.rows_all, I.ple_raw_c, I.res_c, I.mixed_c, I.loinj_c, I.moey_c, I.ple_c, I.tap_c});
-    for (int k = 1; k < o.prefill_chunks; ++k)
-        I.gb.push_back({dalloc<int32_t>(kChunk), dalloc<StepRows>(Impl::CW), dalloc<StepRows>(1),
-                        dalloc<uint8_t>(std::max<size_t>((size_t)kChunk * 16 * I.ple_rb, 1)),
-                        dalloc<float>((size_t)kChunk * HCD), dalloc<float>((size_t)kChunk * NE),
-                        dalloc<float>((size_t)kChunk * 512), dalloc<float>((size_t)kChunk * NE),
-                        dalloc<float>((size_t)kChunk * NE),
-                        dalloc<float>((size_t)kChunk * std::max<size_t>(o.taps.size(), 1) * NE)});
     if (o.prefill_chunks > 1) {
         for (auto& g : I.gstage) {
-            g.c.resize(o.prefill_chunks);
+            g.c.resize(P + Impl::kSplits);
             for (auto& c : g.c) {
                 ck(cudaMallocHost(&c.tok, kChunk * sizeof(int32_t)), "pinned");
                 ck(cudaMallocHost(&c.rows, Impl::CW * sizeof(StepRows)), "pinned");
                 ck(cudaMallocHost(&c.all, sizeof(StepRows)), "pinned");
-                ck(cudaMallocHost(&c.ple, std::max<size_t>((size_t)kChunk * 16 * I.ple_rb, 1)), "pinned");
             }
+            ck(cudaMallocHost(&g.ple, std::max<size_t>((size_t)o.prefill_chunks * kChunk * 16 * I.ple_rb, 1)),
+               "pinned");
             ck(cudaEventCreateWithFlags(&g.copied, cudaEventDisableTiming), "event");
         }
         if (o.adapt_experts) {
@@ -1200,12 +1253,11 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             uint64_t most = 0;  // the staging buffer's size
             for (const auto& l : I.L) most = std::max(most, l.moe.host_bytes);
             carve(I.staging, most - most % slot);
-            const uint64_t fb = (uint64_t)kChunk * sizeof(float);
-            for (size_t k = 1; k < I.gb.size(); ++k) {
-                const Impl::ChunkBufs& b = I.gb[k];
-                carve(b.res, fb * HCD), carve(b.mixed, fb * NE), carve(b.moey, fb * NE), carve(b.ple, fb * NE);
-                carve(b.tap, fb * std::max<size_t>(o.taps.size(), 1) * NE);
-            }
+            // past the first chunk's rows (a lone chunk's own)
+            const size_t c0 = kChunk, fb = (P - 1) * kChunk * sizeof(float);
+            carve(I.cb.res + c0 * HCD, fb * HCD), carve(I.cb.mixed + c0 * NE, fb * NE);
+            carve(I.cb.moey + c0 * NE, fb * NE), carve(I.cb.ple + c0 * NE, fb * NE);
+            carve(I.cb.tap + c0 * ntap * NE, fb * ntap * NE);
             I.lent.assign(I.pool.size(), Impl::Lent{});
         }
     }
@@ -1457,20 +1509,22 @@ void Engine::prefill_group(int slot, const int32_t* tokens, int n, const int* sn
     p_->group(slot, tokens, n, snaps, ids, ns);
 }
 int Engine::group_chunks() const {
-    return p_->staging == nullptr ? 1 : (int)p_->gb.size();
+    return p_->staging == nullptr ? 1 : p_->gcap;
+}
+void Engine::prestage_group(int slot, const int32_t* tokens, int n) {
+    if (slot < 0 || slot >= p_->slots) throw std::runtime_error("engine: no such session");
+    p_->prestage(slot, tokens, n);
 }
 const float* Engine::group_taps(int row) const {
     const Impl& I = *p_;
-    for (size_t k = 0; k + 1 < I.gat.size(); ++k)
-        if (row >= I.gat[k] && row < I.gat[k + 1])
-            return I.gb[k].tap + (size_t)(row - I.gat[k]) * std::max<size_t>(I.opt.taps.size(), 1) * NE;
-    throw std::runtime_error("engine: no such row in the last group");
+    if (row < 0 || row >= I.gat.back()) throw std::runtime_error("engine: no such row in the last group");
+    return I.cb.tap + (size_t)row * std::max<size_t>(I.opt.taps.size(), 1) * NE;
 }
 int Engine::group_plan(size_t left, int chunks, const int* snaps, int ns, int* starts) {
     const int n = (int)(std::min<size_t>(left, (size_t)chunks * kChunk) / MAXT * MAXT);
     if (n < kMinChunk) return 0;
     int at = 0, k = 0;
-    for (int s = 0; at < n && k < chunks; ++k) {
+    for (int s = 0; at < n; ++k) {
         if (starts != nullptr) starts[k] = at;
         while (s < ns && snaps[s] <= at) ++s;
         at = std::min({n, at + kChunk, s < ns ? snaps[s] : n});

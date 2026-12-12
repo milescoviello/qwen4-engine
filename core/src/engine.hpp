@@ -96,10 +96,13 @@ public:
                        int ns = 0);
     int group_chunks() const;
     const float* group_taps(int row) const;
-    /// The tokens of `left` a prompt group of at most `chunks` chunks reads, a multiple of 16 (0 below kMinChunk:
-    /// 16-token steps then; a group reads the host experts once whatever its size), and into starts (chunks + 1) its
-    /// chunks' starts and end: whole chunks, one holding a snapshot point split there. snaps[0..ns) ascend, multiples
-    /// of 16 past 0.
+    /// The n tokens that follow session `slot`'s position (after the group just launched): the next prefill_group of
+    /// them finds their PLE rows gathered, on a thread while that group runs.
+    void prestage_group(int slot, const int32_t* tokens, int n);
+    /// The tokens of `left` a prompt group of `chunks` chunks' room reads, a multiple of 16 (0 below kMinChunk:
+    /// 16-token steps then; a group reads the host experts once whatever its size), and into starts (chunks + ns + 1)
+    /// its chunks' starts and end: whole chunks, one holding a snapshot point split there. snaps[0..ns) ascend,
+    /// multiples of 16 past 0, up to 8.
     static int group_plan(size_t left, int chunks, const int* snaps = nullptr, int ns = 0, int* starts = nullptr);
     static int group_size(size_t left, int chunks) { return group_plan(left, chunks); }
     /// The stream the engine's steps run on (for ordering other work against them).
