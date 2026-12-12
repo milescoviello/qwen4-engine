@@ -143,7 +143,8 @@ __global__ void k_tile_q8(const uint8_t* __restrict__ src, int64_t n_out, int ns
 
 // tiles [blockIdx.x * NT, +NT); KS warps split the super-blocks and add their sums in warp order
 // HI: tokens 8..15 present (T > 8); without them the second half of the activation fragment is zeros and not read
-template <class F, int NT, int KS, bool HI>
+// AT: each matrix at its own address (b.at)
+template <class F, int NT, int KS, bool HI, bool AT>
 __global__ void __launch_bounds__(32 * KS)
     k_mmv_int8(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ frag,
                const float4* __restrict__ scale, int T, float* __restrict__ y, MmvBatch b) {
@@ -154,7 +155,11 @@ __global__ void __launch_bounds__(32 * KS)
     if (b.count != nullptr && slot >= *b.count) return;
     const int64_t mat = b.ids != nullptr ? b.ids[slot] : slot;
     const int64_t tile_local = (blockIdx.x % ctas_per_mat) * NT;
-    const int64_t tile0 = mat * (n_out / 8) + tile_local;
+    int64_t tile0 = mat * (n_out / 8) + tile_local;
+    if constexpr (AT) {
+        W = b.at[mat];
+        tile0 = tile_local;
+    }
     frag += slot * b.frag_stride;
     scale += slot * b.scale_stride;
     y += slot * b.y_stride;
@@ -271,10 +276,14 @@ void launch_int8(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y,
         throw std::runtime_error("mmv int8: K must be a multiple of 256 and match the activations");
     if (a.T < 1 || a.T > 16) throw std::runtime_error("mmv int8: 1 to 16 tokens");
     const unsigned grid = (unsigned)(rows / 8 / NT * n_slots);
-    if (a.T > 8)
-        k_mmv_int8<F, NT, KS, true><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
+    if (b.at != nullptr && a.T > 8)
+        k_mmv_int8<F, NT, KS, true, true><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
+    else if (b.at != nullptr)
+        k_mmv_int8<F, NT, KS, false, true><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
+    else if (a.T > 8)
+        k_mmv_int8<F, NT, KS, true, false><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
     else
-        k_mmv_int8<F, NT, KS, false><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
+        k_mmv_int8<F, NT, KS, false, false><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
     check("int8");
 }
 

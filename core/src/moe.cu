@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "mmg.cuh"
 #include "moe.cuh"
@@ -240,9 +241,67 @@ P* alloc(size_t n) {
     return p;
 }
 
+__global__ void k_count(const int* __restrict__ topk, int n, unsigned long long* __restrict__ counts) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n * kTopK; i += gridDim.x * blockDim.x)
+        atomicAdd(&counts[topk[i]], 1ull);
+}
+
+uint64_t gu_bytes(bool nl) {
+    return nl ? tiled_iq4nl_bytes(2 * kExpertFF, kHidden) : tiled_iq4xs_bytes(2 * kExpertFF, kHidden);
+}
+uint64_t dn_bytes(bool nl) {
+    return nl ? tiled_iq4nl_bytes(kHidden, kExpertFF) : tiled_iq4xs_bytes(kHidden, kExpertFF);
+}
+
+// moves the experts outside in_vram from w's tiled tensors into one pinned, mapped host block (each expert's gate/up
+// then its down), the rest into VRAM tensors of only them, and gives every matrix its address
+void place(MoeWeights& w, const bool* in_vram, cudaStream_t st) {
+    const uint64_t gb = gu_bytes(w.nl), db = dn_bytes(w.nl);
+    int nv = 1;  // the shared expert
+    for (int e = 0; e < kExperts; ++e) nv += in_vram[e] ? 1 : 0;
+    uint8_t* gu = alloc<uint8_t>(nv * gb);
+    uint8_t* dn = alloc<uint8_t>(nv * db);
+    uint8_t *host = nullptr, *hdev = nullptr;
+    const uint64_t hb = (uint64_t)(kMats - nv) * (gb + db);
+    if (cudaHostAlloc(&host, std::max<uint64_t>(hb, 1), cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer(&hdev, host, 0) != cudaSuccess)
+        throw std::runtime_error("moe: no pinned host memory for " + std::to_string(hb >> 20) + " MiB of experts");
+    std::vector<const uint8_t*> at(2 * kMats);
+    for (int e = 0, iv = 0, ih = 0; e < kMats; ++e) {
+        const bool v = e == kExperts || in_vram[e];
+        uint8_t* g = v ? gu + iv * gb : host + ih * (gb + db);
+        uint8_t* d = v ? dn + iv * db : g + gb;
+        cudaMemcpyAsync(g, w.gate_up + e * gb, gb, cudaMemcpyDefault, st);
+        cudaMemcpyAsync(d, w.down + e * db, db, cudaMemcpyDefault, st);
+        at[e] = v ? g : hdev + (g - host);
+        at[kMats + e] = v ? d : hdev + (d - host);
+        ++(v ? iv : ih);
+    }
+    const uint8_t** tab = alloc<const uint8_t*>(2 * kMats);
+    cudaMemcpyAsync(tab, at.data(), at.size() * sizeof(at[0]), cudaMemcpyHostToDevice, st);
+    cudaStreamSynchronize(st);
+    check("place");
+    cudaFree(w.gate_up);
+    cudaFree(w.down);
+    w.gate_up = gu;
+    w.down = dn;
+    w.gu_at = tab;
+    w.dn_at = tab + kMats;
+    w.host = host;
+}
+
 }  // namespace
 
-MoeWeights moe_prepare(const MoeRaw& r, cudaStream_t st) {
+uint64_t moe_expert_bytes(bool nl) {
+    return gu_bytes(nl) + dn_bytes(nl);
+}
+
+void moe_count(const int* topk, int n, unsigned long long* counts, cudaStream_t st) {
+    k_count<<<(n * kTopK + 255) / 256, 256, 0, st>>>(topk, n, counts);
+    check("count");
+}
+
+MoeWeights moe_prepare(const MoeRaw& r, cudaStream_t st, const bool* in_vram) {
     const uint64_t sb = r.nl ? 8 * 18 : 136;  // bytes of 256 values
     const uint64_t rb_h = kHidden / 256 * sb, rb_f = kExpertFF / 256 * sb;
     const uint64_t mat_h = (uint64_t)kExpertFF * rb_h, mat_f = (uint64_t)kHidden * rb_f;
@@ -271,6 +330,8 @@ MoeWeights moe_prepare(const MoeRaw& r, cudaStream_t st) {
     cudaFree(gu_raw);
     cudaFree(dn_raw);
     check("prepare");
+    if (in_vram != nullptr && !std::all_of(in_vram, in_vram + kExperts, [](bool v) { return v; }))
+        place(w, in_vram, st);
     return w;
 }
 
@@ -278,6 +339,8 @@ void moe_release(MoeWeights& w) {
     cudaFree(w.router);
     cudaFree(w.gate_up);
     cudaFree(w.down);
+    cudaFree(const_cast<const uint8_t**>(w.gu_at));
+    cudaFreeHost(w.host);
     w = MoeWeights{};
 }
 
@@ -318,6 +381,7 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     b.ids = s.ids;
     b.count = s.count;
     b.y_stride = 16 * 2 * kExpertFF;
+    b.at = w.gu_at;
     const auto mm = w.nl ? mmv_iq4nl_batch : mmv_iq4xs_batch;
     mm(w.gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, b, slots, st);
     quantize_act_batch(s.gu, T, kExpertFF, s.h, s.count, slots, 16 * 2 * kExpertFF, true, st);
@@ -325,6 +389,7 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     bd.frag_stride = qact_frag_bytes(kExpertFF) / 16;
     bd.scale_stride = qact_scale_bytes(kExpertFF) / 16;
     bd.y_stride = 16 * kHidden;
+    bd.at = w.dn_at;
     mm(w.down, kHidden, kExpertFF, s.h, s.down, bd, slots, st);
     if (y != nullptr) moe_combine(s, T, y, st);
 }
@@ -342,12 +407,16 @@ MoeChunk moe_chunk_alloc() {
     s.pair = alloc<int>(kMaxChunkSlots * 16);
     s.count = alloc<int>(1);
     s.out = alloc<float>((size_t)kMaxChunk * (kTopK + 1) * kHidden);
+    int dev = 0, major = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    if (major < 9) s.act = alloc<uint2>(kMaxChunkSlots * experts_act_bytes() / sizeof(uint2));
     return s;
 }
 
 void moe_chunk_free(MoeChunk& s) {
     for (void* p : {(void*)s.xh, (void*)s.logits, (void*)s.topk, (void*)s.pair, (void*)s.topw, (void*)s.shw,
-                    (void*)s.mat, (void*)s.ntok, (void*)s.tok, (void*)s.count, (void*)s.out})
+                    (void*)s.mat, (void*)s.ntok, (void*)s.tok, (void*)s.count, (void*)s.out, (void*)s.act})
         cudaFree(p);
     s = MoeChunk{};
 }
@@ -359,7 +428,7 @@ void moe_forward_chunk(const MoeWeights& w, const float* x, int n, MoeChunk& s, 
     check("chunk route");
     prep_h(x, n, kHidden, s.xh, st);
     k_group<<<1, 1024, 0, st>>>(s.topk, n, s.mat, s.ntok, s.tok, s.pair, s.count);
-    experts_chunk(w, s.xh, s.mat, s.count, s.ntok, s.tok, s.pair, kMaxChunkSlots, s.out, st);
+    experts_chunk(w, s.xh, s.mat, s.count, s.ntok, s.tok, s.pair, kMaxChunkSlots, s.out, s.act, st);
     k_combine_chunk<<<dim3(kHidden / 256, n), 256, 0, st>>>(s.out, s.topw, s.shw, y);
     check("chunk combine");
 }

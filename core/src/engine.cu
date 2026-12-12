@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -18,6 +19,7 @@
 #include "mq5.cuh"
 #include "mq6.cuh"
 #include "ops.cuh"
+#include "place.hpp"
 #include "qsa.cuh"
 #include "quant.cuh"
 
@@ -61,6 +63,7 @@ struct Engine::Impl {
         MoeWeights moe;
     };
     std::vector<Layer> L;
+    unsigned long long* counts = nullptr;  // [layer][256] routing counts with opt.count_experts
     Weight embd, head, ohn, ohd, ohu;
     uint64_t embd_rb = 0;  // bytes per embedding row
     const TensorInfo* ple_table = nullptr;
@@ -227,6 +230,15 @@ struct Engine::Impl {
     cudaGraphExec_t chunk_graph[Engine::kChunk / 64 + 1] = {};  // by chunk size / 64
 
     explicit Impl(const EngineOptions& o) : f(o.gguf), opt(o) {}
+
+    // the routed experts each layer keeps in VRAM; empty: all of them
+    std::vector<ExpertRow> expert_homes() {
+        if (opt.expert_vram_mib <= 0) return {};
+        const bool nl = f.need("blk.0.ffn_gate_exps.weight").type == TensorType::IQ4_NL;
+        const int64_t n = ((int64_t)opt.expert_vram_mib << 20) / (int64_t)moe_expert_bytes(nl);
+        if (n >= (int64_t)L.size() * kExperts) return {};
+        return place_experts((int)L.size(), n, opt.expert_profile);
+    }
 
     Weight load(const std::string& name) {
         const TensorInfo& t = f.need(name);
@@ -463,6 +475,7 @@ struct Engine::Impl {
             hc_mix_chunk(res_c, f32(l.hcfn), reinterpret_cast<const uint16_t*>(l.hcfdi.d), (int)l.hcfdi.rows,
                          reinterpret_cast<const uint16_t*>(l.hcfup.d), C, hcc, loinj_c, mixed_c, st);
             moe_forward_chunk(l.moe, mixed_c, C, mc, moey_c, st);
+            if (counts != nullptr) moe_count(mc.topk, C, counts + il * kExperts, st);
         }
         // the whole-chunk mixes leave each token's inject logits at a stride of the matrix's rows
         chunk_window(cw - 1);
@@ -710,6 +723,7 @@ struct Engine::Impl {
                 qsa(l, il, T);
             hc(l.hcfn, l.hcfdi, l.hcfup, T, l.recr ? &l.sout : &l.wo, (int)l.hcadi.rows);
             moe_forward(l.moe, mixed, T, ms, nullptr, st);
+            if (counts != nullptr) moe_count(ms.topk, T, counts + il * kExperts, st);
         }
         if (part == 0) return;
         hc(ohn, ohd, ohu, T, nullptr, 0, (int)L.back().hcfdi.rows);
@@ -729,6 +743,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     for (auto& e : I.joined) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
     const auto recr = I.f.get_ints("qwen4exp.attention.recurrent_layers");
     I.L.resize(40);
+    const std::vector<ExpertRow> home = I.expert_homes();
     for (int il = 0; il < 40; ++il) {
         auto& l = I.L[il];
         const std::string b = "blk." + std::to_string(il) + ".";
@@ -809,7 +824,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         mr.sh_down = sd;
         mr.router = reinterpret_cast<const float*>(rt);
         mr.sh_router = reinterpret_cast<const float*>(srt);
-        l.moe = moe_prepare(mr, I.st);
+        l.moe = moe_prepare(mr, I.st, home.empty() ? nullptr : home[il].data());
         for (uint8_t* p : {g, u, dn, sg, su, sd, rt, srt}) cudaFree(p);
     }
     {
@@ -896,6 +911,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         I.f.random_access(*I.ple_table);
     }
     I.ms = moe_alloc();
+    if (o.count_experts) I.counts = dalloc<unsigned long long>(I.L.size() * kExperts);
     I.hcs = hc_alloc();
     I.mc = moe_chunk_alloc();
     I.tok_c = dalloc<int32_t>(kChunk);
@@ -1071,6 +1087,19 @@ void Engine::argmax(int32_t* out) {
     ck(cudaStreamSynchronize(I.st), "argmax");
     std::memcpy(out, I.h_amax, I.window_T * sizeof(int32_t));
 }
+std::vector<uint64_t> Engine::expert_counts() const {
+    if (p_->counts == nullptr) throw std::runtime_error("engine: expert_counts without count_experts");
+    std::vector<uint64_t> c(p_->L.size() * kExperts);
+    ck(cudaStreamSynchronize(p_->st), "counts");
+    ck(cudaMemcpy(c.data(), p_->counts, c.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost), "counts");
+    return c;
+}
+
+void expert_options_from_env(EngineOptions& o) {
+    if (const char* v = std::getenv("Q4_EXPERT_VRAM_MIB")) o.expert_vram_mib = std::atoi(v);
+    if (const char* v = std::getenv("Q4_EXPERT_PROFILE")) o.expert_profile = v;
+}
+
 const float* Engine::taps() const {
     return p_->tapbuf;
 }
