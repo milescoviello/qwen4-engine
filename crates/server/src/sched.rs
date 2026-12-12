@@ -56,7 +56,7 @@ pub struct Stats {
     pub read: u64,
 }
 
-const FEED: usize = 512; // prompt tokens a session reads between two rounds
+const FEED: usize = 512; // prompt tokens a session reads between two rounds, times the chunks of a prompt group
 
 struct Active {
     job: Job,
@@ -86,6 +86,7 @@ struct Sched {
     generated: u64,
     read: u64,
     counts: Option<String>,
+    feed: usize,
 }
 
 impl Sched {
@@ -186,7 +187,11 @@ impl Sched {
     fn read(&mut self, i: usize) {
         let a = self.s[i].job.as_ref().unwrap();
         let n = a.job.prompt.len();
-        let end = if a.fed + 1 < n { (a.fed + FEED).min(n - 1) } else { n };
+        let end = if a.fed + 1 < n {
+            (a.fed + self.feed).min(n - 1)
+        } else {
+            n
+        };
         let chunk = a.job.prompt[a.fed..end].to_vec();
         let smp = a.job.sampling;
         match self.e.feed(i, &chunk, &smp) {
@@ -269,8 +274,9 @@ impl Sched {
 }
 
 /// Runs the engine until every sender of `rx` is gone.
-/// With `counts`, each layer's routed expert counts go to that file (an expert profile) after every job.
-pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>, counts: Option<String>) {
+/// With `counts`, each layer's routed expert counts go to that file (an expert profile) after every job; a session
+/// reads `group` chunks of its prompt between two rounds (a prompt group).
+pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>, counts: Option<String>, group: usize) {
     let n = e.sessions();
     let mut s = Sched {
         e,
@@ -280,6 +286,7 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>, cou
         generated: 0,
         read: 0,
         counts,
+        feed: FEED * group.max(1),
     };
     let mut queue: VecDeque<Job> = VecDeque::new();
     s.publish(0);
