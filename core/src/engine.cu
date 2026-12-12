@@ -1312,9 +1312,13 @@ std::vector<uint64_t> Engine::expert_counts() const {
 int Engine::adapt_experts(int max_swaps) {
     Impl& I = *p_;
     if (!I.opt.adapt_experts || I.counts == nullptr) return 0;
-    // a score halves in about three calls; a host expert moves in when it beats the resident it replaces by half again
-    // and a few uses, so a near tie does not trade places back and forth
-    constexpr double kDecay = 0.8, kGain = 1.5, kMin = 3.0;
+    // a score halves in about seven calls; a host expert moves in only when it beats the one it replaces by a margin
+    // the counting noise does not explain (about three standard deviations of a Poisson count, and a fifth more): a
+    // call sees about one use of a typical expert, so smaller margins traded experts back and forth at every call
+    constexpr double kDecay = 0.9;
+    auto beats = [](double out, double in) {
+        return out > 1.2 * in + 1.0 && (out - in) * (out - in) > 9.0 * (out + in);
+    };
     const std::vector<uint64_t> c = expert_counts();
     if (I.score.empty()) I.score.assign(c.size(), 0.0), I.last_counts.assign(c.size(), 0);
     for (size_t i = 0; i < c.size(); ++i) {
@@ -1334,7 +1338,7 @@ int Engine::adapt_experts(int max_swaps) {
         for (int e = 0; e < kExperts; ++e) (moe_in_vram(w, e) ? in : out).push_back(e);
         std::sort(in.begin(), in.end(), [&](int x, int y) { return sc[x] < sc[y]; });
         std::sort(out.begin(), out.end(), [&](int x, int y) { return sc[x] > sc[y]; });
-        for (size_t k = 0; k < std::min(in.size(), out.size()) && sc[out[k]] > kGain * sc[in[k]] + kMin; ++k)
+        for (size_t k = 0; k < std::min(in.size(), out.size()) && beats(sc[out[k]], sc[in[k]]); ++k)
             sw.push_back({sc[out[k]] - sc[in[k]], l, in[k], out[k]});
     }
     std::sort(sw.begin(), sw.end(), [](const Swap& x, const Swap& y) { return x.gain > y.gain; });
@@ -1369,7 +1373,7 @@ int Engine::adapt_experts(int max_swaps) {
         int copies = 0;
         for (size_t k = 0; k < slots.size() && k < cand.size() && copies < max_swaps; ++k) {
             const double hs = held(slots[k]);
-            if (cand[k].first <= kMin || (hs >= 0 && cand[k].first <= kGain * hs + kMin)) break;
+            if (!beats(cand[k].first, std::max(hs, 0.0))) break;
             Impl::Lent& x = I.lent[slots[k]];
             if (x.l >= 0) {
                 moe_unloan(I.L[x.l].moe, x.e);
