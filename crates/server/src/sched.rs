@@ -301,8 +301,8 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>, cou
         while let Ok(j) = rx.try_recv() {
             queue.push_back(j);
         }
-        // queued jobs to idle sessions that hold their prompt and output (else to an idle one of the longest), the
-        // longest shared prefix first: a side request takes a short session and leaves a conversation's cache alone
+        // queued jobs to idle sessions that hold their prompt and output (else to an idle one of the longest): a side
+        // request takes a short session and leaves a conversation's cache alone
         while let Some(job) = queue.front() {
             let need = job.prompt.len() + job.max_tokens + DECODE_MAX + 1;
             let idle: Vec<usize> = (0..n).filter(|&i| s.s[i].job.is_none()).collect();
@@ -313,9 +313,11 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>, cou
             } else {
                 fits
             };
-            let best = pool
-                .into_iter()
-                .max_by_key(|&i| (common(&s.s[i].history, &job.prompt), usize::MAX - s.s[i].history.len()));
+            // the least work and loss: the prompt left to read plus the cached tokens the job would write over
+            let best = pool.into_iter().min_by_key(|&i| {
+                let c = common(&s.s[i].history, &job.prompt);
+                (job.prompt.len() - c) + (s.s[i].history.len() - c)
+            });
             let Some(i) = best else { break };
             let job = queue.pop_front().unwrap();
             s.start(i, job);
