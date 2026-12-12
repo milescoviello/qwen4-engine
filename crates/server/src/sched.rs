@@ -301,23 +301,22 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>, cou
         while let Ok(j) = rx.try_recv() {
             queue.push_back(j);
         }
-        // queued jobs to idle sessions that hold their prompt and output (else to an idle one of the longest): a side
-        // request takes a short session and leaves a conversation's cache alone
+        // queued jobs to the smallest sessions that hold their prompt and output (else the longest), waiting when those
+        // are busy: a side request never takes the conversation's session; among them the least work and loss (the
+        // prompt left to read plus the cached tokens written over)
         while let Some(job) = queue.front() {
             let need = job.prompt.len() + job.max_tokens + DECODE_MAX + 1;
-            let idle: Vec<usize> = (0..n).filter(|&i| s.s[i].job.is_none()).collect();
-            let fits: Vec<usize> = idle.iter().copied().filter(|&i| s.e.session_ctx(i) >= need).collect();
-            let longest = s.e.max_ctx();
-            let pool = if fits.is_empty() {
-                idle.into_iter().filter(|&i| s.e.session_ctx(i) == longest).collect()
-            } else {
-                fits
-            };
-            // the least work and loss: the prompt left to read plus the cached tokens the job would write over
-            let best = pool.into_iter().min_by_key(|&i| {
-                let c = common(&s.s[i].history, &job.prompt);
-                (job.prompt.len() - c) + (s.s[i].history.len() - c)
-            });
+            let cap = (0..n)
+                .map(|i| s.e.session_ctx(i))
+                .filter(|&c| c >= need)
+                .min()
+                .unwrap_or_else(|| s.e.max_ctx());
+            let best = (0..n)
+                .filter(|&i| s.s[i].job.is_none() && s.e.session_ctx(i) == cap)
+                .min_by_key(|&i| {
+                    let c = common(&s.s[i].history, &job.prompt);
+                    (job.prompt.len() - c) + (s.s[i].history.len() - c)
+                });
             let Some(i) = best else { break };
             let job = queue.pop_front().unwrap();
             s.start(i, job);
