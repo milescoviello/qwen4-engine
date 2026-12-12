@@ -84,7 +84,10 @@ int main(int argc, char** argv) {
         for (int32_t t : out) std::printf(" %d", t);
         std::printf("\n");
     }
-    // the time of one step for several window sizes after the last prompt (the round cost a draft policy weighs)
+    // the time of one step for several window sizes after 16 tokens of the last prompt (the round cost a draft policy
+    // weighs)
+    e.reset();
+    e.forward_device(prompts.back().data(), std::min<int>(16, (int)prompts.back().size()));
     for (int T : {1, 2, 3, 4, 6, 8, 12, 16}) {
         std::vector<double> ms;
         for (int it = 0; it < 12; ++it) {
