@@ -230,7 +230,7 @@ struct Engine::Impl {
     cudaGraphExec_t chunk_graph[Engine::kChunk / 64 + 1] = {};  // by chunk size / 64
     // prompt groups (experts in host memory, opt.prefill_chunks > 1): each chunk's buffers that live across layers
     // (gb[0] the chunk's own), the VRAM copy of a layer's host experts and the stream that brings it, the host side of
-    // two groups (one staged while the other runs) and a graph per group size
+    // two groups (one staged while the other runs)
     struct ChunkBufs {
         int32_t* tok;
         StepRows *rows, *all;
@@ -246,7 +246,6 @@ struct Engine::Impl {
         cudaEvent_t copied = nullptr;
     } gstage[2];
     int gsel = 0;
-    std::vector<cudaGraphExec_t> group_graph;
 
     explicit Impl(const EngineOptions& o) : f(o.gguf), opt(o) {}
 
@@ -636,16 +635,9 @@ struct Engine::Impl {
         }
         use_chunk(0);
         ck(cudaEventRecord(gs.copied, st), "group staging");
-        cudaGraphExec_t& graph = group_graph[g];
-        if (graph == nullptr) {
-            cudaGraph_t gr;
-            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
-            group_body(g);
-            ck(cudaStreamEndCapture(st, &gr), "end capture");
-            ck(cudaGraphInstantiate(&graph, gr, 0), "instantiate");
-            cudaGraphDestroy(gr);
-        }
-        ck(cudaGraphLaunch(graph, st), "group");
+        // launched as it goes, not as a graph: a group's graph holds about 100 MiB of VRAM for each size (tens of
+        // thousands of nodes), and the launches cost little beside the second or so a group takes
+        group_body(g);
         mode = Recur::Step;
         window_T = MAXT;
         se.position += n;
@@ -1104,7 +1096,6 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             }
             ck(cudaEventCreateWithFlags(&g.copied, cudaEventDisableTiming), "event");
         }
-        I.group_graph.assign(o.prefill_chunks + 1, nullptr);
     }
     std::vector<QsaScratch> sc;
     for (int sl = 0; sl < o.slots; ++sl) sc.push_back(qsa_alloc(o.max_ctx));
