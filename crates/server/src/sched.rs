@@ -1,7 +1,9 @@
 //! The engine thread. Each request goes to the idle session whose tokens share the longest prefix with its prompt; the
 //! session goes back to its nearest checkpoint inside that prefix and reads the rest of the prompt in chunks, between
-//! batched rounds of the sessions that are generating. A session keeps its last two checkpoints: one token before the
-//! end of the last prompt it read (so the same prompt again still has a token to read) and the end of its last reply.
+//! batched rounds of the sessions that are generating. A session keeps two checkpoints near the ends of what it read
+//! last: within 16 tokens before the end of the last prompt (so the same prompt again still has tokens to read) and the
+//! end of its last reply. It also keeps one at the start of a prompt's second message and one at its third: where the
+//! template's block (the tools) and a system prompt end, which a new conversation shares with the last one.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
@@ -58,8 +60,13 @@ pub struct Stats {
 
 const FEED: usize = 512; // prompt tokens a session reads between two rounds (without prompt groups)
 
+// checkpoint ids: 0 and 1 near the ends of the last prompt and reply, PREFIX at the starts of a prompt's second and
+// third messages
+const PREFIX: [i32; 2] = [2, 3];
+
 struct Active {
     job: Job,
+    marks: Vec<usize>, // the starts of the prompt's second and third messages
     fed: usize,
     pending: Option<i32>,
     generated: usize,
@@ -78,6 +85,12 @@ fn common(a: &[i32], b: &[i32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+// the starts of a prompt's second and third messages (the token that opens a message)
+fn marks_of(prompt: &[i32], open: Option<i32>) -> Vec<usize> {
+    let Some(t) = open else { return Vec::new() };
+    (1..prompt.len()).filter(|&k| prompt[k] == t).take(2).collect()
+}
+
 struct Sched {
     e: Engine,
     eos: i32,
@@ -87,19 +100,28 @@ struct Sched {
     read: u64,
     counts: Option<String>,
     feed: usize,
+    open: Option<i32>,
 }
 
 impl Sched {
+    // a checkpoint id near the ends for session i: a free one, else the older one's
+    fn end_id(&mut self, i: usize) -> i32 {
+        let s = &mut self.s[i];
+        match (0..2).find(|id| s.ckpts.iter().all(|c| c.1 != *id)) {
+            Some(id) => id,
+            None => {
+                let k = s.ckpts.iter().position(|c| c.1 < 2).unwrap();
+                s.ckpts.remove(k).1
+            }
+        }
+    }
+
     fn save(&mut self, i: usize) -> Result<(), String> {
         let pos = self.e.position(i);
-        let s = &mut self.s[i];
-        if s.ckpts.last().is_some_and(|c| c.0 == pos) {
+        if self.s[i].ckpts.iter().any(|c| c.0 == pos) {
             return Ok(());
         }
-        let id = match (0..2).find(|id| s.ckpts.iter().all(|c| c.1 != *id)) {
-            Some(id) => id,
-            None => s.ckpts.remove(0).1,
-        };
+        let id = self.end_id(i);
         self.e.save(i, id)?;
         self.s[i].ckpts.push((pos, id));
         Ok(())
@@ -126,6 +148,7 @@ impl Sched {
                 s.history.truncate(pos);
                 let _ = job.tx.send(Gen::Start { input: n, cached: pos });
                 s.job = Some(Active {
+                    marks: marks_of(&job.prompt, self.open),
                     job,
                     fed: pos,
                     pending: None,
@@ -183,28 +206,37 @@ impl Sched {
         stop
     }
 
-    // one prompt chunk for session i; the chunks stop one token before the end for a checkpoint
+    // the next `feed` tokens of session i's prompt, with checkpoints on the way: at its marks and the last multiple of
+    // 16 before its end, each a multiple of 16 on from where this feed starts
     fn read(&mut self, i: usize) {
         let a = self.s[i].job.as_ref().unwrap();
         let n = a.job.prompt.len();
-        let end = if a.fed + 1 < n {
-            a.fed.saturating_add(self.feed).min(n - 1)
-        } else {
-            n
-        };
-        let chunk = a.job.prompt[a.fed..end].to_vec();
+        let (fed, end) = (a.fed, a.fed.saturating_add(self.feed).min(n));
+        let at = |m: usize| fed + (m - fed) / 16 * 16;
+        let mut marks: Vec<(usize, i32)> = Vec::new();
+        for (k, &m) in a.marks.iter().enumerate() {
+            if m > fed && at(m) > fed && at(m) <= end && at(m) < n && marks.last().is_none_or(|l| l.0 < at(m)) {
+                marks.push((at(m), PREFIX[k]));
+            }
+        }
+        let chunk = a.job.prompt[fed..end].to_vec();
         let smp = a.job.sampling;
-        match self.e.feed(i, &chunk, &smp) {
+        if end == n && n > fed + 1 && at(n - 1) > fed && marks.last().is_none_or(|l| l.0 < at(n - 1)) {
+            let id = self.end_id(i);
+            marks.push((at(n - 1), id));
+        }
+        match self.e.feed_marked(i, &chunk, &marks, &smp) {
             Ok(next) => {
-                self.s[i].history.extend_from_slice(&chunk);
+                let s = &mut self.s[i];
+                for &(p, id) in &marks {
+                    s.ckpts.retain(|c| c.1 != id);
+                    s.ckpts.push((p, id));
+                }
+                s.history.extend_from_slice(&chunk);
                 self.read += chunk.len() as u64;
                 let a = self.s[i].job.as_mut().unwrap();
                 a.fed = end;
-                if end + 1 == n {
-                    if let Err(e) = self.save(i) {
-                        self.finish(i, Err(e));
-                    }
-                } else if end == n {
+                if end == n {
                     a.pending = Some(next);
                     a.t0 = Instant::now();
                     if let Some(stop) = self.emit(i, &[next]) {
@@ -275,7 +307,16 @@ impl Sched {
 /// Runs the engine until every sender of `rx` is gone.
 /// With `counts`, each layer's routed expert counts go to that file (an expert profile) after every job; with prompt
 /// groups (`group` above 1) a session reads its whole prompt between two rounds.
-pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>, counts: Option<String>, group: usize) {
+/// `open`: the token that opens a message (checkpoints at the starts of a prompt's second and third).
+pub fn run(
+    e: Engine,
+    rx: Receiver<Job>,
+    eos: i32,
+    open: Option<i32>,
+    stats: Arc<Mutex<Stats>>,
+    counts: Option<String>,
+    group: usize,
+) {
     let n = e.sessions();
     let mut s = Sched {
         e,
@@ -287,6 +328,7 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>, cou
         counts,
         // with prompt groups the whole prompt at once: the drafter reads only its last positions
         feed: if group > 1 { usize::MAX } else { FEED },
+        open,
     };
     let mut queue: VecDeque<Job> = VecDeque::new();
     s.publish(0);

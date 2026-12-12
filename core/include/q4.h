@@ -51,6 +51,11 @@ int q4_position(const q4_engine* e, int session);
  * next q4_decode reads it (a later q4_feed drops it). */
 int q4_feed(q4_engine* e, int session, const int32_t* tokens, int n, const q4_sampling* s, int32_t* next, char* err,
             size_t err_len);
+/* q4_feed, taking checkpoint ids[i] (as q4_save would there, but with no pending token: read on after restoring it)
+ * when the session reaches marks[i] on the way. Up to 8 marks, ascending past the session's position up to its end,
+ * each a multiple of 16 tokens on from the position. */
+int q4_feed_marked(q4_engine* e, int session, const int32_t* tokens, int n, const int* marks, const int* ids,
+                   int nmarks, const q4_sampling* s, int32_t* next, char* err, size_t err_len);
 /* The most tokens one session gets from a q4_decode round. */
 #define Q4_DECODE_MAX 16
 

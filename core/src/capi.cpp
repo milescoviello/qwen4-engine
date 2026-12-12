@@ -172,28 +172,50 @@ int q4_position(const q4_engine* e, int session) {
 
 int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sampling* s, int32_t* next, char* err,
             size_t len) {
+    return q4_feed_marked(E, session, tokens, n, nullptr, nullptr, 0, s, next, err, len);
+}
+
+int q4_feed_marked(q4_engine* E, int session, const int32_t* tokens, int n, const int* marks, const int* ids,
+                   int nmarks, const q4_sampling* s, int32_t* next, char* err, size_t len) {
     return guard(err, len, [&] {
         Session& se = E->at(session);
         if (n < 1 || tokens == nullptr || s == nullptr || next == nullptr)
             throw std::runtime_error("q4_feed: tokens, a sampler and next are needed");
+        constexpr int kSnaps = 8;
+        const int start = E->e.pos(session);
+        if (nmarks < 0 || nmarks > kSnaps || (nmarks > 0 && (marks == nullptr || ids == nullptr)))
+            throw std::runtime_error("q4_feed: up to 8 marks, each with its checkpoint id");
+        for (int m = 0; m < nmarks; ++m)
+            if (marks[m] <= start || marks[m] > start + n || (marks[m] - start) % MAXROWS != 0 ||
+                (m > 0 && marks[m] <= marks[m - 1]))
+                throw std::runtime_error("q4_feed: marks ascend in the feed, each a multiple of 16 on from its start");
         se.seed_once(*s);
+        const size_t look0 = se.look.size();
         for (int i = 0; i < n; ++i) se.look.push(tokens[i]);
+        // a mark's checkpoint has no pending token (a feed always follows its restore)
+        auto saved = [&](int m) { se.saved[ids[m]] = {-1, look0 + (size_t)(marks[m] - start)}; };
         float v[MAXROWS * TOPN];
         int32_t id[MAXROWS * TOPN];
-        // the drafter keeps the last kRing positions, each from its own taps: rows before them are skipped
-        const int keep = E->e.pos(session) + n - q4::Drafter::kRing;
-        // chunks a layer at a time, the rest in steps; the drafter's context 16 rows at a time
-        for (int i = 0, T = 0; i < n; i += T) {
-            const int p0 = E->e.pos(session), C = q4::Engine::chunk_size(n - i);
-            const int G = E->e.group_chunks(), gn = G > 1 ? q4::Engine::group_size(n - i, G) : 0;
+        // a draft attends the kWindow positions before it and a row's K/V come from its own taps: rows before the last
+        // kWindow of the feed are skipped
+        const int keep = E->e.pos(session) + n - q4::Drafter::kWindow;
+        // groups or chunks a layer at a time, the rest in steps; the drafter's context 16 rows at a time. A mark in a
+        // group is its snapshot; a chunk or step stops at one, saved there.
+        for (int i = 0, T = 0, mi = 0; i < n; i += T) {
+            const int p0 = E->e.pos(session), G = E->e.group_chunks();
+            int snaps[kSnaps], ns = 0;
+            for (int m = mi; m < nmarks && ns < kSnaps; ++m) snaps[ns++] = marks[m] - p0;
+            const int gn = G > 1 ? q4::Engine::group_plan(n - i, G, snaps, ns) : 0;
+            const int C = std::min(q4::Engine::chunk_size(n - i), mi < nmarks ? marks[mi] - p0 : n);
             if (gn > 0) {
                 T = gn;
-                E->e.prefill_group(session, tokens + i, T);
-                for (int k = 0; k * q4::Engine::kChunk < T && E->d; ++k)
-                    for (int r = 0; r < std::min(q4::Engine::kChunk, T - k * q4::Engine::kChunk); r += MAXROWS)
-                        if (p0 + k * q4::Engine::kChunk + r + MAXROWS > keep)
-                            E->d->context(E->e.group_taps(k) + (size_t)r * E->ntap * 2048, MAXROWS,
-                                          p0 + k * q4::Engine::kChunk + r, E->e.stream(), session);
+                int taken = 0;
+                while (taken < ns && snaps[taken] <= T) ++taken;
+                E->e.prefill_group(session, tokens + i, T, snaps, ids + mi, taken);
+                for (; taken > 0; --taken) saved(mi++);
+                for (int r = 0; r < T && E->d; r += MAXROWS)
+                    if (p0 + r + MAXROWS > keep)
+                        E->d->context(E->e.group_taps(r), MAXROWS, p0 + r, E->e.stream(), session);
             } else if (C > 0) {
                 T = C;
                 E->e.prefill_chunk(session, tokens + i, C);
@@ -202,12 +224,16 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
                         E->d->context(E->e.chunk_taps() + (size_t)r * E->ntap * 2048, MAXROWS, p0 + r, E->e.stream(),
                                       session);
             } else {
-                T = std::min(MAXROWS, n - i);
+                T = std::min({MAXROWS, n - i, mi < nmarks ? marks[mi] - p0 : n});
                 const int32_t* tk[MAXS] = {};
                 int Ts[MAXS] = {};
                 tk[session] = tokens + i, Ts[session] = T;
                 E->e.step_batch(tk, Ts, false);
                 if (E->d && p0 + T > keep) E->d->context(E->e.taps(), T, p0, E->e.stream(), session);
+            }
+            if (mi < nmarks && E->e.pos(session) == marks[mi]) {
+                E->e.save(session, ids[mi]);
+                saved(mi++);
             }
             if (i + T == n) {
                 const int last = std::min(T, MAXROWS) - 1;  // a chunk leaves its last 16 rows

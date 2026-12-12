@@ -43,11 +43,14 @@ extern "C" {
     fn q4_vram_cells(e: *const RawEngine) -> c_int;
     fn q4_sessions(e: *const RawEngine) -> c_int;
     fn q4_position(e: *const RawEngine, session: c_int) -> c_int;
-    fn q4_feed(
+    fn q4_feed_marked(
         e: *mut RawEngine,
         s: c_int,
         t: *const i32,
         n: c_int,
+        marks: *const c_int,
+        ids: *const c_int,
+        nmarks: c_int,
         smp: *const Sampling,
         next: *mut i32,
         err: *mut c_char,
@@ -180,14 +183,31 @@ impl Engine {
 
     /// Reads tokens into the session and returns the sampled token after them (pending).
     pub fn feed(&mut self, session: usize, tokens: &[i32], s: &Sampling) -> Result<i32, String> {
+        self.feed_marked(session, tokens, &[], s)
+    }
+
+    /// `feed`, taking checkpoint id at each (position, id) of marks on the way: up to 8, ascending past the
+    /// session's position up to its end, each a multiple of 16 tokens on from the position.
+    pub fn feed_marked(
+        &mut self,
+        session: usize,
+        tokens: &[i32],
+        marks: &[(usize, i32)],
+        s: &Sampling,
+    ) -> Result<i32, String> {
+        let pos: Vec<c_int> = marks.iter().map(|m| m.0 as c_int).collect();
+        let ids: Vec<c_int> = marks.iter().map(|m| m.1).collect();
         let mut next = 0i32;
-        // SAFETY: tokens and next are valid for the call; the error buffer is ERR bytes.
+        // SAFETY: tokens, the marks and next are valid for the call; the error buffer is ERR bytes.
         call(|e| unsafe {
-            q4_feed(
+            q4_feed_marked(
                 self.p,
                 session as c_int,
                 tokens.as_ptr(),
                 tokens.len() as c_int,
+                pos.as_ptr(),
+                ids.as_ptr(),
+                marks.len() as c_int,
                 s,
                 &mut next,
                 e,

@@ -230,6 +230,37 @@ struct Engine::Impl {
         v.emplace_back(ple_hist + (size_t)sl * 9 * HCD, (size_t)9 * HCD);
         return v;
     }
+    // checkpoint (slot, id)'s pinned buffer: its own, a dropped one's, or a new one
+    float* ckpt_buf(int slot, int id) {
+        Checkpoint& c = ckpt[{slot, id}];
+        if (c.buf == nullptr && !spare_ckpt.empty()) {
+            c.buf = spare_ckpt.back();
+            spare_ckpt.pop_back();
+        } else if (c.buf == nullptr) {
+            size_t n = 0;
+            for (auto [p, k] : state_of(slot)) n += k;
+            ck(cudaMallocHost(&c.buf, n * sizeof(float)), "checkpoint");
+        }
+        return c.buf;
+    }
+    // layer il's pieces of state_of(sl) (and the PLE history with its layer) into a checkpoint's buffer as they stand
+    // after the chunk just read: the state at that chunk's end, as later chunks write only later cells
+    void snap_layer(int il, int sl, float* buf) {
+        const std::vector<std::pair<float*, size_t>> v = state_of(sl);
+        auto put = [&](size_t i, size_t at) {
+            ck(cudaMemcpyAsync(buf + at, v[i].first, v[i].second * sizeof(float), cudaMemcpyDeviceToHost, st),
+               "checkpoint");
+        };
+        size_t i = 0, at = 0;
+        for (int j = 0; j < il; ++j)
+            for (int p = L[j].recr ? 2 : 1; p > 0; --p) at += v[i++].second;
+        for (int p = L[il].recr ? 2 : 1; p > 0; --p, at += v[i++].second) put(i, at);
+        if (L[il].ple) {
+            size_t end = 0;
+            for (size_t j = 0; j + 1 < v.size(); ++j) end += v[j].second;
+            put(v.size() - 1, end);
+        }
+    }
     void copy_state(int sl, float* buf, bool out) {
         size_t at = 0;
         for (auto [p, n] : state_of(sl)) {
@@ -267,7 +298,7 @@ struct Engine::Impl {
     StepRows* rows_all = nullptr;
     HcChunkScratch hcc;
     MoeChunk mc;
-    cudaGraphExec_t chunk_graph[Engine::kChunk / 64 + 1] = {};  // by chunk size / 64
+    cudaGraphExec_t chunk_graph[Engine::kChunk / 16 + 1] = {};  // by chunk size / 16
     // prompt groups (experts in host memory, opt.prefill_chunks > 1): each chunk's buffers that live across layers
     // (gb[0] the chunk's own), the VRAM copy of a layer's host experts and the stream that brings it, the host side of
     // two groups (one staged while the other runs)
@@ -278,6 +309,7 @@ struct Engine::Impl {
         float *res, *mixed, *loinj, *moey, *ple, *tap;
     };
     std::vector<ChunkBufs> gb;
+    std::vector<int> gat;  // the last group's chunk starts and end
     uint8_t* staging = nullptr;
     cudaStream_t copy_st = nullptr;
     cudaEvent_t stage_free = nullptr, stage_ready = nullptr;
@@ -554,11 +586,13 @@ struct Engine::Impl {
         hc(ohn, ohd, ohu, MAXT);
         matmul(head, mixed, MAXT, logits);
     }
-    // g chunks a layer at a time (whole ones, then one of `last` tokens): each layer's work up to the MoE for every
-    // chunk while the copy stream brings the layer's host experts into staging, then every chunk's MoE from there (the
-    // host experts cross PCIe once for the group); the last chunk's head
-    void group_body(int g, int last) {
-        auto size = [&](int k) { return k + 1 < g ? kChunk : last; };
+    // the chunks from at[k] to at[k + 1] a layer at a time: each layer's work up to the MoE for every chunk while the
+    // copy stream brings the layer's host experts into staging, then every chunk's MoE from there (the host experts
+    // cross PCIe once for the group); the last chunk's head. After chunk k of each layer, with snap[k], that layer's
+    // part of session sl's state goes there.
+    void group_body(const std::vector<int>& at, const std::vector<float*>& snap, int sl) {
+        const int g = (int)at.size() - 1;
+        auto size = [&](int k) { return at[k + 1] - at[k]; };
         float *r0 = res, *m0 = mixed, *l0 = loinj, *p0 = ple_e;
         StepRows* s0 = rows;
         for (int k = 0; k < g; ++k) {
@@ -577,6 +611,7 @@ struct Engine::Impl {
             for (int k = 0; k < g; ++k) {
                 use_chunk(k);
                 chunk_pre(il, size(k));
+                if (snap[k] != nullptr) snap_layer(il, sl, snap[k]);
             }
             if (staged) ck(cudaStreamWaitEvent(st, stage_ready, 0), "stage");
             const MoeWeights v = staged ? moe_staged(w) : w;
@@ -586,7 +621,7 @@ struct Engine::Impl {
             }
         }
         use_chunk(g - 1);
-        chunk_end(last);
+        chunk_end(size(g - 1));
         use_chunk(0);
         res = r0, mixed = m0, loinj = l0, ple_e = p0, rows = s0;
     }
@@ -627,8 +662,8 @@ struct Engine::Impl {
     // a chunk of C tokens of session sl
     void chunk(int sl, const int32_t* tokens, int C) {
         if (mode == Recur::Verify) throw std::runtime_error("engine: accept() the verified window before a prefill");
-        if (C < Engine::kMinChunk || C > Engine::kChunk || C % 64 != 0)
-            throw std::runtime_error("engine: a chunk is a multiple of 64 tokens, kMinChunk to kChunk");
+        if (C < MAXT || C > Engine::kChunk || C % MAXT != 0)
+            throw std::runtime_error("engine: a chunk is a multiple of 16 tokens, up to kChunk");
         Session& se = ses[sl];
         if (se.position + C > ctx_of(sl)) throw std::runtime_error("engine: past the session's cells");
         host_need(sl, se.position + C);
@@ -640,7 +675,7 @@ struct Engine::Impl {
         stage_chunk(c, sl, se.position, tokens, C);
         upload_chunk(c, C);
         ck(cudaEventRecord(c.copied, st), "chunk staging");
-        cudaGraphExec_t& graph = chunk_graph[C / 64];
+        cudaGraphExec_t& graph = chunk_graph[C / MAXT];
         if (graph == nullptr) {
             cudaGraph_t g;
             ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
@@ -656,13 +691,24 @@ struct Engine::Impl {
         se.reached = std::max(se.reached, se.position);
     }
 
-    // n tokens of session sl as one prompt group (group_body): whole chunks, then one of the rest
-    void group(int sl, const int32_t* tokens, int n) {
+    // n tokens of session sl as one prompt group (group_body) in the chunks group_plan makes of it, with checkpoint
+    // ids[i] at snapshot point snaps[i]
+    void group(int sl, const int32_t* tokens, int n, const int* snaps, const int* ids, int ns) {
         if (mode == Recur::Verify) throw std::runtime_error("engine: accept() the verified window before a prefill");
-        if (Engine::group_size(n, (int)gb.size()) != n || staging == nullptr)
-            throw std::runtime_error("engine: a prompt group is up to prefill_chunks chunks (group_size)");
-        const int g = (n + kChunk - 1) / kChunk, last = n - (g - 1) * kChunk;
+        std::vector<int> at(gb.size() + 1);
+        if (staging == nullptr || Engine::group_plan(n, (int)gb.size(), snaps, ns, at.data()) != n)
+            throw std::runtime_error("engine: a prompt group is up to prefill_chunks chunks (group_plan)");
+        at.resize(std::find(at.begin(), at.end(), n) - at.begin() + 1);
+        const int g = (int)at.size() - 1;
+        std::vector<float*> snap(g, nullptr);
+        for (int i = 0; i < ns; ++i) {
+            const auto k = std::find(at.begin() + 1, at.end(), snaps[i]);
+            if (k == at.end() || (i > 0 && snaps[i] <= snaps[i - 1]))
+                throw std::runtime_error("engine: snapshot points ascend within the group, at chunk ends");
+            snap[k - at.begin() - 1] = ckpt_buf(sl, ids[i]);
+        }
         Session& se = ses[sl];
+        const int pos0 = se.position;
         if (se.position + n > ctx_of(sl)) throw std::runtime_error("engine: past the session's cells");
         revoke_loans();
         host_need(sl, se.position + n);
@@ -672,8 +718,8 @@ struct Engine::Impl {
         se.window_start = se.position;
         se.history.insert(se.history.end(), tokens, tokens + n);
         for (int k = 0; k < g; ++k) {
-            const int C = k + 1 < g ? kChunk : last;
-            stage_chunk(gs.c[k], sl, se.position + k * kChunk, tokens + (size_t)k * kChunk, C);
+            const int C = at[k + 1] - at[k];
+            stage_chunk(gs.c[k], sl, pos0 + at[k], tokens + at[k], C);
             use_chunk(k);
             upload_chunk(gs.c[k], C);
         }
@@ -681,7 +727,13 @@ struct Engine::Impl {
         ck(cudaEventRecord(gs.copied, st), "group staging");
         // launched as it goes, not as a graph: a group's graph holds about 100 MiB of VRAM for each size (tens of
         // thousands of nodes), and the launches cost little beside the second or so a group takes
-        group_body(g, last);
+        gat = at;
+        group_body(at, snap, sl);
+        for (int i = 0; i < ns; ++i) {
+            Checkpoint& c = ckpt[{sl, ids[i]}];
+            c.position = pos0 + snaps[i];
+            c.history.assign(se.history.begin(), se.history.begin() + c.position);
+        }
         mode = Recur::Step;
         window_T = MAXT;
         se.position += n;
@@ -1252,16 +1304,8 @@ void Engine::save(int slot, int id) {
     Impl& I = *p_;
     if (slot < 0 || slot >= I.slots) throw std::runtime_error("engine: no such session");
     if (I.mode == Recur::Verify) throw std::runtime_error("engine: accept() before a checkpoint");
+    I.copy_state(slot, I.ckpt_buf(slot, id), true);
     Impl::Checkpoint& c = I.ckpt[{slot, id}];
-    if (c.buf == nullptr && !I.spare_ckpt.empty()) {
-        c.buf = I.spare_ckpt.back();
-        I.spare_ckpt.pop_back();
-    } else if (c.buf == nullptr) {
-        size_t n = 0;
-        for (auto [p, k] : I.state_of(slot)) n += k;
-        ck(cudaMallocHost(&c.buf, n * sizeof(float)), "checkpoint");
-    }
-    I.copy_state(slot, c.buf, true);
     c.position = I.ses[slot].position;
     c.history = I.ses[slot].history;
     ck(cudaStreamSynchronize(I.st), "checkpoint");
@@ -1408,15 +1452,31 @@ void Engine::prefill_chunk(int slot, const int32_t* tokens, int n) {
 const float* Engine::chunk_taps() const {
     return p_->tap_c;
 }
-void Engine::prefill_group(int slot, const int32_t* tokens, int n) {
+void Engine::prefill_group(int slot, const int32_t* tokens, int n, const int* snaps, const int* ids, int ns) {
     if (slot < 0 || slot >= p_->slots) throw std::runtime_error("engine: no such session");
-    p_->group(slot, tokens, n);
+    p_->group(slot, tokens, n, snaps, ids, ns);
 }
 int Engine::group_chunks() const {
     return p_->staging == nullptr ? 1 : (int)p_->gb.size();
 }
-const float* Engine::group_taps(int k) const {
-    return p_->gb.at(k).tap;
+const float* Engine::group_taps(int row) const {
+    const Impl& I = *p_;
+    for (size_t k = 0; k + 1 < I.gat.size(); ++k)
+        if (row >= I.gat[k] && row < I.gat[k + 1])
+            return I.gb[k].tap + (size_t)(row - I.gat[k]) * std::max<size_t>(I.opt.taps.size(), 1) * NE;
+    throw std::runtime_error("engine: no such row in the last group");
+}
+int Engine::group_plan(size_t left, int chunks, const int* snaps, int ns, int* starts) {
+    const int n = (int)(std::min<size_t>(left, (size_t)chunks * kChunk) / MAXT * MAXT);
+    if (n < kMinChunk) return 0;
+    int at = 0, k = 0;
+    for (int s = 0; at < n && k < chunks; ++k) {
+        if (starts != nullptr) starts[k] = at;
+        while (s < ns && snaps[s] <= at) ++s;
+        at = std::min({n, at + kChunk, s < ns ? snaps[s] : n});
+    }
+    if (starts != nullptr) starts[k] = at;
+    return at;
 }
 cudaStream_t Engine::stream() const {
     return p_->st;

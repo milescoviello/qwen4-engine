@@ -25,7 +25,9 @@ rules for working here.
   agent sessions shaped like a captured Claude Code request, and from real agent transcripts cut where the model speaks.
 - `crates/tokenizer`: the tokenizer and chat template in Rust, equal to llama.cpp's ids and the GGUF's template.
 - `crates/server` (`q4serve`): the Anthropic Messages API (streaming, thinking, tool use) for Claude Code, four
-  sessions batched, each request on the session holding the longest shared prefix. `Q4_MODEL`, `Q4_DF2` and
+  sessions batched, each request on the session holding the longest shared prefix; a session keeps checkpoints at the
+  starts of a prompt's second and third messages (where the tools and a system prompt end), so a new conversation
+  that shares them reads only its own messages. `Q4_MODEL`, `Q4_DF2` and
   `Q4_DF2_VOCAB` name the files (without the drafter pair the drafts are copies from the session's context only); `Q4_PORT` (8092), `Q4_SESSIONS` (4), `Q4_CTX` (cells a session, 262144),
   `Q4_VRAM_CELLS` and `Q4_VRAM_FREE_MIB` (VRAM left free once loaded, 500: fewer VRAM cells if needed) set it up, with `Q4_EXPERT_VRAM_MIB` and `Q4_EXPERT_PROFILE` as above, `Q4_EXPERT_COUNTS` (a file the decode rounds' routed expert counts go to after each request, a profile) and `Q4_PREFILL_CHUNKS` (with experts in host memory: prompt chunks read a layer at a time together, each layer's host experts copied to VRAM once for them) and `Q4_EXPERT_ADAPT` (1: every 32 rounds the experts in host memory that decode has used most of late trade places with the least used in VRAM) and `Q4_AUX_CTX` (cells of every session after the first: a short session takes side requests, keeps at most 4096 cells in VRAM, and leaves the conversation's cache alone). Its control panel is at `/`: sessions, speed, recent requests (counts only) and a chat
   whose conversations are saved in `Q4_CHATS` (default `$XDG_DATA_HOME/q4serve/chats`); other clients' requests stay

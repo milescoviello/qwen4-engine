@@ -138,8 +138,11 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
   gate allows for. Past VRAM, each layer keeps a ring of the newest cells and reads older ones from pinned host memory.
 - Head: Q6_K GEMV over 248,320 rows for T tokens, fused argmax / sampling.
 - Prompts: chunks of one session a layer at a time, 512 tokens or a tail of 128 to 448 (a multiple of 64; a chunk
-  reads most experts whatever its size, so shorter tails go in 16-token steps). The projections and experts run on
-  the fp16 tensor cores:
+  reads most experts whatever its size, so shorter tails go in 16-token steps). With experts in host memory, prompt
+  groups of up to `Q4_PREFILL_CHUNKS` chunks go a layer at a time together, each layer's host experts copied to VRAM
+  once for the group, so a group's last chunk can be any multiple of 16; a checkpoint can be taken inside a group (the
+  chunk holding it split there, each layer's recurrent state copied out after that chunk). The projections and
+  experts run on the fp16 tensor cores:
   weights dequantized to fp16 in registers, activations fp16, fp32 accumulation over all of K (the two-level int8
   path's per-32-block rescaling bound it), so the chunk equals 16-token steps up to rounding, held to KL against them
   and to the recall and refusal checks. The projections are a tiled GEMM (8 warps of weight tiles by 8 windows, the

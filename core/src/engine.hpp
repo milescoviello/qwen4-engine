@@ -76,8 +76,8 @@ public:
     void argmax(int32_t* out);
     /// The last step's taps ([T][taps][2048], device): the attention input of each layer in EngineOptions::taps.
     const float* taps() const;
-    /// Session `slot` reads n prompt tokens (a multiple of 64, kMinChunk to kChunk) a layer at a time (each expert read
-    /// once for the tokens routed to it). Afterwards argmax/topn give the chunk's last 16 rows (the last is its last
+    /// Session `slot` reads n prompt tokens (a multiple of 16, up to kChunk) a layer at a time (each expert read once
+    /// for the tokens routed to it). Afterwards argmax/topn give the chunk's last 16 rows (the last is its last
     /// token's) and chunk_taps() the taps of all its rows ([n][taps][2048]).
     void prefill_chunk(int slot, const int32_t* tokens, int n);
     static constexpr int kChunk = 512, kMinChunk = 128;
@@ -87,18 +87,21 @@ public:
         return left < (size_t)kMinChunk ? 0 : (int)std::min<size_t>(kChunk, left / 64 * 64);
     }
     const float* chunk_taps() const;
-    /// n tokens (group_size) as one prompt group: the same results as prefill_chunk over its chunks in turn (whole
-    /// ones, then one of the rest). Afterwards argmax/topn give the last chunk's last 16 rows, group_taps(k) chunk k's
-    /// taps. group_chunks() is the most chunks a group takes (1: no groups, without experts in host memory).
-    void prefill_group(int slot, const int32_t* tokens, int n);
+    /// n tokens (group_plan, with the same snapshot points) as one prompt group: the same results as prefill_chunk
+    /// over its chunks in turn. Afterwards argmax/topn give the last chunk's last 16 rows, group_taps(r) the taps of
+    /// its rows from r on (r a multiple of 16). At each snapshot point snaps[i] checkpoint ids[i] is taken, as save()
+    /// would at the group's start + snaps[i], without waiting. group_chunks() is the most chunks a group takes (1: no
+    /// groups, without experts in host memory).
+    void prefill_group(int slot, const int32_t* tokens, int n, const int* snaps = nullptr, const int* ids = nullptr,
+                       int ns = 0);
     int group_chunks() const;
-    const float* group_taps(int k) const;
-    /// The tokens of `left` a group of at most `chunks` chunks reads: a multiple of 64 whose last chunk holds
-    /// kMinChunk or more; 0 below kMinChunk (16-token steps then).
-    static constexpr int group_size(size_t left, int chunks) {
-        const size_t n = std::min<size_t>(left, (size_t)chunks * kChunk) / 64 * 64;
-        return n < (size_t)kMinChunk ? 0 : (int)(n % kChunk != 0 && n % kChunk < (size_t)kMinChunk ? n - 64 : n);
-    }
+    const float* group_taps(int row) const;
+    /// The tokens of `left` a prompt group of at most `chunks` chunks reads, a multiple of 16 (0 below kMinChunk:
+    /// 16-token steps then; a group reads the host experts once whatever its size), and into starts (chunks + 1) its
+    /// chunks' starts and end: whole chunks, one holding a snapshot point split there. snaps[0..ns) ascend, multiples
+    /// of 16 past 0.
+    static int group_plan(size_t left, int chunks, const int* snaps = nullptr, int ns = 0, int* starts = nullptr);
+    static int group_size(size_t left, int chunks) { return group_plan(left, chunks); }
     /// The stream the engine's steps run on (for ordering other work against them).
     cudaStream_t stream() const;
     /// The token embedding on the device (a drafter shares it).
