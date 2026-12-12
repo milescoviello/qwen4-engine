@@ -2,8 +2,8 @@
 //! Configuration from the environment: Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB (the files), Q4_PORT (8092), Q4_SESSIONS (4),
 //! Q4_CTX (cells a session, 262144), Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
 //! (VRAM left free once loaded, by fewer VRAM cells if needed: the desktop needs room to wake its screens; 500),
-//! Q4_MODEL_NAME,
-//! Q4_CHATS (the panel's chats). The control panel is at /. Logs carry token counts only, never message text.
+//! Q4_MODEL_NAME, Q4_HOST (the address it listens on, 127.0.0.1; 0.0.0.0 for every interface the firewall lets
+//! through), Q4_CHATS (the panel's chats). The control panel is at /. Logs carry token counts only, never message text.
 //! `q4serve render` reads one request (JSON) on stdin and prints the prompt's token ids as the server would read
 //! them, comma-separated (only Q4_MODEL is needed): the drafter's training prompts come from it.
 
@@ -91,7 +91,8 @@ async fn status(State(a): State<Arc<App>>) -> Json<Value> {
         "concurrency": {"serving": a.sessions, "busy": busy, "queued": st.queued},
         "max_context": a.max_ctx, "vram_cells": a.vram_cells, "model": a.model,
         "uptime_s": a.t0.elapsed().as_secs_f64(), "generated": st.generated, "read": st.read,
-        "sessions": ses, "requests": a.log.json(),
+        "sessions": ses, "requests": a.log.json(), "totals": a.log.totals(), "lines": a.log.lines(),
+        "experts": st.experts, "vram_mib": {"free": st.vram_mib.0, "total": st.vram_mib.1},
     }))
 }
 
@@ -154,7 +155,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
     let stream = req.stream;
     let task = tokio::spawn(async move {
         let mut blocks = blocks::Blocks::default();
-        let (mut input, mut cached, mut output) = (n_prompt, 0usize, 0usize);
+        let (mut input, mut cached, mut output, mut session) = (n_prompt, 0usize, 0usize, 0usize);
         let mut done: Result<sched::Stop, String> = Err("the engine stopped".to_string());
         let mut ended = false;
         let mut t_first = None;
@@ -167,8 +168,12 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         while let Some(g) = rx.recv().await {
             let mut evs = Vec::new();
             match g {
-                sched::Gen::Start { input: i, cached: c } => {
-                    (input, cached) = (i, c);
+                sched::Gen::Start {
+                    input: i,
+                    cached: c,
+                    session: sl,
+                } => {
+                    (input, cached, session) = (i, c, sl);
                     if stream {
                         let m = json!({"type": "message_start", "message": {"id": mid, "type": "message",
                             "role": "assistant", "model": model, "content": [], "stop_reason": null,
@@ -222,12 +227,16 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         let (prefill_s, decode_s) = ((first - t_start).as_secs_f64(), first.elapsed().as_secs_f64());
         let reason = done.map(|s| blocks::stop_reason(s, parser.tools).to_string());
         let stop = reason.clone().unwrap_or_else(|e| format!("error: {e}"));
-        eprintln!(
+        let line = format!(
             "q4serve: request: {input} prompt tokens ({cached} cached) in {prefill_s:.2} s, \
              {output} out in {decode_s:.2} s ({rounds} rounds), {stop}"
         );
+        eprintln!("{line}");
         let at_ms = now_ns() / 1_000_000;
+        app.log.line(at_ms, &line);
         app.log.push(panel::Record {
+            id: 0,
+            session,
             at_ms,
             input,
             cached,
@@ -350,9 +359,10 @@ async fn main() {
         .with_state(app)
         .merge(chats)
         .layer(DefaultBodyLimit::max(256 << 20)); // a 1M-token conversation is MBs of JSON, more with pictures
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+    let host = env("Q4_HOST", "127.0.0.1");
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
-        .expect("q4serve: cannot bind the port");
-    eprintln!("q4serve: listening on 127.0.0.1:{port}, {sessions} sessions of {max_ctx} cells");
+        .expect("q4serve: cannot bind the address");
+    eprintln!("q4serve: listening on {host}:{port}, {sessions} sessions of {max_ctx} cells");
     axum::serve(listener, router).await.expect("q4serve: server failed");
 }

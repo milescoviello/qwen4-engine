@@ -34,6 +34,8 @@ extern "C" {
     fn q4_n_vocab(e: *const RawEngine) -> c_int;
     fn q4_max_ctx(e: *const RawEngine) -> c_int;
     fn q4_vram_cells(e: *const RawEngine) -> c_int;
+    fn q4_expert_hits(e: *const RawEngine, out: *mut u32, cap: c_int) -> c_int;
+    fn q4_vram_info(free_mib: *mut c_int, total_mib: *mut c_int) -> c_int;
     fn q4_sessions(e: *const RawEngine) -> c_int;
     fn q4_position(e: *const RawEngine, session: c_int) -> c_int;
     fn q4_feed(
@@ -139,6 +141,17 @@ impl Engine {
         // SAFETY: p is a live engine.
         unsafe { q4_sessions(self.p) as usize }
     }
+    /// Tokens routed to each expert since load, [layer][256]; call between steps.
+    pub fn expert_hits(&self) -> Result<Vec<u32>, String> {
+        let mut v = vec![0u32; 64 * 256];
+        // SAFETY: p is a live engine and v holds the cap counters passed.
+        let n = unsafe { q4_expert_hits(self.p, v.as_mut_ptr(), v.len() as c_int) };
+        if n < 0 || n as usize > v.len() {
+            return Err("q4_expert_hits failed".to_string());
+        }
+        v.truncate(n as usize);
+        Ok(v)
+    }
     pub fn position(&self, session: usize) -> usize {
         // SAFETY: p is a live engine; the C side checks the session.
         unsafe { q4_position(self.p, session as c_int).max(0) as usize }
@@ -208,4 +221,14 @@ impl Drop for Engine {
         // SAFETY: p came from q4_open and is closed once.
         unsafe { q4_close(self.p) }
     }
+}
+
+/// Free and total VRAM of the device, in MiB.
+pub fn vram_info() -> Result<(usize, usize), String> {
+    let (mut f, mut t): (c_int, c_int) = (0, 0);
+    // SAFETY: both pointers are to live locals.
+    if unsafe { q4_vram_info(&mut f, &mut t) } != 0 {
+        return Err("q4_vram_info failed".to_string());
+    }
+    Ok((f as usize, t as usize))
 }

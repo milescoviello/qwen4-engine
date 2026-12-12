@@ -35,6 +35,11 @@ void q4_close(q4_engine* e);
 int q4_n_vocab(const q4_engine* e);
 int q4_max_ctx(const q4_engine* e);
 int q4_vram_cells(const q4_engine* e); /* the K/V cells a session keeps in VRAM, after vram_free_mib */
+/* Tokens routed to each expert since load, [layer][256]: up to cap counters into out; returns how many there are
+   (-1 on a CUDA error). Call between steps, from the thread that runs them. */
+int q4_expert_hits(const q4_engine* e, uint32_t* out, int cap);
+/* free and total VRAM of the device in MiB; 0, or -1 on a CUDA error */
+int q4_vram_info(int* free_mib, int* total_mib);
 int q4_sessions(const q4_engine* e);
 /* the cells a session has read */
 int q4_position(const q4_engine* e, int session);

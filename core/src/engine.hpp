@@ -83,6 +83,8 @@ public:
     static constexpr int kMinVramCells = 544;  // a prompt chunk and two windows
     /// The K/V cells a session keeps in VRAM.
     int vram_cells() const;
+    /// Tokens routed to each expert since load, [layer][256] (decode windows and prompt chunks; waits for the step).
+    std::vector<uint32_t> expert_hits() const;
     int n_vocab() const;
     int pos(int slot = 0) const;
     /// Every session back to position 0 with its states cleared.
