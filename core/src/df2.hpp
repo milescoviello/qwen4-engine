@@ -19,7 +19,8 @@ struct DrafterTarget {
     int embd_type = 0;
     uint64_t embd_row_bytes = 0;
     const GgufFile* gguf = nullptr;
-    std::string vocab_file;  // int32 token ids: the head rows the drafter scores
+    std::string vocab_file;       // int32 token ids: the head rows the drafter scores
+    bool host_codebooks = false;  // the selector's codebooks (only gathered rows are read) in pinned host memory
 };
 
 /// How a draft's tokens are chosen: seed 0 the selector's best (greedy), else a draw from its scores' softmax at this

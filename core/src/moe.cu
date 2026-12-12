@@ -267,8 +267,10 @@ void place(MoeWeights& w, const bool* in_vram, cudaStream_t st) {
         cudaHostGetDevicePointer(&hdev, host, 0) != cudaSuccess)
         throw std::runtime_error("moe: no pinned host memory for " + std::to_string(hb >> 20) + " MiB of experts");
     std::vector<const uint8_t*> at(2 * kMats);
+    std::vector<uint8_t> in_host(kMats);
     for (int e = 0, iv = 0, ih = 0; e < kMats; ++e) {
         const bool v = e == kExperts || in_vram[e];
+        in_host[e] = v ? 0 : 1;
         uint8_t* g = v ? gu + iv * gb : host + ih * (gb + db);
         uint8_t* d = v ? dn + iv * db : g + gb;
         cudaMemcpyAsync(g, w.gate_up + e * gb, gb, cudaMemcpyDefault, st);
@@ -279,6 +281,8 @@ void place(MoeWeights& w, const bool* in_vram, cudaStream_t st) {
     }
     const uint8_t** tab = alloc<const uint8_t*>(2 * kMats);
     cudaMemcpyAsync(tab, at.data(), at.size() * sizeof(at[0]), cudaMemcpyHostToDevice, st);
+    uint8_t* flags = alloc<uint8_t>(kMats);
+    cudaMemcpyAsync(flags, in_host.data(), kMats, cudaMemcpyHostToDevice, st);
     cudaStreamSynchronize(st);
     check("place");
     cudaFree(w.gate_up);
@@ -287,7 +291,8 @@ void place(MoeWeights& w, const bool* in_vram, cudaStream_t st) {
     w.down = dn;
     w.gu_at = tab;
     w.dn_at = tab + kMats;
-    w.host = host;
+    w.in_host = flags;
+    w.host_mem = host;
 }
 
 }  // namespace
@@ -340,7 +345,8 @@ void moe_release(MoeWeights& w) {
     cudaFree(w.gate_up);
     cudaFree(w.down);
     cudaFree(const_cast<const uint8_t**>(w.gu_at));
-    cudaFreeHost(w.host);
+    cudaFree(const_cast<uint8_t*>(w.in_host));
+    cudaFreeHost(w.host_mem);
     w = MoeWeights{};
 }
 
@@ -359,6 +365,12 @@ MoeScratch moe_alloc() {
     s.x.scale = alloc<float4>(qact_scale_bytes(kHidden) / 16);
     s.h.frag = alloc<uint4>(kMaxSlots * qact_frag_bytes(kExpertFF) / 16);
     s.h.scale = alloc<float4>(kMaxSlots * qact_scale_bytes(kExpertFF) / 16);
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
+    cudaStreamCreateWithPriority(&s.side, cudaStreamNonBlocking, hi);
+    cudaEventCreateWithFlags(&s.fork, cudaEventDisableTiming);
+    for (auto& e : s.join) cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
+    check("streams");
     return s;
 }
 
@@ -367,8 +379,31 @@ void moe_free(MoeScratch& s) {
          {(void*)s.logits, (void*)s.topk, (void*)s.topw, (void*)s.slot_of, (void*)s.shw, (void*)s.ids, (void*)s.count,
           (void*)s.gu, (void*)s.down, (void*)s.x.frag, (void*)s.x.scale, (void*)s.h.frag, (void*)s.h.scale})
         cudaFree(p);
+    cudaStreamDestroy(s.side);
+    cudaEventDestroy(s.fork);
+    for (auto e : s.join) cudaEventDestroy(e);
     s = MoeScratch{};
 }
+
+namespace {
+// mm over the batch, or with experts in host memory its VRAM pass on st beside its host pass on s.side (event join e)
+template <class MM>
+void split(MM mm, const MoeWeights& w, MmvBatch b, MoeScratch& s, cudaEvent_t e, cudaStream_t st) {
+    if (w.in_host == nullptr) {
+        mm(b, st);
+        return;
+    }
+    b.host = w.in_host;
+    cudaEventRecord(s.fork, st);
+    cudaStreamWaitEvent(s.side, s.fork, 0);
+    b.pass = kVramPass;
+    mm(b, st);
+    b.pass = kHostPass;
+    mm(b, s.side);
+    cudaEventRecord(e, s.side);
+    cudaStreamWaitEvent(st, e, 0);
+}
+}  // namespace
 
 void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, float* y, cudaStream_t st) {
     if (T < 1 || T > 16) throw std::runtime_error("moe_forward: 1 to 16 tokens");
@@ -383,14 +418,16 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     b.y_stride = 16 * 2 * kExpertFF;
     b.at = w.gu_at;
     const auto mm = w.nl ? mmv_iq4nl_batch : mmv_iq4xs_batch;
-    mm(w.gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, b, slots, st);
+    split([&](const MmvBatch& bb, cudaStream_t ss) { mm(w.gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, bb, slots, ss); },
+          w, b, s, s.join[0], st);
     quantize_act_batch(s.gu, T, kExpertFF, s.h, s.count, slots, 16 * 2 * kExpertFF, true, st);
     MmvBatch bd = b;
     bd.frag_stride = qact_frag_bytes(kExpertFF) / 16;
     bd.scale_stride = qact_scale_bytes(kExpertFF) / 16;
     bd.y_stride = 16 * kHidden;
     bd.at = w.dn_at;
-    mm(w.down, kHidden, kExpertFF, s.h, s.down, bd, slots, st);
+    split([&](const MmvBatch& bb, cudaStream_t ss) { mm(w.down, kHidden, kExpertFF, s.h, s.down, bb, slots, ss); }, w,
+          bd, s, s.join[1], st);
     if (y != nullptr) moe_combine(s, T, y, st);
 }
 

@@ -833,8 +833,16 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         I.embd.K = (int)t.shape[0];
         I.embd.rows = t.shape[1];
         I.embd_rb = t.bytes / (uint64_t)t.shape[1];
-        I.embd.d = dalloc<uint8_t>(t.bytes);
-        ck(cudaMemcpy(I.embd.d, I.f.data(t), t.bytes, cudaMemcpyHostToDevice), "token_embd");
+        if (o.expert_vram_mib > 0) {
+            // a card short of VRAM reads a step's few rows from pinned host memory and spends the room on experts
+            uint8_t* h = nullptr;
+            ck(cudaHostAlloc(&h, t.bytes, cudaHostAllocMapped), "token_embd");
+            std::memcpy(h, I.f.data(t), t.bytes);
+            ck(cudaHostGetDevicePointer(&I.embd.d, h, 0), "token_embd");
+        } else {
+            I.embd.d = dalloc<uint8_t>(t.bytes);
+            ck(cudaMemcpy(I.embd.d, I.f.data(t), t.bytes, cudaMemcpyHostToDevice), "token_embd");
+        }
         I.f.release(t);
     }
     I.head = I.load("output.weight");

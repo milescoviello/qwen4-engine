@@ -116,7 +116,9 @@ struct q4_engine {
         const q4::DeviceTable emb = e.token_embedding();
         if (o.drafter != nullptr)
             d = std::make_unique<q4::Drafter>(
-                o.drafter, q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, o.draft_vocab}, o.sessions);
+                o.drafter,
+                q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, o.draft_vocab, o.expert_vram_mib > 0},
+                o.sessions);
         // plus what the first steps still allocate (their graphs, about 150 MiB measured)
         if (o.vram_free_mib > 0)
             e.fit_vram((uint64_t)(o.vram_free_mib + 256) << 20,

@@ -511,7 +511,8 @@ struct Drafter::Impl {
     // for it
     void run(cudaGraphExec_t g, cudaStream_t st, int sl, const float* taps = nullptr, int n = 0);
 
-    std::vector<void*> owned;  // every device allocation, freed with the drafter
+    std::vector<void*> owned;       // every device allocation, freed with the drafter
+    std::vector<void*> host_owned;  // and every pinned host one
 
     explicit Impl(const std::string& path) : pack(path) {}
     ~Impl() {
@@ -528,6 +529,7 @@ struct Drafter::Impl {
         if (h_out != nullptr) cudaFreeHost(h_out);
         if (h_samp != nullptr) cudaFreeHost(h_samp);
         for (void* p : owned) cudaFree(p);
+        for (void* p : host_owned) cudaFreeHost(p);
     }
     template <class P>
     P* dalloc(size_t n) {
@@ -618,6 +620,14 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions)
           {&I.succ, "candidate_selector.successor_codebook"}}) {
         const Df2Tensor& t = pk.need(name);
         if (t.dtype != "bf16" || t.cols != RANK) throw std::runtime_error(std::string("drafter: unexpected ") + name);
+        if (tg.host_codebooks) {
+            void* h = nullptr;
+            ck(cudaHostAlloc(&h, t.bytes, cudaHostAllocMapped), name);
+            I.host_owned.push_back(h);
+            std::memcpy(h, pk.data(t), t.bytes);
+            ck(cudaHostGetDevicePointer(reinterpret_cast<void**>(dst), h, 0), name);
+            continue;
+        }
         *dst = I.dalloc<__nv_bfloat16>((size_t)t.rows * RANK);
         ck(cudaMemcpy(*dst, pk.data(t), t.bytes, cudaMemcpyHostToDevice), name);
     }

@@ -15,14 +15,15 @@ constexpr int kMaxSlots = 16 * kTopK + 1;
 /// router: F32 [257][2048] (row 256 = the shared expert's gate). gate_up: tiled IQ4_XS or IQ4_NL (nl), 257 x
 /// [gate 512 | up 512] rows of 2048. down: the same, 257 x [2048] rows of 512. With some experts in host memory,
 /// gate_up and down hold the ones in VRAM and gu_at / dn_at (device tables, null otherwise) give every matrix's
-/// address, in VRAM or in the pinned, mapped host block.
+/// address, in VRAM or in the pinned, mapped host block, and in_host (device, per matrix) which of them are in it.
 struct MoeWeights {
     float* router = nullptr;
     uint8_t* gate_up = nullptr;
     uint8_t* down = nullptr;
     const uint8_t* const* gu_at = nullptr;
     const uint8_t* const* dn_at = nullptr;
-    uint8_t* host = nullptr;
+    const uint8_t* in_host = nullptr;
+    uint8_t* host_mem = nullptr;
     bool nl = false;
 };
 
@@ -53,6 +54,8 @@ struct MoeScratch {
     float* gu;    // [129][16][1024]
     float* down;  // [129][16][2048]
     QAct x, h;
+    cudaStream_t side;          // the host pass of the experts in host memory, beside the VRAM pass
+    cudaEvent_t fork, join[2];  // around it
 };
 
 /// The MoE phase of a prompt chunk of up to kMaxChunk tokens: each expert reads its weights once for the tokens routed
