@@ -68,7 +68,9 @@ fn now_ns() -> u64 {
 }
 
 async fn models(State(a): State<Arc<App>>) -> Json<Value> {
-    let m = json!({"type": "model", "id": a.model, "display_name": a.model, "created_at": "2026-12-09T00:00:00Z"});
+    // context_length: the window a client sizes its compaction to (clients read it from this list)
+    let m = json!({"type": "model", "id": a.model, "display_name": a.model, "created_at": "2026-12-09T00:00:00Z",
+                   "context_length": a.max_ctx});
     Json(json!({"data": [m], "has_more": false, "first_id": a.model, "last_id": a.model}))
 }
 
