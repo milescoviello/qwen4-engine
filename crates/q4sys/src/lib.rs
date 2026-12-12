@@ -11,6 +11,8 @@ struct Options {
     max_ctx: c_int,
     vram_cells: c_int,
     vram_free_mib: c_int,
+    expert_vram_mib: c_int,
+    expert_profile: *const c_char,
 }
 
 /// How a session samples: temperature 0 is greedy; top_k 1 to 32.
@@ -71,13 +73,16 @@ unsafe impl Send for Engine {}
 /// What `Engine::open` needs.
 pub struct Config<'a> {
     pub model: &'a str,
-    pub drafter: &'a str,
-    pub draft_vocab: &'a str,
+    /// The drafter pack and its head's token ids; None: drafts are copies from the session's context only.
+    pub drafter: Option<(&'a str, &'a str)>,
     pub sessions: usize,
     pub max_ctx: usize,
     pub vram_cells: usize,
     /// VRAM left free once loaded (fewer VRAM cells if needed; 0: no limit).
     pub vram_free_mib: usize,
+    /// VRAM for routed experts, the rest in pinned host memory (0: all in VRAM), ranked by the profile.
+    pub expert_vram_mib: usize,
+    pub expert_profile: Option<&'a str>,
 }
 
 const ERR: usize = 512;
@@ -102,15 +107,21 @@ fn call(f: impl FnOnce(*mut c_char) -> c_int) -> Result<(), String> {
 impl Engine {
     pub fn open(c: &Config) -> Result<Engine, String> {
         let s = |x: &str| CString::new(x).map_err(|e| e.to_string());
-        let (m, d, v) = (s(c.model)?, s(c.drafter)?, s(c.draft_vocab)?);
+        let opt = |x: Option<&str>| x.map(s).transpose();
+        let m = s(c.model)?;
+        let (d, v) = (opt(c.drafter.map(|d| d.0))?, opt(c.drafter.map(|d| d.1))?);
+        let prof = opt(c.expert_profile)?;
+        let ptr = |x: &Option<CString>| x.as_ref().map_or(std::ptr::null(), |x| x.as_ptr());
         let o = Options {
             model: m.as_ptr(),
-            drafter: d.as_ptr(),
-            draft_vocab: v.as_ptr(),
+            drafter: ptr(&d),
+            draft_vocab: ptr(&v),
             sessions: c.sessions as c_int,
             max_ctx: c.max_ctx as c_int,
             vram_cells: c.vram_cells as c_int,
             vram_free_mib: c.vram_free_mib as c_int,
+            expert_vram_mib: c.expert_vram_mib as c_int,
+            expert_profile: ptr(&prof),
         };
         let mut buf = [0u8; ERR];
         // SAFETY: the strings outlive the call; buf has ERR bytes.

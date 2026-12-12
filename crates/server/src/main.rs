@@ -1,8 +1,9 @@
 //! q4serve: the engine behind the Anthropic Messages API (streaming, thinking, tool use), for Claude Code.
-//! Configuration from the environment: Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB (the files), Q4_PORT (8092), Q4_SESSIONS (4),
-//! Q4_CTX (cells a session, 262144), Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
-//! (VRAM left free once loaded, by fewer VRAM cells if needed: the desktop needs room to wake its screens; 500),
-//! Q4_MODEL_NAME,
+//! Configuration from the environment: Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB (the files; without the drafter pair, drafts
+//! are copies from the session's context only), Q4_PORT (8092), Q4_SESSIONS (4), Q4_CTX (cells a session, 262144),
+//! Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB (VRAM left free once loaded, by fewer
+//! VRAM cells if needed: the desktop needs room to wake its screens; 500), Q4_EXPERT_VRAM_MIB and Q4_EXPERT_PROFILE
+//! (on a card that cannot hold every expert: MiB of the most routed experts in VRAM, ranked by the profile), Q4_MODEL_NAME,
 //! Q4_CHATS (the panel's chats). The control panel is at /. Logs carry token counts only, never message text.
 //! `q4serve render` reads one request (JSON) on stdin and prints the prompt's token ids as the server would read
 //! them, comma-separated (only Q4_MODEL is needed): the drafter's training prompts come from it.
@@ -281,7 +282,17 @@ async fn main() {
     if std::env::args().nth(1).as_deref() == Some("render") {
         return render_stdin();
     }
-    let (model, drafter, vocab) = (need("Q4_MODEL"), need("Q4_DF2"), need("Q4_DF2_VOCAB"));
+    let model = need("Q4_MODEL");
+    let drafter = match (std::env::var("Q4_DF2").ok(), std::env::var("Q4_DF2_VOCAB").ok()) {
+        (Some(d), Some(v)) => Some((d, v)),
+        (None, None) => None,
+        _ => {
+            eprintln!("q4serve: Q4_DF2 and Q4_DF2_VOCAB go together");
+            std::process::exit(1)
+        }
+    };
+    let expert_vram: usize = env("Q4_EXPERT_VRAM_MIB", "0").parse().expect("Q4_EXPERT_VRAM_MIB: MiB");
+    let expert_profile = std::env::var("Q4_EXPERT_PROFILE").ok();
     let port: u16 = env("Q4_PORT", "8092").parse().expect("Q4_PORT: a port");
     let sessions: usize = env("Q4_SESSIONS", "4").parse().expect("Q4_SESSIONS: 1 to 4");
     let max_ctx: usize = env("Q4_CTX", "262144").parse().expect("Q4_CTX: cells a session");
@@ -300,12 +311,13 @@ async fn main() {
     };
     let cfg = q4sys::Config {
         model: &model,
-        drafter: &drafter,
-        draft_vocab: &vocab,
+        drafter: drafter.as_ref().map(|(d, v)| (d.as_str(), v.as_str())),
         sessions,
         max_ctx,
         vram_cells: vram,
         vram_free_mib: vram_free,
+        expert_vram_mib: expert_vram,
+        expert_profile: expert_profile.as_deref(),
     };
     let engine = q4sys::Engine::open(&cfg).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");

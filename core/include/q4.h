@@ -14,13 +14,15 @@ extern "C" {
 typedef struct q4_engine q4_engine;
 
 typedef struct {
-    const char* model;       /* the target GGUF */
-    const char* drafter;     /* the DFlash2 pack */
-    const char* draft_vocab; /* the drafter head's token ids (int32) */
-    int sessions;            /* 1 to 4 */
-    int max_ctx;             /* cells a session */
-    int vram_cells;          /* K/V cells a session keeps in VRAM, the rest in pinned host memory (0: all in VRAM) */
-    int vram_free_mib;       /* VRAM left free once loaded, by fewer VRAM cells if needed (0: no limit) */
+    const char* model;          /* the target GGUF */
+    const char* drafter;        /* the DFlash2 pack (NULL: drafts are copies from the session's context only) */
+    const char* draft_vocab;    /* the drafter head's token ids (int32; NULL with no drafter) */
+    int sessions;               /* 1 to 4 */
+    int max_ctx;                /* cells a session */
+    int vram_cells;             /* K/V cells a session keeps in VRAM, the rest in pinned host memory (0: all in VRAM) */
+    int vram_free_mib;          /* VRAM left free once loaded, by fewer VRAM cells if needed (0: no limit) */
+    int expert_vram_mib;        /* VRAM for routed experts, the rest in pinned host memory (0: all in VRAM) */
+    const char* expert_profile; /* the expert usage profile that ranks them (NULL: an equal share of each layer) */
 } q4_options;
 
 typedef struct {
