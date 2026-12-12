@@ -180,6 +180,8 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
         for (int i = 0; i < n; ++i) se.look.push(tokens[i]);
         float v[MAXROWS * TOPN];
         int32_t id[MAXROWS * TOPN];
+        // the drafter keeps the last kRing positions, each from its own taps: rows before them are skipped
+        const int keep = E->e.pos(session) + n - q4::Drafter::kRing;
         // chunks a layer at a time, the rest in steps; the drafter's context 16 rows at a time
         for (int i = 0, T = 0; i < n; i += T) {
             const int p0 = E->e.pos(session), C = q4::Engine::chunk_size(n - i);
@@ -189,21 +191,23 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
                 E->e.prefill_group(session, tokens + i, T);
                 for (int k = 0; k < g && E->d; ++k)
                     for (int r = 0; r < q4::Engine::kChunk; r += MAXROWS)
-                        E->d->context(E->e.group_taps(k) + (size_t)r * E->ntap * 2048, MAXROWS,
-                                      p0 + k * q4::Engine::kChunk + r, E->e.stream(), session);
+                        if (p0 + k * q4::Engine::kChunk + r + MAXROWS > keep)
+                            E->d->context(E->e.group_taps(k) + (size_t)r * E->ntap * 2048, MAXROWS,
+                                          p0 + k * q4::Engine::kChunk + r, E->e.stream(), session);
             } else if (C > 0) {
                 T = C;
                 E->e.prefill_chunk(session, tokens + i, C);
                 for (int r = 0; r < C && E->d; r += MAXROWS)
-                    E->d->context(E->e.chunk_taps() + (size_t)r * E->ntap * 2048, MAXROWS, p0 + r, E->e.stream(),
-                                  session);
+                    if (p0 + r + MAXROWS > keep)
+                        E->d->context(E->e.chunk_taps() + (size_t)r * E->ntap * 2048, MAXROWS, p0 + r, E->e.stream(),
+                                      session);
             } else {
                 T = std::min(MAXROWS, n - i);
                 const int32_t* tk[MAXS] = {};
                 int Ts[MAXS] = {};
                 tk[session] = tokens + i, Ts[session] = T;
                 E->e.step_batch(tk, Ts, false);
-                if (E->d) E->d->context(E->e.taps(), T, p0, E->e.stream(), session);
+                if (E->d && p0 + T > keep) E->d->context(E->e.taps(), T, p0, E->e.stream(), session);
             }
             if (i + T == n) {
                 const int last = std::min(T, MAXROWS) - 1;  // a chunk leaves its last 16 rows

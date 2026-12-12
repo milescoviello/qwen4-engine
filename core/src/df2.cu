@@ -21,7 +21,7 @@ namespace {
 
 // the pack's geometry (checked against its cfg at load)
 constexpr int N = 2048, L = 5, NH = 16, NKV = 2, HD = 128, FF = 6144, WIN = 2048, NG = N / 16, CS = 4 * NG;
-constexpr int RANK = 256, TOPK = 16, TOPP = 32, NTAP = 5, RING = 4096, QKV = (NH + 2 * NKV) * HD;
+constexpr int RANK = 256, TOPK = 16, TOPP = 32, NTAP = 5, RING = Drafter::kRing, QKV = (NH + 2 * NKV) * HD;
 constexpr int B = Drafter::kBlock, ND = Drafter::kDrafts, MAXR = Drafter::kMaxRows, MAXS = Drafter::kMaxSessions;
 constexpr int BR = MAXS * B;  // rows of a draft of every session's block
 // A draft's groups in device memory, 4 ints a group (one session's block of B rows): [0] the session, [1] the anchor,

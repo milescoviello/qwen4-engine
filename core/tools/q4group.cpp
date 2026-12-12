@@ -1,7 +1,7 @@
 // q4group: a prompt read in prompt groups (Engine::prefill_group: whole chunks a layer at a time, the host experts
 // copied to VRAM once a layer) against the same prompt read chunk by chunk: the last rows' top 32 logits must be the
 // same bits and the greedy continuations the same tokens; with the time of both reads. With Q4_PERTURB the grouped
-// side's last row is changed, which must fail.
+// side's last row is changed, which must fail. Q4_GROUP_ONLY=1 reads the prompt in groups only (for a profiler).
 //   q4group MODEL.gguf PROMPT.ids [N]   (Q4_EXPERT_VRAM_MIB, Q4_EXPERT_PROFILE and Q4_PREFILL_CHUNKS above 1)
 #include <cuda_runtime.h>
 
@@ -83,6 +83,12 @@ int main(int argc, char** argv) {
     if (e.group_chunks() < 2 || p.size() < 2 * (size_t)q4::Engine::kChunk) {
         std::printf("needs Q4_PREFILL_CHUNKS above 1 and a prompt of two chunks or more\nFAIL\n");
         return 1;
+    }
+    if (std::getenv("Q4_GROUP_ONLY") != nullptr) {
+        const Read g = read(e, p, true, n);
+        std::printf("%zu tokens in groups of up to %d chunks: %.2f s (%.0f tok/s)\n", p.size(), e.group_chunks(),
+                    g.seconds, p.size() / g.seconds);
+        return 0;
     }
     const Read c = read(e, p, false, n);
     Read g = read(e, p, true, n);

@@ -56,7 +56,7 @@ pub struct Stats {
     pub read: u64,
 }
 
-const FEED: usize = 512; // prompt tokens a session reads between two rounds, times the chunks of a prompt group
+const FEED: usize = 512; // prompt tokens a session reads between two rounds (without prompt groups)
 
 struct Active {
     job: Job,
@@ -188,7 +188,7 @@ impl Sched {
         let a = self.s[i].job.as_ref().unwrap();
         let n = a.job.prompt.len();
         let end = if a.fed + 1 < n {
-            (a.fed + self.feed).min(n - 1)
+            a.fed.saturating_add(self.feed).min(n - 1)
         } else {
             n
         };
@@ -273,8 +273,8 @@ impl Sched {
 }
 
 /// Runs the engine until every sender of `rx` is gone.
-/// With `counts`, each layer's routed expert counts go to that file (an expert profile) after every job; a session
-/// reads `group` chunks of its prompt between two rounds (a prompt group).
+/// With `counts`, each layer's routed expert counts go to that file (an expert profile) after every job; with prompt
+/// groups (`group` above 1) a session reads its whole prompt between two rounds.
 pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>, counts: Option<String>, group: usize) {
     let n = e.sessions();
     let mut s = Sched {
@@ -285,7 +285,8 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>, cou
         generated: 0,
         read: 0,
         counts,
-        feed: FEED * group.max(1),
+        // with prompt groups the whole prompt at once: the drafter reads only its last positions
+        feed: if group > 1 { usize::MAX } else { FEED },
     };
     let mut queue: VecDeque<Job> = VecDeque::new();
     s.publish(0);
