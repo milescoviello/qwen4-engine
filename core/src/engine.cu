@@ -63,7 +63,7 @@ struct Engine::Impl {
         MoeWeights moe;
     };
     std::vector<Layer> L;
-    unsigned long long* counts = nullptr;  // [layer][256] routing counts with opt.count_experts
+    unsigned long long* counts = nullptr;  // [layer][256] decode windows' routing counts with opt.count_experts
     Weight embd, head, ohn, ohd, ohu;
     uint64_t embd_rb = 0;  // bytes per embedding row
     const TensorInfo* ple_table = nullptr;
@@ -475,7 +475,6 @@ struct Engine::Impl {
             hc_mix_chunk(res_c, f32(l.hcfn), reinterpret_cast<const uint16_t*>(l.hcfdi.d), (int)l.hcfdi.rows,
                          reinterpret_cast<const uint16_t*>(l.hcfup.d), C, hcc, loinj_c, mixed_c, st);
             moe_forward_chunk(l.moe, mixed_c, C, mc, moey_c, st);
-            if (counts != nullptr) moe_count(mc.topk, C, counts + il * kExperts, st);
         }
         // the whole-chunk mixes leave each token's inject logits at a stride of the matrix's rows
         chunk_window(cw - 1);

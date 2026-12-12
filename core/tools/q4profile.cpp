@@ -1,5 +1,5 @@
-// q4profile: each layer's routed experts counted over prompts (read in chunks, then greedy steps) and written as an
-// expert profile (place.hpp); prints each prompt's greedy tokens and the speed of its steps.
+// q4profile: each layer's experts routed in the greedy steps after each prompt (the prompt read in chunks) counted and
+// written as an expert profile (place.hpp); prints each prompt's greedy tokens and the speed of its steps.
 //   q4profile MODEL.gguf OUT_PROFILE IDS...
 // Q4_PROFILE_STEPS greedy steps after each prompt (256); Q4_EXPERT_VRAM_MIB and Q4_EXPERT_PROFILE place the experts.
 #include <cuda_runtime.h>
