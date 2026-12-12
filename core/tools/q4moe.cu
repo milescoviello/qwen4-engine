@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -194,6 +195,57 @@ int main(int argc, char** argv) {
                     bytes / (cus * 1e3), 100.0 * bytes / (cus * 1e3) / 862.0, ok ? "" : "  FAIL");
         for (float* p : {cx, cy, wy}) cudaFree(p);
     }
+    // the odd experts in pinned host memory (read over PCIe): the same kernels on the same bytes give the same bits
+    raw.gate = up("ffn_gate_exps.weight");
+    raw.up = up("ffn_up_exps.weight");
+    raw.down = up("ffn_down_exps.weight");
+    raw.sh_gate = up("ffn_gate_shexp.weight");
+    raw.sh_up = up("ffn_up_shexp.weight");
+    raw.sh_down = up("ffn_down_shexp.weight");
+    raw.router = reinterpret_cast<const float*>(up("ffn_gate_inp.weight"));
+    raw.sh_router = reinterpret_cast<const float*>(up("ffn_gate_inp_shexp.weight"));
+    bool in_vram[256];
+    for (int e = 0; e < 256; ++e) in_vram[e] = e % 2 == 0;
+    q4::MoeWeights wh = q4::moe_prepare(raw, st, in_vram);
+    for (size_t i = 8; i < raws.size(); ++i) cudaFree(raws[i]);
+    std::printf("%5s %8s %8s %10s %10s %8s %8s\n", "half", "experts", "differ", "vram us", "half us", "GB/s", "%862");
+    for (int n : {1, 9, 16, q4::kMaxChunk}) {
+        float *hx_d, *ya, *yb;
+        CK(cudaMalloc(&hx_d, (size_t)n * 2048 * 4));
+        CK(cudaMalloc(&ya, (size_t)n * 2048 * 4));
+        CK(cudaMalloc(&yb, (size_t)n * 2048 * 4));
+        std::vector<float> hx((size_t)n * 2048);
+        for (auto& v : hx) v = nd(rng);
+        CK(cudaMemcpy(hx_d, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+        auto run = [&](const q4::MoeWeights& m, float* out, cudaStream_t s2) {
+            if (n <= 16)
+                q4::moe_forward(m, hx_d, n, s, out, s2);
+            else
+                q4::moe_forward_chunk(m, hx_d, n, mc, out, s2);
+        };
+        run(w, ya, st);
+        run(wh, yb, st);
+        CK(cudaStreamSynchronize(st));
+        std::vector<float> a((size_t)n * 2048), c((size_t)n * 2048);
+        std::vector<int> kt((size_t)n * 8);
+        CK(cudaMemcpy(a.data(), ya, a.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(c.data(), yb, c.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(kt.data(), n <= 16 ? s.topk : mc.topk, kt.size() * 4, cudaMemcpyDeviceToHost));
+        if (perturb) c[c.size() / 2] += 1.0f;
+        long differ = 0;
+        for (size_t i = 0; i < a.size(); ++i) differ += std::memcmp(&a[i], &c[i], 4) != 0;
+        std::vector<char> used(256, 0);
+        for (int e : kt) used[e] = 1;
+        const int nu = std::accumulate(used.begin(), used.end(), 0) + 1;
+        const double vus = q4bench::kernel_us([&](cudaStream_t s2) { run(w, ya, s2); });
+        const double hus = q4bench::kernel_us([&](cudaStream_t s2) { run(wh, yb, s2); });
+        const double bytes = nu * 3.0 * 512 * 2048 * sb / 256;
+        failures += differ != 0;
+        std::printf("%5d %8d %8ld %10.1f %10.1f %8.1f %7.0f%%%s\n", n, nu, differ, vus, hus, bytes / (hus * 1e3),
+                    100.0 * bytes / (hus * 1e3) / 862.0, differ ? "  FAIL" : "");
+        for (float* p : {hx_d, ya, yb}) cudaFree(p);
+    }
+    q4::moe_release(wh);
     q4::moe_chunk_free(mc);
     q4::moe_free(s);
     q4::moe_release(w);

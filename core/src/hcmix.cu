@@ -66,8 +66,8 @@ __device__ __forceinline__ uint4 frag4(float x0, float x1, float x2, float x3) {
 // res[t][s][i] += 2 sigmoid(inj[t][s] / 4) y[t][i], a block per 8-row tile with its 8 warps over K; the first down
 // unit's weights are requested before the barrier that follows.
 // PRE 0: the mix alone; 1: the projection first (HcProj, IQ4_XS); 3: the same IQ4_NL; 2: the MoE sum first
-// (HcMoeSum)
-template <int NT, int PRE>
+// (HcMoeSum). ROUNDS: on a GPU with fewer than 64 blocks a block takes its four tile slots again until all are done.
+template <int NT, int PRE, bool ROUNDS = false>
 __global__ void __launch_bounds__(256, 1) k_hc_mix(Args a) {
     cg::grid_group grid = cg::this_grid();
     __shared__ float red[8][NT][2][4][32];
@@ -93,26 +93,52 @@ __global__ void __launch_bounds__(256, 1) k_hc_mix(Args a) {
         using PF = std::conditional_t<PRE == 3, i8::Iq4NlFmt, i8::Iq4Fmt>;
         // block b's tiles are b, b + grid, ...; warp w takes half w & 1 of K of tile slot w >> 1, so all of a block's
         // tiles stream at once (4 slots: 256 tiles over at least 64 blocks)
-        const int nsb = a.proj.K / 256, slot = w >> 1, half = w & 1, tile = blockIdx.x + slot * gridDim.x;
+        const int nsb = a.proj.K / 256, slot = w >> 1, half = w & 1;
         float (&pr)[8][4][32] = *reinterpret_cast<float (*)[8][4][32]>(&red[0][0][0][0][0]);
-        float acc[1][4] = {};
-        if (tile < NE / 8)
-            i8::tile_sums<PF, 1, (NT > 1)>(a.proj.w, tile, nsb, half * nsb / 2, (half + 1) * nsb / 2, a.proj.frag,
-                                           a.proj.scale, a.proj.K / 32, lane, acc);
+        if constexpr (ROUNDS) {
+            for (int rd = 0; rd * 4 * (int)gridDim.x < NE / 8; ++rd) {
+                const int tile = blockIdx.x + (slot + 4 * rd) * gridDim.x;
+                float acc[1][4] = {};
+                if (tile < NE / 8)
+                    i8::tile_sums<PF, 1, (NT > 1)>(a.proj.w, tile, nsb, half * nsb / 2, (half + 1) * nsb / 2,
+                                                   a.proj.frag, a.proj.scale, a.proj.K / 32, lane, acc);
 #pragma unroll
-        for (int u = 0; u < 4; ++u) pr[w][u][lane] = acc[0][u];
-        __syncthreads();
-        for (int o = threadIdx.x; o < 4 * 8 * a.T; o += 256) {
-            const int sl = o / (8 * a.T), r = o % 8, t = (o / 8) % a.T, tl = blockIdx.x + sl * gridDim.x;
-            if (tl >= NE / 8) continue;
-            const int ln = 4 * (t & 7) + r / 2, u = (r & 1) + (t >= 8 ? 2 : 0);
-            const float y = pr[2 * sl][u][ln] + pr[2 * sl + 1][u][ln];
+                for (int u = 0; u < 4; ++u) pr[w][u][lane] = acc[0][u];
+                __syncthreads();
+                for (int o = threadIdx.x; o < 4 * 8 * a.T; o += 256) {
+                    const int sl = o / (8 * a.T), r = o % 8, t = (o / 8) % a.T;
+                    const int tl = blockIdx.x + (sl + 4 * rd) * gridDim.x;
+                    if (tl >= NE / 8) continue;
+                    const int ln = 4 * (t & 7) + r / 2, u = (r & 1) + (t >= 8 ? 2 : 0);
+                    const float y = pr[2 * sl][u][ln] + pr[2 * sl + 1][u][ln];
 #pragma unroll
-            for (int s = 0; s < HC; ++s)
-                a.res[(int64_t)t * HCD + s * NE + tl * 8 + r] +=
-                    2.0f * sigm(a.proj.inj[(int64_t)t * a.proj.inj_stride + s] * (1.0f / HC)) * y;
+                    for (int s = 0; s < HC; ++s)
+                        a.res[(int64_t)t * HCD + s * NE + tl * 8 + r] +=
+                            2.0f * sigm(a.proj.inj[(int64_t)t * a.proj.inj_stride + s] * (1.0f / HC)) * y;
+                }
+                __syncthreads();
+            }
+        } else {
+            const int tile = blockIdx.x + slot * gridDim.x;
+            float acc[1][4] = {};
+            if (tile < NE / 8)
+                i8::tile_sums<PF, 1, (NT > 1)>(a.proj.w, tile, nsb, half * nsb / 2, (half + 1) * nsb / 2, a.proj.frag,
+                                               a.proj.scale, a.proj.K / 32, lane, acc);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) pr[w][u][lane] = acc[0][u];
+            __syncthreads();
+            for (int o = threadIdx.x; o < 4 * 8 * a.T; o += 256) {
+                const int sl = o / (8 * a.T), r = o % 8, t = (o / 8) % a.T, tl = blockIdx.x + sl * gridDim.x;
+                if (tl >= NE / 8) continue;
+                const int ln = 4 * (t & 7) + r / 2, u = (r & 1) + (t >= 8 ? 2 : 0);
+                const float y = pr[2 * sl][u][ln] + pr[2 * sl + 1][u][ln];
+#pragma unroll
+                for (int s = 0; s < HC; ++s)
+                    a.res[(int64_t)t * HCD + s * NE + tl * 8 + r] +=
+                        2.0f * sigm(a.proj.inj[(int64_t)t * a.proj.inj_stride + s] * (1.0f / HC)) * y;
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
     // A: the down/inject projection of res * norm, block unit = 32 rows x 1024 K (half a stream); idle warps take the
     // inverse RMS of each (token, stream)
@@ -452,20 +478,27 @@ void hc_mix(float* res, const float* norm, const uint16_t* down, int down_rows, 
     if (proj != nullptr && (proj->K % 512 != 0 || proj->K < 2048))
         throw std::runtime_error("hc_mix: the projection's K must be a multiple of 512, at least 2048");
     static int grid[8] = {};
+    static void* chosen[8] = {};
     const int nt = T > 8 ? 1 : 0;
     const int v = nt + (proj != nullptr ? (proj->nl ? 6 : 2) : moe != nullptr ? 4 : 0);
     void* const fns[8] = {(void*)k_hc_mix<1, 0>, (void*)k_hc_mix<2, 0>, (void*)k_hc_mix<1, 1>, (void*)k_hc_mix<2, 1>,
                           (void*)k_hc_mix<1, 2>, (void*)k_hc_mix<2, 2>, (void*)k_hc_mix<1, 3>, (void*)k_hc_mix<2, 3>};
-    void* fn = fns[v];
+    void* const rounds[8] = {nullptr, nullptr, (void*)k_hc_mix<1, 1, true>, (void*)k_hc_mix<2, 1, true>,
+                             nullptr, nullptr, (void*)k_hc_mix<1, 3, true>, (void*)k_hc_mix<2, 3, true>};
     if (grid[v] == 0) {
         int dev = 0, sms = 0, per = 0;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, fn, 256, 0);
+        chosen[v] = fns[v];
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, chosen[v], 256, 0);
+        if (proj != nullptr && sms * per * 4 < NE / 8) {
+            chosen[v] = rounds[v];
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, chosen[v], 256, 0);
+        }
         grid[v] = sms * per;
-        if (proj != nullptr && grid[v] * 4 < NE / 8)
-            throw std::runtime_error("hc_mix: too few blocks for the projection");
+        if (grid[v] < 1) throw std::runtime_error("hc_mix: no block fits on this GPU");
     }
+    void* fn = chosen[v];
     Args a{res,
            norm,
            down,

@@ -15,8 +15,11 @@ layer at a time, each weight read once per chunk, the projections and experts on
 [DESIGN.md](DESIGN.md) has the model math, the per-step byte budget and the milestones; [AGENTS.md](AGENTS.md) the
 rules for working here.
 
-- `core/`: CUDA C++ (sm_120): GGUF reader, reference path, kernels, tests and benchmarks. `core/include/q4.h` is the C
-  interface: sessions read tokens and decode in drafted rounds that sample exactly from the target, with checkpoints.
+- `core/`: CUDA C++ (sm_120; other GPUs by `CMAKE_CUDA_ARCHITECTURES`, such as 89 for a 12 GB RTX 4070 Ti): GGUF
+  reader, reference path, kernels, tests and benchmarks. `core/include/q4.h` is the C interface: sessions read tokens
+  and decode in drafted rounds that sample exactly from the target, with checkpoints. On a card that cannot hold every
+  expert, `Q4_EXPERT_VRAM_MIB` keeps that many MiB of the most routed experts in VRAM, ranked by `Q4_EXPERT_PROFILE`
+  (`q4profile` counts them over prompts), and the same kernels read the rest from pinned host memory.
 - `oracle/`: reference dumps from llama.cpp, used only to check results.
 - `train/`: fine-tuning of the DFlash2 drafter on the target's own continuations (PyTorch), from task prompts, from
   agent sessions shaped like a captured Claude Code request, and from real agent transcripts cut where the model speaks.

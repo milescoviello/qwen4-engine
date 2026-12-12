@@ -13,11 +13,16 @@ constexpr int kMats = kExperts + 1;  // the shared expert is matrix 256
 constexpr int kMaxSlots = 16 * kTopK + 1;
 
 /// router: F32 [257][2048] (row 256 = the shared expert's gate). gate_up: tiled IQ4_XS or IQ4_NL (nl), 257 x
-/// [gate 512 | up 512] rows of 2048. down: the same, 257 x [2048] rows of 512.
+/// [gate 512 | up 512] rows of 2048. down: the same, 257 x [2048] rows of 512. With some experts in host memory,
+/// gate_up and down hold the ones in VRAM and gu_at / dn_at (device tables, null otherwise) give every matrix's
+/// address, in VRAM or in the pinned, mapped host block.
 struct MoeWeights {
     float* router = nullptr;
     uint8_t* gate_up = nullptr;
     uint8_t* down = nullptr;
+    const uint8_t* const* gu_at = nullptr;
+    const uint8_t* const* dn_at = nullptr;
+    uint8_t* host = nullptr;
     bool nl = false;
 };
 
@@ -28,8 +33,14 @@ struct MoeRaw {
     bool nl = false;
 };
 
-MoeWeights moe_prepare(const MoeRaw& raw, cudaStream_t st);
+/// in_vram[e] for each routed expert: kept in VRAM, or in pinned host memory the kernels read over PCIe (the shared
+/// expert stays in VRAM). Null: all in VRAM.
+MoeWeights moe_prepare(const MoeRaw& raw, cudaStream_t st, const bool* in_vram = nullptr);
 void moe_release(MoeWeights& w);
+/// VRAM bytes of one routed expert (gate, up and down) as moe_prepare keeps it.
+uint64_t moe_expert_bytes(bool nl);
+/// counts[e] += how often the n tokens' top-k lists (topk, [n][8]) name expert e.
+void moe_count(const int* topk, int n, unsigned long long* counts, cudaStream_t st);
 
 struct MoeScratch {
     float* logits;  // router partials [4][16][257]
@@ -55,6 +66,7 @@ struct MoeChunk {
     float *topw, *shw;
     int *mat, *ntok, *tok, *pair, *count;  // per slot its expert, tokens, their chunk indices and output rows
     float* out;  // [token][9][kHidden]: each (token, expert) pair's output, the shared expert last
+    uint2* act;  // without thread-block clusters (below sm_90): each slot's down activations between two launches
 };
 MoeChunk moe_chunk_alloc();
 void moe_chunk_free(MoeChunk& s);
@@ -67,9 +79,11 @@ void moe_free(MoeScratch& s);
 /// With y null the experts' outputs stay in s for moe_combine (or a fused consumer, see HcMoeSum).
 void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, float* y, cudaStream_t st);
 /// The experts of a chunk's slots (mat, ntok, tok; *count of max_slots) on its fp16 windows, on the fp16 tensor cores:
-/// out[pair[slot][pos]].
+/// out[pair[slot][pos]]. With act (max_slots x experts_act_bytes) the two halves run as two launches, for GPUs
+/// without thread-block clusters.
 void experts_chunk(const MoeWeights& w, const uint2* xh, const int* mat, const int* count, const int* ntok,
-                   const int* tok, const int* pair, int max_slots, float* out, cudaStream_t st);
+                   const int* tok, const int* pair, int max_slots, float* out, uint2* act, cudaStream_t st);
+uint64_t experts_act_bytes();
 /// y[t] from the experts' outputs the last moe_forward left in s.
 void moe_combine(const MoeScratch& s, int T, float* y, cudaStream_t st);
 

@@ -20,7 +20,15 @@ struct EngineOptions {
     // 0 or max_ctx and more: all of them in VRAM
     int vram_cells = 0;
     std::vector<int> taps;  // layers whose attention input (the mixed streams) each step copies out, see taps()
+    // VRAM for routed experts on a card that cannot hold them all: the most routed by expert_profile (place.hpp) stay,
+    // the rest are read from pinned host memory over PCIe. 0: every expert in VRAM
+    int expert_vram_mib = 0;
+    std::string expert_profile;
+    bool count_experts = false;  // count each layer's routed experts, see expert_counts()
 };
+
+/// expert_vram_mib and expert_profile from Q4_EXPERT_VRAM_MIB and Q4_EXPERT_PROFILE where set.
+void expert_options_from_env(EngineOptions& o);
 
 /// A table of rows on the device: GGUF row type and bytes per row.
 struct DeviceTable {
@@ -83,6 +91,8 @@ public:
     static constexpr int kMinVramCells = 544;  // a prompt chunk and two windows
     /// The K/V cells a session keeps in VRAM.
     int vram_cells() const;
+    /// With count_experts: how often each (layer, expert) was routed since load, [layer][256]; waits.
+    std::vector<uint64_t> expert_counts() const;
     int n_vocab() const;
     int pos(int slot = 0) const;
     /// Every session back to position 0 with its states cleared.

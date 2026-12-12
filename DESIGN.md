@@ -19,6 +19,9 @@ all for four sessions of 262k, with output equal to the current engine (Strata) 
 - Weights: the 4-bit matrices IQ4_NL (an fp16 scale per 32 weights) or IQ4_XS (a 6-bit scale per 32 under an fp16
   one per 256), quantized with an imatrix from a Q8_0 or BF16 release; llama.cpp on the same file is the oracle.
 - Images: the vision tower (mmproj BF16).
+- Smaller cards (a 12 GB sm_89 RTX 4070 Ti): the most routed experts in VRAM by a usage profile, the rest in pinned host
+  memory read by the same kernels over PCIe; no thread-block clusters below sm_90 (the prompt chunk's experts run as
+  two launches), and kernels sized by the SM count. The sm_120 build's code stays the same.
 - Becomes the serving default only when it beats Strata on both benchmarks and passes KL, recall and refusal checks.
 
 ## Why a new engine
