@@ -11,6 +11,8 @@ struct Options {
     max_ctx: c_int,
     vram_cells: c_int,
     vram_free_mib: c_int,
+    aux_ctx: c_int,
+    aux_vram: c_int,
 }
 
 /// How a session samples: temperature 0 is greedy; top_k 1 to 32.
@@ -34,6 +36,7 @@ extern "C" {
     fn q4_n_vocab(e: *const RawEngine) -> c_int;
     fn q4_max_ctx(e: *const RawEngine) -> c_int;
     fn q4_vram_cells(e: *const RawEngine) -> c_int;
+    fn q4_session_ctx(e: *const RawEngine, session: c_int, vram: *mut c_int) -> c_int;
     fn q4_expert_hits(e: *const RawEngine, out: *mut u32, cap: c_int) -> c_int;
     fn q4_vram_info(free_mib: *mut c_int, total_mib: *mut c_int) -> c_int;
     fn q4_sessions(e: *const RawEngine) -> c_int;
@@ -80,6 +83,10 @@ pub struct Config<'a> {
     pub vram_cells: usize,
     /// VRAM left free once loaded (fewer VRAM cells if needed; 0: no limit).
     pub vram_free_mib: usize,
+    /// Above 0: the cells of each session after the first (short sessions for side requests), and the most K/V
+    /// cells each of those keeps in VRAM.
+    pub aux_ctx: usize,
+    pub aux_vram: usize,
 }
 
 const ERR: usize = 512;
@@ -113,6 +120,8 @@ impl Engine {
             max_ctx: c.max_ctx as c_int,
             vram_cells: c.vram_cells as c_int,
             vram_free_mib: c.vram_free_mib as c_int,
+            aux_ctx: c.aux_ctx as c_int,
+            aux_vram: c.aux_vram as c_int,
         };
         let mut buf = [0u8; ERR];
         // SAFETY: the strings outlive the call; buf has ERR bytes.
@@ -136,6 +145,14 @@ impl Engine {
     pub fn vram_cells(&self) -> usize {
         // SAFETY: p is a live engine.
         unsafe { q4_vram_cells(self.p) as usize }
+    }
+    /// Session i: the cells it holds and how many of them it keeps in VRAM.
+    pub fn session_ctx(&self, i: usize) -> (usize, usize) {
+        let mut vram: c_int = 0;
+        // SAFETY: p is a live engine; vram is a valid out pointer; a bad index returns -1 and is caught below.
+        let cells = unsafe { q4_session_ctx(self.p, i as c_int, &mut vram) };
+        assert!(cells >= 0, "q4_session_ctx: no session {i}");
+        (cells as usize, vram as usize)
     }
     pub fn sessions(&self) -> usize {
         // SAFETY: p is a live engine.

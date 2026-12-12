@@ -1,7 +1,9 @@
-//! The engine thread. Each request goes to the idle session whose tokens share the longest prefix with its prompt; the
-//! session goes back to its nearest checkpoint inside that prefix and reads the rest of the prompt in chunks, between
-//! batched rounds of the sessions that are generating. A session keeps its last two checkpoints: one token before the
-//! end of the last prompt it read (so the same prompt again still has a token to read) and the end of its last reply.
+//! The engine thread. Each request goes to the session that saves the most reading: the one with a checkpoint furthest
+//! into its prompt, else the one whose cached tokens are cheapest to write over (a short session first, then one idle
+//! longest), waiting for a busy session when every idle one would throw away a recent conversation. The session goes
+//! back to that checkpoint and reads the rest of the prompt in chunks, between batched rounds of the sessions that are
+//! generating. A session keeps its last two checkpoints: one token before the end of the last prompt it read (so the
+//! same prompt again still has a token to read) and the end of its last reply.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
@@ -46,6 +48,9 @@ pub struct SessionStat {
     pub reading: usize,
     pub generated: usize,
     pub tok_s: f64,
+    /// the cells the session holds and how many of them it keeps in VRAM
+    pub cells: usize,
+    pub vram_cells: usize,
 }
 
 #[derive(Default)]
@@ -72,11 +77,35 @@ struct Active {
     t0: Instant,
 }
 
-#[derive(Default)]
 struct Session {
     history: Vec<i32>,
     ckpts: Vec<(usize, i32)>, // (position, id), oldest first
     job: Option<Active>,
+    used: Instant, // when its last job ended
+}
+
+impl Default for Session {
+    fn default() -> Session {
+        Session {
+            history: Vec::new(),
+            ckpts: Vec::new(),
+            job: None,
+            used: Instant::now(),
+        }
+    }
+}
+
+// a conversation idle this long is likely over: its cached tokens count a tenth when a request needs a session
+const STALE: Duration = Duration::from_secs(600);
+// tokens a request may throw away rather than wait for a busy session that would lose fewer
+const WAIT_OVER: usize = 8192;
+
+/// What a session would give a prompt: the checkpoint it restarts from (tokens not read again), and the cost of the
+/// cached tokens past it that the prompt writes over.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Fit {
+    reuse: usize,
+    loss: usize,
 }
 
 fn common(a: &[i32], b: &[i32]) -> usize {
@@ -91,9 +120,58 @@ struct Sched {
     generated: u64,
     read: u64,
     probed: Instant, // when the expert counters and VRAM were last read
+    ended: u64,      // jobs ended since the start (a waiting job looks for a session again after one ends)
 }
 
 impl Sched {
+    fn fit(&self, i: usize, prompt: &[i32]) -> Fit {
+        let s = &self.s[i];
+        let keep = common(&s.history, prompt).min(prompt.len() - 1);
+        let reuse = s.ckpts.iter().map(|c| c.0).filter(|&p| p <= keep).max().unwrap_or(0);
+        let lost = s.history.len() - reuse;
+        let loss = if s.job.is_none() && s.used.elapsed() >= STALE {
+            lost / 10
+        } else {
+            lost
+        };
+        Fit { reuse, loss }
+    }
+
+    /// The session for a prompt of n tokens: None to wait (every session that holds it is busy, or the idle ones would
+    /// lose more than WAIT_OVER tokens past what a busy one would).
+    fn pick(&self, prompt: &[i32]) -> Option<usize> {
+        let n = prompt.len();
+        let cells = |i: usize| self.e.session_ctx(i).0;
+        let room = |i: usize| cells(i) > n + DECODE_MAX;
+        // the sessions with room for the prompt and a round after it, else the largest (it ends at its last cell)
+        let most = (0..self.s.len()).map(cells).max().unwrap_or(0);
+        let holds: Vec<usize> = if (0..self.s.len()).any(room) {
+            (0..self.s.len()).filter(|&i| room(i)).collect()
+        } else {
+            (0..self.s.len()).filter(|&i| cells(i) == most).collect()
+        };
+        // the most reuse, then the least loss, then the smallest session (the big ones kept for big prompts)
+        let key = |i: usize| {
+            let f = self.fit(i, prompt);
+            (std::cmp::Reverse(f.reuse), f.loss, cells(i))
+        };
+        let idle = holds
+            .iter()
+            .copied()
+            .filter(|&i| self.s[i].job.is_none())
+            .min_by_key(|&i| key(i))?;
+        let busy = holds
+            .iter()
+            .copied()
+            .filter(|&i| self.s[i].job.is_some())
+            .min_by_key(|&i| key(i));
+        let (fi, waits) = (self.fit(idle, prompt), busy.map(|b| self.fit(b, prompt)));
+        match waits {
+            Some(fb) if fb.reuse > fi.reuse || fi.loss > fb.loss + WAIT_OVER => None,
+            _ => Some(idle),
+        }
+    }
+
     fn save(&mut self, i: usize) -> Result<(), String> {
         let pos = self.e.position(i);
         let s = &mut self.s[i];
@@ -151,6 +229,8 @@ impl Sched {
     // ends session i's job; the session keeps what it read and a checkpoint there
     fn finish(&mut self, i: usize, why: Result<Stop, String>) {
         let Some(a) = self.s[i].job.take() else { return };
+        self.s[i].used = Instant::now();
+        self.ended += 1;
         let saved = if why.is_ok() { self.save(i) } else { Ok(()) };
         let _ = a.job.tx.send(match (why, saved) {
             (Ok(stop), Ok(())) => Gen::Done(stop, a.rounds),
@@ -217,10 +297,9 @@ impl Sched {
 
     // one batched round for the sessions generating
     fn round(&mut self, ids: &[usize]) {
-        let max = self.e.max_ctx();
         let mut go = Vec::new();
         for &i in ids {
-            if self.e.position(i) + DECODE_MAX + 1 > max {
+            if self.e.position(i) + DECODE_MAX + 1 > self.e.session_ctx(i).0 {
                 self.finish(i, Ok(Stop::MaxTokens));
             } else {
                 go.push(i);
@@ -298,6 +377,8 @@ impl Sched {
                     reading: a.map_or(0, |a| a.job.prompt.len() - a.fed),
                     generated: a.map_or(0, |a| a.generated),
                     tok_s: a.map_or(0.0, |a| a.generated as f64 / a.t0.elapsed().as_secs_f64().max(1e-3)),
+                    cells: self.e.session_ctx(i).0,
+                    vram_cells: self.e.session_ctx(i).1,
                 }
             })
             .collect();
@@ -315,8 +396,11 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>) {
         generated: 0,
         read: 0,
         probed: Instant::now() - Duration::from_secs(1),
+        ended: 0,
     };
     let mut queue: VecDeque<Job> = VecDeque::new();
+    let mut seen = u64::MAX; // the jobs ended at the last look for sessions, and the queue's length then
+    let mut waiting = 0;
     s.publish(0);
     loop {
         // wait for work only when there is none; then take whatever else has come in
@@ -329,14 +413,15 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>) {
         while let Ok(j) = rx.try_recv() {
             queue.push_back(j);
         }
-        // queued jobs to idle sessions, the longest shared prefix first
-        while let Some(job) = queue.front() {
-            let best = (0..n)
-                .filter(|&i| s.s[i].job.is_none())
-                .max_by_key(|&i| (common(&s.s[i].history, &job.prompt), usize::MAX - s.s[i].history.len()));
-            let Some(i) = best else { break };
-            let job = queue.pop_front().unwrap();
-            s.start(i, job);
+        // queued jobs in order, each to the session that saves the most reading (or waiting for one); looked at again
+        // only when a job came in or one ended
+        if seen != s.ended || waiting != queue.len() {
+            while let Some(job) = queue.front() {
+                let Some(i) = s.pick(&job.prompt) else { break };
+                let job = queue.pop_front().unwrap();
+                s.start(i, job);
+            }
+            (seen, waiting) = (s.ended, queue.len());
         }
         // a client that went away while its prompt is read
         for i in 0..n {

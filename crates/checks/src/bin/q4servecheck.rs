@@ -1,7 +1,8 @@
-//! End-to-end check of q4serve: starts it on a free port and tests the Anthropic Messages API it serves. Greedy
-//! replies are the same streamed and not, repeated (from the cache), and four at once in batched sessions; a tool call
-//! comes back as a typed tool_use block; a client that goes away frees its session; the panel's page, its request
-//! record and its chats on disk work; the log holds no message text.
+//! End-to-end check of q4serve: starts it on a free port (one session of 65536 cells and three short ones) and tests
+//! the Anthropic Messages API it serves. Greedy replies are the same streamed and not, repeated (from the cache), and
+//! four at once in batched sessions; a side request between two turns of a conversation leaves the conversation's
+//! cache alone; a tool call comes back as a typed tool_use block; a client that goes away frees its session; the
+//! panel's page, its request record and its chats on disk work; the log holds no message text.
 //!   q4servecheck Q4SERVE   (with Q4_MODEL, Q4_DF2 and Q4_DF2_VOCAB set)
 
 use std::io::{BufRead, BufReader};
@@ -35,6 +36,8 @@ impl Server {
             .env("Q4_PORT", port.to_string())
             .env("Q4_SESSIONS", "4")
             .env("Q4_CTX", "65536")
+            .env("Q4_AUX_CTX", "16384")
+            .env("Q4_AUX_VRAM_CELLS", "2048")
             .env("Q4_CHATS", &chats)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -121,10 +124,14 @@ fn streamed_text(events: &[(String, Value)]) -> String {
 }
 
 fn run(srv: &Server) {
+    let st = srv.get("/v1/status");
+    let cells: Vec<u64> = (0..4)
+        .map(|i| st["sessions"][i]["cells"].as_u64().unwrap_or(0))
+        .collect();
     check(
-        "status serves four sessions",
-        srv.get("/v1/status")["concurrency"]["serving"] == 4,
-        String::new,
+        "status serves four sessions: one of 65536 cells, three of 16384",
+        st["concurrency"]["serving"] == 4 && cells == [65536, 16384, 16384, 16384],
+        || st["sessions"].to_string(),
     );
     check(
         "models lists one",
@@ -164,6 +171,20 @@ fn run(srv: &Server) {
     check("read from the cache", cached + 1 >= used, || b["usage"].to_string());
     let s = streamed_text(&stream(srv.port, &json_stream(&req), None).unwrap_or_else(|e| fail("stream", &e)));
     check("streamed equals not streamed", s == ta, String::new);
+    let mut side = greedy("Give this conversation a title of three words.", 16);
+    side["system"] = json!("You name conversations.");
+    let (st, _) = srv.post("/v1/messages", &side);
+    check("a side request", st == 200, String::new);
+    let mut turn = req.clone();
+    turn["messages"] = json!([req["messages"][0], {"role": "assistant", "content": ta},
+                              {"role": "user", "content": "Now count down from 30 to 1."}]);
+    let (_, t) = srv.post("/v1/messages", &turn);
+    let kept = t["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "the next turn after a side request reads its earlier turn from the cache",
+        kept + 1 >= used,
+        || t["usage"].to_string(),
+    );
     let prompts = [
         "Name the planets of the solar system in order.",
         "Write a Python function that reverses a string.",

@@ -21,6 +21,8 @@ typedef struct {
     int max_ctx;             /* cells a session */
     int vram_cells;          /* K/V cells a session keeps in VRAM, the rest in pinned host memory (0: all in VRAM) */
     int vram_free_mib;       /* VRAM left free once loaded, by fewer VRAM cells if needed (0: no limit) */
+    int aux_ctx;             /* above 0: the cells of each session after the first (short sessions for side requests) */
+    int aux_vram;            /* above 0: the most K/V cells each of those keeps in VRAM */
 } q4_options;
 
 typedef struct {
@@ -34,7 +36,9 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t err_len);
 void q4_close(q4_engine* e);
 int q4_n_vocab(const q4_engine* e);
 int q4_max_ctx(const q4_engine* e);
-int q4_vram_cells(const q4_engine* e); /* the K/V cells a session keeps in VRAM, after vram_free_mib */
+int q4_vram_cells(const q4_engine* e); /* the K/V cells the first session keeps in VRAM, after vram_free_mib */
+/* session s: the cells it holds, and in *vram how many of them it keeps in VRAM; -1 for no such session */
+int q4_session_ctx(const q4_engine* e, int session, int* vram);
 /* Tokens routed to each expert since load, [layer][256]: up to cap counters into out; returns how many there are
    (-1 on a CUDA error). Call between steps, from the thread that runs them. */
 int q4_expert_hits(const q4_engine* e, uint32_t* out, int cap);

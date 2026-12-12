@@ -15,6 +15,9 @@ struct EngineOptions {
     std::string gguf;
     int slots = 1;  // sessions (1 to 4) a step can batch; max_ctx and vram_cells are per session
     int max_ctx = 2048;
+    // above 0: the cells each session after the first holds instead (short sessions, for side requests), and the most
+    // of them each keeps in VRAM (0: as many as the others)
+    int aux_ctx = 0, aux_vram = 0;
     // K/V cells each QSA layer keeps in VRAM (the newest; at least 2 MAXQT); the rest are read from pinned host memory,
     // pinned as each session grows.
     // 0 or max_ctx and more: all of them in VRAM
@@ -76,13 +79,15 @@ public:
     DeviceTable token_embedding() const;
     /// GPU time of the last step's two graphs, without the host work before and between them (waits for the step).
     float last_gpu_ms() const;
-    /// As many K/V cells in VRAM as leave keep_free bytes of it free, up to up_to (the rest in pinned host memory),
-    /// sized once everything else on the GPU is loaded; before the first step. Load with vram_cells kMinVramCells for
-    /// it, so nothing larger is held before.
+    /// As many K/V cells in VRAM as leave keep_free bytes of it free, up to up_to a session (the rest in pinned host
+    /// memory), shared as evenly as the sessions' sizes allow; sized once everything else on the GPU is loaded, before
+    /// the first step. Load with vram_cells kMinVramCells for it, so nothing larger is held before.
     void fit_vram(uint64_t keep_free, int up_to);
     static constexpr int kMinVramCells = 544;  // a prompt chunk and two windows
-    /// The K/V cells a session keeps in VRAM.
-    int vram_cells() const;
+    /// The K/V cells session `slot` keeps in VRAM.
+    int vram_cells(int slot = 0) const;
+    /// The cells session `slot` holds.
+    int session_ctx(int slot) const;
     /// Tokens routed to each expert since load, [layer][256] (decode windows and prompt chunks; waits for the step).
     std::vector<uint32_t> expert_hits() const;
     int n_vocab() const;
