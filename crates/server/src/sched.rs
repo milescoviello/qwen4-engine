@@ -1,6 +1,7 @@
 //! The engine thread. Each request goes to the session that saves the most reading: the one with a checkpoint furthest
-//! into its prompt, else the one whose cached tokens are cheapest to write over (a short session first, then one idle
-//! longest), waiting for a busy session when every idle one would throw away a recent conversation. The session goes
+//! into its prompt, else the one whose cached tokens are cheapest to write over (those of a conversation idle long count
+//! less), then the one with the most VRAM, waiting for a busy session when every idle one would throw away a recent
+//! conversation. The session goes
 //! back to that checkpoint and reads the rest of the prompt in chunks, between batched rounds of the sessions that are
 //! generating. A session keeps its last two checkpoints: one token before the end of the last prompt it read (so the
 //! same prompt again still has a token to read) and the end of its last reply.
@@ -150,10 +151,15 @@ impl Sched {
         } else {
             (0..self.s.len()).filter(|&i| cells(i) == most).collect()
         };
-        // the most reuse, then the least loss, then the smallest session (the big ones kept for big prompts)
+        // the most reuse, then the least loss, then the most VRAM (a new conversation starts in the big session, a side
+        // request then takes a short one)
         let key = |i: usize| {
             let f = self.fit(i, prompt);
-            (std::cmp::Reverse(f.reuse), f.loss, cells(i))
+            (
+                std::cmp::Reverse(f.reuse),
+                f.loss,
+                std::cmp::Reverse(self.e.session_ctx(i).1),
+            )
         };
         let idle = holds
             .iter()
