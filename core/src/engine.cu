@@ -63,6 +63,8 @@ struct Engine::Impl {
         MoeWeights moe;
     };
     std::vector<Layer> L;
+    std::vector<uint64_t> last_counts;  // adapt_experts: the counts at its last call and each expert's decaying score
+    std::vector<double> score;
     unsigned long long* counts = nullptr;  // [layer][256] decode windows' routing counts with opt.count_experts
     Weight embd, head, ohn, ohd, ohu;
     uint64_t embd_rb = 0;  // bytes per embedding row
@@ -1035,7 +1037,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         I.f.random_access(*I.ple_table);
     }
     I.ms = moe_alloc();
-    if (o.count_experts) I.counts = dalloc<unsigned long long>(I.L.size() * kExperts);
+    if (o.count_experts || o.adapt_experts) I.counts = dalloc<unsigned long long>(I.L.size() * kExperts);
     I.hcs = hc_alloc();
     I.mc = moe_chunk_alloc();
     I.tok_c = dalloc<int32_t>(kChunk);
@@ -1240,10 +1242,51 @@ std::vector<uint64_t> Engine::expert_counts() const {
     return c;
 }
 
+int Engine::adapt_experts(int max_swaps) {
+    Impl& I = *p_;
+    if (!I.opt.adapt_experts || I.counts == nullptr) return 0;
+    // a score halves in about three calls; a host expert moves in when it beats the resident it replaces by half again
+    // and a few uses, so a near tie does not trade places back and forth
+    constexpr double kDecay = 0.8, kGain = 1.5, kMin = 3.0;
+    const std::vector<uint64_t> c = expert_counts();
+    if (I.score.empty()) I.score.assign(c.size(), 0.0), I.last_counts.assign(c.size(), 0);
+    for (size_t i = 0; i < c.size(); ++i) {
+        I.score[i] = I.score[i] * kDecay + (double)(c[i] - I.last_counts[i]);
+        I.last_counts[i] = c[i];
+    }
+    struct Swap {
+        double gain;
+        int l, a, b;
+    };
+    std::vector<Swap> sw;
+    for (int l = 0; l < (int)I.L.size(); ++l) {
+        const MoeWeights& w = I.L[l].moe;
+        if (w.home == nullptr) continue;
+        const double* sc = I.score.data() + (size_t)l * kExperts;
+        std::vector<int> in, out;
+        for (int e = 0; e < kExperts; ++e) (moe_in_vram(w, e) ? in : out).push_back(e);
+        std::sort(in.begin(), in.end(), [&](int x, int y) { return sc[x] < sc[y]; });
+        std::sort(out.begin(), out.end(), [&](int x, int y) { return sc[x] > sc[y]; });
+        for (size_t k = 0; k < std::min(in.size(), out.size()) && sc[out[k]] > kGain * sc[in[k]] + kMin; ++k)
+            sw.push_back({sc[out[k]] - sc[in[k]], l, in[k], out[k]});
+    }
+    std::sort(sw.begin(), sw.end(), [](const Swap& x, const Swap& y) { return x.gain > y.gain; });
+    if ((int)sw.size() > max_swaps) sw.resize(max_swaps);
+    std::vector<char> touched(I.L.size(), 0);
+    for (const Swap& x : sw) {
+        moe_swap(I.L[x.l].moe, x.a, x.b, I.st);
+        touched[x.l] = 1;
+    }
+    for (size_t l = 0; l < I.L.size(); ++l)
+        if (touched[l]) moe_commit(I.L[l].moe, I.st);
+    return (int)sw.size();
+}
+
 void expert_options_from_env(EngineOptions& o) {
     if (const char* v = std::getenv("Q4_EXPERT_VRAM_MIB")) o.expert_vram_mib = std::atoi(v);
     if (const char* v = std::getenv("Q4_EXPERT_PROFILE")) o.expert_profile = v;
     if (const char* v = std::getenv("Q4_PREFILL_CHUNKS")) o.prefill_chunks = std::atoi(v);
+    if (const char* v = std::getenv("Q4_EXPERT_ADAPT")) o.adapt_experts = std::atoi(v) != 0;
 }
 
 const float* Engine::taps() const {

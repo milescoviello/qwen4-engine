@@ -97,6 +97,7 @@ struct q4_engine {
     std::unique_ptr<q4::Drafter> d;
     std::vector<Session> ses;
     int max_ctx, ntap;
+    int rounds = 0;  // decode rounds, for adapting the experts in VRAM
 
     static q4::EngineOptions opts(const q4_options& o) {
         q4::EngineOptions eo;
@@ -108,6 +109,7 @@ struct q4_engine {
         eo.expert_vram_mib = o.expert_vram_mib;
         eo.count_experts = o.count_experts != 0;
         eo.prefill_chunks = std::max(1, o.prefill_chunks);
+        eo.adapt_experts = o.adapt_experts != 0;
         if (o.expert_profile != nullptr) eo.expert_profile = o.expert_profile;
         if (o.drafter != nullptr)
             for (int t : q4::Df2Pack(o.drafter).cfg_ints("taps"))
@@ -317,6 +319,8 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             se.pending = nt;
         }
         E->e.accept_batch(acc);
+        // every 32 rounds (about a second) at most 48 swaps (about 10 ms of copies)
+        if (++E->rounds % 32 == 0) E->e.adapt_experts(48);
     });
 }
 

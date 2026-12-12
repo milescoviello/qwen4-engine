@@ -253,6 +253,23 @@ uint64_t dn_bytes(bool nl) {
     return nl ? tiled_iq4nl_bytes(kHidden, kExpertFF) : tiled_iq4xs_bytes(kHidden, kExpertFF);
 }
 
+}  // namespace
+
+// the host side of a placement: each matrix's VRAM slot or host block place (-1 where not), the host copies of the
+// device tables, and one expert of VRAM scratch for a swap
+struct MoeHome {
+    std::vector<int> slot, pos;
+    std::vector<const uint8_t*> at, sat;
+    std::vector<uint8_t> in_host;
+    uint8_t *hdev = nullptr, *staging = nullptr, *scratch = nullptr;
+    const uint8_t** tab = nullptr;
+    const uint8_t** stab = nullptr;
+    uint8_t* flags = nullptr;
+    ~MoeHome() { cudaFree(scratch); }
+};
+
+namespace {
+
 // moves the experts outside in_vram from w's tiled tensors into one pinned, mapped host block (each expert's gate/up
 // then its down), the rest into VRAM tensors of only them, and gives every matrix its address (and with staging, its
 // address when the host block is copied there)
@@ -267,11 +284,19 @@ void place(MoeWeights& w, const bool* in_vram, uint8_t* staging, cudaStream_t st
     if (cudaHostAlloc(&host, std::max<uint64_t>(hb, 1), cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer(&hdev, host, 0) != cudaSuccess)
         throw std::runtime_error("moe: no pinned host memory for " + std::to_string(hb >> 20) + " MiB of experts");
-    std::vector<const uint8_t*> at(2 * kMats), sat(2 * kMats);
-    std::vector<uint8_t> in_host(kMats);
+    auto h = std::make_shared<MoeHome>();
+    h->slot.assign(kMats, -1);
+    h->pos.assign(kMats, -1);
+    std::vector<const uint8_t*>& at = h->at;
+    std::vector<const uint8_t*>& sat = h->sat;
+    std::vector<uint8_t>& in_host = h->in_host;
+    at.resize(2 * kMats);
+    sat.resize(2 * kMats);
+    in_host.resize(kMats);
     for (int e = 0, iv = 0, ih = 0; e < kMats; ++e) {
         const bool v = e == kExperts || in_vram[e];
         in_host[e] = v ? 0 : 1;
+        (v ? h->slot[e] : h->pos[e]) = v ? iv : ih;
         uint8_t* g = v ? gu + iv * gb : host + ih * (gb + db);
         uint8_t* d = v ? dn + iv * db : g + gb;
         cudaMemcpyAsync(g, w.gate_up + e * gb, gb, cudaMemcpyDefault, st);
@@ -306,6 +331,13 @@ void place(MoeWeights& w, const bool* in_vram, uint8_t* staging, cudaStream_t st
         w.gu_stage = stab;
         w.dn_stage = stab + kMats;
     }
+    h->hdev = hdev;
+    h->staging = staging;
+    h->tab = tab;
+    h->stab = stab;
+    h->flags = flags;
+    h->scratch = alloc<uint8_t>(gb + db);
+    w.home = h;
 }
 
 }  // namespace
@@ -351,6 +383,43 @@ MoeWeights moe_prepare(const MoeRaw& r, cudaStream_t st, const bool* in_vram, ui
     if (in_vram != nullptr && !std::all_of(in_vram, in_vram + kExperts, [](bool v) { return v; }))
         place(w, in_vram, staging, st);
     return w;
+}
+
+bool moe_in_vram(const MoeWeights& w, int e) {
+    return w.home == nullptr || w.home->slot[e] >= 0;
+}
+
+void moe_swap(MoeWeights& w, int a, int b, cudaStream_t st) {
+    MoeHome& h = *w.home;
+    if (a == kExperts || b == kExperts || h.slot[a] < 0 || h.pos[b] < 0)
+        throw std::runtime_error("moe_swap: a routed expert in VRAM and one in host memory");
+    const uint64_t gb = gu_bytes(w.nl), db = dn_bytes(w.nl);
+    const int s = h.slot[a], p = h.pos[b];
+    uint8_t *ga = w.gate_up + s * gb, *da = w.down + s * db, *hp = w.host_mem + p * (gb + db);
+    cudaMemcpyAsync(h.scratch, ga, gb, cudaMemcpyDeviceToDevice, st);
+    cudaMemcpyAsync(h.scratch + gb, da, db, cudaMemcpyDeviceToDevice, st);
+    cudaMemcpyAsync(ga, hp, gb, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(da, hp + gb, db, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(hp, h.scratch, gb + db, cudaMemcpyDeviceToHost, st);
+    h.slot[b] = s, h.pos[b] = -1, h.slot[a] = -1, h.pos[a] = p;
+    h.at[a] = h.hdev + p * (gb + db), h.at[kMats + a] = h.at[a] + gb;
+    h.at[b] = ga, h.at[kMats + b] = da;
+    if (h.staging != nullptr) {
+        h.sat[a] = h.staging + p * (gb + db), h.sat[kMats + a] = h.sat[a] + gb;
+        h.sat[b] = ga, h.sat[kMats + b] = da;
+    }
+    h.in_host[a] = 1, h.in_host[b] = 0;
+}
+
+void moe_commit(MoeWeights& w, cudaStream_t st) {
+    MoeHome& h = *w.home;
+    cudaMemcpyAsync(const_cast<const uint8_t**>(h.tab), h.at.data(), h.at.size() * sizeof(h.at[0]),
+                    cudaMemcpyHostToDevice, st);
+    if (h.stab != nullptr)
+        cudaMemcpyAsync(const_cast<const uint8_t**>(h.stab), h.sat.data(), h.sat.size() * sizeof(h.sat[0]),
+                        cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(h.flags, h.in_host.data(), kMats, cudaMemcpyHostToDevice, st);
+    check("commit");
 }
 
 MoeWeights moe_staged(const MoeWeights& w) {

@@ -84,6 +84,20 @@ int main(int argc, char** argv) {
         for (int32_t t : out) std::printf(" %d", t);
         std::printf("\n");
     }
+    // the time of one step for several window sizes after the last prompt (the round cost a draft policy weighs)
+    for (int T : {1, 2, 3, 4, 6, 8, 12, 16}) {
+        std::vector<double> ms;
+        for (int it = 0; it < 12; ++it) {
+            cudaDeviceSynchronize();
+            const auto t0 = std::chrono::steady_clock::now();
+            e.verify(prompts.back().data() + it, T);
+            cudaDeviceSynchronize();
+            ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            e.accept(1);
+        }
+        std::sort(ms.begin(), ms.end());
+        std::printf("window of %2d: %6.2f ms a step (median of 12)\n", T, ms[6]);
+    }
     q4::write_profile(argv[2], e.expert_counts(), 40);
     return 0;
 }

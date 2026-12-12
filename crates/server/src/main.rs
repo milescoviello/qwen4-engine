@@ -6,7 +6,7 @@
 //! (on a card that cannot hold every expert: MiB of the most routed experts in VRAM, ranked by the profile),
 //! Q4_EXPERT_COUNTS (a file the routed expert counts are written to after every request, a profile), Q4_PREFILL_CHUNKS
 //! (with experts in host memory: prompt chunks read a layer at a time together, their host experts copied once),
-//! Q4_MODEL_NAME,
+//! Q4_EXPERT_ADAPT (1: move the experts decode rounds use most into VRAM as the requests change), Q4_MODEL_NAME,
 //! Q4_CHATS (the panel's chats). The control panel is at /. Logs carry token counts only, never message text.
 //! `q4serve render` reads one request (JSON) on stdin and prints the prompt's token ids as the server would read
 //! them, comma-separated (only Q4_MODEL is needed): the drafter's training prompts come from it.
@@ -302,6 +302,7 @@ async fn main() {
     let prefill_chunks: usize = env("Q4_PREFILL_CHUNKS", "1")
         .parse()
         .expect("Q4_PREFILL_CHUNKS: chunks");
+    let adapt_experts = env("Q4_EXPERT_ADAPT", "0") != "0";
     let port: u16 = env("Q4_PORT", "8092").parse().expect("Q4_PORT: a port");
     let sessions: usize = env("Q4_SESSIONS", "4").parse().expect("Q4_SESSIONS: 1 to 4");
     let max_ctx: usize = env("Q4_CTX", "262144").parse().expect("Q4_CTX: cells a session");
@@ -329,6 +330,7 @@ async fn main() {
         expert_profile: expert_profile.as_deref(),
         count_experts: expert_counts.is_some(),
         prefill_chunks,
+        adapt_experts,
     };
     let engine = q4sys::Engine::open(&cfg).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");

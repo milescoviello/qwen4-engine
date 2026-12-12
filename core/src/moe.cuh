@@ -3,6 +3,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 #include "mmv.cuh"
 
@@ -18,7 +20,9 @@ constexpr int kMaxSlots = 16 * kTopK + 1;
 /// address, in VRAM or in the pinned, mapped host block, and in_host (device, per matrix) which of them are in it.
 /// With a staging buffer, gu_stage / dn_stage are the same tables with the host block's experts at their place in a
 /// VRAM copy of it (a prompt group copies host_bytes there once for all its chunks).
+struct MoeHome;
 struct MoeWeights {
+    std::shared_ptr<MoeHome> home;  // where each placed matrix is (moe_swap moves them), null when all are in VRAM
     float* router = nullptr;
     uint8_t* gate_up = nullptr;
     uint8_t* down = nullptr;
@@ -44,6 +48,12 @@ struct MoeRaw {
 MoeWeights moe_prepare(const MoeRaw& raw, cudaStream_t st, const bool* in_vram = nullptr, uint8_t* staging = nullptr);
 /// The same weights reading the host block's experts from the staging buffer (after a copy of host_bytes there).
 MoeWeights moe_staged(const MoeWeights& w);
+/// Placed weights: whether routed expert e is in VRAM.
+bool moe_in_vram(const MoeWeights& w, int e);
+/// Placed weights: expert a (in VRAM) and expert b (in host memory) trade places, on st (no step may read them
+/// meanwhile); the device tables change at moe_commit.
+void moe_swap(MoeWeights& w, int a, int b, cudaStream_t st);
+void moe_commit(MoeWeights& w, cudaStream_t st);
 void moe_release(MoeWeights& w);
 /// VRAM bytes of one routed expert (gate, up and down) as moe_prepare keeps it.
 uint64_t moe_expert_bytes(bool nl);

@@ -15,6 +15,7 @@ struct Options {
     expert_profile: *const c_char,
     count_experts: c_int,
     prefill_chunks: c_int,
+    adapt_experts: c_int,
 }
 
 /// How a session samples: temperature 0 is greedy; top_k 1 to 32.
@@ -90,6 +91,8 @@ pub struct Config<'a> {
     pub count_experts: bool,
     /// With experts in host memory: prompt chunks read a layer at a time together (1: one).
     pub prefill_chunks: usize,
+    /// With experts in host memory: move the experts decode rounds use most into VRAM.
+    pub adapt_experts: bool,
 }
 
 const ERR: usize = 512;
@@ -131,6 +134,7 @@ impl Engine {
             expert_profile: ptr(&prof),
             count_experts: c.count_experts as c_int,
             prefill_chunks: c.prefill_chunks as c_int,
+            adapt_experts: c.adapt_experts as c_int,
         };
         let mut buf = [0u8; ERR];
         // SAFETY: the strings outlive the call; buf has ERR bytes.

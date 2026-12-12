@@ -245,6 +245,42 @@ int main(int argc, char** argv) {
                     100.0 * bytes / (hus * 1e3) / 862.0, differ ? "  FAIL" : "");
         for (float* p : {hx_d, ya, yb}) cudaFree(p);
     }
+    // 16 experts trade places between VRAM and host memory (moe_swap): the same bits again
+    {
+        int swapped = 0;
+        for (int a = 0, b = 1; a < 256 && b < 256 && swapped < 16; a += 2, b += 2) {
+            q4::moe_swap(wh, a, b, st);
+            ++swapped;
+        }
+        q4::moe_commit(wh, st);
+        CK(cudaStreamSynchronize(st));
+        long differ = 0;
+        for (int n : {9, q4::kMaxChunk}) {
+            float *hx_d, *ya, *yb;
+            CK(cudaMalloc(&hx_d, (size_t)n * 2048 * 4));
+            CK(cudaMalloc(&ya, (size_t)n * 2048 * 4));
+            CK(cudaMalloc(&yb, (size_t)n * 2048 * 4));
+            std::vector<float> hx((size_t)n * 2048);
+            for (auto& v : hx) v = nd(rng);
+            CK(cudaMemcpy(hx_d, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+            for (const q4::MoeWeights* m : {&w, &wh}) {
+                float* out = m == &w ? ya : yb;
+                if (n <= 16)
+                    q4::moe_forward(*m, hx_d, n, s, out, st);
+                else
+                    q4::moe_forward_chunk(*m, hx_d, n, mc, out, st);
+            }
+            CK(cudaStreamSynchronize(st));
+            std::vector<float> a((size_t)n * 2048), c((size_t)n * 2048);
+            CK(cudaMemcpy(a.data(), ya, a.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(c.data(), yb, c.size() * 4, cudaMemcpyDeviceToHost));
+            if (perturb) c[c.size() / 2] += 1.0f;
+            for (size_t i = 0; i < a.size(); ++i) differ += std::memcmp(&a[i], &c[i], 4) != 0;
+            for (float* p : {hx_d, ya, yb}) cudaFree(p);
+        }
+        failures += differ != 0;
+        std::printf("after %d swaps: %ld values differ%s\n", swapped, differ, differ ? "  FAIL" : "");
+    }
     q4::moe_release(wh);
     q4::moe_chunk_free(mc);
     q4::moe_free(s);

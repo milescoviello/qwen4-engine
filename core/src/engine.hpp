@@ -27,11 +27,13 @@ struct EngineOptions {
     // with experts in host memory: a prompt's full chunks run this many at a time a layer at a time (prefill_group),
     // each layer's host experts copied to VRAM once for all of them
     int prefill_chunks = 1;
+    // with experts in host memory: adapt_experts() moves the experts decode rounds use most into VRAM
+    bool adapt_experts = false;
     bool count_experts = false;  // count each layer's experts routed in decode windows, see expert_counts()
 };
 
-/// expert_vram_mib, expert_profile and prefill_chunks from Q4_EXPERT_VRAM_MIB, Q4_EXPERT_PROFILE and
-/// Q4_PREFILL_CHUNKS where set.
+/// expert_vram_mib, expert_profile, prefill_chunks and adapt_experts from Q4_EXPERT_VRAM_MIB, Q4_EXPERT_PROFILE,
+/// Q4_PREFILL_CHUNKS and Q4_EXPERT_ADAPT where set.
 void expert_options_from_env(EngineOptions& o);
 
 /// A table of rows on the device: GGUF row type and bytes per row.
@@ -100,6 +102,9 @@ public:
     static constexpr int kMinVramCells = 544;  // a prompt chunk and two windows
     /// The K/V cells a session keeps in VRAM.
     int vram_cells() const;
+    /// With adapt_experts: each layer's experts in host memory that decode rounds have used clearly more of late (a
+    /// decaying count) than ones in VRAM trade places with them, at most max_swaps; between steps. Returns the swaps.
+    int adapt_experts(int max_swaps);
     /// With count_experts: how often each (layer, expert) was routed in decode windows since load (prompt chunks
     /// read almost every expert, so placement serves the windows), [layer][256]; waits.
     std::vector<uint64_t> expert_counts() const;

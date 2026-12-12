@@ -25,6 +25,7 @@ typedef struct {
     const char* expert_profile; /* the expert usage profile that ranks them (NULL: an equal share of each layer) */
     int count_experts;          /* count each layer's experts routed in decode rounds (q4_expert_counts) */
     int prefill_chunks; /* with experts in host memory: prompt chunks read a layer at a time together (0, 1: one) */
+    int adapt_experts;  /* with experts in host memory: move the experts decode rounds use most into VRAM */
 } q4_options;
 
 typedef struct {
