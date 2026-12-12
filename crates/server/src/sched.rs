@@ -218,10 +218,9 @@ impl Sched {
 
     // one batched round for the sessions generating
     fn round(&mut self, ids: &[usize]) {
-        let max = self.e.max_ctx();
         let mut go = Vec::new();
         for &i in ids {
-            if self.e.position(i) + DECODE_MAX + 1 > max {
+            if self.e.position(i) + DECODE_MAX + 1 > self.e.session_ctx(i) {
                 self.finish(i, Ok(Stop::MaxTokens));
             } else {
                 go.push(i);
@@ -301,10 +300,20 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>, cou
         while let Ok(j) = rx.try_recv() {
             queue.push_back(j);
         }
-        // queued jobs to idle sessions, the longest shared prefix first
+        // queued jobs to idle sessions that hold their prompt and output (else to an idle one of the longest), the
+        // longest shared prefix first: a side request takes a short session and leaves a conversation's cache alone
         while let Some(job) = queue.front() {
-            let best = (0..n)
-                .filter(|&i| s.s[i].job.is_none())
+            let need = job.prompt.len() + job.max_tokens + DECODE_MAX + 1;
+            let idle: Vec<usize> = (0..n).filter(|&i| s.s[i].job.is_none()).collect();
+            let fits: Vec<usize> = idle.iter().copied().filter(|&i| s.e.session_ctx(i) >= need).collect();
+            let longest = s.e.max_ctx();
+            let pool = if fits.is_empty() {
+                idle.into_iter().filter(|&i| s.e.session_ctx(i) == longest).collect()
+            } else {
+                fits
+            };
+            let best = pool
+                .into_iter()
                 .max_by_key(|&i| (common(&s.s[i].history, &job.prompt), usize::MAX - s.s[i].history.len()));
             let Some(i) = best else { break };
             let job = queue.pop_front().unwrap();

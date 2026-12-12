@@ -15,6 +15,9 @@ struct EngineOptions {
     std::string gguf;
     int slots = 1;  // sessions (1 to 4) a step can batch; max_ctx and vram_cells are per session
     int max_ctx = 2048;
+    // cells of every session after the first (0: max_ctx): a short one serves side requests beside a long conversation
+    // without the long one's indexer keys and scratch
+    int aux_ctx = 0;
     // K/V cells each QSA layer keeps in VRAM (the newest; at least 2 MAXQT); the rest are read from pinned host memory,
     // pinned as each session grows.
     // 0 or max_ctx and more: all of them in VRAM
@@ -32,8 +35,8 @@ struct EngineOptions {
     bool count_experts = false;  // count each layer's experts routed in decode windows, see expert_counts()
 };
 
-/// expert_vram_mib, expert_profile, prefill_chunks and adapt_experts from Q4_EXPERT_VRAM_MIB, Q4_EXPERT_PROFILE,
-/// Q4_PREFILL_CHUNKS and Q4_EXPERT_ADAPT where set.
+/// expert_vram_mib, expert_profile, prefill_chunks, adapt_experts and aux_ctx from Q4_EXPERT_VRAM_MIB,
+/// Q4_EXPERT_PROFILE, Q4_PREFILL_CHUNKS, Q4_EXPERT_ADAPT and Q4_AUX_CTX where set.
 void expert_options_from_env(EngineOptions& o);
 
 /// A table of rows on the device: GGUF row type and bytes per row.
@@ -109,6 +112,8 @@ public:
     /// read almost every expert, so placement serves the windows), [layer][256]; waits.
     std::vector<uint64_t> expert_counts() const;
     int n_vocab() const;
+    /// The cells session slot holds (max_ctx, or aux_ctx after the first).
+    int session_ctx(int slot) const;
     int pos(int slot = 0) const;
     /// Every session back to position 0 with its states cleared.
     void reset();

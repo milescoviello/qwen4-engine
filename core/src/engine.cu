@@ -250,6 +250,7 @@ struct Engine::Impl {
     int gsel = 0;
 
     explicit Impl(const EngineOptions& o) : f(o.gguf), opt(o) {}
+    int ctx_of(int sl) const { return sl == 0 || opt.aux_ctx <= 0 ? opt.max_ctx : std::min(opt.aux_ctx, opt.max_ctx); }
 
     // the routed experts each layer keeps in VRAM; empty: all of them
     std::vector<ExpertRow> expert_homes() {
@@ -590,7 +591,7 @@ struct Engine::Impl {
         if (C < Engine::kMinChunk || C > Engine::kChunk || C % 64 != 0)
             throw std::runtime_error("engine: a chunk is a multiple of 64 tokens, kMinChunk to kChunk");
         Session& se = ses[sl];
-        if (se.position + C > opt.max_ctx) throw std::runtime_error("engine: past max_ctx");
+        if (se.position + C > ctx_of(sl)) throw std::runtime_error("engine: past the session's cells");
         host_need(sl, se.position + C);
         ChunkStage& c = cs[cstage];
         cstage ^= 1;
@@ -623,7 +624,7 @@ struct Engine::Impl {
             throw std::runtime_error("engine: a prompt group is 2 to prefill_chunks chunks");
         Session& se = ses[sl];
         const int n = g * kChunk;
-        if (se.position + n > opt.max_ctx) throw std::runtime_error("engine: past max_ctx");
+        if (se.position + n > ctx_of(sl)) throw std::runtime_error("engine: past the session's cells");
         host_need(sl, se.position + n);
         GroupStage& gs = gstage[gsel];
         gsel ^= 1;
@@ -703,8 +704,8 @@ struct Engine::Impl {
         int T = 0;
         for (int sl = 0; sl < MAXS; ++sl) {
             if (Ts[sl] < 0 || (sl >= slots && Ts[sl] != 0)) throw std::runtime_error("engine: no such session");
-            if (ses.size() > (size_t)sl && ses[sl].position + Ts[sl] > opt.max_ctx)
-                throw std::runtime_error("engine: past max_ctx");
+            if (ses.size() > (size_t)sl && ses[sl].position + Ts[sl] > ctx_of(sl))
+                throw std::runtime_error("engine: past the session's cells");
             if (Ts[sl] > 0) host_need(sl, ses[sl].position + Ts[sl]);
             T += Ts[sl];
         }
@@ -1100,7 +1101,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         }
     }
     std::vector<QsaScratch> sc;
-    for (int sl = 0; sl < o.slots; ++sl) sc.push_back(qsa_alloc(o.max_ctx));
+    for (int sl = 0; sl < o.slots; ++sl) sc.push_back(qsa_alloc(I.ctx_of(sl)));
     for (int il = 0; il < 40; ++il) {
         const bool r = I.L[il].recr;
         I.qkvz.push_back(r ? dalloc<float>(MAXT * QKVZ) : nullptr);
@@ -1111,7 +1112,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         QsaSessions q;
         for (int sl = 0; sl < o.slots && !r; ++sl) {
             q.sc[sl] = sc[sl];
-            q.pooled[sl] = dalloc<uint8_t>((size_t)(o.max_ctx / IGROUP + 1) * ID);
+            q.pooled[sl] = dalloc<uint8_t>((size_t)(I.ctx_of(sl) / IGROUP + 1) * ID);
             q.ring[sl] = dalloc<float>((size_t)qsa::RING * ID);
         }
         I.qs.push_back(q);
@@ -1147,6 +1148,10 @@ int Engine::vram_cells() const {
 
 Engine::~Engine() = default;
 
+int Engine::session_ctx(int slot) const {
+    if (slot < 0 || slot >= p_->slots) throw std::runtime_error("engine: no such session");
+    return p_->ctx_of(slot);
+}
 int Engine::n_vocab() const {
     return p_->V;
 }
@@ -1287,6 +1292,7 @@ void expert_options_from_env(EngineOptions& o) {
     if (const char* v = std::getenv("Q4_EXPERT_PROFILE")) o.expert_profile = v;
     if (const char* v = std::getenv("Q4_PREFILL_CHUNKS")) o.prefill_chunks = std::atoi(v);
     if (const char* v = std::getenv("Q4_EXPERT_ADAPT")) o.adapt_experts = std::atoi(v) != 0;
+    if (const char* v = std::getenv("Q4_AUX_CTX")) o.aux_ctx = std::atoi(v);
 }
 
 const float* Engine::taps() const {

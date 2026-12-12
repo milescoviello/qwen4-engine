@@ -40,7 +40,8 @@ int main(int argc, char** argv) {
                     getenv("Q4_EXPERT_PROFILE"),
                     0,
                     getenv("Q4_PREFILL_CHUNKS") ? atoi(getenv("Q4_PREFILL_CHUNKS")) : 1,
-                    getenv("Q4_EXPERT_ADAPT") != NULL};
+                    getenv("Q4_EXPERT_ADAPT") != NULL,
+                    0};
     q4_engine* e = q4_open(&o, err, sizeof err);
     if (e == NULL) {
         fprintf(stderr, "q4samp: %s\n", err);

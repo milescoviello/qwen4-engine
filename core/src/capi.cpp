@@ -110,6 +110,7 @@ struct q4_engine {
         eo.count_experts = o.count_experts != 0;
         eo.prefill_chunks = std::max(1, o.prefill_chunks);
         eo.adapt_experts = o.adapt_experts != 0;
+        eo.aux_ctx = o.aux_ctx;
         if (o.expert_profile != nullptr) eo.expert_profile = o.expert_profile;
         if (o.drafter != nullptr)
             for (int t : q4::Df2Pack(o.drafter).cfg_ints("taps"))
@@ -155,6 +156,9 @@ int q4_n_vocab(const q4_engine* e) {
 }
 int q4_max_ctx(const q4_engine* e) {
     return e->max_ctx;
+}
+int q4_session_ctx(const q4_engine* e, int session) {
+    return session >= 0 && session < (int)e->ses.size() ? e->e.session_ctx(session) : -1;
 }
 int q4_vram_cells(const q4_engine* e) {
     return e->e.vram_cells();

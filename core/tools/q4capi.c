@@ -59,7 +59,8 @@ int main(int argc, char** argv) {
                     getenv("Q4_EXPERT_PROFILE"),
                     0,
                     getenv("Q4_PREFILL_CHUNKS") ? atoi(getenv("Q4_PREFILL_CHUNKS")) : 1,
-                    getenv("Q4_EXPERT_ADAPT") != NULL};
+                    getenv("Q4_EXPERT_ADAPT") != NULL,
+                    0};
     q4_engine* e = q4_open(&o, err, sizeof err);
     need(e != NULL, "open");
     const q4_sampling greedy = {0.0f, 1, 1.0f, 1}, warm = {1.0f, 20, 0.95f, 42};

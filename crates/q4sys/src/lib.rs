@@ -16,6 +16,7 @@ struct Options {
     count_experts: c_int,
     prefill_chunks: c_int,
     adapt_experts: c_int,
+    aux_ctx: c_int,
 }
 
 /// How a session samples: temperature 0 is greedy; top_k 1 to 32.
@@ -38,6 +39,7 @@ extern "C" {
     fn q4_close(e: *mut RawEngine);
     fn q4_n_vocab(e: *const RawEngine) -> c_int;
     fn q4_max_ctx(e: *const RawEngine) -> c_int;
+    fn q4_session_ctx(e: *const RawEngine, s: c_int) -> c_int;
     fn q4_vram_cells(e: *const RawEngine) -> c_int;
     fn q4_sessions(e: *const RawEngine) -> c_int;
     fn q4_position(e: *const RawEngine, session: c_int) -> c_int;
@@ -93,6 +95,8 @@ pub struct Config<'a> {
     pub prefill_chunks: usize,
     /// With experts in host memory: move the experts decode rounds use most into VRAM.
     pub adapt_experts: bool,
+    /// Cells of every session after the first (0: max_ctx), for side requests beside a long conversation.
+    pub aux_ctx: usize,
 }
 
 const ERR: usize = 512;
@@ -135,6 +139,7 @@ impl Engine {
             count_experts: c.count_experts as c_int,
             prefill_chunks: c.prefill_chunks as c_int,
             adapt_experts: c.adapt_experts as c_int,
+            aux_ctx: c.aux_ctx as c_int,
         };
         let mut buf = [0u8; ERR];
         // SAFETY: the strings outlive the call; buf has ERR bytes.
@@ -153,6 +158,11 @@ impl Engine {
     pub fn max_ctx(&self) -> usize {
         // SAFETY: p is a live engine.
         unsafe { q4_max_ctx(self.p) as usize }
+    }
+    /// The cells session i holds.
+    pub fn session_ctx(&self, i: usize) -> usize {
+        // SAFETY: p is a live engine; an unknown session gives -1, read as 0.
+        unsafe { q4_session_ctx(self.p, i as c_int).max(0) as usize }
     }
     /// The K/V cells a session keeps in VRAM (fewer than asked when vram_free_mib needed the room).
     pub fn vram_cells(&self) -> usize {

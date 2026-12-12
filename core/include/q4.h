@@ -26,6 +26,7 @@ typedef struct {
     int count_experts;          /* count each layer's experts routed in decode rounds (q4_expert_counts) */
     int prefill_chunks; /* with experts in host memory: prompt chunks read a layer at a time together (0, 1: one) */
     int adapt_experts;  /* with experts in host memory: move the experts decode rounds use most into VRAM */
+    int aux_ctx;        /* cells of every session after the first (0: max_ctx), for side requests */
 } q4_options;
 
 typedef struct {
@@ -39,6 +40,8 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t err_len);
 void q4_close(q4_engine* e);
 int q4_n_vocab(const q4_engine* e);
 int q4_max_ctx(const q4_engine* e);
+int q4_session_ctx(const q4_engine* e,
+                   int session);       /* the cells a session holds (max_ctx, or aux_ctx after the first) */
 int q4_vram_cells(const q4_engine* e); /* the K/V cells a session keeps in VRAM, after vram_free_mib */
 int q4_sessions(const q4_engine* e);
 /* the cells a session has read */
