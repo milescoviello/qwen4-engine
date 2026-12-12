@@ -48,6 +48,7 @@ int main(int argc, char** argv) {
     const int from = std::getenv("Q4_ORACLE_FROM") ? std::atoi(std::getenv("Q4_ORACLE_FROM")) : 0;
     q4::EngineOptions o;
     o.gguf = argv[1];
+    q4::expert_options_from_env(o);
     o.max_ctx = std::max(2048, ((int)toks.size() + 16 + 63) / 64 * 64);
     q4::Engine e(o);
     const int V = e.n_vocab(), N = (int)toks.size(), NC = N - from;

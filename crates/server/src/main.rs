@@ -1,8 +1,13 @@
 //! q4serve: the engine behind the Anthropic Messages API (streaming, thinking, tool use), for Claude Code.
-//! Configuration from the environment: Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB (the files), Q4_PORT (8092), Q4_SESSIONS (4),
-//! Q4_CTX (cells a session, 262144), Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
-//! (VRAM left free once loaded, by fewer VRAM cells if needed: the desktop needs room to wake its screens; 500),
-//! Q4_MODEL_NAME,
+//! Configuration from the environment: Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB (the files; without the drafter pair, drafts
+//! are copies from the session's context only), Q4_PORT (8092), Q4_SESSIONS (4), Q4_CTX (cells a session, 262144),
+//! Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB (VRAM left free once loaded, by fewer
+//! VRAM cells if needed: the desktop needs room to wake its screens; 500), Q4_EXPERT_VRAM_MIB and Q4_EXPERT_PROFILE
+//! (on a card that cannot hold every expert: MiB of the most routed experts in VRAM, ranked by the profile),
+//! Q4_EXPERT_COUNTS (a file the routed expert counts are written to after every request, a profile), Q4_PREFILL_CHUNKS
+//! (with experts in host memory: prompt chunks read a layer at a time together, their host experts copied once),
+//! Q4_EXPERT_ADAPT (1: move the experts decode rounds use most into VRAM as the requests change), Q4_AUX_CTX
+//! (cells of every session after the first, for side requests beside a long conversation; 0: Q4_CTX), Q4_MODEL_NAME,
 //! Q4_CHATS (the panel's chats). The control panel is at /. Logs carry token counts only, never message text.
 //! `q4serve render` reads one request (JSON) on stdin and prints the prompt's token ids as the server would read
 //! them, comma-separated (only Q4_MODEL is needed): the drafter's training prompts come from it.
@@ -67,7 +72,9 @@ fn now_ns() -> u64 {
 }
 
 async fn models(State(a): State<Arc<App>>) -> Json<Value> {
-    let m = json!({"type": "model", "id": a.model, "display_name": a.model, "created_at": "2026-12-09T00:00:00Z"});
+    // context_length: the window a client sizes its compaction to (clients read it from this list)
+    let m = json!({"type": "model", "id": a.model, "display_name": a.model, "created_at": "2026-12-09T00:00:00Z",
+                   "context_length": a.max_ctx});
     Json(json!({"data": [m], "has_more": false, "first_id": a.model, "last_id": a.model}))
 }
 
@@ -281,7 +288,23 @@ async fn main() {
     if std::env::args().nth(1).as_deref() == Some("render") {
         return render_stdin();
     }
-    let (model, drafter, vocab) = (need("Q4_MODEL"), need("Q4_DF2"), need("Q4_DF2_VOCAB"));
+    let model = need("Q4_MODEL");
+    let drafter = match (std::env::var("Q4_DF2").ok(), std::env::var("Q4_DF2_VOCAB").ok()) {
+        (Some(d), Some(v)) => Some((d, v)),
+        (None, None) => None,
+        _ => {
+            eprintln!("q4serve: Q4_DF2 and Q4_DF2_VOCAB go together");
+            std::process::exit(1)
+        }
+    };
+    let expert_vram: usize = env("Q4_EXPERT_VRAM_MIB", "0").parse().expect("Q4_EXPERT_VRAM_MIB: MiB");
+    let expert_profile = std::env::var("Q4_EXPERT_PROFILE").ok();
+    let expert_counts = std::env::var("Q4_EXPERT_COUNTS").ok();
+    let prefill_chunks: usize = env("Q4_PREFILL_CHUNKS", "1")
+        .parse()
+        .expect("Q4_PREFILL_CHUNKS: chunks");
+    let adapt_experts = env("Q4_EXPERT_ADAPT", "0") != "0";
+    let aux_ctx: usize = env("Q4_AUX_CTX", "0").parse().expect("Q4_AUX_CTX: cells");
     let port: u16 = env("Q4_PORT", "8092").parse().expect("Q4_PORT: a port");
     let sessions: usize = env("Q4_SESSIONS", "4").parse().expect("Q4_SESSIONS: 1 to 4");
     let max_ctx: usize = env("Q4_CTX", "262144").parse().expect("Q4_CTX: cells a session");
@@ -300,12 +323,17 @@ async fn main() {
     };
     let cfg = q4sys::Config {
         model: &model,
-        drafter: &drafter,
-        draft_vocab: &vocab,
+        drafter: drafter.as_ref().map(|(d, v)| (d.as_str(), v.as_str())),
         sessions,
         max_ctx,
         vram_cells: vram,
         vram_free_mib: vram_free,
+        expert_vram_mib: expert_vram,
+        expert_profile: expert_profile.as_deref(),
+        count_experts: expert_counts.is_some(),
+        prefill_chunks,
+        adapt_experts,
+        aux_ctx,
     };
     let engine = q4sys::Engine::open(&cfg).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
@@ -319,8 +347,9 @@ async fn main() {
     let stats = Arc::new(Mutex::new(sched::Stats::default()));
     let (jtx, jrx) = mpsc::channel();
     let eos = tok.eos as i32;
+    let open = tok.id("<|im_start|>").map(|t| t as i32);
     let st = stats.clone();
-    std::thread::spawn(move || sched::run(engine, jrx, eos, st));
+    std::thread::spawn(move || sched::run(engine, jrx, eos, open, st, expert_counts, prefill_chunks));
     let app = Arc::new(App {
         jobs: Mutex::new(jtx),
         tok,

@@ -224,6 +224,7 @@ int main(int argc, char** argv) {
     const int ns = std::getenv("Q4_SESSIONS") ? std::atoi(std::getenv("Q4_SESSIONS")) : 1;
     q4::EngineOptions o;
     o.gguf = argv[1];
+    q4::expert_options_from_env(o);
     o.slots = ns;
     o.max_ctx = std::max(2048, ((int)prompt.size() + n + 32 + 63) / 64 * 64);
     if (const char* v = std::getenv("Q4_VRAM_CELLS")) o.vram_cells = std::atoi(v);
@@ -231,7 +232,8 @@ int main(int argc, char** argv) {
     q4::Engine e(o);
     q4::GgufFile f(argv[1]);
     const q4::DeviceTable emb = e.token_embedding();
-    q4::Drafter d(argv[2], q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, argv[3]}, ns);
+    q4::Drafter d(argv[2], q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, argv[3], o.expert_vram_mib > 0},
+                  ns);
     if (ns > 1) return multi(ns, e, d, prompt, n, conf, perturb, lookup_min, lookup_doubt);
 
     // plain greedy

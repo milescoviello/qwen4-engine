@@ -15,6 +15,9 @@ struct EngineOptions {
     std::string gguf;
     int slots = 1;  // sessions (1 to 4) a step can batch; max_ctx and vram_cells are per session
     int max_ctx = 2048;
+    // cells of every session after the first (0: max_ctx): a short one serves side requests beside a long conversation
+    // without the long one's indexer keys and scratch
+    int aux_ctx = 0;
     // K/V cells each QSA layer keeps in VRAM (the newest; at least 2 MAXQT); the rest are read from pinned host memory,
     // pinned as each session grows.
     // 0 or max_ctx and more: all of them in VRAM
@@ -24,10 +27,16 @@ struct EngineOptions {
     // the rest are read from pinned host memory over PCIe. 0: every expert in VRAM
     int expert_vram_mib = 0;
     std::string expert_profile;
-    bool count_experts = false;  // count each layer's routed experts, see expert_counts()
+    // with experts in host memory: a prompt's full chunks run this many at a time a layer at a time (prefill_group),
+    // each layer's host experts copied to VRAM once for all of them
+    int prefill_chunks = 1;
+    // with experts in host memory: adapt_experts() moves the experts decode rounds use most into VRAM
+    bool adapt_experts = false;
+    bool count_experts = false;  // count each layer's experts routed in decode windows, see expert_counts()
 };
 
-/// expert_vram_mib and expert_profile from Q4_EXPERT_VRAM_MIB and Q4_EXPERT_PROFILE where set.
+/// expert_vram_mib, expert_profile, prefill_chunks, adapt_experts and aux_ctx from Q4_EXPERT_VRAM_MIB,
+/// Q4_EXPERT_PROFILE, Q4_PREFILL_CHUNKS, Q4_EXPERT_ADAPT and Q4_AUX_CTX where set.
 void expert_options_from_env(EngineOptions& o);
 
 /// A table of rows on the device: GGUF row type and bytes per row.
@@ -67,8 +76,8 @@ public:
     void argmax(int32_t* out);
     /// The last step's taps ([T][taps][2048], device): the attention input of each layer in EngineOptions::taps.
     const float* taps() const;
-    /// Session `slot` reads n prompt tokens (a multiple of 64, kMinChunk to kChunk) a layer at a time (each expert read
-    /// once for the tokens routed to it). Afterwards argmax/topn give the chunk's last 16 rows (the last is its last
+    /// Session `slot` reads n prompt tokens (a multiple of 16, up to kChunk) a layer at a time (each expert read once
+    /// for the tokens routed to it). Afterwards argmax/topn give the chunk's last 16 rows (the last is its last
     /// token's) and chunk_taps() the taps of all its rows ([n][taps][2048]).
     void prefill_chunk(int slot, const int32_t* tokens, int n);
     static constexpr int kChunk = 512, kMinChunk = 128;
@@ -78,6 +87,21 @@ public:
         return left < (size_t)kMinChunk ? 0 : (int)std::min<size_t>(kChunk, left / 64 * 64);
     }
     const float* chunk_taps() const;
+    /// n tokens (group_plan, with the same snapshot points) as one prompt group: the same results as prefill_chunk
+    /// over its chunks in turn. Afterwards argmax/topn give the last chunk's last 16 rows, group_taps(r) the taps of
+    /// its rows from r on (r a multiple of 16). At each snapshot point snaps[i] checkpoint ids[i] is taken, as save()
+    /// would at the group's start + snaps[i], without waiting. group_chunks() is the most chunks a group takes (1: no
+    /// groups, without experts in host memory).
+    void prefill_group(int slot, const int32_t* tokens, int n, const int* snaps = nullptr, const int* ids = nullptr,
+                       int ns = 0);
+    int group_chunks() const;
+    const float* group_taps(int row) const;
+    /// The tokens of `left` a prompt group of at most `chunks` chunks reads, a multiple of 16 (0 below kMinChunk:
+    /// 16-token steps then; a group reads the host experts once whatever its size), and into starts (chunks + 1) its
+    /// chunks' starts and end: whole chunks, one holding a snapshot point split there. snaps[0..ns) ascend, multiples
+    /// of 16 past 0.
+    static int group_plan(size_t left, int chunks, const int* snaps = nullptr, int ns = 0, int* starts = nullptr);
+    static int group_size(size_t left, int chunks) { return group_plan(left, chunks); }
     /// The stream the engine's steps run on (for ordering other work against them).
     cudaStream_t stream() const;
     /// The token embedding on the device (a drafter shares it).
@@ -91,9 +115,15 @@ public:
     static constexpr int kMinVramCells = 544;  // a prompt chunk and two windows
     /// The K/V cells a session keeps in VRAM.
     int vram_cells() const;
-    /// With count_experts: how often each (layer, expert) was routed since load, [layer][256]; waits.
+    /// With adapt_experts: each layer's experts in host memory that decode rounds have used clearly more of late (a
+    /// decaying count) than ones in VRAM trade places with them, at most max_swaps; between steps. Returns the swaps.
+    int adapt_experts(int max_swaps);
+    /// With count_experts: how often each (layer, expert) was routed in decode windows since load (prompt chunks
+    /// read almost every expert, so placement serves the windows), [layer][256]; waits.
     std::vector<uint64_t> expert_counts() const;
     int n_vocab() const;
+    /// The cells session slot holds (max_ctx, or aux_ctx after the first).
+    int session_ctx(int slot) const;
     int pos(int slot = 0) const;
     /// Every session back to position 0 with its states cleared.
     void reset();

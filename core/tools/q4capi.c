@@ -48,7 +48,19 @@ int main(int argc, char** argv) {
     const int np = read_ids(argv[4], prompt, 65536), n = atoi(argv[5]);
     const int perturb = getenv("Q4_PERTURB") != NULL;
     if (np < 8 || n < 2 || n > 4096) return 2;
-    q4_options o = {argv[1], argv[2], argv[3], 2, ((np + 3 * n + 64) / 64 + 1) * 64, 0, 0};
+    q4_options o = {argv[1],
+                    argv[2],
+                    argv[3],
+                    2,
+                    ((np + 3 * n + 64) / 64 + 1) * 64,
+                    0,
+                    0,
+                    getenv("Q4_EXPERT_VRAM_MIB") ? atoi(getenv("Q4_EXPERT_VRAM_MIB")) : 0,
+                    getenv("Q4_EXPERT_PROFILE"),
+                    0,
+                    getenv("Q4_PREFILL_CHUNKS") ? atoi(getenv("Q4_PREFILL_CHUNKS")) : 1,
+                    getenv("Q4_EXPERT_ADAPT") != NULL,
+                    0};
     q4_engine* e = q4_open(&o, err, sizeof err);
     need(e != NULL, "open");
     const q4_sampling greedy = {0.0f, 1, 1.0f, 1}, warm = {1.0f, 20, 0.95f, 42};

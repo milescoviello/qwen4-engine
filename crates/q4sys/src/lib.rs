@@ -11,6 +11,12 @@ struct Options {
     max_ctx: c_int,
     vram_cells: c_int,
     vram_free_mib: c_int,
+    expert_vram_mib: c_int,
+    expert_profile: *const c_char,
+    count_experts: c_int,
+    prefill_chunks: c_int,
+    adapt_experts: c_int,
+    aux_ctx: c_int,
 }
 
 /// How a session samples: temperature 0 is greedy; top_k 1 to 32.
@@ -33,14 +39,18 @@ extern "C" {
     fn q4_close(e: *mut RawEngine);
     fn q4_n_vocab(e: *const RawEngine) -> c_int;
     fn q4_max_ctx(e: *const RawEngine) -> c_int;
+    fn q4_session_ctx(e: *const RawEngine, s: c_int) -> c_int;
     fn q4_vram_cells(e: *const RawEngine) -> c_int;
     fn q4_sessions(e: *const RawEngine) -> c_int;
     fn q4_position(e: *const RawEngine, session: c_int) -> c_int;
-    fn q4_feed(
+    fn q4_feed_marked(
         e: *mut RawEngine,
         s: c_int,
         t: *const i32,
         n: c_int,
+        marks: *const c_int,
+        ids: *const c_int,
+        nmarks: c_int,
         smp: *const Sampling,
         next: *mut i32,
         err: *mut c_char,
@@ -59,6 +69,7 @@ extern "C" {
     fn q4_save(e: *mut RawEngine, s: c_int, id: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_restore(e: *mut RawEngine, s: c_int, id: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_reset(e: *mut RawEngine, s: c_int, err: *mut c_char, len: usize) -> c_int;
+    fn q4_expert_counts(e: *mut RawEngine, out: *mut u64, n: usize, err: *mut c_char, len: usize) -> c_int;
 }
 
 pub struct Engine {
@@ -71,13 +82,24 @@ unsafe impl Send for Engine {}
 /// What `Engine::open` needs.
 pub struct Config<'a> {
     pub model: &'a str,
-    pub drafter: &'a str,
-    pub draft_vocab: &'a str,
+    /// The drafter pack and its head's token ids; None: drafts are copies from the session's context only.
+    pub drafter: Option<(&'a str, &'a str)>,
     pub sessions: usize,
     pub max_ctx: usize,
     pub vram_cells: usize,
     /// VRAM left free once loaded (fewer VRAM cells if needed; 0: no limit).
     pub vram_free_mib: usize,
+    /// VRAM for routed experts, the rest in pinned host memory (0: all in VRAM), ranked by the profile.
+    pub expert_vram_mib: usize,
+    pub expert_profile: Option<&'a str>,
+    /// Count each layer's routed experts (expert_counts).
+    pub count_experts: bool,
+    /// With experts in host memory: prompt chunks read a layer at a time together (1: one).
+    pub prefill_chunks: usize,
+    /// With experts in host memory: move the experts decode rounds use most into VRAM.
+    pub adapt_experts: bool,
+    /// Cells of every session after the first (0: max_ctx), for side requests beside a long conversation.
+    pub aux_ctx: usize,
 }
 
 const ERR: usize = 512;
@@ -102,15 +124,25 @@ fn call(f: impl FnOnce(*mut c_char) -> c_int) -> Result<(), String> {
 impl Engine {
     pub fn open(c: &Config) -> Result<Engine, String> {
         let s = |x: &str| CString::new(x).map_err(|e| e.to_string());
-        let (m, d, v) = (s(c.model)?, s(c.drafter)?, s(c.draft_vocab)?);
+        let opt = |x: Option<&str>| x.map(s).transpose();
+        let m = s(c.model)?;
+        let (d, v) = (opt(c.drafter.map(|d| d.0))?, opt(c.drafter.map(|d| d.1))?);
+        let prof = opt(c.expert_profile)?;
+        let ptr = |x: &Option<CString>| x.as_ref().map_or(std::ptr::null(), |x| x.as_ptr());
         let o = Options {
             model: m.as_ptr(),
-            drafter: d.as_ptr(),
-            draft_vocab: v.as_ptr(),
+            drafter: ptr(&d),
+            draft_vocab: ptr(&v),
             sessions: c.sessions as c_int,
             max_ctx: c.max_ctx as c_int,
             vram_cells: c.vram_cells as c_int,
             vram_free_mib: c.vram_free_mib as c_int,
+            expert_vram_mib: c.expert_vram_mib as c_int,
+            expert_profile: ptr(&prof),
+            count_experts: c.count_experts as c_int,
+            prefill_chunks: c.prefill_chunks as c_int,
+            adapt_experts: c.adapt_experts as c_int,
+            aux_ctx: c.aux_ctx as c_int,
         };
         let mut buf = [0u8; ERR];
         // SAFETY: the strings outlive the call; buf has ERR bytes.
@@ -130,6 +162,11 @@ impl Engine {
         // SAFETY: p is a live engine.
         unsafe { q4_max_ctx(self.p) as usize }
     }
+    /// The cells session i holds.
+    pub fn session_ctx(&self, i: usize) -> usize {
+        // SAFETY: p is a live engine; an unknown session gives -1, read as 0.
+        unsafe { q4_session_ctx(self.p, i as c_int).max(0) as usize }
+    }
     /// The K/V cells a session keeps in VRAM (fewer than asked when vram_free_mib needed the room).
     pub fn vram_cells(&self) -> usize {
         // SAFETY: p is a live engine.
@@ -146,14 +183,31 @@ impl Engine {
 
     /// Reads tokens into the session and returns the sampled token after them (pending).
     pub fn feed(&mut self, session: usize, tokens: &[i32], s: &Sampling) -> Result<i32, String> {
+        self.feed_marked(session, tokens, &[], s)
+    }
+
+    /// `feed`, taking checkpoint id at each (position, id) of marks on the way: up to 8, ascending past the
+    /// session's position up to its end, each a multiple of 16 tokens on from the position.
+    pub fn feed_marked(
+        &mut self,
+        session: usize,
+        tokens: &[i32],
+        marks: &[(usize, i32)],
+        s: &Sampling,
+    ) -> Result<i32, String> {
+        let pos: Vec<c_int> = marks.iter().map(|m| m.0 as c_int).collect();
+        let ids: Vec<c_int> = marks.iter().map(|m| m.1).collect();
         let mut next = 0i32;
-        // SAFETY: tokens and next are valid for the call; the error buffer is ERR bytes.
+        // SAFETY: tokens, the marks and next are valid for the call; the error buffer is ERR bytes.
         call(|e| unsafe {
-            q4_feed(
+            q4_feed_marked(
                 self.p,
                 session as c_int,
                 tokens.as_ptr(),
                 tokens.len() as c_int,
+                pos.as_ptr(),
+                ids.as_ptr(),
+                marks.len() as c_int,
                 s,
                 &mut next,
                 e,
@@ -200,6 +254,13 @@ impl Engine {
     pub fn reset(&mut self, session: usize) -> Result<(), String> {
         // SAFETY: p is a live engine; the error buffer is ERR bytes.
         call(|e| unsafe { q4_reset(self.p, session as c_int, e, ERR) })
+    }
+    /// With count_experts: how often each (layer, expert) was routed since open, [layer][256].
+    pub fn expert_counts(&mut self) -> Result<Vec<u64>, String> {
+        let mut out = vec![0u64; 40 * 256];
+        // SAFETY: p is a live engine; out has room for the 10240 counts; the error buffer is ERR bytes.
+        call(|e| unsafe { q4_expert_counts(self.p, out.as_mut_ptr(), out.len(), e, ERR) })?;
+        Ok(out)
     }
 }
 
