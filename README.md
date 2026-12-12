@@ -27,7 +27,7 @@ rules for working here.
 - `crates/server` (`q4serve`): the Anthropic Messages API (streaming, thinking, tool use) for Claude Code, four
   sessions batched, each request on the session holding the longest shared prefix. `Q4_MODEL`, `Q4_DF2` and
   `Q4_DF2_VOCAB` name the files (without the drafter pair the drafts are copies from the session's context only); `Q4_PORT` (8092), `Q4_SESSIONS` (4), `Q4_CTX` (cells a session, 262144),
-  `Q4_VRAM_CELLS` and `Q4_VRAM_FREE_MIB` (VRAM left free once loaded, 500: fewer VRAM cells if needed) set it up, with `Q4_EXPERT_VRAM_MIB` and `Q4_EXPERT_PROFILE` as above. Its control panel is at `/`: sessions, speed, recent requests (counts only) and a chat
+  `Q4_VRAM_CELLS` and `Q4_VRAM_FREE_MIB` (VRAM left free once loaded, 500: fewer VRAM cells if needed) set it up, with `Q4_EXPERT_VRAM_MIB` and `Q4_EXPERT_PROFILE` as above, `Q4_EXPERT_COUNTS` (a file the decode rounds' routed expert counts go to after each request, a profile) and `Q4_PREFILL_CHUNKS` (with experts in host memory: prompt chunks read a layer at a time together, each layer's host experts copied to VRAM once for them). Its control panel is at `/`: sessions, speed, recent requests (counts only) and a chat
   whose conversations are saved in `Q4_CHATS` (default `$XDG_DATA_HOME/q4serve/chats`); other clients' requests stay
   in memory. `crates/q4sys` binds the C interface.
 - `crates/checks`: `q4quality PORT CONTEXT...` (recall of three facts deep in long contexts, and refusal checks,
