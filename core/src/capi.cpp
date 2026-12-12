@@ -327,8 +327,9 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             se.pending = nt;
         }
         E->e.accept_batch(acc);
-        // every 32 rounds (about a second) at most 48 swaps (about 10 ms of copies)
-        if (++E->rounds % 32 == 0) E->e.adapt_experts(48);
+        // every 16 rounds (about half a second) at most 96 swaps (about 20 ms of copies): a new kind of text settles
+        // within its first few hundred tokens, and a settled one swaps little
+        if (++E->rounds % 16 == 0) E->e.adapt_experts(96);
     });
 }
 
