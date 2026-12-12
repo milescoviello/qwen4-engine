@@ -259,6 +259,7 @@ uint64_t dn_bytes(bool nl) {
 // device tables, and one expert of VRAM scratch for a swap
 struct MoeHome {
     std::vector<int> slot, pos;
+    std::vector<uint8_t*> loan;  // a host expert's VRAM copy (moe_loan), or null
     std::vector<const uint8_t*> at, sat;
     std::vector<uint8_t> in_host;
     uint8_t *hdev = nullptr, *staging = nullptr, *scratch = nullptr;
@@ -287,6 +288,7 @@ void place(MoeWeights& w, const bool* in_vram, uint8_t* staging, cudaStream_t st
     auto h = std::make_shared<MoeHome>();
     h->slot.assign(kMats, -1);
     h->pos.assign(kMats, -1);
+    h->loan.assign(kMats, nullptr);
     std::vector<const uint8_t*>& at = h->at;
     std::vector<const uint8_t*>& sat = h->sat;
     std::vector<uint8_t>& in_host = h->in_host;
@@ -391,8 +393,8 @@ bool moe_in_vram(const MoeWeights& w, int e) {
 
 void moe_swap(MoeWeights& w, int a, int b, cudaStream_t st) {
     MoeHome& h = *w.home;
-    if (a == kExperts || b == kExperts || h.slot[a] < 0 || h.pos[b] < 0)
-        throw std::runtime_error("moe_swap: a routed expert in VRAM and one in host memory");
+    if (a == kExperts || b == kExperts || h.slot[a] < 0 || h.pos[b] < 0 || h.loan[b] != nullptr)
+        throw std::runtime_error("moe_swap: a routed expert in VRAM and one in host memory, not on loan");
     const uint64_t gb = gu_bytes(w.nl), db = dn_bytes(w.nl);
     const int s = h.slot[a], p = h.pos[b];
     uint8_t *ga = w.gate_up + s * gb, *da = w.down + s * db, *hp = w.host_mem + p * (gb + db);
@@ -409,6 +411,30 @@ void moe_swap(MoeWeights& w, int a, int b, cudaStream_t st) {
         h.sat[b] = ga, h.sat[kMats + b] = da;
     }
     h.in_host[a] = 1, h.in_host[b] = 0;
+}
+
+void moe_loan(MoeWeights& w, int e, uint8_t* slot, cudaStream_t st) {
+    MoeHome& h = *w.home;
+    if (e == kExperts || h.pos[e] < 0 || h.loan[e] != nullptr)
+        throw std::runtime_error("moe_loan: a routed expert in host memory, not on loan");
+    const uint64_t gb = gu_bytes(w.nl), db = dn_bytes(w.nl);
+    cudaMemcpyAsync(slot, w.host_mem + h.pos[e] * (gb + db), gb + db, cudaMemcpyHostToDevice, st);
+    h.loan[e] = slot;
+    h.at[e] = slot, h.at[kMats + e] = slot + gb;
+    h.in_host[e] = 0;
+}
+
+void moe_unloan(MoeWeights& w, int e) {
+    MoeHome& h = *w.home;
+    if (h.loan[e] == nullptr) throw std::runtime_error("moe_unloan: the expert is not on loan");
+    const uint64_t gb = gu_bytes(w.nl), db = dn_bytes(w.nl);
+    h.loan[e] = nullptr;
+    h.at[e] = h.hdev + h.pos[e] * (gb + db), h.at[kMats + e] = h.at[e] + gb;
+    h.in_host[e] = 1;
+}
+
+bool moe_loaned(const MoeWeights& w, int e) {
+    return w.home != nullptr && w.home->loan[e] != nullptr;
 }
 
 void moe_commit(MoeWeights& w, cudaStream_t st) {

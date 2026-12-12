@@ -280,6 +280,42 @@ int main(int argc, char** argv) {
         }
         failures += differ != 0;
         std::printf("after %d swaps: %ld values differ%s\n", swapped, differ, differ ? "  FAIL" : "");
+        // 8 experts in host memory lent VRAM copies (moe_loan), then taken back: the same bits each time
+        uint8_t* slots;
+        const uint64_t eb = q4::moe_expert_bytes(wh.nl);
+        CK(cudaMalloc(&slots, 8 * eb));
+        std::vector<int> lent;
+        for (int e = 0; e < 256 && lent.size() < 8; ++e)
+            if (!q4::moe_in_vram(wh, e)) {
+                q4::moe_loan(wh, e, slots + lent.size() * eb, st);
+                lent.push_back(e);
+            }
+        for (int pass = 0; pass < 2; ++pass) {
+            q4::moe_commit(wh, st);
+            long d2 = 0;
+            float *hx_d, *ya, *yb;
+            CK(cudaMalloc(&hx_d, 9 * 2048 * 4));
+            CK(cudaMalloc(&ya, 9 * 2048 * 4));
+            CK(cudaMalloc(&yb, 9 * 2048 * 4));
+            std::vector<float> hx(9 * 2048);
+            for (auto& v : hx) v = nd(rng);
+            CK(cudaMemcpy(hx_d, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+            q4::moe_forward(w, hx_d, 9, s, ya, st);
+            q4::moe_forward(wh, hx_d, 9, s, yb, st);
+            CK(cudaStreamSynchronize(st));
+            std::vector<float> a(9 * 2048), c(9 * 2048);
+            CK(cudaMemcpy(a.data(), ya, a.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(c.data(), yb, c.size() * 4, cudaMemcpyDeviceToHost));
+            if (perturb) c[c.size() / 2] += 1.0f;
+            for (size_t i = 0; i < a.size(); ++i) d2 += std::memcmp(&a[i], &c[i], 4) != 0;
+            for (float* p : {hx_d, ya, yb}) cudaFree(p);
+            failures += d2 != 0;
+            std::printf("%s %zu lent copies: %ld values differ%s\n", pass ? "after taking back" : "with", lent.size(),
+                        d2, d2 ? "  FAIL" : "");
+            for (int e : lent)
+                if (pass == 0) q4::moe_unloan(wh, e);
+        }
+        cudaFree(slots);
     }
     q4::moe_release(wh);
     q4::moe_chunk_free(mc);

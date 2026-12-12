@@ -54,6 +54,11 @@ bool moe_in_vram(const MoeWeights& w, int e);
 /// meanwhile); the device tables change at moe_commit.
 void moe_swap(MoeWeights& w, int a, int b, cudaStream_t st);
 void moe_commit(MoeWeights& w, cudaStream_t st);
+/// Placed weights: expert e (in host memory) is also copied to VRAM at slot (moe_expert_bytes: gate/up, then down)
+/// and read there until moe_unloan puts its tables back on the host copy; the device tables change at moe_commit.
+void moe_loan(MoeWeights& w, int e, uint8_t* slot, cudaStream_t st);
+void moe_unloan(MoeWeights& w, int e);
+bool moe_loaned(const MoeWeights& w, int e);
 void moe_release(MoeWeights& w);
 /// VRAM bytes of one routed expert (gate, up and down) as moe_prepare keeps it.
 uint64_t moe_expert_bytes(bool nl);

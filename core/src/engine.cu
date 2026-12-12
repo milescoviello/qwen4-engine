@@ -65,6 +65,25 @@ struct Engine::Impl {
     std::vector<Layer> L;
     std::vector<uint64_t> last_counts;  // adapt_experts: the counts at its last call and each expert's decaying score
     std::vector<double> score;
+    // VRAM only a prompt group uses (staging, the group's chunk buffers), lent between groups to copies of experts in
+    // host memory: a slot an expert each, and which (layer, expert) holds it
+    struct Lent {
+        int l = -1, e = -1;
+    };
+    std::vector<uint8_t*> pool;
+    std::vector<Lent> lent;
+    // takes back every loan (the tables only: each expert's host copy stays), before a group writes over the slots
+    void revoke_loans() {
+        std::vector<char> touched(L.size(), 0);
+        for (Lent& x : lent) {
+            if (x.l < 0) continue;
+            moe_unloan(L[x.l].moe, x.e);
+            touched[x.l] = 1;
+            x = Lent{};
+        }
+        for (size_t l = 0; l < L.size(); ++l)
+            if (touched[l]) moe_commit(L[l].moe, st);
+    }
     unsigned long long* counts = nullptr;  // [layer][256] decode windows' routing counts with opt.count_experts
     Weight embd, head, ohn, ohd, ohu;
     uint64_t embd_rb = 0;  // bytes per embedding row
@@ -644,6 +663,7 @@ struct Engine::Impl {
         Session& se = ses[sl];
         const int n = g * kChunk;
         if (se.position + n > ctx_of(sl)) throw std::runtime_error("engine: past the session's cells");
+        revoke_loans();
         host_need(sl, se.position + n);
         GroupStage& gs = gstage[gsel];
         gsel ^= 1;
@@ -1118,6 +1138,22 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             }
             ck(cudaEventCreateWithFlags(&g.copied, cudaEventDisableTiming), "event");
         }
+        if (o.adapt_experts) {
+            const uint64_t slot = moe_expert_bytes(I.f.need("blk.0.ffn_gate_exps.weight").type == TensorType::IQ4_NL);
+            auto carve = [&](void* p, uint64_t bytes) {
+                for (uint64_t at = 0; at + slot <= bytes; at += slot) I.pool.push_back(static_cast<uint8_t*>(p) + at);
+            };
+            uint64_t most = 0;  // the staging buffer's size
+            for (const auto& l : I.L) most = std::max(most, l.moe.host_bytes);
+            carve(I.staging, most - most % slot);
+            const uint64_t fb = (uint64_t)kChunk * sizeof(float);
+            for (size_t k = 1; k < I.gb.size(); ++k) {
+                const Impl::ChunkBufs& b = I.gb[k];
+                carve(b.res, fb * HCD), carve(b.mixed, fb * NE), carve(b.moey, fb * NE), carve(b.ple, fb * NE);
+                carve(b.tap, fb * std::max<size_t>(o.taps.size(), 1) * NE);
+            }
+            I.lent.assign(I.pool.size(), Impl::Lent{});
+        }
     }
     std::vector<QsaScratch> sc;
     for (int sl = 0; sl < o.slots; ++sl) sc.push_back(qsa_alloc(I.ctx_of(sl)));
@@ -1303,8 +1339,45 @@ int Engine::adapt_experts(int max_swaps) {
     if ((int)sw.size() > max_swaps) sw.resize(max_swaps);
     std::vector<char> touched(I.L.size(), 0);
     for (const Swap& x : sw) {
+        if (moe_loaned(I.L[x.l].moe, x.b))
+            for (Impl::Lent& y : I.lent)
+                if (y.l == x.l && y.e == x.b) {
+                    moe_unloan(I.L[x.l].moe, x.b);
+                    y = Impl::Lent{};
+                }
         moe_swap(I.L[x.l].moe, x.a, x.b, I.st);
         touched[x.l] = 1;
+    }
+    // the lent slots: the host experts that score best across the layers, a held one replaced when a candidate beats it
+    // as a swap would (at most max_swaps copies)
+    if (!I.pool.empty()) {
+        std::vector<std::pair<double, int>> cand;  // (score, layer * kExperts + expert) of host experts not on loan
+        for (int l = 0; l < (int)I.L.size(); ++l)
+            for (int e = 0; e < kExperts && I.L[l].moe.home != nullptr; ++e)
+                if (!moe_in_vram(I.L[l].moe, e) && !moe_loaned(I.L[l].moe, e))
+                    cand.push_back({I.score[(size_t)l * kExperts + e], l * kExperts + e});
+        std::sort(cand.begin(), cand.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+        std::vector<int> slots(I.lent.size());
+        for (size_t k = 0; k < slots.size(); ++k) slots[k] = (int)k;
+        auto held = [&](int k) {
+            const Impl::Lent& x = I.lent[k];
+            return x.l < 0 ? -1.0 : I.score[(size_t)x.l * kExperts + x.e];
+        };
+        std::sort(slots.begin(), slots.end(), [&](int x, int y) { return held(x) < held(y); });
+        int copies = 0;
+        for (size_t k = 0; k < slots.size() && k < cand.size() && copies < max_swaps; ++k) {
+            const double hs = held(slots[k]);
+            if (cand[k].first <= kMin || (hs >= 0 && cand[k].first <= kGain * hs + kMin)) break;
+            Impl::Lent& x = I.lent[slots[k]];
+            if (x.l >= 0) {
+                moe_unloan(I.L[x.l].moe, x.e);
+                touched[x.l] = 1;
+            }
+            x = Impl::Lent{cand[k].second / kExperts, cand[k].second % kExperts};
+            moe_loan(I.L[x.l].moe, x.e, I.pool[slots[k]], I.st);
+            touched[x.l] = 1;
+            ++copies;
+        }
     }
     for (size_t l = 0; l < I.L.size(); ++l)
         if (touched[l]) moe_commit(I.L[l].moe, I.st);
