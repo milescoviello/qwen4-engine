@@ -6,10 +6,11 @@
 //! it, or a new conversation of the client whose last one there ended its turn), then the one with the most VRAM,
 //! waiting for a busy session when that would cost far fewer. The session goes back to that checkpoint, or starts from
 //! another session's state when that one read further into the same prompt (a new conversation with the same tools and
-//! system prompt), and reads the rest of the prompt in chunks, between batched rounds of the sessions that are
-//! generating. A session keeps two checkpoints near the ends of what it read last (where the last prompt's reply opens,
-//! so the same prompt again, or a new message after a reply cut off, reads only what follows; and the end of its last
-//! reply) and marks where a prompt's second and third messages start (after the tools, after the system prompt).
+//! system prompt), and reads the rest of the prompt in chunks (the sessions reading in turn), between batched
+//! rounds of the sessions that are generating. A session keeps two checkpoints near the ends of what it read last
+//! (where the last prompt's reply opens, so the same prompt again, or a new message after a reply cut off, reads only
+//! what follows; and the end of its last reply) and marks where a prompt's second and third messages start (after the
+//! tools, after the system prompt).
 
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
@@ -643,6 +644,7 @@ pub fn run(e: Engine, rx: Receiver<Job>, t: Tokens, total: usize, hot_for: Durat
     let mut queue: VecDeque<Job> = VecDeque::new();
     let mut seen = u64::MAX; // the jobs ended at the last look for sessions, and the queue's length then
     let mut waiting = 0;
+    let mut turn = n - 1; // the session that read the last prompt chunk
     s.publish(0);
     loop {
         // wait for work only when there is none; then take whatever else has come in
@@ -684,8 +686,12 @@ pub fn run(e: Engine, rx: Receiver<Job>, t: Tokens, total: usize, hot_for: Durat
                 s.finish(i, Ok(Stop::Gone));
             }
         }
-        if let Some(i) = (0..n).find(|&i| s.s[i].job.as_ref().is_some_and(|a| a.pending.is_none())) {
+        // one prompt chunk, the sessions reading in turn: a short tool result does not wait behind a long prompt, and
+        // a long one is not put off by a stream of short ones
+        let reading = |i: usize| s.s[i].job.as_ref().is_some_and(|a| a.pending.is_none());
+        if let Some(i) = (1..=n).map(|k| (turn + k) % n).find(|&i| reading(i)) {
             s.read(i);
+            turn = i;
         }
         let gen: Vec<usize> = (0..n)
             .filter(|&i| s.s[i].job.as_ref().is_some_and(|a| a.pending.is_some()))
