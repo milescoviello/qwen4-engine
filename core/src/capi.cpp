@@ -106,6 +106,7 @@ struct q4_engine {
         eo.max_ctx = o.max_ctx;
         eo.aux_ctx = o.aux_ctx;
         eo.aux_vram = o.aux_vram;
+        eo.resizable = o.resizable != 0;
         // with a VRAM margin the K/V is sized after the drafter loads (fit_vram), up to the cells asked
         eo.vram_cells = o.vram_free_mib > 0 ? q4::Engine::kMinVramCells : o.vram_cells;
         for (int t : probe.cfg_ints("taps")) eo.taps.push_back(t + 1);  // a tap is the next layer's attention input
@@ -336,6 +337,15 @@ int q4_restore(q4_engine* E, int session, int id, char* err, size_t len) {
         E->e.restore(session, id);
         se.pending = it->second.first;
         se.look.truncate(it->second.second);
+    });
+}
+int q4_layout(q4_engine* E, const int* cells, const int* hot, char* err, size_t len) {
+    return guard(err, len, [&] {
+        bool h[MAXS] = {};
+        for (size_t i = 0; i < E->ses.size(); ++i) h[i] = hot[i] != 0;
+        E->e.layout(cells, h);
+        for (size_t i = 0; i < E->ses.size(); ++i)
+            if (cells[i] == 0) E->ses[i] = Session{};
     });
 }
 int q4_reset(q4_engine* E, int session, char* err, size_t len) {

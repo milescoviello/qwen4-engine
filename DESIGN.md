@@ -133,6 +133,9 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
   step, so a row's result never depends on the rows beside it (spec decoding and batching stay exact). NVFP4 K/V
   alone moves llama.cpp's own logits by KL 0.026 against its f16 cache (oracle/long.ids), which is what the engine's
   gate allows for. Past VRAM, each layer keeps a ring of the newest cells and reads older ones from pinned host memory.
+  Resizable sessions share one budget of cells: each open session's scratch, pooled keys and ring sit in one VRAM
+  allocation that is placed again between rounds when sizes change (pooled keys copied through host memory, rings
+  refilled from the host copies), the VRAM cells going to the sessions in use.
 - Head: Q6_K GEMV over 248,320 rows for T tokens, fused argmax / sampling.
 - Prompts: chunks of one session a layer at a time, 512 tokens or a tail of 128 to 448 (a multiple of 64; a chunk
   reads most experts whatever its size, so shorter tails go in 16-token steps). The projections and experts run on

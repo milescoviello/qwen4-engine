@@ -27,7 +27,10 @@ rules for working here.
   is free). `Q4_MODEL`, `Q4_DF2` and `Q4_DF2_VOCAB` name the files; `Q4_PORT` (8092), `Q4_HOST` (127.0.0.1; 0.0.0.0
   listens on every interface), `Q4_SESSIONS` (4), `Q4_CTX` (cells a session, 262144), `Q4_AUX_CTX` and
   `Q4_AUX_VRAM_CELLS` (short sessions after the first, for side requests: their cells and the most of them in VRAM),
-  `Q4_VRAM_CELLS` and `Q4_VRAM_FREE_MIB` (VRAM left free once loaded, 500: fewer VRAM cells if needed) set it up. Its control panel is at `/`: a live console (decode and prompt
+  `Q4_TOTAL_CTX` (above 0: sessions sized as they are used, sharing that many cells, each up to `Q4_CTX`; the VRAM
+  goes to the sessions used in the last five minutes; a prompt past its fair share while the others hold theirs gets
+  the API's prompt-too-long error, so the client compacts), `Q4_VRAM_CELLS` and `Q4_VRAM_FREE_MIB` (VRAM left free
+  once loaded, 500: fewer VRAM cells if needed) set it up. Its control panel is at `/`: a live console (decode and prompt
   reading speed, how busy each expert is, VRAM, sessions, recent requests with counts only, totals, the log) and a chat
   whose conversations are saved in `Q4_CHATS` (default `$XDG_DATA_HOME/q4serve/chats`); other clients' requests stay
   in memory. `crates/q4sys` binds the C interface.

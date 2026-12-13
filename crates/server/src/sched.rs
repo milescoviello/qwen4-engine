@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use q4sys::{Engine, Sampling, DECODE_MAX};
+
+use crate::sizes::{self, up, Admit, Seat, STEP};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// What a request hears back.
@@ -22,6 +24,8 @@ pub enum Gen {
         session: usize,
     },
     Tokens(Vec<u32>),
+    /// the prompt does not fit beside the other sessions (before Start): the API's prompt-too-long error
+    Refused(String),
     /// the reply ended; its decode rounds (every token after the first comes from one)
     Done(Stop, usize),
     Error(String),
@@ -98,6 +102,8 @@ impl Default for Session {
 
 // a conversation idle this long is likely over: its cached tokens count a tenth when a request needs a session
 const STALE: Duration = Duration::from_secs(600);
+// resizable sessions: a session used this recently is active (it gets VRAM and a fair share of the cells)
+const ACTIVE: Duration = Duration::from_secs(300);
 // tokens a request may throw away rather than wait for a busy session that would lose fewer
 const WAIT_OVER: usize = 8192;
 
@@ -122,6 +128,12 @@ struct Sched {
     read: u64,
     probed: Instant, // when the expert counters and VRAM were last read
     ended: u64,      // jobs ended since the start (a waiting job looks for a session again after one ends)
+    // resizable sessions: the cells all of them hold together (0: fixed sizes) and one may hold, each one's size and
+    // whether it has VRAM, as last laid out
+    total: usize,
+    most: usize,
+    caps: Vec<usize>,
+    hot: Vec<bool>,
 }
 
 impl Sched {
@@ -143,7 +155,7 @@ impl Sched {
     fn pick(&self, prompt: &[i32]) -> Option<usize> {
         let n = prompt.len();
         let cells = |i: usize| self.e.session_ctx(i).0;
-        let room = |i: usize| cells(i) > n + DECODE_MAX;
+        let room = |i: usize| self.total > 0 || cells(i) > n + DECODE_MAX;
         // the sessions with room for the prompt and a round after it, else the largest (it ends at its last cell)
         let most = (0..self.s.len()).map(cells).max().unwrap_or(0);
         let holds: Vec<usize> = if (0..self.s.len()).any(room) {
@@ -178,6 +190,68 @@ impl Sched {
         }
     }
 
+    fn busy(&self, j: usize) -> bool {
+        self.s[j].job.is_some()
+    }
+    fn active(&self, j: usize) -> bool {
+        self.busy(j) || (self.caps[j] > 0 && self.s[j].used.elapsed() < ACTIVE)
+    }
+    // the cells session j keeps while another job is sized: a busy one its size, an idle one what it read (0: none)
+    fn kept(&self, j: usize) -> usize {
+        if self.busy(j) {
+            self.caps[j]
+        } else if self.s[j].history.is_empty() {
+            0
+        } else {
+            up(self.e.position(j) + DECODE_MAX + 1).min(self.most)
+        }
+    }
+
+    /// Resizable sessions: the sizes for a job of n prompt tokens on session i (see sizes.rs).
+    fn size_for(&self, i: usize, n: usize, max_tokens: usize) -> Admit {
+        let seats: Vec<Seat> = (0..self.s.len())
+            .map(|j| Seat {
+                busy: self.busy(j),
+                active: self.active(j),
+                kept: self.kept(j),
+                used: self.s[j].used,
+            })
+            .collect();
+        sizes::size_for(&seats, i, n, max_tokens, self.total, self.most)
+    }
+
+    // the engine laid out with these sizes, VRAM for the active sessions and session i
+    fn lay(&mut self, caps: Vec<usize>, i: usize) -> Result<(), String> {
+        let hot: Vec<bool> = (0..caps.len())
+            .map(|j| caps[j] > 0 && (j == i || self.active(j)))
+            .collect();
+        if caps != self.caps || hot != self.hot {
+            let t = Instant::now();
+            self.e.layout(&caps, &hot)?;
+            let vram: Vec<usize> = (0..caps.len()).map(|j| self.e.session_ctx(j).1).collect();
+            eprintln!(
+                "q4serve: sessions resized in {:.0} ms: cells {caps:?}, in VRAM {vram:?}",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+            (self.caps, self.hot) = (caps, hot);
+        }
+        Ok(())
+    }
+
+    // a busy session at its last cells grows a step when the others leave room
+    fn grow(&mut self, i: usize) -> bool {
+        let c = (self.caps[i] + STEP).min(self.most);
+        let others: usize = (0..self.s.len()).filter(|&j| j != i).map(|j| self.caps[j]).sum();
+        if self.total == 0 || c <= self.caps[i] || others + c > self.total {
+            return false;
+        }
+        let mut caps = self.caps.clone();
+        caps[i] = c;
+        self.lay(caps, i)
+            .map_err(|e| eprintln!("q4serve: a session growing: {e}"))
+            .is_ok()
+    }
+
     fn save(&mut self, i: usize) -> Result<(), String> {
         let pos = self.e.position(i);
         let s = &mut self.s[i];
@@ -193,7 +267,7 @@ impl Sched {
         Ok(())
     }
 
-    fn start(&mut self, i: usize, job: Job) {
+    fn start(&mut self, i: usize, job: Job, plan: Option<(Vec<usize>, Vec<usize>)>) {
         let n = job.prompt.len();
         let keep = common(&self.s[i].history, &job.prompt).min(n - 1);
         let from = self.s[i]
@@ -206,6 +280,15 @@ impl Sched {
             Some((pos, id)) => self.e.restore(i, id).map(|_| pos),
             None => self.e.reset(i).map(|_| 0),
         };
+        let r = r.and_then(|pos| match plan {
+            Some((caps, evict)) => {
+                for j in evict {
+                    self.s[j] = Session::default();
+                }
+                self.lay(caps, i).map(|_| pos)
+            }
+            None => Ok(pos),
+        });
         let s = &mut self.s[i];
         match r {
             Ok(pos) => {
@@ -305,7 +388,7 @@ impl Sched {
     fn round(&mut self, ids: &[usize]) {
         let mut go = Vec::new();
         for &i in ids {
-            if self.e.position(i) + DECODE_MAX + 1 > self.e.session_ctx(i).0 {
+            if self.e.position(i) + DECODE_MAX + 1 > self.e.session_ctx(i).0 && !self.grow(i) {
                 self.finish(i, Ok(Stop::MaxTokens));
             } else {
                 go.push(i);
@@ -392,8 +475,10 @@ impl Sched {
 }
 
 /// Runs the engine until every sender of `rx` is gone.
-pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>) {
+/// `total`: above 0, the engine is resizable and its sessions share that many cells (each up to its max_ctx).
+pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, total: usize, stats: Arc<Mutex<Stats>>) {
     let n = e.sessions();
+    let most = e.max_ctx();
     let mut s = Sched {
         e,
         eos,
@@ -403,7 +488,12 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>) {
         read: 0,
         probed: Instant::now() - Duration::from_secs(1),
         ended: 0,
+        total,
+        most,
+        caps: vec![0; n],
+        hot: vec![false; n],
     };
+    s.caps = (0..n).map(|i| s.e.session_ctx(i).0).collect();
     let mut queue: VecDeque<Job> = VecDeque::new();
     let mut seen = u64::MAX; // the jobs ended at the last look for sessions, and the queue's length then
     let mut waiting = 0;
@@ -424,8 +514,21 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, stats: Arc<Mutex<Stats>>) {
         if seen != s.ended || waiting != queue.len() {
             while let Some(job) = queue.front() {
                 let Some(i) = s.pick(&job.prompt) else { break };
+                let plan = match s.total > 0 {
+                    false => None,
+                    true => match s.size_for(i, job.prompt.len(), job.max_tokens) {
+                        Admit::Wait => break,
+                        Admit::Go(caps, evict) => Some((caps, evict)),
+                        Admit::TooLong(most) => {
+                            let job = queue.pop_front().unwrap();
+                            let m = format!("prompt is too long: {} tokens > {most} maximum", job.prompt.len());
+                            let _ = job.tx.send(Gen::Refused(m));
+                            continue;
+                        }
+                    },
+                };
                 let job = queue.pop_front().unwrap();
-                s.start(i, job);
+                s.start(i, job, plan);
             }
             (seen, waiting) = (s.ended, queue.len());
         }
