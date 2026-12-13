@@ -130,7 +130,10 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
   E4M3 scale per 16, E2M1 codes; 144 bytes a cell and kv head instead of 1,024). Attention runs on the fp16 tensor
   cores: chunks of 32 cells are dequantized into shared memory (exact in fp16), queries and probabilities are split
   into fp16 high and low parts, and each (kv head, token group) splits its chunks over the same 40 blocks in every
-  step, so a row's result never depends on the rows beside it (spec decoding and batching stay exact). NVFP4 K/V
+  step, so a row's result never depends on the rows beside it (spec decoding and batching stay exact). A prompt
+  chunk's windows go a row at a time instead, each row over its own picks only, with fp16 queries and probabilities
+  (rounding-level): deep in a context a window's 16 rows pick nearly disjoint groups, so its union is up to 16 times
+  a row's and the union attention computes mostly on cells a row cannot see. NVFP4 K/V
   alone moves llama.cpp's own logits by KL 0.026 against its f16 cache (oracle/long.ids), which is what the engine's
   gate allows for. Past VRAM, each layer keeps a ring of the newest cells and reads older ones from pinned host memory:
   before a step's attention, the union pools only host memory holds are gathered into a VRAM stage with many loads in
