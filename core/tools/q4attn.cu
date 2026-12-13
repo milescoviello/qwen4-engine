@@ -278,6 +278,7 @@ int main() {
     CK(cudaMalloc(&d_O2, 16ull * AH * AD * 4));
     q4::QsaSessions qs;
     qs.sc[0] = s, qs.pooled[0] = d_pooled, qs.kv[0] = kvf;
+    CK(cudaMalloc(&qs.stage, q4::stage_bytes()));
     q4::QsaSessions qr = qs;
     qr.kv[0] = kvr;
     auto kval = [](uint64_t seed, int c, int kvh, int d) {
@@ -502,8 +503,10 @@ int main() {
         for (size_t i = 0; i < base.size(); ++i) pb[i] = f2e(base[i]);
         CK(cudaMemcpy(d_pooled, pb.data(), pb.size(), cudaMemcpyHostToDevice));
     }
-    std::printf("\n%8s %3s %6s %10s %7s %5s %10s %7s %5s\n", "cells", "T", "union", "select us", "GB/s", "%", "attn us",
-                "GB/s", "%");
+    // and the attention with all but the ring's cells in host memory (their pools gathered over PCIe first), as GB/s
+    // gathered
+    std::printf("\n%8s %3s %6s %10s %7s %5s %10s %7s %5s %10s %8s\n", "cells", "T", "union", "select us", "GB/s", "%",
+                "attn us", "GB/s", "%", "host us", "PCIe GB/s");
     for (int cells : {2048, 4096, 65536, 262144, MAXC})
         for (int T : {1, 8, 16}) {
             const int pos = cells - T;
@@ -512,14 +515,18 @@ int main() {
                 q4bench::kernel_us([&](cudaStream_t st) { q4::op_qsa_select(d_iq, qs, d_rows, T, 1, st); });
             int nu = cells / IGROUP + 1;
             if (cells / IGROUP > TOP) CK(cudaMemcpy(&nu, s.u.count, 4, cudaMemcpyDeviceToHost));
-            double at_us = 0;
-            if (cells <= KVC)
+            double at_us = 0, host_us = 0;
+            if (cells <= KVC) {
                 at_us = q4bench::kernel_us(
                     [&](cudaStream_t st) { q4::op_attention(d_qg, qs, d_rows, T, 1, d_P, d_O, st); });
+                host_us = q4bench::kernel_us(
+                    [&](cudaStream_t st) { q4::op_attention(d_qg, qr, d_rows, T, 1, d_P, d_O, st); });
+            }
             const double sel_gbs = cells / IGROUP > TOP ? (double)cells / IGROUP * ID / (sel_us * 1e3) : 0.0;
             const double at_gbs = at_us > 0 ? (double)nu * IGROUP * AKV * KR * 2 / (at_us * 1e3) : 0.0;
-            std::printf("%8d %3d %6d %10.1f %7.1f %5.1f %10.1f %7.1f %5.1f\n", cells, T, nu, sel_us, sel_gbs,
-                        100.0 * sel_gbs / 862.0, at_us, at_gbs, 100.0 * at_gbs / 862.0);
+            const double host_gbs = host_us > 0 ? (double)nu * IGROUP * AKV * KR * 2 / (host_us * 1e3) : 0.0;
+            std::printf("%8d %3d %6d %10.1f %7.1f %5.1f %10.1f %7.1f %5.1f %10.1f %8.1f\n", cells, T, nu, sel_us,
+                        sel_gbs, 100.0 * sel_gbs / 862.0, at_us, at_gbs, 100.0 * at_gbs / 862.0, host_us, host_gbs);
         }
     std::printf("%s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

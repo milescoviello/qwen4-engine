@@ -403,6 +403,39 @@ __device__ __forceinline__ int union_size(const QsaUnion& u, int pos, int T) {
     return (pos + T) / IGROUP <= TOP ? (pos + T) / IGROUP + 1 : *u.count;
 }
 
+// the stage: a session's union entry e at entry r0 * TOP + session + e (its rows' picks, at most TOP a row, and one
+// more for a short context's own pools); an entry is a pool's K cells then its V cells, AKV heads each
+constexpr int SPOOL = 2 * IGROUP * AKV * qsa::KVROW, SENTRIES = MAXQT * TOP + MAXS;
+__device__ __forceinline__ const uint8_t* staged(const QsaSessions& qs, const StepRows* R, int sl, int e, int isv,
+                                                 int c, int kvh) {
+    return qs.stage + (int64_t)(R->r0[sl] * TOP + sl + e) * SPOOL + ((isv * IGROUP + c) * AKV + kvh) * qsa::KVROW;
+}
+// the first cell a window ending at n_all reads from the ring (older ones only the host copy holds); 0 without one
+__device__ __forceinline__ int ring_from(const KvCache& kv, const StepRows* R, int sl, int n_all) {
+    return kv.hk == nullptr ? 0 : n_all + max(MAXQT, R->ahead[sl]) - kv.ring;
+}
+
+// each session's union pools with cells only the host copy holds, copied to the stage at their union entries: a warp
+// a pool (blockIdx.y: the session), many in flight, so PCIe runs near its bandwidth (the attention reads them in
+// chunk-sized bites, a few at a time)
+__global__ void __launch_bounds__(256) k_stage(QsaSessions qs, const StepRows* R) {
+    const int sl = blockIdx.y, T = R->T[sl];
+    const KvCache kv = qs.kv[sl];
+    if (T == 0 || kv.hk == nullptr) return;
+    const int pos = R->pos[sl], n_all = pos + T, nu = union_size(qs.sc[sl].u, pos, T);
+    const bool dense = n_all / IGROUP <= TOP;
+    const int from = ring_from(kv, R, sl, n_all), lane = threadIdx.x & 31;
+    constexpr int W = IGROUP * AKV * qsa::KVROW / 16;  // uint4 of a pool's K (or V)
+    for (int e = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; e < nu; e += (gridDim.x * blockDim.x) >> 5) {
+        const int g = dense ? e : qs.sc[sl].u.pools[e];
+        if (IGROUP * g >= from) continue;
+        const int64_t src = (int64_t)IGROUP * g * AKV * qsa::KVROW;
+        uint4* dst = reinterpret_cast<uint4*>(qs.stage + (int64_t)(R->r0[sl] * TOP + sl + e) * SPOOL);
+        for (int j = lane; j < 2 * W; j += 32)
+            dst[j] = reinterpret_cast<const uint4*>((j < W ? kv.hk : kv.hv) + src)[j % W];
+    }
+}
+
 // Attention over each session's union on the fp16 tensor cores, in chunks of ACH cells (ACP pools). Block (b, kv head,
 // token group; the groups of every session in turn) holds the group's 2 MT tokens x the kv head's 8 q heads as MT row
 // tiles of 16 and takes chunks b, b + ACB, ... (the same split for every step, so a row's result never depends on the
@@ -440,7 +473,7 @@ __global__ void __launch_bounds__(MT * AQ * 32)
     const bool dense = (pos + T) / IGROUP <= TOP;
     // cells from here are still in the ring: a slot holds the newest cell stored in it, and a window may have stored
     // up to MAXQT cells past its end (a cut verify window), a prompt chunk all of its own
-    const int in_ring = kv.hk == nullptr ? 0 : n_all + max(MAXQT, R->ahead[sl]) - kv.ring;
+    const int in_ring = ring_from(kv, R, sl, n_all);
     for (int i = threadIdx.x; i < 256; i += NT) {
         auto level = [](uint32_t code) {
             const uint32_t lv = code & 7u;
@@ -460,9 +493,10 @@ __global__ void __launch_bounds__(MT * AQ * 32)
             const int e = ch * ACP + c / IGROUP;
             const int cell = un < AUNITS && e < nu ? IGROUP * (dense ? e : u.pools[e]) + c % IGROUP : n_all;
             if (cell < n_all) {
-                const bool r = cell >= in_ring;
-                const uint8_t* base = isv ? (r ? kv.v : kv.hv) : (r ? kv.k : kv.hk);
-                const uint8_t* row = base + ((int64_t)(r ? cell % kv.ring : cell) * AKV + kvh) * qsa::KVROW;
+                // the ring's newest cells, the rest from the stage (k_stage copied every pool with an older cell)
+                const uint8_t* row = cell >= in_ring
+                                         ? (isv ? kv.v : kv.k) + ((int64_t)(cell % kv.ring) * AKV + kvh) * qsa::KVROW
+                                         : staged(qs, R, sl, e, isv, c % IGROUP, kvh);
                 rc[x] = *reinterpret_cast<const uint4*>(row + 16 * j);
                 rs2[x] = *reinterpret_cast<const uint16_t*>(row + AD / 2 + 2 * j);
             } else {
@@ -781,9 +815,14 @@ void attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int
     const int nz = (T + TG - 1) / TG + slots - 1;
     k_attn_part<MT><<<dim3(ACB, AKV, nz), MT * AQ * 32, smem, st>>>(qg, qs, rows, part);
 }
+uint64_t stage_bytes() {
+    return (uint64_t)SENTRIES * SPOOL;
+}
 void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, float* part,
                   float* out, cudaStream_t st) {
     if (T < 1 || T > MAXQT || slots < 1 || slots > MAXS) throw std::runtime_error("op_attention: 1 to 16 rows");
+    if (qs.stage == nullptr) throw std::runtime_error("op_attention: no stage");
+    k_stage<<<dim3(SENTRIES / 8 / MAXS + 1, slots), 256, 0, st>>>(qs, rows);
     if (T <= 2)
         attention<1>(qg, qs, rows, T, slots, part, st);
     else if (T <= 4)
