@@ -25,7 +25,7 @@ struct EngineOptions {
     std::vector<int> taps;  // layers whose attention input (the mixed streams) each step copies out, see taps()
 };
 
-/// A table of rows on the device: GGUF row type and bytes per row.
+/// A table of rows the device reads (in mapped pinned host memory): GGUF row type and bytes per row.
 struct DeviceTable {
     const uint8_t* data = nullptr;
     int type = 0;
