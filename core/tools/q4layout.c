@@ -1,8 +1,9 @@
 /* q4layout: sessions resized while they decode. Greedy tokens of session 0 after a long prompt must be the same when,
  * halfway, a second session opens (session 0's VRAM ring shrinks, its newest cells copied back from host memory), when
  * session 0 then shrinks to what it read plus room and session 1 reads a prompt of its own, and when session 1 closes
- * again; a size under what a session read is refused. VRAM rings are capped at 1024 cells, so the copies matter.
- *   q4layout MODEL.gguf PACK VOCAB PROMPT.ids N */
+ * again; a size under what a session read is refused. VRAM rings are capped at 1024 cells, so the copies matter;
+ * with a longer prompt and rings as large as the VRAM allows, a layout's copies cross the host copy's pinned blocks.
+ *   q4layout MODEL.gguf PACK VOCAB PROMPT.ids N [PROMPT_TOKENS (3000) VRAM_CELLS (1024)] */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,20 +42,21 @@ static int decode(q4_engine* e, int s, int32_t* out, int got, int until) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 6) {
-        fprintf(stderr, "usage: q4layout MODEL.gguf PACK VOCAB PROMPT.ids N\n");
+    if (argc != 6 && argc != 8) {
+        fprintf(stderr, "usage: q4layout MODEL.gguf PACK VOCAB PROMPT.ids N [PROMPT_TOKENS VRAM_CELLS]\n");
         return 2;
     }
-    static int32_t base[65536], prompt[65536], a[4096], b[4096], c[4096];
+    const int want = argc == 8 ? atoi(argv[6]) : 3000, vram_cells = argc == 8 ? atoi(argv[7]) : 1024;
+    static int32_t base[65536], prompt[1 << 18], a[4096], b[4096], c[4096];
     const int nb = read_ids(argv[4], base, 65536), n = atoi(argv[5]);
-    if (nb < 8 || n < 8 || n > 4096) return 2;
-    int np = 0; /* the prompt repeated past 3000 tokens */
-    while (np < 3000) {
+    if (nb < 8 || n < 8 || n > 4096 || want < 1 || want > (1 << 18) - nb) return 2;
+    int np = 0; /* the prompt repeated past `want` tokens */
+    while (np < want) {
         memcpy(prompt + np, base, nb * sizeof(int32_t));
         np += nb;
     }
     const int max_ctx = ((np + 3 * n) / 1024 + 2) * 1024;
-    q4_options o = {argv[1], argv[2], argv[3], 2, max_ctx, 1024, 500, 0, 0, 1};
+    q4_options o = {argv[1], argv[2], argv[3], 2, max_ctx, vram_cells, 500, 0, 0, 1};
     q4_engine* e = q4_open(&o, err, sizeof err);
     need(e != NULL, "open");
     const q4_sampling greedy = {0.0f, 1, 1.0f, 1};

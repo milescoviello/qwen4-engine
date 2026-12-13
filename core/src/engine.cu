@@ -222,6 +222,20 @@ struct Engine::Impl {
             host_cells[sl] = e;
         }
     }
+    // cells [lo, hi) from `from` to `to`, each at its own slot or, in a ring of `ring` cells (0: none), at cell % ring;
+    // split where a host copy's pinned blocks meet (each block is registered alone, and a copy may not span two)
+    void copy_cells(uint8_t* to, int ring_to, const uint8_t* from, int ring_from, int lo, int hi, cudaStream_t s) {
+        const size_t rb = (size_t)AKV * qsa::KVROW;
+        while (lo < hi) {
+            int m = std::min(hi - lo, kHostStep - lo % kHostStep);
+            if (ring_to > 0) m = std::min(m, ring_to - lo % ring_to);
+            if (ring_from > 0) m = std::min(m, ring_from - lo % ring_from);
+            const size_t at = (size_t)(ring_to > 0 ? lo % ring_to : lo),
+                         af = (size_t)(ring_from > 0 ? lo % ring_from : lo);
+            ck(cudaMemcpyAsync(to + at * rb, from + af * rb, m * rb, cudaMemcpyDefault, s), "cell copy");
+            lo += m;
+        }
+    }
     // session sl's pinned blocks past the one holding cell keep - 1 given back to the system
     void host_free(int sl, int keep) {
         if (host_cells.empty()) return;
@@ -1149,7 +1163,6 @@ void Engine::layout(const int* cells, const bool* hot) {
         }
     I.caps = c;
     I.place(ring);
-    const size_t rb = (size_t)AKV * qsa::KVROW;
     for (int sl = 0; sl < n; ++sl) {
         const int pos = I.ses[sl].position;
         const size_t g = (size_t)(pos / IGROUP + 1) * ID;
@@ -1157,15 +1170,10 @@ void Engine::layout(const int* cells, const bool* hot) {
         for (size_t il = 0; il < I.L.size() && !pooled[sl].empty(); ++il) {
             if (I.L[il].recr) continue;
             ck(cudaMemcpy(I.qs[il].pooled[sl], pooled[sl].data() + g * k++, g, cudaMemcpyHostToDevice), "layout");
-            // the newest cells back into the ring from the host copy, in at most two runs of slots
+            // the newest cells back into the ring from the host copy
             const KvCache& kv = I.qs[il].kv[sl];
-            for (int lo = std::max(0, pos - (kv.ring - MAXT)); lo < pos;) {
-                const int m = std::min(pos - lo, kv.ring - lo % kv.ring);
-                for (auto [d, hp] : {std::pair{kv.k, kv.hk}, std::pair{kv.v, kv.hv}})
-                    ck(cudaMemcpy(d + (size_t)(lo % kv.ring) * rb, hp + (size_t)lo * rb, m * rb, cudaMemcpyDefault),
-                       "ring refill");
-                lo += m;
-            }
+            for (auto [d, hp] : {std::pair{kv.k, kv.hk}, std::pair{kv.v, kv.hv}})
+                I.copy_cells(d, kv.ring, hp, 0, std::max(0, pos - (kv.ring - MAXT)), pos, I.st);
         }
         I.host_free(sl, c[sl]);
     }
@@ -1254,16 +1262,9 @@ void Engine::restore(int slot, int id) {
     for (auto& q : I.qs) {
         const KvCache& kv = q.kv[slot];
         if (kv.hk == nullptr) continue;
-        const size_t rb = (size_t)AKV * qsa::KVROW;
-        for (int lo = std::max(0, c.position - (kv.ring - MAXT)), hi = std::min(c.position, se.reached - kv.ring);
-             lo < hi;) {
-            const int n = std::min(hi - lo, kv.ring - lo % kv.ring);
-            for (auto [d, h] : {std::pair{kv.k, kv.hk}, std::pair{kv.v, kv.hv}})
-                ck(cudaMemcpyAsync(d + (size_t)(lo % kv.ring) * rb, h + (size_t)lo * rb, n * rb,
-                                   cudaMemcpyDeviceToDevice, I.st),
-                   "ring refill");
-            lo += n;
-        }
+        const int lo = std::max(0, c.position - (kv.ring - MAXT)), hi = std::min(c.position, se.reached - kv.ring);
+        for (auto [d, h] : {std::pair{kv.k, kv.hk}, std::pair{kv.v, kv.hv}})
+            I.copy_cells(d, kv.ring, h, 0, lo, hi, I.st);
     }
     se.position = c.position;
     se.history = c.history;
@@ -1284,7 +1285,6 @@ void Engine::copy_session(int src, int id, int dst) {
     ck(cudaStreamSynchronize(I.st), "copy");
     I.copy_state(dst, c.buf, false);
     I.host_need(dst, P);
-    const size_t rb = (size_t)AKV * qsa::KVROW;
     for (auto& q : I.qs) {
         const KvCache &from = q.kv[src], &to = q.kv[dst];
         if (from.k == nullptr) continue;
@@ -1296,17 +1296,10 @@ void Engine::copy_session(int src, int id, int dst) {
         for (int isv = 0; isv < 2; ++isv) {
             const uint8_t* s = isv ? (from.hv != nullptr ? from.hv : from.v) : (from.hk != nullptr ? from.hk : from.k);
             uint8_t* d = isv ? (to.hv != nullptr ? to.hv : to.v) : (to.hk != nullptr ? to.hk : to.k);
-            ck(cudaMemcpyAsync(d, s, (size_t)P * rb, cudaMemcpyDefault, I.st), "copy");
+            I.copy_cells(d, 0, s, 0, 0, P, I.st);
             if (to.hk == nullptr) continue;
-            // the newest cells into the ring from the host copy, in at most two runs of slots
-            uint8_t* ring = isv ? to.v : to.k;
-            for (int lo = std::max(0, P - (to.ring - MAXT)); lo < P;) {
-                const int m = std::min(P - lo, to.ring - lo % to.ring);
-                ck(cudaMemcpyAsync(ring + (size_t)(lo % to.ring) * rb, d + (size_t)lo * rb, m * rb, cudaMemcpyDefault,
-                                   I.st),
-                   "copy");
-                lo += m;
-            }
+            // the newest cells into the ring from the host copy
+            I.copy_cells(isv ? to.v : to.k, to.ring, d, 0, std::max(0, P - (to.ring - MAXT)), P, I.st);
         }
     }
     Impl::Session& se = I.ses[dst];
