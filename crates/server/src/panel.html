@@ -277,12 +277,14 @@ function bars(reqs) {
 }
 function sessionCard(i, s, max) {
   const c = el("div", "card"), row = el("div", "row");
-  const state = s.busy ? (s.reading > 0 ? "reading " + k(s.reading) : "generating") : "idle";
+  const size = s.cells === undefined ? max : s.cells, closed = size === 0;
+  const state = closed ? "closed" : s.busy ? (s.reading > 0 ? "reading " + k(s.reading) : "generating") : "idle";
   row.append(el("h4", null, "session " + i), el("span", "pill" + (s.busy ? (s.reading > 0 ? " read" : " gen") : ""), state));
   const bar = el("div", "bar"), fill = el("i");
-  fill.style.width = (100 * s.position / max).toFixed(2) + "%"; bar.append(fill);
+  fill.style.width = (closed ? 0 : 100 * s.position / size).toFixed(2) + "%"; bar.append(fill);
+  const vram = s.vram_cells === undefined ? "" : ", " + k(s.vram_cells) + " in VRAM";
   c.append(row, el("div", "big", s.busy && s.reading === 0 ? s.tok_s.toFixed(0) + " tok/s" : k(s.position) + " cells"),
-    bar, el("div", "sub", k(s.position) + " / " + k(max) + " cells" + (s.busy ? ", " + s.generated + " out" : "")));
+    bar, el("div", "sub", k(s.position) + " / " + k(size) + " cells" + vram + (s.busy ? ", " + s.generated + " out" : "")));
   return c;
 }
 async function poll() {

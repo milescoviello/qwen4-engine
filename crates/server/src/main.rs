@@ -2,6 +2,8 @@
 //! Configuration from the environment: Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB (the files), Q4_PORT (8092), Q4_SESSIONS (4),
 //! Q4_CTX (cells a session, 262144), Q4_AUX_CTX (above 0: the cells of each session after the first instead, short
 //! sessions that side requests take), Q4_AUX_VRAM_CELLS (the most K/V cells each of those keeps in VRAM; 0: no limit),
+//! Q4_TOTAL_CTX (above 0: sessions sized as they are used, sharing that many cells, each up to Q4_CTX; a session past
+//! its fair share when the others need theirs gets the prompt-too-long error, so the client compacts),
 //! Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
 //! (VRAM left free once loaded, by fewer VRAM cells if needed: the desktop needs room to wake its screens; 500),
 //! Q4_MODEL_NAME, Q4_HOST (the address it listens on, 127.0.0.1; 0.0.0.0 for every interface the firewall lets
@@ -14,6 +16,7 @@ mod blocks;
 mod out;
 mod panel;
 mod sched;
+mod sizes;
 
 use std::convert::Infallible;
 use std::sync::{mpsc, Arc, Mutex};
@@ -144,6 +147,18 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
             "the engine is not running",
         );
     }
+    // the scheduler's first word (the job started, or it does not fit beside the other sessions) before replying
+    let first = match rx.recv().await {
+        Some(sched::Gen::Refused(m)) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &m),
+        Some(g) => g,
+        None => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "the engine stopped",
+            )
+        }
+    };
     let mut parser = out::Parser::new(a.marks, req.effort != Effort::Off, req.schemas.clone(), s);
     let id = format!("msg_{s:016x}");
     let model = if req.model.is_empty() {
@@ -167,7 +182,11 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
             let etx = etx.clone();
             async move { etx.send(Ok(ev)).await.is_ok() }
         };
-        while let Some(g) = rx.recv().await {
+        let mut first = Some(first);
+        while let Some(g) = match first.take() {
+            Some(g) => Some(g),
+            None => rx.recv().await,
+        } {
             let mut evs = Vec::new();
             match g {
                 sched::Gen::Start {
@@ -197,7 +216,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                     parser.finish(&mut evs);
                     (done, ended, rounds) = (Ok(stop), true, r);
                 }
-                sched::Gen::Error(e) => (done, ended) = (Err(e), true),
+                sched::Gen::Error(e) | sched::Gen::Refused(e) => (done, ended) = (Err(e), true),
             }
             for ev in evs {
                 for (name, v) in blocks.sse(ev) {
@@ -299,6 +318,7 @@ async fn main() {
     let vram: usize = env("Q4_VRAM_CELLS", "0").parse().expect("Q4_VRAM_CELLS: cells");
     let aux_ctx: usize = env("Q4_AUX_CTX", "0").parse().expect("Q4_AUX_CTX: cells");
     let aux_vram: usize = env("Q4_AUX_VRAM_CELLS", "0").parse().expect("Q4_AUX_VRAM_CELLS: cells");
+    let total: usize = env("Q4_TOTAL_CTX", "0").parse().expect("Q4_TOTAL_CTX: cells");
     let vram_free: usize = env("Q4_VRAM_FREE_MIB", "500").parse().expect("Q4_VRAM_FREE_MIB: MiB");
     let tok = Tokenizer::from_gguf(&model).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
@@ -321,6 +341,7 @@ async fn main() {
         vram_free_mib: vram_free,
         aux_ctx,
         aux_vram,
+        resizable: total > 0,
     };
     let engine = q4sys::Engine::open(&cfg).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
@@ -333,15 +354,19 @@ async fn main() {
             format!("{cells} cells ({vram} in VRAM)")
         })
         .collect();
-    eprintln!(
-        "q4serve: sessions of {}, {vram_free} MiB of VRAM kept free",
-        sizes.join(", ")
-    );
+    if total > 0 {
+        eprintln!("q4serve: {sessions} sessions sized as used, {total} cells shared, each up to {max_ctx}");
+    } else {
+        eprintln!(
+            "q4serve: sessions of {}, {vram_free} MiB of VRAM kept free",
+            sizes.join(", ")
+        );
+    }
     let stats = Arc::new(Mutex::new(sched::Stats::default()));
     let (jtx, jrx) = mpsc::channel();
     let eos = tok.eos as i32;
     let st = stats.clone();
-    std::thread::spawn(move || sched::run(engine, jrx, eos, st));
+    std::thread::spawn(move || sched::run(engine, jrx, eos, total, st));
     let app = Arc::new(App {
         jobs: Mutex::new(jtx),
         tok,

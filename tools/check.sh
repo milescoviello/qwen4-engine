@@ -57,6 +57,8 @@ must_pass core/build/q4sample
 must_fail core/build/q4sample
 must_pass core/build/q4capi "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128
 must_fail core/build/q4capi "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128
+must_pass core/build/q4layout "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 256
+must_fail core/build/q4layout "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 256
 must_pass env Q4_SESSIONS=4 core/build/q4spec "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128
 must_fail env Q4_SESSIONS=4 core/build/q4spec "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128
 must_fail core/build/q4engine "$Q4_MODEL" oracle/p32.ids "$ORACLE" 8

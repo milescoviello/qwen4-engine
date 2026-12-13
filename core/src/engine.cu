@@ -95,23 +95,70 @@ struct Engine::Impl {
         std::vector<int32_t> history;
     };
     std::vector<Session> ses;
-    // with host K/V: the cells of each session pinned so far (the copies are reserved for max_ctx cells but pinned a
-    // step of cells at a time as the session grows, so a short session leaves the RAM to the page cache)
+    // with host K/V: the cells of each session pinned so far, in blocks of kHostStep (the copies have address space
+    // for the most cells a session may hold but are pinned a block at a time as the session grows, so a short session
+    // leaves the RAM to the page cache, and a session that shrinks gives it back)
     std::vector<int> host_cells;
     static constexpr int kHostStep = 1 << 16;  // cells (a whole number of 4 KB pages of K/V rows)
-    uint8_t* kv_mem = nullptr;                 // the VRAM of every ring
-    uint32_t* hits = nullptr;                  // tokens routed to each (layer, expert) since load
-    // the cells session sl holds
-    int cap(int sl) const { return sl > 0 && opt.aux_ctx > 0 ? opt.aux_ctx : opt.max_ctx; }
-    // every QSA layer's K/V of each session: ring[sl] cells in VRAM (the newest), all of its cells in pinned host
-    // memory when that is fewer (reserved here, pinned by host_need)
-    void alloc_kv(const std::vector<int>& ring) {
-        size_t cells = 0;
+    // the sessions' VRAM, one allocation: each open session's selection scratch, pooled keys and K/V ring
+    uint8_t* smem = nullptr;
+    std::vector<int> caps;     // the cells each session holds (0: closed)
+    bool resizable = false;    // sizes set by layout(), every cell also in host memory
+    uint64_t budget = 0;       // VRAM for the sessions' memory (fit_vram)
+    int vram_most = 0;         // the most K/V cells a session keeps in VRAM (fit_vram)
+    uint32_t* hits = nullptr;  // tokens routed to each (layer, expert) since load
+    int cap(int sl) const { return caps[sl]; }
+    static size_t up256(size_t n) { return (n + 255) / 256 * 256; }
+    size_t qsa_layers() const {
+        size_t n = 0;
+        for (const auto& l : L) n += l.recr ? 0 : 1;
+        return n;
+    }
+    // VRAM a session of `cells` takes besides its K/V: its selection scratch and every QSA layer's pooled keys
+    size_t fixed_bytes(int cells) const {
+        return cells == 0 ? 0 : qsa_scratch_bytes(cells) + qsa_layers() * up256((size_t)(cells / IGROUP + 1) * ID);
+    }
+    size_t ring_bytes(int ring) const { return qsa_layers() * 2 * up256((size_t)ring * AKV * qsa::KVROW); }
+    // each session's VRAM K/V cells for sizes `cells` within the budget: the sessions with hot set as evenly as their
+    // sizes allow (the smallest wants first, each up to an even share of what is left), the others the fewest
+    std::vector<int> rings(const std::vector<int>& cells, const std::vector<char>& hot) const {
+        const int n = opt.slots;
+        int64_t room = (int64_t)budget;
+        for (int sl = 0; sl < n; ++sl) room -= (int64_t)(fixed_bytes(cells[sl]) + (cells[sl] > 0 ? ring_bytes(1) : 0));
+        const int64_t per = (int64_t)(qsa_layers() * 2 * AKV * qsa::KVROW);
+        room = std::max<int64_t>(room, 0) / per;
+        std::vector<int> want(n), ring(n), order(n);
+        for (int sl = 0; sl < n; ++sl) {
+            const int least = std::min(cells[sl], Engine::kMinVramCells);
+            want[sl] = hot[sl] ? std::min(cells[sl], vram_most) : least;
+            if (sl > 0 && opt.aux_vram > 0) want[sl] = std::max(least, std::min(want[sl], opt.aux_vram));
+            order[sl] = sl;
+        }
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return want[a] < want[b]; });
+        for (int k = 0; k < n; ++k) {
+            const int sl = order[k];
+            ring[sl] = (int)std::min<int64_t>(want[sl], room / (n - k));
+            room -= ring[sl];
+            if (ring[sl] < std::min(cells[sl], Engine::kMinVramCells))
+                throw std::runtime_error("engine: no room for the K/V with " + std::to_string(keep_free_mib) +
+                                         " MiB of VRAM kept free");
+        }
+        return ring;
+    }
+    int keep_free_mib = 0;
+    // the sessions' VRAM for their sizes caps and K/V rings `ring`, zeroed; host copies of the sessions with fewer
+    // VRAM cells than cells (all open ones when resizable), their address space reserved here and pinned by host_need
+    void place(const std::vector<int>& ring) {
+        size_t total = 0;
+        for (int sl = 0; sl < opt.slots; ++sl) total += caps[sl] > 0 ? fixed_bytes(caps[sl]) + ring_bytes(ring[sl]) : 0;
+        smem = total > 0 ? dalloc<uint8_t>(total) : nullptr;
+        uint8_t* at = smem;
         for (int sl = 0; sl < opt.slots; ++sl) {
+            const bool open = caps[sl] > 0, host = open && (resizable || ring[sl] < caps[sl]);
             // a prompt chunk stores all its cells before its windows' attention reads them
-            if (ring[sl] < cap(sl) && ring[sl] < kChunk + 2 * MAXT)
+            if (open && ring[sl] < caps[sl] && ring[sl] < kChunk + 2 * MAXT)
                 throw std::runtime_error("engine: VRAM cells under a prompt chunk");
-            if (ring[sl] < cap(sl) && host_cells.empty()) {
+            if (host && host_cells.empty()) {
                 int dev = 0, direct = 0;
                 ck(cudaGetDevice(&dev), "device");
                 ck(cudaDeviceGetAttribute(&direct, cudaDevAttrCanUseHostPointerForRegisteredMem, dev), "device");
@@ -119,53 +166,91 @@ struct Engine::Impl {
                     throw std::runtime_error("engine: host K/V needs a device that reads registered host memory");
                 host_cells.assign(opt.slots, 0);
             }
-            cells += ring[sl];
-        }
-        // one allocation for all of them: cudaMalloc rounds each up to whole 2 MiB pages
-        size_t layers = 0;
-        for (const auto& l : L) layers += l.recr ? 0 : 1;
-        kv_mem = dalloc<uint8_t>(layers * 2 * cells * AKV * qsa::KVROW);
-        uint8_t* at = kv_mem;
-        for (size_t il = 0; il < L.size(); ++il)
-            for (int sl = 0; sl < opt.slots && !L[il].recr; ++sl) {
-                KvCache& c = qs[il].kv[sl];
-                const size_t half = (size_t)ring[sl] * AKV * qsa::KVROW;
-                c.ring = ring[sl];
-                c.k = at;
-                c.v = at + half;
-                at += 2 * half;
-                if (ring[sl] < cap(sl) && c.hk == nullptr) {
-                    // address space for every cell (the device reads them at their host addresses)
-                    const size_t bytes = (size_t)cap(sl) * AKV * qsa::KVROW;
-                    for (uint8_t** hp : {&c.hk, &c.hv}) {
-                        void* h = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
-                                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-                        if (h == MAP_FAILED) throw std::runtime_error("engine: no address space for the host K/V");
-                        *hp = static_cast<uint8_t*>(h);
-                    }
-                }
-                if (ring[sl] >= cap(sl)) drop_host_kv(il, sl);
+            QsaScratch sc{};
+            if (open) {
+                sc = qsa_place(caps[sl], at);
+                at += qsa_scratch_bytes(caps[sl]);
             }
+            for (size_t il = 0; il < L.size(); ++il) {
+                if (L[il].recr) continue;
+                QsaSessions& q = qs[il];
+                q.sc[sl] = sc;
+                q.pooled[sl] = open ? at : nullptr;
+                at += open ? up256((size_t)(caps[sl] / IGROUP + 1) * ID) : 0;
+                KvCache& c = q.kv[sl];
+                const size_t half = open ? up256((size_t)ring[sl] * AKV * qsa::KVROW) : 0;
+                c.ring = open ? ring[sl] : 0;
+                c.k = open ? at : nullptr;
+                c.v = open ? at + half : nullptr;
+                at += 2 * half;
+                if (host) map_host(c);
+                if (open && !host) unmap_host(c);
+            }
+        }
     }
-    // session sl's cells of layer il all fit in VRAM: no host copies (their address space given back)
-    void drop_host_kv(size_t il, int sl) {
-        const size_t bytes = (size_t)cap(sl) * AKV * qsa::KVROW;
-        for (uint8_t** hp : {&qs[il].kv[sl].hk, &qs[il].kv[sl].hv})
+    // the most cells any session may hold
+    int span() const { return std::max(opt.max_ctx, opt.aux_ctx); }
+    // address space for every cell a session may hold (the device reads them at their host addresses)
+    void map_host(KvCache& c) const {
+        if (c.hk != nullptr) return;
+        const size_t bytes = (size_t)span() * AKV * qsa::KVROW;
+        for (uint8_t** hp : {&c.hk, &c.hv}) {
+            void* h = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (h == MAP_FAILED) throw std::runtime_error("engine: no address space for the host K/V");
+            *hp = static_cast<uint8_t*>(h);
+        }
+    }
+    // all of a session's cells in VRAM, before its first step: no host copies (their address space given back)
+    void unmap_host(KvCache& c) const {
+        for (uint8_t** hp : {&c.hk, &c.hv})
             if (*hp != nullptr) {
-                munmap(*hp, bytes);
+                munmap(*hp, (size_t)span() * AKV * qsa::KVROW);
                 *hp = nullptr;
             }
     }
     void host_need(int sl, int cells) {
-        if (host_cells.empty() || cells <= host_cells[sl]) return;
-        const int to = std::min(cap(sl), (cells + kHostStep - 1) / kHostStep * kHostStep);
-        const size_t rb = (size_t)AKV * qsa::KVROW, a = (size_t)host_cells[sl] * rb,
-                     n = (size_t)(to - host_cells[sl]) * rb;
-        for (auto& q : qs)
-            if (q.kv[sl].hk != nullptr)
-                for (uint8_t* h : {q.kv[sl].hk, q.kv[sl].hv})
-                    ck(cudaHostRegister(h + a, n, cudaHostRegisterMapped), "pinned K/V");
-        host_cells[sl] = to;
+        if (host_cells.empty()) return;
+        const size_t rb = (size_t)AKV * qsa::KVROW;
+        while (host_cells[sl] < cells) {
+            const int b = host_cells[sl], e = std::min(span(), b + kHostStep);
+            for (auto& q : qs)
+                if (q.kv[sl].hk != nullptr)
+                    for (uint8_t* h : {q.kv[sl].hk, q.kv[sl].hv})
+                        ck(cudaHostRegister(h + b * rb, (size_t)(e - b) * rb, cudaHostRegisterMapped), "pinned K/V");
+            host_cells[sl] = e;
+        }
+    }
+    // session sl's pinned blocks past the one holding cell keep - 1 given back to the system
+    void host_free(int sl, int keep) {
+        if (host_cells.empty()) return;
+        const size_t rb = (size_t)AKV * qsa::KVROW;
+        const int to = (keep + kHostStep - 1) / kHostStep * kHostStep;
+        while (host_cells[sl] > to) {
+            const int b = (host_cells[sl] - 1) / kHostStep * kHostStep;
+            for (auto& q : qs)
+                if (q.kv[sl].hk != nullptr)
+                    for (uint8_t* h : {q.kv[sl].hk, q.kv[sl].hv}) {
+                        ck(cudaHostUnregister(h + b * rb), "unpin K/V");
+                        madvise(h + b * rb, (size_t)(host_cells[sl] - b) * rb, MADV_DONTNEED);
+                    }
+            host_cells[sl] = b;
+        }
+    }
+    void drop_graphs() {
+        for (auto& by_mode : graphs)
+            for (auto& by_part : by_mode)
+                for (auto& g : by_part)
+                    if (g != nullptr) {
+                        cudaGraphExecDestroy(g);
+                        g = nullptr;
+                    }
+        for (auto& g : chunk_graph)
+            if (g != nullptr) {
+                cudaGraphExecDestroy(g);
+                g = nullptr;
+            }
+        if (commit_graph != nullptr) cudaGraphExecDestroy(commit_graph);
+        commit_graph = nullptr;
     }
     // a checkpoint's recurrent states (about 63 MiB) in pinned host memory, not in the VRAM kept free; the buffers of
     // dropped ones are kept for the next (pinning them is slow)
@@ -947,9 +1032,10 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.xb_f = dalloc<uint4>(Impl::CW * bact_bytes(NE) / 16);
     I.rows_all = dalloc<StepRows>(1);
     I.hcc = hc_chunk_alloc(kChunk);
-    std::vector<QsaScratch> sc;
     if (o.aux_ctx < 0 || o.aux_vram < 0) throw std::runtime_error("engine: aux_ctx and aux_vram are cells, 0 or more");
-    for (int sl = 0; sl < o.slots; ++sl) sc.push_back(qsa_alloc(I.cap(sl)));
+    I.resizable = o.resizable;
+    I.caps.assign(o.slots, o.resizable ? 0 : o.max_ctx);
+    for (int sl = 1; sl < o.slots && !o.resizable && o.aux_ctx > 0; ++sl) I.caps[sl] = o.aux_ctx;
     for (int il = 0; il < 40; ++il) {
         const bool r = I.L[il].recr;
         I.qkvz.push_back(r ? dalloc<float>(MAXT * QKVZ) : nullptr);
@@ -958,11 +1044,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         I.conv_state.push_back(r ? dalloc<float>((size_t)o.slots * 3 * QKV) : nullptr);
         I.S.push_back(r ? dalloc<float>((size_t)o.slots * VH * HD * HD) : nullptr);
         QsaSessions q;
-        for (int sl = 0; sl < o.slots && !r; ++sl) {
-            q.sc[sl] = sc[sl];
-            q.pooled[sl] = dalloc<uint8_t>((size_t)(I.cap(sl) / IGROUP + 1) * ID);
-            q.ring[sl] = dalloc<float>((size_t)qsa::RING * ID);
-        }
+        for (int sl = 0; sl < o.slots && !r; ++sl) q.ring[sl] = dalloc<float>((size_t)qsa::RING * ID);
         I.qs.push_back(q);
     }
     std::vector<int> ring(o.slots);
@@ -970,40 +1052,86 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         ring[sl] = std::min(I.cap(sl), o.vram_cells > 0 ? o.vram_cells : I.cap(sl));
         if (sl > 0 && o.aux_vram > 0) ring[sl] = std::min(ring[sl], o.aux_vram);
     }
-    I.alloc_kv(ring);
+    I.place(ring);
 }
 
 void Engine::fit_vram(uint64_t keep_free, int up_to) {
     Impl& I = *p_;
     for (const auto& se : I.ses)
         if (se.reached > 0) throw std::runtime_error("engine: fit_vram before the first step");
-    int layers = 0;
-    for (const auto& l : I.L) layers += l.recr ? 0 : 1;
-    ck(cudaFree(I.kv_mem), "free");
-    I.kv_mem = nullptr;
+    ck(cudaFree(I.smem), "free");
+    I.smem = nullptr;
     size_t fr = 0, total = 0;
     ck(cudaMemGetInfo(&fr, &total), "memory");
-    const uint64_t per = (uint64_t)layers * 2 * AKV * qsa::KVROW;  // VRAM a cell of a session takes
-    const uint64_t keep = keep_free + (2u << 20);                  // and the allocation's last page
-    int64_t room = fr > keep ? (int64_t)((fr - keep) / per) : 0;
-    // as evenly as the sessions' sizes allow: the smallest wants first, each up to an even share of what is left
+    const uint64_t keep = keep_free + (2u << 20);  // and the allocation's last page
+    I.budget = fr > keep ? fr - keep : 0;
+    I.keep_free_mib = (int)(keep_free >> 20);
+    I.vram_most = up_to;
+    I.place(I.rings(I.caps, std::vector<char>(I.opt.slots, 1)));
+}
+void Engine::layout(const int* cells, const bool* hot) {
+    Impl& I = *p_;
     const int n = I.opt.slots;
-    std::vector<int> want(n), ring(n), order(n);
+    if (!I.resizable) throw std::runtime_error("engine: layout() needs a resizable engine");
+    if (I.budget == 0) throw std::runtime_error("engine: fit_vram before layout()");
+    if (I.mode == Recur::Verify) throw std::runtime_error("engine: accept() before a layout");
+    std::vector<int> c(cells, cells + n);
+    std::vector<char> h(hot, hot + n);
+    for (int sl = 0; sl < n; ++sl)
+        if (c[sl] < 0 || c[sl] > I.opt.max_ctx || (c[sl] > 0 && I.ses[sl].position > c[sl]))
+            throw std::runtime_error("engine: a session's size is 0 to max_ctx cells and holds what it read");
+    const std::vector<int> ring = I.rings(c, h);  // before anything changes: it may find no room
+    ck(cudaDeviceSynchronize(), "layout");
+    // the pooled keys each kept session wrote, through host memory
+    const size_t nl = I.qsa_layers();
+    std::vector<std::vector<uint8_t>> pooled(n);
     for (int sl = 0; sl < n; ++sl) {
-        want[sl] = std::min(I.cap(sl), up_to);
-        if (sl > 0 && I.opt.aux_vram > 0) want[sl] = std::min(want[sl], I.opt.aux_vram);
-        order[sl] = sl;
+        const int pos = I.ses[sl].position;
+        if (c[sl] == 0 || I.caps[sl] == 0 || pos == 0) continue;
+        const size_t g = (size_t)(pos / IGROUP + 1) * ID;
+        pooled[sl].resize(nl * g);
+        size_t k = 0;
+        for (size_t il = 0; il < I.L.size(); ++il)
+            if (!I.L[il].recr)
+                ck(cudaMemcpy(pooled[sl].data() + g * k++, I.qs[il].pooled[sl], g, cudaMemcpyDeviceToHost), "layout");
     }
-    std::sort(order.begin(), order.end(), [&](int a, int b) { return want[a] < want[b]; });
-    for (int k = 0; k < n; ++k) {
-        const int sl = order[k];
-        ring[sl] = (int)std::min<int64_t>(want[sl], room / (n - k));
-        room -= ring[sl];
-        if (ring[sl] < I.cap(sl) && ring[sl] < kMinVramCells)
-            throw std::runtime_error("engine: no room for the K/V with " + std::to_string(keep_free >> 20) +
-                                     " MiB of VRAM kept free");
+    for (int sl = 0; sl < n; ++sl) {
+        if (c[sl] == 0 && I.caps[sl] > 0) reset(sl);
+        // the ring holds nothing past the position: a checkpoint further on would miss its cells
+        for (auto it = I.ckpt.begin(); it != I.ckpt.end();)
+            if (it->first.first == sl && it->second.position > I.ses[sl].position) {
+                I.spare_ckpt.push_back(it->second.buf);
+                it = I.ckpt.erase(it);
+            } else {
+                ++it;
+            }
+        I.ses[sl].reached = I.ses[sl].position;
     }
-    I.alloc_kv(ring);
+    ck(cudaFree(I.smem), "free");
+    I.smem = nullptr;
+    I.drop_graphs();
+    I.caps = c;
+    I.place(ring);
+    const size_t rb = (size_t)AKV * qsa::KVROW;
+    for (int sl = 0; sl < n; ++sl) {
+        const int pos = I.ses[sl].position;
+        const size_t g = (size_t)(pos / IGROUP + 1) * ID;
+        size_t k = 0;
+        for (size_t il = 0; il < I.L.size() && !pooled[sl].empty(); ++il) {
+            if (I.L[il].recr) continue;
+            ck(cudaMemcpy(I.qs[il].pooled[sl], pooled[sl].data() + g * k++, g, cudaMemcpyHostToDevice), "layout");
+            // the newest cells back into the ring from the host copy, in at most two runs of slots
+            const KvCache& kv = I.qs[il].kv[sl];
+            for (int lo = std::max(0, pos - (kv.ring - MAXT)); lo < pos;) {
+                const int m = std::min(pos - lo, kv.ring - lo % kv.ring);
+                for (auto [d, hp] : {std::pair{kv.k, kv.hk}, std::pair{kv.v, kv.hv}})
+                    ck(cudaMemcpy(d + (size_t)(lo % kv.ring) * rb, hp + (size_t)lo * rb, m * rb, cudaMemcpyDefault),
+                       "ring refill");
+                lo += m;
+            }
+        }
+        I.host_free(sl, c[sl]);
+    }
 }
 std::vector<uint32_t> Engine::expert_hits() const {
     std::vector<uint32_t> h((size_t)p_->L.size() * kExperts);

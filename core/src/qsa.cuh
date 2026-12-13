@@ -38,6 +38,10 @@ struct QsaScratch {
     QsaUnion u{};
 };
 QsaScratch qsa_alloc(int max_cells);
+/// The bytes of a session's scratch for caches of up to max_cells cells, and the scratch placed at `at` (zeroed, that
+/// many bytes, 256-byte aligned).
+size_t qsa_scratch_bytes(int max_cells);
+QsaScratch qsa_place(int max_cells, uint8_t* at);
 
 /// A layer's NVFP4 K and V for a session. Cell c is at slot c % ring of k and v (device memory). With hk / hv (device
 /// pointers to mapped pinned host memory holding every cell) the ring keeps only the newest cells: a window ending at

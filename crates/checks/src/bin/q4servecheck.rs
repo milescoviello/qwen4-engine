@@ -2,7 +2,10 @@
 //! the Anthropic Messages API it serves. Greedy replies are the same streamed and not, repeated (from the cache), and
 //! four at once in batched sessions; a side request between two turns of a conversation leaves the conversation's
 //! cache alone; a tool call comes back as a typed tool_use block; a client that goes away frees its session; the
-//! panel's page, its request record and its chats on disk work; the log holds no message text.
+//! panel's page, its request record and its chats on disk work; the log holds no message text. Then a server of
+//! resizable sessions (four of up to 8192 cells sharing 16384): three long conversations fit, the third taking an
+//! older one's cells; a prompt past its fair share gets the API's prompt-too-long error; the sizes never add up past
+//! the total.
 //!   q4servecheck Q4SERVE   (with Q4_MODEL, Q4_DF2 and Q4_DF2_VOCAB set)
 
 use std::io::{BufRead, BufReader};
@@ -24,7 +27,7 @@ struct Server {
 }
 
 impl Server {
-    fn start(binary: &str) -> Server {
+    fn start(binary: &str, env: &[(&str, &str)]) -> Server {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -34,10 +37,7 @@ impl Server {
         std::fs::create_dir_all(&chats).unwrap();
         let mut proc = Command::new(binary)
             .env("Q4_PORT", port.to_string())
-            .env("Q4_SESSIONS", "4")
-            .env("Q4_CTX", "65536")
-            .env("Q4_AUX_CTX", "16384")
-            .env("Q4_AUX_VRAM_CELLS", "2048")
+            .envs(env.iter().copied())
             .env("Q4_CHATS", &chats)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -286,6 +286,38 @@ fn run(srv: &Server) {
     );
 }
 
+impl Server {
+    fn stop(&mut self) {
+        let _ = self.proc.kill();
+        let _ = self.proc.wait();
+        let _ = std::fs::remove_dir_all(&self.chats);
+    }
+}
+
+fn run_resizable(srv: &Server) {
+    let long = |w: &str, n: usize| greedy(&format!("{}Reply with one word.", w.repeat(n)), 16);
+    for (k, w) in ["apple ", "river ", "stone "].iter().enumerate() {
+        let (st, r) = srv.post("/v1/messages", &long(w, 2800));
+        check(&format!("long conversation {} of 3", k + 1), st == 200, || {
+            r.to_string()
+        });
+        let st = srv.get("/v1/status");
+        let cells: u64 = (0..4).map(|i| st["sessions"][i]["cells"].as_u64().unwrap_or(0)).sum();
+        check("the sessions' sizes within the total", cells <= 16384, || {
+            st["sessions"].to_string()
+        });
+    }
+    let (st, r) = srv.post("/v1/messages", &long("cloud ", 7000));
+    let m = r["error"]["message"].as_str().unwrap_or("");
+    check(
+        "a prompt past its fair share: prompt is too long",
+        st == 400 && m.starts_with("prompt is too long: ") && m.ends_with(" maximum"),
+        || format!("{st} {r}"),
+    );
+    let (st, r) = srv.post("/v1/messages", &long("apple ", 2800));
+    check("the first conversation again", st == 200, || r.to_string());
+}
+
 fn json_stream(body: &Value) -> Value {
     let mut b = body.clone();
     b["stream"] = json!(true);
@@ -296,10 +328,18 @@ fn main() {
     let binary = std::env::args()
         .nth(1)
         .unwrap_or_else(|| fail("usage", "q4servecheck Q4SERVE"));
-    let mut srv = Server::start(&binary);
+    let fixed = [
+        ("Q4_SESSIONS", "4"),
+        ("Q4_CTX", "65536"),
+        ("Q4_AUX_CTX", "16384"),
+        ("Q4_AUX_VRAM_CELLS", "2048"),
+    ];
+    let mut srv = Server::start(&binary, &fixed);
     run(&srv);
-    let _ = srv.proc.kill();
-    let _ = srv.proc.wait();
-    let _ = std::fs::remove_dir_all(&srv.chats);
+    srv.stop();
+    let resizable = [("Q4_SESSIONS", "4"), ("Q4_CTX", "8192"), ("Q4_TOTAL_CTX", "16384")];
+    let mut srv = Server::start(&binary, &resizable);
+    run_resizable(&srv);
+    srv.stop();
     println!("serve_check: ok");
 }

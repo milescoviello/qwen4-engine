@@ -13,6 +13,7 @@ struct Options {
     vram_free_mib: c_int,
     aux_ctx: c_int,
     aux_vram: c_int,
+    resizable: c_int,
 }
 
 /// How a session samples: temperature 0 is greedy; top_k 1 to 32.
@@ -64,6 +65,7 @@ extern "C" {
     fn q4_save(e: *mut RawEngine, s: c_int, id: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_restore(e: *mut RawEngine, s: c_int, id: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_reset(e: *mut RawEngine, s: c_int, err: *mut c_char, len: usize) -> c_int;
+    fn q4_layout(e: *mut RawEngine, cells: *const c_int, hot: *const c_int, err: *mut c_char, len: usize) -> c_int;
 }
 
 pub struct Engine {
@@ -87,6 +89,8 @@ pub struct Config<'a> {
     /// cells each of those keeps in VRAM.
     pub aux_ctx: usize,
     pub aux_vram: usize,
+    /// Sessions sized at runtime by `layout`, each up to max_ctx (needs vram_free_mib).
+    pub resizable: bool,
 }
 
 const ERR: usize = 512;
@@ -122,6 +126,7 @@ impl Engine {
             vram_free_mib: c.vram_free_mib as c_int,
             aux_ctx: c.aux_ctx as c_int,
             aux_vram: c.aux_vram as c_int,
+            resizable: c.resizable as c_int,
         };
         let mut buf = [0u8; ERR];
         // SAFETY: the strings outlive the call; buf has ERR bytes.
@@ -230,6 +235,18 @@ impl Engine {
     pub fn reset(&mut self, session: usize) -> Result<(), String> {
         // SAFETY: p is a live engine; the error buffer is ERR bytes.
         call(|e| unsafe { q4_reset(self.p, session as c_int, e, ERR) })
+    }
+    /// Resizable engines: session i holds up to cells[i] cells (0: closed and reset); the VRAM K/V goes to the
+    /// sessions with hot[i]. One entry a session.
+    pub fn layout(&mut self, cells: &[usize], hot: &[bool]) -> Result<(), String> {
+        let n = self.sessions();
+        if cells.len() != n || hot.len() != n {
+            return Err(format!("layout: {n} sessions"));
+        }
+        let c: Vec<c_int> = cells.iter().map(|&x| x as c_int).collect();
+        let h: Vec<c_int> = hot.iter().map(|&x| x as c_int).collect();
+        // SAFETY: p is a live engine; c and h hold one entry per session; the error buffer is ERR bytes.
+        call(|e| unsafe { q4_layout(self.p, c.as_ptr(), h.as_ptr(), e, ERR) })
     }
 }
 

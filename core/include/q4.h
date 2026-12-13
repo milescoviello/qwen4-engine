@@ -23,6 +23,7 @@ typedef struct {
     int vram_free_mib;       /* VRAM left free once loaded, by fewer VRAM cells if needed (0: no limit) */
     int aux_ctx;             /* above 0: the cells of each session after the first (short sessions for side requests) */
     int aux_vram;            /* above 0: the most K/V cells each of those keeps in VRAM */
+    int resizable;           /* nonzero: sessions sized by q4_layout, each up to max_ctx (needs vram_free_mib) */
 } q4_options;
 
 typedef struct {
@@ -64,6 +65,10 @@ int q4_decode(q4_engine* e, const int* sessions, int n, const q4_sampling* s, in
 /* Checkpoint id of a session at its position (its pending token included); restore puts it back there. */
 int q4_save(q4_engine* e, int session, int id, char* err, size_t err_len);
 int q4_restore(q4_engine* e, int session, int id, char* err, size_t err_len);
+/* With q4_options.resizable: session s holds up to cells[s] cells from now on (0: closed and reset), and the VRAM K/V
+ * goes to the sessions with hot[s] nonzero, as evenly as their sizes allow; a session keeps what it read and may not
+ * have read past its new size. Between rounds; costs a copy of the sessions' newest cells into VRAM. */
+int q4_layout(q4_engine* e, const int* cells, const int* hot, char* err, size_t err_len);
 /* A session back to position 0, its checkpoints dropped. */
 int q4_reset(q4_engine* e, int session, char* err, size_t err_len);
 

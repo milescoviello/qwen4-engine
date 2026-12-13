@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "mma.cuh"
 #include "ops.cuh"
@@ -704,19 +705,41 @@ void score(const float* iq, const QsaSessions& qs, const StepRows* rows, int slo
 
 }  // namespace
 
-QsaScratch qsa_alloc(int max_cells) {
+namespace {
+// the scratch's arrays for caches of up to max_cells cells, each from 256 bytes on; with `at`, placed there
+size_t qsa_lay(int max_cells, uint8_t* at, QsaScratch* s) {
+    const size_t ld = max_cells / IGROUP + 1;
+    size_t off = 0;
+    auto take = [&](auto*& p, size_t n) {
+        if (at != nullptr) p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(at + off);
+        off += (n * sizeof(*p) + 255) / 256 * 256;
+    };
+    QsaScratch t;
+    QsaScratch& x = s != nullptr ? *s : t;
+    x.ld = (int)ld;
+    take(x.score, MAXQT * ld);
+    take(x.hist, (size_t)MAXQT * BINS);
+    take(x.cand, MAXQT * ld);
+    take(x.sel, ld);
+    take(x.any, ld / 32 + 1);
+    take(x.done, 1 + 2 * MAXQT);
+    take(x.u.pools, ld);
+    take(x.u.masks, ld);
+    take(x.u.count, 1);
+    return off;
+}
+}  // namespace
+
+size_t qsa_scratch_bytes(int max_cells) {
+    return qsa_lay(max_cells, nullptr, nullptr);
+}
+QsaScratch qsa_place(int max_cells, uint8_t* at) {
     QsaScratch s;
-    s.ld = max_cells / IGROUP + 1;
-    s.score = zalloc<float>((size_t)MAXQT * s.ld);
-    s.hist = zalloc<uint32_t>((size_t)MAXQT * BINS);
-    s.cand = zalloc<uint64_t>((size_t)MAXQT * s.ld);
-    s.sel = zalloc<uint32_t>(s.ld);
-    s.any = zalloc<uint32_t>(s.ld / 32 + 1);
-    s.done = zalloc<uint32_t>(1 + 2 * MAXQT);
-    s.u.pools = zalloc<int32_t>(s.ld);
-    s.u.masks = zalloc<uint32_t>(s.ld);
-    s.u.count = zalloc<int32_t>(1);
+    qsa_lay(max_cells, at, &s);
     return s;
+}
+QsaScratch qsa_alloc(int max_cells) {
+    return qsa_place(max_cells, zalloc<uint8_t>(qsa_scratch_bytes(max_cells)));
 }
 
 void op_pool_keys(const float* k, const float* w, const QsaSessions& qs, const StepRows* rows, int T, cudaStream_t st) {
