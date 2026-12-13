@@ -110,7 +110,9 @@ impl Default for Session {
 
 // a conversation idle this long is likely over: its cached tokens count a tenth when a request needs a session
 const STALE: Duration = Duration::from_secs(600);
-// resizable sessions: a session used this recently is active (it gets VRAM and a fair share of the cells)
+// resizable sessions: a session used this recently is active (it has a fair share of the cells and keeps its cache
+// while it is within that share); one used within the server's hot window (a minute by default, an agent's tool calls)
+// has VRAM, so a finished conversation gives its VRAM to the others soon
 const ACTIVE: Duration = Duration::from_secs(300);
 // tokens a request may cost rather than wait for a busy session that would cost fewer
 const WAIT_OVER: usize = 8192;
@@ -143,6 +145,7 @@ struct Sched {
     most: usize,
     caps: Vec<usize>,
     hot: Vec<bool>,
+    hot_for: Duration,
 }
 
 impl Sched {
@@ -258,10 +261,10 @@ impl Sched {
         sizes::size_for(&seats, i, n, max_tokens, self.total, self.most)
     }
 
-    // the engine laid out with these sizes, VRAM for the active sessions and session i
+    // the engine laid out with these sizes, VRAM for the hot sessions and session i
     fn lay(&mut self, caps: Vec<usize>, i: usize) -> Result<(), String> {
         let hot: Vec<bool> = (0..caps.len())
-            .map(|j| caps[j] > 0 && (j == i || self.active(j)))
+            .map(|j| caps[j] > 0 && (j == i || self.busy(j) || self.s[j].used.elapsed() < self.hot_for))
             .collect();
         if caps != self.caps || hot != self.hot {
             let t = Instant::now();
@@ -552,8 +555,17 @@ impl Sched {
 
 /// Runs the engine until every sender of `rx` is gone.
 /// `total`: above 0, the engine is resizable and its sessions share that many cells (each up to its max_ctx).
-/// `open`: the token that opens a chat message (a prompt's marks are where its second and third messages start).
-pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, open: i32, total: usize, stats: Arc<Mutex<Stats>>) {
+/// `open`: the token that opens a chat message (a prompt's marks are where its second and third messages start);
+/// `hot_for`: how long after its last request a resizable session keeps VRAM.
+pub fn run(
+    e: Engine,
+    rx: Receiver<Job>,
+    eos: i32,
+    open: i32,
+    total: usize,
+    hot_for: Duration,
+    stats: Arc<Mutex<Stats>>,
+) {
     let n = e.sessions();
     let most = e.max_ctx();
     let mut s = Sched {
@@ -570,6 +582,7 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, open: i32, total: usize, stat
         most,
         caps: vec![0; n],
         hot: vec![false; n],
+        hot_for,
     };
     s.caps = (0..n).map(|i| s.e.session_ctx(i).0).collect();
     let mut queue: VecDeque<Job> = VecDeque::new();

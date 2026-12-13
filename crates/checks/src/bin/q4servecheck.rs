@@ -5,7 +5,7 @@
 //! panel's page, its request record and its chats on disk work; the log holds no message text. Then a server of
 //! resizable sessions (four of up to 8192 cells sharing 16384): three long conversations fit, the third taking an
 //! older one's cells; a prompt past its fair share gets the API's prompt-too-long error; the sizes never add up past
-//! the total.
+//! the total; past the hot window only the session in use keeps VRAM.
 //!   q4servecheck Q4SERVE   (with Q4_MODEL, Q4_DF2 and Q4_DF2_VOCAB set)
 
 use std::io::{BufRead, BufReader};
@@ -347,6 +347,19 @@ fn run_resizable(srv: &Server) {
     );
     let (st, r) = srv.post("/v1/messages", &long("apple ", 2800));
     check("the first conversation again", st == 200, || r.to_string());
+    // past the hot window the idle sessions' VRAM goes to the one in use
+    std::thread::sleep(Duration::from_secs(3));
+    let (st, r) = srv.post("/v1/messages", &greedy("Say yes.", 4));
+    check("a short request", st == 200, || r.to_string());
+    let s = srv.get("/v1/status");
+    let warm = (0..4)
+        .filter(|&i| s["sessions"][i]["vram_cells"].as_u64().unwrap_or(0) > 544)
+        .count();
+    check(
+        "past the hot window only the session in use keeps VRAM",
+        warm == 1,
+        || s["sessions"].to_string(),
+    );
 }
 
 fn json_stream(body: &Value) -> Value {
@@ -368,7 +381,12 @@ fn main() {
     let mut srv = Server::start(&binary, &fixed);
     run(&srv);
     srv.stop();
-    let resizable = [("Q4_SESSIONS", "4"), ("Q4_CTX", "8192"), ("Q4_TOTAL_CTX", "16384")];
+    let resizable = [
+        ("Q4_SESSIONS", "4"),
+        ("Q4_CTX", "8192"),
+        ("Q4_TOTAL_CTX", "16384"),
+        ("Q4_HOT_S", "2"),
+    ];
     let mut srv = Server::start(&binary, &resizable);
     run_resizable(&srv);
     srv.stop();

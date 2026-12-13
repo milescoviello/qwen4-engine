@@ -3,7 +3,8 @@
 //! Q4_CTX (cells a session, 262144), Q4_AUX_CTX (above 0: the cells of each session after the first instead, short
 //! sessions that side requests take), Q4_AUX_VRAM_CELLS (the most K/V cells each of those keeps in VRAM; 0: no limit),
 //! Q4_TOTAL_CTX (above 0: sessions sized as they are used, sharing that many cells, each up to Q4_CTX; a session past
-//! its fair share when the others need theirs gets the prompt-too-long error, so the client compacts),
+//! its fair share when the others need theirs gets the prompt-too-long error, so the client compacts), Q4_HOT_S (how long
+//! after its last request a resizable session keeps VRAM, 60),
 //! Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
 //! (VRAM left free once loaded, by fewer VRAM cells if needed: the desktop needs room to wake its screens; 500),
 //! Q4_MODEL_NAME, Q4_HOST (the address it listens on, 127.0.0.1; 0.0.0.0 for every interface the firewall lets
@@ -319,6 +320,7 @@ async fn main() {
     let aux_ctx: usize = env("Q4_AUX_CTX", "0").parse().expect("Q4_AUX_CTX: cells");
     let aux_vram: usize = env("Q4_AUX_VRAM_CELLS", "0").parse().expect("Q4_AUX_VRAM_CELLS: cells");
     let total: usize = env("Q4_TOTAL_CTX", "0").parse().expect("Q4_TOTAL_CTX: cells");
+    let hot_s: u64 = env("Q4_HOT_S", "60").parse().expect("Q4_HOT_S: seconds");
     let vram_free: usize = env("Q4_VRAM_FREE_MIB", "500").parse().expect("Q4_VRAM_FREE_MIB: MiB");
     let tok = Tokenizer::from_gguf(&model).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
@@ -367,7 +369,8 @@ async fn main() {
     let eos = tok.eos as i32;
     let st = stats.clone();
     let open = id("<|im_start|>") as i32;
-    std::thread::spawn(move || sched::run(engine, jrx, eos, open, total, st));
+    let hot = std::time::Duration::from_secs(hot_s);
+    std::thread::spawn(move || sched::run(engine, jrx, eos, open, total, hot, st));
     let app = Arc::new(App {
         jobs: Mutex::new(jtx),
         tok,
