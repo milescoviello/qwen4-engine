@@ -87,11 +87,11 @@ __global__ void k_hc_combine(float* res, const float* out, const float* inj, int
 
 // session blockIdx.y over its rows
 template <Recur M>
-__global__ void k_gdn_conv(const float* qkvz, float* state, const float* w, float* out, const StepRows* R) {
+__global__ void k_gdn_conv(const float* qkvz, SlotPtrs states, const float* w, float* out, const StepRows* R) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, sl = blockIdx.y;
     const int T = M == Recur::Commit ? R->n[sl] : R->T[sl], r0 = R->r0[sl];
     if (c >= QKV || T == 0) return;
-    state += (int64_t)sl * 3 * QKV;
+    float* state = states.p[sl];
     qkvz += (int64_t)r0 * QKVZ;
     if (M != Recur::Commit) out += (int64_t)r0 * QKV;
     float x0 = state[c], x1 = state[QKV + c], x2 = state[2 * QKV + c];
@@ -114,10 +114,10 @@ __global__ void k_gdn_conv(const float* qkvz, float* state, const float* w, floa
 // split by rows, in registers for the whole window, and write it back once
 template <Recur M>
 __global__ void __launch_bounds__(32) k_gdn_step(const float* conv, const float* ba, const float* dt,
-                                                 const float* a_neg, float* S_all, float* o_all, const StepRows* R) {
+                                                 const float* a_neg, SlotPtrs states, float* o_all, const StepRows* R) {
     const int sl = blockIdx.y, T = M == Recur::Commit ? R->n[sl] : R->T[sl], r0 = R->r0[sl];
     if (T == 0) return;
-    S_all += (int64_t)sl * VH * HD * HD;
+    float* S_all = states.p[sl];
     conv += (int64_t)r0 * QKV;
     ba += (int64_t)r0 * 2 * VH;
     if (M != Recur::Commit) o_all += (int64_t)r0 * VH * HD;
@@ -244,12 +244,12 @@ __global__ void k_ple_gated(const float* gate, const float* value, float* gv) {
 
 // session blockIdx.y over its rows
 template <Recur M>
-__global__ void k_ple_conv(const float* gv, const float* gvn, float* hist, const uint16_t* w, float* res,
+__global__ void k_ple_conv(const float* gv, const float* gvn, SlotPtrs hists, const uint16_t* w, float* res,
                            const StepRows* R) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, sl = blockIdx.y;
     const int T = M == Recur::Commit ? R->n[sl] : R->T[sl], r0 = R->r0[sl];
     if (c >= HCD || T == 0) return;
-    hist += (int64_t)sl * 9 * HCD;
+    float* hist = hists.p[sl];
     gvn += (int64_t)r0 * HCD;
     if (M != Recur::Commit) gv += (int64_t)r0 * HCD, res += (int64_t)r0 * HCD;
     float x[9];
@@ -341,8 +341,8 @@ void op_hc_combine(float* res, const float* out, const float* inj, int inj_strid
     k_hc_combine<<<dim3(blocks(NE, 256), T), 256, 0, st>>>(res, out, inj, inj_stride);
     check("hc_combine");
 }
-void op_gdn_conv(const float* qkvz, float* state, const float* w, float* out, Recur m, const StepRows* rows, int slots,
-                 cudaStream_t st) {
+void op_gdn_conv(const float* qkvz, SlotPtrs state, const float* w, float* out, Recur m, const StepRows* rows,
+                 int slots, cudaStream_t st) {
     const dim3 g(blocks(QKV, 256), slots);
     if (m == Recur::Step)
         k_gdn_conv<Recur::Step><<<g, 256, 0, st>>>(qkvz, state, w, out, rows);
@@ -352,7 +352,7 @@ void op_gdn_conv(const float* qkvz, float* state, const float* w, float* out, Re
         k_gdn_conv<Recur::Commit><<<g, 256, 0, st>>>(qkvz, state, w, out, rows);
     check("gdn_conv");
 }
-void op_gdn_step(const float* conv, const float* ba, const float* dt, const float* a_neg, float* S, float* o, Recur m,
+void op_gdn_step(const float* conv, const float* ba, const float* dt, const float* a_neg, SlotPtrs S, float* o, Recur m,
                  const StepRows* rows, int slots, cudaStream_t st) {
     const dim3 g(VH * 8, slots);
     if (m == Recur::Step)
@@ -387,7 +387,7 @@ void op_ple_gated(const float* gate, const float* value, float* gv, int T, cudaS
     k_ple_gated<<<dim3(blocks(HCD, 256), T), 256, 0, st>>>(gate, value, gv);
     check("ple_gated");
 }
-void op_ple_conv(const float* gv, const float* gvn, float* hist, const uint16_t* w, float* res, Recur m,
+void op_ple_conv(const float* gv, const float* gvn, SlotPtrs hist, const uint16_t* w, float* res, Recur m,
                  const StepRows* rows, int slots, cudaStream_t st) {
     const dim3 g(blocks(HCD, 256), slots);
     if (m == Recur::Step)

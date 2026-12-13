@@ -18,8 +18,8 @@ struct EngineOptions {
     // above 0: the cells each session after the first holds instead (short sessions, for side requests), and the most
     // of them each keeps in VRAM (0: as many as the others)
     int aux_ctx = 0, aux_vram = 0;
-    // sessions sized at runtime by layout(), each up to max_ctx cells, all of them closed until then; every cell also
-    // in pinned host memory (so a session's VRAM can move to another)
+    // sessions sized at runtime by layout(), each up to max_ctx cells, all of them closed until then (a closed session
+    // holds no VRAM); every cell also in pinned host memory (so a session's VRAM can move to another)
     bool resizable = false;
     // K/V cells each QSA layer keeps in VRAM (the newest; at least 2 MAXQT); the rest are read from pinned host memory,
     // pinned as each session grows.
@@ -92,6 +92,8 @@ public:
     /// (the others keep the fewest cells). A session keeps what it read and may not have read past its new size.
     /// Between steps, after fit_vram; the steps' graphs are captured again.
     void layout(const int* cells, const bool* hot);
+    /// Resizable engines: VRAM each open session takes outside the engine (a drafter's), kept out of the K/V.
+    void set_session_extra(uint64_t bytes);
     /// The K/V cells session `slot` keeps in VRAM.
     int vram_cells(int slot = 0) const;
     /// The cells session `slot` holds.

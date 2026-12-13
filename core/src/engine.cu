@@ -75,7 +75,7 @@ struct Engine::Impl {
     QAct qa;
     BAct ba;
     float *bscratch, *res, *loinj, *mixed, *out, *gdo, *qg, *kk, *vv, *iqb, *ikb, *attn, *logits, *ple_e, *ple_k,
-        *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist, *tapbuf, *apart, *amscr;
+        *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *tapbuf, *apart, *amscr;
     int32_t *tok, *amax, *h_n, *h_amax;
     StepRows* rows;  // the step's rows on the device
     // pinned staging, two sets so a step never overwrites what the previous one is still copying
@@ -124,7 +124,9 @@ struct Engine::Impl {
     std::vector<int> rings(const std::vector<int>& cells, const std::vector<char>& hot) const {
         const int n = opt.slots;
         int64_t room = (int64_t)budget;
-        for (int sl = 0; sl < n; ++sl) room -= (int64_t)(fixed_bytes(cells[sl]) + (cells[sl] > 0 ? ring_bytes(1) : 0));
+        const uint64_t own = resizable ? state_floats() * sizeof(float) + session_extra : 0;  // an open session's
+        for (int sl = 0; sl < n; ++sl)
+            room -= (int64_t)(fixed_bytes(cells[sl]) + (cells[sl] > 0 ? ring_bytes(1) + own : 0));
         const int64_t per = (int64_t)(qsa_layers() * 2 * AKV * qsa::KVROW);
         room = std::max<int64_t>(room, 0) / per;
         std::vector<int> want(n), ring(n), order(n);
@@ -266,17 +268,37 @@ struct Engine::Impl {
 
     // a session's checkpointed state: (device pointer, floats) pieces
     std::vector<std::pair<float*, size_t>> state_of(int sl) {
+        if (state_mem[sl] == nullptr) throw std::runtime_error("engine: the session is closed");
         std::vector<std::pair<float*, size_t>> v;
         for (size_t il = 0; il < L.size(); ++il)
             if (L[il].recr) {
-                v.emplace_back(conv_state[il] + (size_t)sl * 3 * QKV, (size_t)3 * QKV);
-                v.emplace_back(S[il] + (size_t)sl * VH * HD * HD, (size_t)VH * HD * HD);
+                v.emplace_back(conv_state[il].p[sl], (size_t)3 * QKV);
+                v.emplace_back(S[il].p[sl], (size_t)VH * HD * HD);
             } else {
                 v.emplace_back(qs[il].ring[sl], (size_t)qsa::RING * ID);
             }
-        v.emplace_back(ple_hist + (size_t)sl * 9 * HCD, (size_t)9 * HCD);
+        v.emplace_back(ple_hist.p[sl], (size_t)9 * HCD);
         return v;
     }
+    // each session's recurrent states (every GDN layer's conv inputs and delta-rule state, the PLE history) in a block
+    // of its own: a resizable engine allocates it when the session opens and frees it when it closes
+    std::vector<float*> state_mem;
+    size_t state_floats() const {
+        size_t n = 9 * HCD;
+        for (const auto& l : L) n += l.recr ? 3 * QKV + (size_t)VH * HD * HD : 0;
+        return n;
+    }
+    void state_place(int sl, float* mem) {
+        state_mem[sl] = mem;
+        for (size_t il = 0; il < L.size(); ++il) {
+            if (!L[il].recr) continue;
+            conv_state[il].p[sl] = mem;
+            S[il].p[sl] = mem != nullptr ? mem + 3 * QKV : nullptr;
+            mem = mem != nullptr ? mem + 3 * QKV + (size_t)VH * HD * HD : nullptr;
+        }
+        ple_hist.p[sl] = mem;
+    }
+    uint64_t session_extra = 0;  // VRAM an open session takes elsewhere (the drafter's ring), resizable engines
     void copy_state(int sl, float* buf, bool out) {
         size_t at = 0;
         for (auto [p, n] : state_of(sl)) {
@@ -290,7 +312,9 @@ struct Engine::Impl {
     HcScratch hcs;
     // per GDN layer the window's inputs stay until the next step, for a commit: qkv/gate rows, conv outputs,
     // beta/alpha; the recurrent states hold one per session
-    std::vector<float*> conv_state, S, qkvz, convout, bab;
+    std::vector<float*> qkvz, convout, bab;
+    std::vector<SlotPtrs> conv_state, S;  // per GDN layer
+    SlotPtrs ple_hist;
     std::vector<QsaSessions> qs;  // per QSA layer
     // prompt chunks: the chunk's tokens, rows (a StepRows per window), streams, mixed rows, inject logits, MoE sums,
     // PLE rows and taps; its graph
@@ -968,7 +992,6 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     if (o.slots < 1 || o.slots > MAXS) throw std::runtime_error("engine: 1 to 4 sessions");
     I.slots = o.slots;
     I.ses.resize(o.slots);
-    I.ple_hist = dalloc<float>((size_t)o.slots * 9 * HCD);
     I.tok = dalloc<int32_t>(MAXT);
     I.rows = dalloc<StepRows>(1);
     I.amax = dalloc<int32_t>(MAXT);
@@ -1041,12 +1064,14 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         I.qkvz.push_back(r ? dalloc<float>(MAXT * QKVZ) : nullptr);
         I.convout.push_back(r ? dalloc<float>(MAXT * QKV) : nullptr);
         I.bab.push_back(r ? dalloc<float>(MAXT * 2 * VH) : nullptr);
-        I.conv_state.push_back(r ? dalloc<float>((size_t)o.slots * 3 * QKV) : nullptr);
-        I.S.push_back(r ? dalloc<float>((size_t)o.slots * VH * HD * HD) : nullptr);
+        I.conv_state.emplace_back();
+        I.S.emplace_back();
         QsaSessions q;
         for (int sl = 0; sl < o.slots && !r; ++sl) q.ring[sl] = dalloc<float>((size_t)qsa::RING * ID);
         I.qs.push_back(q);
     }
+    I.state_mem.assign(o.slots, nullptr);
+    for (int sl = 0; sl < o.slots && !o.resizable; ++sl) I.state_place(sl, dalloc<float>(I.state_floats()));
     std::vector<int> ring(o.slots);
     for (int sl = 0; sl < o.slots; ++sl) {
         ring[sl] = std::min(I.cap(sl), o.vram_cells > 0 ? o.vram_cells : I.cap(sl));
@@ -1068,6 +1093,9 @@ void Engine::fit_vram(uint64_t keep_free, int up_to) {
     I.keep_free_mib = (int)(keep_free >> 20);
     I.vram_most = up_to;
     I.place(I.rings(I.caps, std::vector<char>(I.opt.slots, 1)));
+}
+void Engine::set_session_extra(uint64_t bytes) {
+    p_->session_extra = bytes;
 }
 void Engine::layout(const int* cells, const bool* hot) {
     Impl& I = *p_;
@@ -1110,6 +1138,13 @@ void Engine::layout(const int* cells, const bool* hot) {
     ck(cudaFree(I.smem), "free");
     I.smem = nullptr;
     I.drop_graphs();
+    for (int sl = 0; sl < n; ++sl)
+        if (c[sl] == 0 && I.state_mem[sl] != nullptr) {
+            ck(cudaFree(I.state_mem[sl]), "free");
+            I.state_place(sl, nullptr);
+        } else if (c[sl] > 0 && I.state_mem[sl] == nullptr) {
+            I.state_place(sl, dalloc<float>(I.state_floats()));
+        }
     I.caps = c;
     I.place(ring);
     const size_t rb = (size_t)AKV * qsa::KVROW;
@@ -1276,8 +1311,10 @@ void Engine::reset() {
 void Engine::reset(int slot) {
     Impl& I = *p_;
     if (slot < 0 || slot >= I.slots) throw std::runtime_error("engine: no such session");
-    for (auto [p, n] : I.state_of(slot)) ck(cudaMemsetAsync(p, 0, n * sizeof(float), I.st), "reset");
-    ck(cudaStreamSynchronize(I.st), "reset");
+    if (I.state_mem[slot] != nullptr) {  // a closed session has no states
+        for (auto [p, n] : I.state_of(slot)) ck(cudaMemsetAsync(p, 0, n * sizeof(float), I.st), "reset");
+        ck(cudaStreamSynchronize(I.st), "reset");
+    }
     for (auto it = I.ckpt.begin(); it != I.ckpt.end();)
         if (it->first.first == slot) {
             I.spare_ckpt.push_back(it->second.buf);

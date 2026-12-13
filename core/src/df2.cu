@@ -472,7 +472,7 @@ struct Drafter::Impl {
     struct Layer {
         uint8_t *akp, *mkp, *qkv, *o, *gu, *down;
         float *in_ln, *post_ln, *qn, *kn, *abase, *mbase;
-        float *rk[MAXS], *rv[MAXS];  // each session's K/V ring
+        float *rk[MAXS] = {}, *rv[MAXS] = {};  // each open session's K/V ring
     };
     Layer Ls[L];
     uint8_t *fc, *hp, *head;
@@ -511,7 +511,14 @@ struct Drafter::Impl {
     // for it
     void run(cudaGraphExec_t g, cudaStream_t st, int sl, const float* taps = nullptr, int n = 0);
 
-    std::vector<void*> owned;  // every device allocation, freed with the drafter
+    std::vector<void*> owned;  // every device allocation but the rings, freed with the drafter
+    // the graphs that hold session sl's rings (its context steps and every draft)
+    void drop_graphs(int sl) {
+        for (auto& g : ctx_graph[sl])
+            if (g != nullptr) cudaGraphExecDestroy(g), g = nullptr;
+        for (auto& g : draft_graph)
+            if (g != nullptr) cudaGraphExecDestroy(g), g = nullptr;
+    }
 
     explicit Impl(const std::string& path) : pack(path) {}
     ~Impl() {
@@ -528,6 +535,8 @@ struct Drafter::Impl {
         if (h_out != nullptr) cudaFreeHost(h_out);
         if (h_samp != nullptr) cudaFreeHost(h_samp);
         for (void* p : owned) cudaFree(p);
+        for (auto& y : Ls)
+            for (int sl = 0; sl < MAXS; ++sl) cudaFree(y.rk[sl]), cudaFree(y.rv[sl]);
     }
     template <class P>
     P* dalloc(size_t n) {
@@ -605,13 +614,8 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions)
         y.kn = I.f32(p + "self_attn.k_norm.weight", HD);
         y.abase = I.f32(p + "attention_conv.base_kernel", 4 * N);
         y.mbase = I.f32(p + "mlp_conv.base_kernel", 4 * N);
-        for (int sl = 0; sl < sessions; ++sl) {
-            y.rk[sl] = I.dalloc<float>((size_t)NKV * RING * HD);
-            y.rv[sl] = I.dalloc<float>((size_t)NKV * RING * HD);
-            ck(cudaMemset(y.rk[sl], 0, (size_t)NKV * RING * HD * 4), "ring");
-            ck(cudaMemset(y.rv[sl], 0, (size_t)NKV * RING * HD * 4), "ring");
-        }
     }
+    for (int sl = 0; sl < sessions; ++sl) open(sl);
     I.hp = I.q8({"candidate_selector.hidden_projection.weight"}, N);
     for (auto [dst, name] :
          {std::pair<__nv_bfloat16**, const char*>{&I.pred, "candidate_selector.predecessor_codebook"},
@@ -698,6 +702,34 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions)
 }
 
 Drafter::~Drafter() = default;
+
+void Drafter::open(int slot) {
+    Impl& I = *p_;
+    if (slot < 0 || slot >= I.sessions) throw std::runtime_error("drafter: no such session");
+    if (I.Ls[0].rk[slot] != nullptr) return;
+    ck(cudaStreamSynchronize(I.ds), "open");
+    const size_t n = (size_t)NKV * RING * HD * sizeof(float);
+    for (auto& y : I.Ls)
+        for (float** r : {&y.rk[slot], &y.rv[slot]}) {
+            ck(cudaMalloc(r, n), "ring");
+            ck(cudaMemset(*r, 0, n), "ring");
+        }
+    I.drop_graphs(slot);
+}
+void Drafter::close(int slot) {
+    Impl& I = *p_;
+    if (slot < 0 || slot >= I.sessions) throw std::runtime_error("drafter: no such session");
+    ck(cudaStreamSynchronize(I.ds), "close");
+    for (auto& y : I.Ls)
+        for (float** r : {&y.rk[slot], &y.rv[slot]}) {
+            ck(cudaFree(*r), "ring");
+            *r = nullptr;
+        }
+    I.drop_graphs(slot);
+}
+uint64_t Drafter::session_bytes() const {
+    return (uint64_t)L * 2 * NKV * RING * HD * sizeof(float);
+}
 
 const std::vector<int>& Drafter::tap_layers() const {
     return p_->taps;
@@ -843,6 +875,7 @@ void Drafter::context(const float* taps, int n, int pos0, cudaStream_t st, int s
     Impl& I = *p_;
     if (n < 1 || n > MAXR) throw std::runtime_error("drafter: 1 to 16 context rows a call");
     if (slot < 0 || slot >= I.sessions) throw std::runtime_error("drafter: no such session");
+    if (I.Ls[0].rk[slot] == nullptr) throw std::runtime_error("drafter: the session is closed");
     capture(I.ds, &I.ctx_graph[slot][n], [&] { I.record_context(n, slot); });
     ck(cudaEventSynchronize(I.staged), "staging");
     I.h_meta[4 * slot + 2] = pos0;
@@ -858,6 +891,7 @@ void Drafter::draft_batch(const int* slots, const int* anchors, const int* s, in
     if (G < 1 || G > MAXS) throw std::runtime_error("drafter: 1 to 4 sessions a draft");
     for (int g = 0; g < G; ++g) {
         if (slots[g] < 0 || slots[g] >= I.sessions) throw std::runtime_error("drafter: no such session");
+        if (I.Ls[0].rk[slots[g]] == nullptr) throw std::runtime_error("drafter: the session is closed");
         for (int h = 0; h < g; ++h)
             if (slots[h] == slots[g]) throw std::runtime_error("drafter: a session twice in one draft");
     }

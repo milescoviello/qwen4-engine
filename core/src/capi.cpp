@@ -116,6 +116,11 @@ struct q4_engine {
         const q4::DeviceTable emb = e.token_embedding();
         d = std::make_unique<q4::Drafter>(
             o.drafter, q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, o.draft_vocab}, o.sessions);
+        // resizable: a session's drafter ring is allocated when it opens, in the VRAM the engine keeps for it
+        if (o.resizable) {
+            for (int s = 0; s < o.sessions; ++s) d->close(s);
+            e.set_session_extra(d->session_bytes());
+        }
         // plus what the first steps still allocate (their graphs, about 150 MiB measured)
         if (o.vram_free_mib > 0)
             e.fit_vram((uint64_t)(o.vram_free_mib + 256) << 20,
@@ -342,10 +347,16 @@ int q4_restore(q4_engine* E, int session, int id, char* err, size_t len) {
 int q4_layout(q4_engine* E, const int* cells, const int* hot, char* err, size_t len) {
     return guard(err, len, [&] {
         bool h[MAXS] = {};
-        for (size_t i = 0; i < E->ses.size(); ++i) h[i] = hot[i] != 0;
+        for (size_t i = 0; i < E->ses.size(); ++i) {
+            h[i] = hot[i] != 0;
+            if (cells[i] == 0) E->d->close((int)i);
+        }
         E->e.layout(cells, h);
         for (size_t i = 0; i < E->ses.size(); ++i)
-            if (cells[i] == 0) E->ses[i] = Session{};
+            if (cells[i] == 0)
+                E->ses[i] = Session{};
+            else
+                E->d->open((int)i);
     });
 }
 int q4_reset(q4_engine* E, int session, char* err, size_t len) {

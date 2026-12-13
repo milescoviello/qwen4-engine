@@ -42,11 +42,15 @@ void op_hc_combine(float* res, const float* out, const float* inj, int inj_strid
 /// that window left, without outputs. Recurrent ops keep one state per session (the first `slots`), each stepped over
 /// its own rows.
 enum class Recur { Step, Verify, Commit };
+/// Each session's state of a recurrent op (p[s]; a session without rows in a step may have none).
+struct SlotPtrs {
+    float* p[geo::MAXS] = {};
+};
 /// depthwise causal conv (kernel 4) + silu over the window; state holds the previous 3 inputs per channel
-void op_gdn_conv(const float* qkvz, float* state, const float* w, float* out, Recur m, const StepRows* rows, int slots,
-                 cudaStream_t st);
+void op_gdn_conv(const float* qkvz, SlotPtrs state, const float* w, float* out, Recur m, const StepRows* rows,
+                 int slots, cudaStream_t st);
 /// the delta rule, token by token, for every value head; o[t][h][j]
-void op_gdn_step(const float* conv, const float* ba, const float* dt, const float* a_neg, float* S, float* o, Recur m,
+void op_gdn_step(const float* conv, const float* ba, const float* dt, const float* a_neg, SlotPtrs S, float* o, Recur m,
                  const StepRows* rows, int slots, cudaStream_t st);
 /// o = rms(o per head) w sigmoid(z)
 void op_gdn_norm(float* o, const float* qkvz, const float* w, int T, cudaStream_t st);
@@ -66,7 +70,7 @@ void op_ple_rows(const uint8_t* raw, uint64_t row_bytes, int T, float* e, cudaSt
 void op_ple_gate(const float* keyn, const float* queryn, float* gate, int T, cudaStream_t st);
 void op_ple_gated(const float* gate, const float* value, float* gv, int T, cudaStream_t st);
 /// res += gv + silu(dilated conv of gvn) token by token; hist holds the previous 9 normed inputs
-void op_ple_conv(const float* gv, const float* gvn, float* hist, const uint16_t* w_bf16, float* res, Recur m,
+void op_ple_conv(const float* gv, const float* gvn, SlotPtrs hist, const uint16_t* w_bf16, float* res, Recur m,
                  const StepRows* rows, int slots, cudaStream_t st);
 
 }  // namespace q4

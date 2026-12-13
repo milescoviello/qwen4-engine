@@ -135,7 +135,8 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
   gate allows for. Past VRAM, each layer keeps a ring of the newest cells and reads older ones from pinned host memory.
   Resizable sessions share one budget of cells: each open session's scratch, pooled keys and ring sit in one VRAM
   allocation that is placed again between rounds when sizes change (pooled keys copied through host memory, rings
-  refilled from the host copies), the VRAM cells going to the sessions in use.
+  refilled from the host copies), the VRAM cells going to the sessions in use. A closed session holds no VRAM: its
+  recurrent states and drafter ring are allocated when it opens.
 - Head: Q6_K GEMV over 248,320 rows for T tokens, fused argmax / sampling.
 - Prompts: chunks of one session a layer at a time, 512 tokens or a tail of 128 to 448 (a multiple of 64; a chunk
   reads most experts whatever its size, so shorter tails go in 16-token steps). The projections and experts run on

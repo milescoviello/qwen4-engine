@@ -68,6 +68,12 @@ public:
     const float* candidate_logits() const;
     const int32_t* candidate_tokens() const;
     const float* selector_rows() const;
+    /// A session's K/V ring allocated (zeroed) or freed (its VRAM given back); a closed session cannot draft. Sessions
+    /// start open.
+    void open(int slot);
+    void close(int slot);
+    /// VRAM one session's ring takes.
+    uint64_t session_bytes() const;
     /// Bytes of weights one draft reads (every matrix once, whatever its sessions).
     uint64_t draft_bytes() const;
 
