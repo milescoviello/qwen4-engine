@@ -2,8 +2,10 @@
 //! the Anthropic Messages API it serves. Greedy replies are the same streamed and not, repeated (from the cache), and
 //! four at once in batched sessions; a side request between two turns of a conversation leaves the conversation's
 //! cache alone; a new conversation with the same tools and system prompt starts from another's state; a tool call comes back as a typed tool_use block; a client that goes away frees its session; the
-//! panel's page, its request record and its chats on disk work; the log holds no message text. Then a server of
-//! resizable sessions (four of up to 8192 cells sharing 16384): three long conversations fit, the third taking an
+//! panel's page, its request record and its chats on disk work; the log holds no message text; with every session
+//! holding another client's conversation, a client's summary of its conversation (the same messages after another
+//! system prompt) and then its new conversation take that client's session, not another conversation's. Then a server
+//! of resizable sessions (four of up to 8192 cells sharing 16384): three long conversations fit, the third taking an
 //! older one's cells; a prompt past its fair share gets the API's prompt-too-long error; the sizes never add up past
 //! the total; past the hot window only the session in use keeps VRAM.
 //!   q4servecheck Q4SERVE   (with Q4_MODEL, Q4_DF2 and Q4_DF2_VOCAB set)
@@ -362,6 +364,65 @@ fn run_resizable(srv: &Server) {
     );
 }
 
+// four clients' conversations fill the four sessions; the summary and the new conversation of one of them leave the
+// smallest of the others in its cache
+fn run_takeover(srv: &Server) {
+    let conv = |who: &str, word: &str, n: usize| {
+        let mut r = greedy(&format!("{}Reply with one word.", word.repeat(n)), 16);
+        r["system"] = json!(format!("You are agent {who}."));
+        r["metadata"] = json!({"user_id": who});
+        r
+    };
+    let turn = |r: &Value, reply: &Value, text: &str| {
+        let mut t = r.clone();
+        let mut m = r["messages"].as_array().cloned().unwrap_or_default();
+        m.push(json!({"role": "assistant", "content": text_of(&reply["content"])}));
+        m.push(json!({"role": "user", "content": text}));
+        t["messages"] = json!(m);
+        t
+    };
+    let first: Vec<(Value, Value)> = [
+        ("a", "apple ", 3000),
+        ("b", "river ", 3000),
+        ("c", "stone ", 3000),
+        ("d", "cloud ", 1500),
+    ]
+    .iter()
+    .map(|&(who, w, n)| {
+        let r = conv(who, w, n);
+        let (st, a) = srv.post("/v1/messages", &r);
+        check(&format!("client {who}'s conversation"), st == 200, || a.to_string());
+        (r, a)
+    })
+    .collect();
+    let read = |a: &Value| {
+        a["usage"]["input_tokens"].as_u64().unwrap_or(0) + a["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0)
+    };
+    let (a, d) = (&first[0], &first[3]);
+    let mut summary = turn(&a.0, &a.1, "Summarize the conversation above in one word.");
+    summary["max_tokens"] = json!(64);
+    summary["system"] = json!("You summarize conversations.");
+    let (st, r) = srv.post("/v1/messages", &summary);
+    check("client a's summary of its conversation", st == 200, || r.to_string());
+    let d2 = turn(&d.0, &d.1, "Again.");
+    let (_, r2) = srv.post("/v1/messages", &d2);
+    let cached = r2["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "after another client's summary, a conversation's next turn reads it from the cache",
+        cached + 1 >= read(&d.1),
+        || r2["usage"].to_string(),
+    );
+    let (st, r) = srv.post("/v1/messages", &conv("a", "grass ", 1000));
+    check("client a's new conversation", st == 200, || r.to_string());
+    let (_, r3) = srv.post("/v1/messages", &turn(&d2, &r2, "Once more."));
+    let cached = r3["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "after another client's new conversation, a conversation's next turn reads it from the cache",
+        cached + 1 >= read(&r2),
+        || r3["usage"].to_string(),
+    );
+}
+
 fn json_stream(body: &Value) -> Value {
     let mut b = body.clone();
     b["stream"] = json!(true);
@@ -380,6 +441,7 @@ fn main() {
     ];
     let mut srv = Server::start(&binary, &fixed);
     run(&srv);
+    run_takeover(&srv);
     srv.stop();
     let resizable = [
         ("Q4_SESSIONS", "4"),

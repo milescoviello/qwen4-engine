@@ -1,6 +1,7 @@
 //! How resizable sessions share one budget of cells: a job's session gets cells for its prompt and some reply beside
 //! what the others keep; for room, idle sessions not active give up their cache, then, for a job within its fair share
-//! (the total over the active sessions), the active idle ones, longest unused first. A job past its fair share without
+//! (the total over the active sessions), the active idle ones: those whose client is not coming back for them soon
+//! first, longest unused first. A job past its fair share without
 //! room is too long (the client compacts); one within it waits for the busy sessions.
 
 use std::time::Instant;
@@ -22,6 +23,8 @@ pub struct Seat {
     /// the cells it keeps beside another job: a busy one its size, an idle one what it read, 0 without a cache
     pub kept: usize,
     pub used: Instant,
+    /// its client comes back for it soon (its last reply called a tool or was cut off)
+    pub back: bool,
 }
 
 /// Where a job's session gets its cells.
@@ -51,7 +54,7 @@ pub fn size_for(seats: &[Seat], i: usize, n: usize, max_tokens: usize, total: us
     let mut idle: Vec<usize> = (0..seats.len())
         .filter(|&j| j != i && !seats[j].busy && caps[j] > 0)
         .collect();
-    idle.sort_by_key(|&j| (seats[j].active, seats[j].used));
+    idle.sort_by_key(|&j| (seats[j].active, seats[j].back, seats[j].used));
     let fair = total / (1 + (0..seats.len()).filter(|&j| j != i && seats[j].active).count());
     let mut evict = Vec::new();
     for &j in &idle {
@@ -87,6 +90,7 @@ mod tests {
             active,
             kept,
             used: Instant::now() - Duration::from_secs(ago),
+            back: false,
         }
     }
     fn empty() -> Seat {
@@ -144,6 +148,17 @@ mod tests {
         assert_eq!(
             size_for(&s, 2, 50 * K, 32000, 4 * STEP, M),
             Admit::Go(vec![0, 2 * STEP, 2 * STEP, 0], vec![0])
+        );
+    }
+
+    #[test]
+    fn a_session_its_client_comes_back_for_gives_way_last() {
+        let mut waiting = seat(false, true, 2 * STEP, 60);
+        waiting.back = true;
+        let s = [waiting, seat(false, true, 2 * STEP, 10), empty(), empty()];
+        assert_eq!(
+            size_for(&s, 2, 50 * K, 32000, 4 * STEP, M),
+            Admit::Go(vec![2 * STEP, 0, 2 * STEP, 0], vec![1])
         );
     }
 

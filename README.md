@@ -23,9 +23,11 @@ rules for working here.
 - `crates/tokenizer`: the tokenizer and chat template in Rust, equal to llama.cpp's ids and the GGUF's template.
 - `crates/server` (`q4serve`): the Anthropic Messages API (streaming, thinking, tool use) for Claude Code, four
   sessions batched, each request on the session that saves the most reading (a checkpoint furthest into its prompt,
-  else the fewest recent cached tokens written over; side requests never take a conversation's session while another
-  is free; a new conversation with the same tools and system prompt starts from another session's state, read once,
-  through checkpoints where a prompt's second and third messages start). `Q4_MODEL`, `Q4_DF2` and `Q4_DF2_VOCAB` name the files; `Q4_PORT` (8092), `Q4_HOST` (127.0.0.1; 0.0.0.0
+  else the fewest cached tokens written over that are likely asked for again: a conversation whose last reply called
+  a tool or was cut off is kept over one that ended its turn, and a client's summary of its conversation or its next
+  conversation, by the API's `metadata.user_id`, takes that client's session; side requests never take a
+  conversation's session while another is free; a new conversation with the same tools and system prompt starts from
+  another session's state, read once, through checkpoints where a prompt's second and third messages start). `Q4_MODEL`, `Q4_DF2` and `Q4_DF2_VOCAB` name the files; `Q4_PORT` (8092), `Q4_HOST` (127.0.0.1; 0.0.0.0
   listens on every interface), `Q4_SESSIONS` (4), `Q4_CTX` (cells a session, 262144), `Q4_AUX_CTX` and
   `Q4_AUX_VRAM_CELLS` (short sessions after the first, for side requests: their cells and the most of them in VRAM),
   `Q4_TOTAL_CTX` (above 0: sessions sized as they are used, sharing that many cells, each up to `Q4_CTX`; the VRAM
