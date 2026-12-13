@@ -104,6 +104,8 @@ struct q4_engine {
         eo.gguf = o.model;
         eo.slots = o.sessions;
         eo.max_ctx = o.max_ctx;
+        eo.aux_ctx = o.aux_ctx;
+        eo.aux_vram = o.aux_vram;
         // with a VRAM margin the K/V is sized after the drafter loads (fit_vram), up to the cells asked
         eo.vram_cells = o.vram_free_mib > 0 ? q4::Engine::kMinVramCells : o.vram_cells;
         for (int t : probe.cfg_ints("taps")) eo.taps.push_back(t + 1);  // a tap is the next layer's attention input
@@ -148,6 +150,11 @@ int q4_max_ctx(const q4_engine* e) {
 }
 int q4_vram_cells(const q4_engine* e) {
     return e->e.vram_cells();
+}
+int q4_session_ctx(const q4_engine* e, int session, int* vram) {
+    if (session < 0 || session >= (int)e->ses.size()) return -1;
+    *vram = e->e.vram_cells(session);
+    return e->e.session_ctx(session);
 }
 int q4_expert_hits(const q4_engine* e, uint32_t* out, int cap) {
     try {

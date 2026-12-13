@@ -1,6 +1,8 @@
 //! q4serve: the engine behind the Anthropic Messages API (streaming, thinking, tool use), for Claude Code.
 //! Configuration from the environment: Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB (the files), Q4_PORT (8092), Q4_SESSIONS (4),
-//! Q4_CTX (cells a session, 262144), Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
+//! Q4_CTX (cells a session, 262144), Q4_AUX_CTX (above 0: the cells of each session after the first instead, short
+//! sessions that side requests take), Q4_AUX_VRAM_CELLS (the most K/V cells each of those keeps in VRAM; 0: no limit),
+//! Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
 //! (VRAM left free once loaded, by fewer VRAM cells if needed: the desktop needs room to wake its screens; 500),
 //! Q4_MODEL_NAME, Q4_HOST (the address it listens on, 127.0.0.1; 0.0.0.0 for every interface the firewall lets
 //! through), Q4_CHATS (the panel's chats). The control panel is at /. Logs carry token counts only, never message text.
@@ -82,7 +84,7 @@ async fn status(State(a): State<Arc<App>>) -> Json<Value> {
         .iter()
         .map(|s| {
             json!({"busy": s.busy, "position": s.position, "reading": s.reading, "generated": s.generated,
-                   "tok_s": s.tok_s})
+                   "tok_s": s.tok_s, "cells": s.cells, "vram_cells": s.vram_cells})
         })
         .collect();
     let busy = st.sessions.iter().filter(|s| s.busy).count();
@@ -295,6 +297,8 @@ async fn main() {
     let sessions: usize = env("Q4_SESSIONS", "4").parse().expect("Q4_SESSIONS: 1 to 4");
     let max_ctx: usize = env("Q4_CTX", "262144").parse().expect("Q4_CTX: cells a session");
     let vram: usize = env("Q4_VRAM_CELLS", "0").parse().expect("Q4_VRAM_CELLS: cells");
+    let aux_ctx: usize = env("Q4_AUX_CTX", "0").parse().expect("Q4_AUX_CTX: cells");
+    let aux_vram: usize = env("Q4_AUX_VRAM_CELLS", "0").parse().expect("Q4_AUX_VRAM_CELLS: cells");
     let vram_free: usize = env("Q4_VRAM_FREE_MIB", "500").parse().expect("Q4_VRAM_FREE_MIB: MiB");
     let tok = Tokenizer::from_gguf(&model).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
@@ -315,16 +319,24 @@ async fn main() {
         max_ctx,
         vram_cells: vram,
         vram_free_mib: vram_free,
+        aux_ctx,
+        aux_vram,
     };
     let engine = q4sys::Engine::open(&cfg).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
         std::process::exit(1)
     });
     let vram_cells = engine.vram_cells();
-    let asked = if vram == 0 { max_ctx } else { vram.min(max_ctx) };
-    if vram_cells < asked {
-        eprintln!("q4serve: {vram_cells} K/V cells a session in VRAM, to keep {vram_free} MiB free");
-    }
+    let sizes: Vec<String> = (0..sessions)
+        .map(|i| {
+            let (cells, vram) = engine.session_ctx(i);
+            format!("{cells} cells ({vram} in VRAM)")
+        })
+        .collect();
+    eprintln!(
+        "q4serve: sessions of {}, {vram_free} MiB of VRAM kept free",
+        sizes.join(", ")
+    );
     let stats = Arc::new(Mutex::new(sched::Stats::default()));
     let (jtx, jrx) = mpsc::channel();
     let eos = tok.eos as i32;

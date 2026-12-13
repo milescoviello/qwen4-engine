@@ -1,7 +1,8 @@
 /* q4capi: the C interface from C. Greedy decoding through q4_decode must give the tokens of greedy decoding a token at
  * a time through q4_feed; a session restored to a checkpoint must repeat its tokens; two sessions decoded together
- * must each give what they give alone; sampling with one seed must repeat itself.
- *   q4capi MODEL.gguf PACK VOCAB PROMPT.ids N */
+ * must each give what they give alone, the second sized apart (on a longer prompt, with a VRAM ring of the fewest
+ * cells, its older cells read from host memory) and refusing a prompt past its cells; sampling with one seed must
+ * repeat itself. q4capi MODEL.gguf PACK VOCAB PROMPT.ids N */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,7 +49,16 @@ int main(int argc, char** argv) {
     const int np = read_ids(argv[4], prompt, 65536), n = atoi(argv[5]);
     const int perturb = getenv("Q4_PERTURB") != NULL;
     if (np < 8 || n < 2 || n > 4096) return 2;
-    q4_options o = {argv[1], argv[2], argv[3], 2, ((np + 3 * n + 64) / 64 + 1) * 64, 0, 0};
+    /* session 1: the prompt repeated past 700 tokens, its own cells for it and its tokens, 544 of them in VRAM
+       (Engine::kMinVramCells) */
+    static int32_t lp[65536];
+    int nl = 0;
+    while (nl < 700) {
+        memcpy(lp + nl, prompt, np * sizeof(int32_t));
+        nl += np;
+    }
+    const int short_ctx = ((nl + n + 64) / 64 + 1) * 64;
+    q4_options o = {argv[1], argv[2], argv[3], 2, ((np + 3 * n + 64) / 64 + 1) * 64, 0, 0, short_ctx, 544};
     q4_engine* e = q4_open(&o, err, sizeof err);
     need(e != NULL, "open");
     const q4_sampling greedy = {0.0f, 1, 1.0f, 1}, warm = {1.0f, 20, 0.95f, 42};
@@ -84,14 +94,14 @@ int main(int argc, char** argv) {
         printf("decoded again from a checkpoint: %s\n", ok ? "the same" : "DIFFERENT");
         failures += !ok;
     }
-    /* two sessions in one round each give their own greedy tokens (session 1 on the prompt cut 4 shorter) */
+    /* two sessions in one round each give their own greedy tokens (session 1 on the longer prompt) */
     {
         int32_t ref1[4096], x[2][4096], t[2 * Q4_DECODE_MAX];
         int cnt[2], got[2] = {0, 0};
-        decode(e, 1, prompt, np - 4, &greedy, ref1, n);
+        decode(e, 1, lp, nl, &greedy, ref1, n);
         for (int s = 0; s < 2; ++s) {
             need(q4_reset(e, s, err, sizeof err) == 0, "reset");
-            need(q4_feed(e, s, prompt, np - 4 * s, &greedy, &x[s][got[s]++], err, sizeof err) == 0, "feed");
+            need(q4_feed(e, s, s ? lp : prompt, s ? nl : np, &greedy, &x[s][got[s]++], err, sizeof err) == 0, "feed");
         }
         while (got[0] < n || got[1] < n) {
             const int ss[2] = {0, 1};
@@ -101,8 +111,22 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < cnt[s] && got[s] < n; ++i) x[s][got[s]++] = t[s * Q4_DECODE_MAX + i];
         }
         const int ok = memcmp(x[0], a, n * sizeof(int32_t)) == 0 && memcmp(x[1], ref1, n * sizeof(int32_t)) == 0;
-        printf("two sessions decoded together: %s\n", ok ? "each the same as alone" : "DIFFERENT");
+        int vram = 0;
+        const int cells = q4_session_ctx(e, 1, &vram);
+        printf("two sessions decoded together (the second %d tokens in, of %d cells, %d in VRAM): %s\n", nl, cells,
+               vram, ok ? "each the same as alone" : "DIFFERENT");
         failures += !ok;
+    }
+    /* a prompt past the short session's cells fails with an error */
+    {
+        static int32_t longer[65536];
+        int32_t next;
+        for (int i = 0; i < short_ctx + 1; ++i) longer[i] = lp[i % nl];
+        need(q4_reset(e, 1, err, sizeof err) == 0, "reset");
+        const int ok = q4_feed(e, 1, longer, short_ctx + 1, &greedy, &next, err, sizeof err) != 0;
+        printf("a prompt past the short session's cells: %s\n", ok ? err : "ACCEPTED");
+        failures += !ok;
+        need(q4_reset(e, 1, err, sizeof err) == 0, "reset");
     }
     /* sampling repeats itself for a seed */
     decode(e, 0, prompt, np, &warm, c, n);

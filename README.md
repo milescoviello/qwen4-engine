@@ -22,10 +22,12 @@ rules for working here.
   agent sessions shaped like a captured Claude Code request, and from real agent transcripts cut where the model speaks.
 - `crates/tokenizer`: the tokenizer and chat template in Rust, equal to llama.cpp's ids and the GGUF's template.
 - `crates/server` (`q4serve`): the Anthropic Messages API (streaming, thinking, tool use) for Claude Code, four
-  sessions batched, each request on the session holding the longest shared prefix. `Q4_MODEL`, `Q4_DF2` and
-  `Q4_DF2_VOCAB` name the files; `Q4_PORT` (8092), `Q4_HOST` (127.0.0.1; 0.0.0.0 listens on every interface),
-  `Q4_SESSIONS` (4), `Q4_CTX` (cells a session, 262144), `Q4_VRAM_CELLS` and `Q4_VRAM_FREE_MIB` (VRAM left free once
-  loaded, 500: fewer VRAM cells if needed) set it up. Its control panel is at `/`: a live console (decode and prompt
+  sessions batched, each request on the session that saves the most reading (a checkpoint furthest into its prompt,
+  else the fewest recent cached tokens written over; side requests never take a conversation's session while another
+  is free). `Q4_MODEL`, `Q4_DF2` and `Q4_DF2_VOCAB` name the files; `Q4_PORT` (8092), `Q4_HOST` (127.0.0.1; 0.0.0.0
+  listens on every interface), `Q4_SESSIONS` (4), `Q4_CTX` (cells a session, 262144), `Q4_AUX_CTX` and
+  `Q4_AUX_VRAM_CELLS` (short sessions after the first, for side requests: their cells and the most of them in VRAM),
+  `Q4_VRAM_CELLS` and `Q4_VRAM_FREE_MIB` (VRAM left free once loaded, 500: fewer VRAM cells if needed) set it up. Its control panel is at `/`: a live console (decode and prompt
   reading speed, how busy each expert is, VRAM, sessions, recent requests with counts only, totals, the log) and a chat
   whose conversations are saved in `Q4_CHATS` (default `$XDG_DATA_HOME/q4serve/chats`); other clients' requests stay
   in memory. `crates/q4sys` binds the C interface.
