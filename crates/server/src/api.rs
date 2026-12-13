@@ -123,6 +123,8 @@ pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
         top_k: body["top_k"].as_i64().unwrap_or(20).clamp(1, 32) as i32,
         top_p: body["top_p"].as_f64().unwrap_or(0.95) as f32,
         seed,
+        think_end: -1,
+        think_begin: -1,
     };
     Ok(Request {
         messages,

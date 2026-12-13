@@ -31,7 +31,7 @@ static int read_ids(const char* path, int32_t* ids, int cap) {
 
 /* session s's greedy tokens from out[got] on, by whole rounds, until it has `until` of them (out holds 4096) */
 static int decode(q4_engine* e, int s, int32_t* out, int got, int until) {
-    const q4_sampling greedy = {0.0f, 1, 1.0f, 1};
+    const q4_sampling greedy = {0.0f, 1, 1.0f, 1, -1, -1};
     int32_t t[Q4_DECODE_MAX];
     int cnt;
     while (got < until) {
@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
     q4_options o = {argv[1], argv[2], argv[3], 2, max_ctx, vram_cells, 500, 0, 0, 1};
     q4_engine* e = q4_open(&o, err, sizeof err);
     need(e != NULL, "open");
-    const q4_sampling greedy = {0.0f, 1, 1.0f, 1};
+    const q4_sampling greedy = {0.0f, 1, 1.0f, 1, -1, -1};
     int vram = 0, failures = 0;
     const int one[2] = {max_ctx, 0}, hot1[2] = {1, 0};
     /* session 0 alone, all the way */

@@ -24,6 +24,11 @@ pub struct Sampling {
     pub top_k: c_int,
     pub top_p: f32,
     pub seed: u64,
+    /// the token that ends a reply's reasoning: until it, the reasoning is kept from going round a loop of its own text
+    /// or an earlier reply's reasoning (-1: no guard)
+    pub think_end: i32,
+    /// the token that opens a reasoning, to find the earlier replies'
+    pub think_begin: i32,
 }
 
 #[repr(C)]

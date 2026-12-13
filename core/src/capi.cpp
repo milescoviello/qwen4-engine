@@ -39,27 +39,9 @@ constexpr double ROW_MIN[2] = {0.3, 0.4};
 constexpr int LOOKUP_MIN = 8, MAXD = Q4_DECODE_MAX - 1;
 constexpr float LOOKUP_DOUBT = 0.5f;
 
-// a row's distribution from its top TOPN logits (largest first)
-Dist dist(const float* v, const int32_t* id, const q4_sampling& s) {
-    Dist d;
-    if (s.temperature <= 0.0f) {
-        d.ids = {id[0]};
-        d.p = {1.0};
-        return d;
-    }
-    const int k = std::min(std::max(s.top_k, 1), TOPN);
-    double z = 0.0;
-    std::vector<double> e(k);
-    for (int j = 0; j < k; ++j) z += e[j] = std::exp((double)(v[j] - v[0]) / s.temperature);
-    double c = 0.0;
-    for (int j = 0; j < k; ++j) {
-        d.ids.push_back(id[j]);
-        d.p.push_back(e[j] / z);
-        c += e[j] / z;
-        if (c >= s.top_p) break;
-    }
-    for (auto& p : d.p) p /= c;
-    return d;
+// a row's distribution from its top TOPN logits (largest first), under the loop guard with `guard`
+Dist dist(const float* v, const int32_t* id, const q4_sampling& s, const std::vector<int32_t>* guard = nullptr) {
+    return q4::top_dist(v, id, TOPN, s.temperature, s.top_k, s.top_p, guard);
 }
 
 struct Session {
@@ -69,6 +51,8 @@ struct Session {
     std::map<int, std::pair<int32_t, size_t>> saved;  // checkpoint id -> its pending token and context length
     q4::Lookup look;                                  // the tokens the session has read
     double copy_rate = 0.9;                           // the rate a copied draft is kept
+    size_t reply_from = 0;                            // where the reply began (the end of the last prompt read)
+    bool reasoning = false;                           // the reply is in its reasoning, under the loop guard
     void seed_once(const q4_sampling& s) {
         if (!seeded) rng.seed(s.seed), seeded = true;
     }
@@ -218,6 +202,8 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
                 se.pending = draw(dist(v + last * TOPN, id + last * TOPN, *s), se.rng);
             }
         }
+        se.reply_from = se.look.size();
+        se.reasoning = s->think_end >= 0;
         *next = se.pending;
     });
 }
@@ -307,13 +293,22 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             int m = 0;
             int32_t nt = -1;
             const bool sampled = s[i].temperature > 0.0f && !copied[i];
+            // row m's distribution, under the loop guard while the reply reasons (its reasoning so far, up to
+            // kLoopWindow tokens, and the drafts kept before row m)
+            std::vector<int32_t> tx;
+            if (se.reasoning) tx = q4::loop_text(se.look.tokens(), se.reply_from, s[i].think_begin, s[i].think_end);
+            const auto row = [&](int r) {
+                return dist(v + (base + r) * TOPN, id + (base + r) * TOPN, s[i], se.reasoning ? &tx : nullptr);
+            };
             for (; m < k[i] && nt < 0; ++m) {
-                const Dist pd = dist(v + (base + m) * TOPN, id + (base + m) * TOPN, s[i]);
+                const Dist pd = row(m);
                 nt = sampled ? q4::verify_drawn(pd, dq[i].tok[m], dq[i].q[m], TOPK_DRAFT, dr[i][m], dq[i].of[m], se.rng)
                              : q4::verify_fixed(pd, dr[i][m], se.rng);
+                if (nt < 0 && se.reasoning) tx.push_back(dr[i][m]);
             }
             if (nt >= 0) --m;
-            if (nt < 0) nt = draw(dist(v + (base + m) * TOPN, id + (base + m) * TOPN, s[i]), se.rng);
+            if (nt < 0) nt = draw(row(m), se.rng);
+            for (int j = 0; j <= m && se.reasoning; ++j) se.reasoning = (j < m ? dr[i][j] : nt) != s[i].think_end;
             for (int j = 0; j < m; ++j) out[i * Q4_DECODE_MAX + j] = dr[i][j];
             out[i * Q4_DECODE_MAX + m] = nt;
             nout[i] = m + 1;

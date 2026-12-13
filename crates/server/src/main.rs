@@ -39,6 +39,8 @@ struct App {
     tok: Tokenizer,
     stats: Arc<Mutex<sched::Stats>>,
     marks: out::Marks,
+    think_begin: u32,
+    loop_guard: bool,
     max_ctx: usize,
     sessions: usize,
     vram_cells: usize,
@@ -137,7 +139,16 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
     let n_prompt = prompt.len();
     let job = sched::Job {
         prompt,
-        sampling: req.sampling,
+        // with Q4_LOOP_GUARD=1 a reply that reasons is kept from going round a loop of its own reasoning
+        sampling: q4sys::Sampling {
+            think_end: if a.loop_guard && req.effort != Effort::Off {
+                a.marks.think_end as i32
+            } else {
+                -1
+            },
+            think_begin: a.think_begin as i32,
+            ..req.sampling
+        },
         max_tokens: req.max_tokens,
         client: body["metadata"]["user_id"].as_str().map(str::to_string),
         tx,
@@ -323,11 +334,17 @@ async fn main() {
     let total: usize = env("Q4_TOTAL_CTX", "0").parse().expect("Q4_TOTAL_CTX: cells");
     let hot_s: u64 = env("Q4_HOT_S", "60").parse().expect("Q4_HOT_S: seconds");
     let vram_free: usize = env("Q4_VRAM_FREE_MIB", "500").parse().expect("Q4_VRAM_FREE_MIB: MiB");
+    let loop_guard = match env("Q4_LOOP_GUARD", "0").as_str() {
+        "0" => false,
+        "1" => true,
+        v => panic!("Q4_LOOP_GUARD: 0 or 1, not {v}"),
+    };
     let tok = Tokenizer::from_gguf(&model).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
         std::process::exit(1)
     });
     let id = |t: &str| tok.id(t).unwrap_or_else(|| panic!("the vocabulary has no {t}"));
+    let think_begin = id("<think>");
     let marks = out::Marks {
         think_end: id("</think>"),
         call: id("<tool_call>"),
@@ -378,6 +395,8 @@ async fn main() {
         tok,
         stats,
         marks,
+        think_begin,
+        loop_guard,
         max_ctx,
         sessions,
         vram_cells,
