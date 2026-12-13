@@ -65,6 +65,8 @@ const FEED: usize = 512; // prompt tokens a session reads between two rounds (wi
 // checkpoint ids: 0 and 1 near the ends of the last prompt and reply, PREFIX at the starts of a prompt's second and
 // third messages
 const PREFIX: [i32; 2] = [2, 3];
+// the shortest prompt start kept for a warm start (a shorter one reads about as fast as the warm start saves)
+const WARM_MIN: usize = 1024;
 
 struct Active {
     job: Job,
@@ -85,6 +87,13 @@ struct Session {
 
 fn common(a: &[i32], b: &[i32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+// the prompt through the opening token of its first message that is not a system message, when that is WARM_MIN
+// tokens or more
+fn warm_part(p: &[i32], open: i32, system: Option<i32>) -> Option<&[i32]> {
+    let k = (1..p.len()).find(|&k| p[k] == open && p.get(k + 1).copied() != system)?;
+    (k + 1 >= WARM_MIN).then(|| &p[..=k])
 }
 
 // the starts of a prompt's second and third messages (the token that opens a message)
@@ -263,11 +272,9 @@ impl Sched {
         let (Some(path), Some(open), Some(a)) = (self.warm.clone(), self.open, self.s[i].job.as_ref()) else {
             return;
         };
-        let p = &a.job.prompt;
-        let Some(k) = (1..p.len()).find(|&k| p[k] == open && p.get(k + 1).copied() != self.system) else {
+        let Some(start) = warm_part(&a.job.prompt, open, self.system).map(|s| s.to_vec()) else {
             return;
         };
-        let start = p[..=k].to_vec();
         if start == self.warmed {
             return;
         }
@@ -459,4 +466,36 @@ pub fn warm_start(path: &str) -> Option<(Job, tokio::sync::mpsc::UnboundedReceiv
         tx,
     };
     Some((job, rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OPEN: i32 = 1;
+    const SYSTEM: i32 = 2;
+    const USER: i32 = 3;
+
+    // a message: the opening token, its role and n tokens of text
+    fn message(role: i32, n: usize) -> Vec<i32> {
+        let mut m = vec![OPEN, role];
+        m.extend(std::iter::repeat_n(9, n));
+        m
+    }
+
+    #[test]
+    fn warm_part_ends_at_the_first_message_that_is_not_a_system_message() {
+        let p = [message(SYSTEM, 600), message(SYSTEM, 600), message(USER, 10)].concat();
+        let part = warm_part(&p, OPEN, Some(SYSTEM)).expect("a long system start");
+        assert_eq!(part.len(), 2 * 602 + 1);
+        assert_eq!(*part.last().unwrap(), OPEN);
+        assert_eq!(p[part.len()], USER);
+    }
+
+    #[test]
+    fn warm_part_skips_a_short_start() {
+        // the template's block alone before the user's message, as when a request has no system prompt
+        let p = [message(SYSTEM, 12), message(USER, 5000)].concat();
+        assert_eq!(warm_part(&p, OPEN, Some(SYSTEM)), None);
+    }
 }
