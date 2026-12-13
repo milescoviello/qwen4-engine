@@ -33,10 +33,13 @@ struct EngineOptions {
     // with experts in host memory: adapt_experts() moves the experts decode rounds use most into VRAM
     bool adapt_experts = false;
     bool count_experts = false;  // count each layer's experts routed in decode windows, see expert_counts()
+    // with experts in host memory: the decode steps' matmuls of those experts on this many CPU threads (from RAM,
+    // beside the GPU's VRAM pass) instead of the GPU over PCIe; the same bits (moe_use_cpu). 0: on the GPU
+    int cpu_experts = 0;
 };
 
-/// expert_vram_mib, expert_profile, prefill_chunks, adapt_experts and aux_ctx from Q4_EXPERT_VRAM_MIB,
-/// Q4_EXPERT_PROFILE, Q4_PREFILL_CHUNKS, Q4_EXPERT_ADAPT and Q4_AUX_CTX where set.
+/// expert_vram_mib, expert_profile, prefill_chunks, adapt_experts, aux_ctx and cpu_experts from Q4_EXPERT_VRAM_MIB,
+/// Q4_EXPERT_PROFILE, Q4_PREFILL_CHUNKS, Q4_EXPERT_ADAPT, Q4_AUX_CTX and Q4_CPU_EXPERTS where set.
 void expert_options_from_env(EngineOptions& o);
 
 /// A table of rows on the device: GGUF row type and bytes per row.

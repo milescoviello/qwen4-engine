@@ -1191,6 +1191,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         I.f.random_access(*I.ple_table);
     }
     I.ms = moe_alloc();
+    if (o.cpu_experts > 0 && o.expert_vram_mib > 0) moe_use_cpu(I.ms, o.cpu_experts);
     if (o.count_experts || o.adapt_experts) I.counts = dalloc<unsigned long long>(I.L.size() * kExperts);
     I.hcs = hc_alloc();
     I.mc = moe_chunk_alloc();
@@ -1489,6 +1490,7 @@ void expert_options_from_env(EngineOptions& o) {
     if (const char* v = std::getenv("Q4_PREFILL_CHUNKS")) o.prefill_chunks = std::atoi(v);
     if (const char* v = std::getenv("Q4_EXPERT_ADAPT")) o.adapt_experts = std::atoi(v) != 0;
     if (const char* v = std::getenv("Q4_AUX_CTX")) o.aux_ctx = std::atoi(v);
+    if (const char* v = std::getenv("Q4_CPU_EXPERTS")) o.cpu_experts = std::atoi(v);
 }
 
 const float* Engine::taps() const {

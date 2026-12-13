@@ -19,7 +19,9 @@ rules for working here.
   reader, reference path, kernels, tests and benchmarks. `core/include/q4.h` is the C interface: sessions read tokens
   and decode in drafted rounds that sample exactly from the target, with checkpoints. On a card that cannot hold every
   expert, `Q4_EXPERT_VRAM_MIB` keeps that many MiB of the most routed experts in VRAM, ranked by `Q4_EXPERT_PROFILE`
-  (`q4profile` counts them over prompts), and the same kernels read the rest from pinned host memory.
+  (`q4profile` counts them over prompts), and the same kernels read the rest from pinned host memory; with
+  `Q4_CPU_EXPERTS` (threads) the decode steps multiply those on the CPU from RAM instead, beside the GPU, with the same
+  bits (AVX2, FMA, F16C and AVX-VNNI; IQ4_NL experts).
 - `oracle/`: reference dumps from llama.cpp, used only to check results.
 - `train/`: fine-tuning of the DFlash2 drafter on the target's own continuations (PyTorch), from task prompts, from
   agent sessions shaped like a captured Claude Code request, and from real agent transcripts cut where the model speaks.

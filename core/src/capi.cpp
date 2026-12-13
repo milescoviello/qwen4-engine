@@ -111,6 +111,7 @@ struct q4_engine {
         eo.prefill_chunks = std::max(1, o.prefill_chunks);
         eo.adapt_experts = o.adapt_experts != 0;
         eo.aux_ctx = o.aux_ctx;
+        eo.cpu_experts = o.cpu_experts;
         if (o.expert_profile != nullptr) eo.expert_profile = o.expert_profile;
         if (o.drafter != nullptr)
             for (int t : q4::Df2Pack(o.drafter).cfg_ints("taps"))

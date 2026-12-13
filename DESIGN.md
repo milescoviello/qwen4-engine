@@ -137,6 +137,13 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
   alone moves llama.cpp's own logits by KL 0.026 against its f16 cache (oracle/long.ids), which is what the engine's
   gate allows for. Past VRAM, each layer keeps a ring of the newest cells and reads older ones from pinned host memory.
 - Head: Q6_K GEMV over 248,320 rows for T tokens, fused argmax / sampling.
+- Experts in host memory, decode (`Q4_CPU_EXPERTS`): a step's host pass runs on CPU threads that read the tiled bytes
+  from pinned RAM (about 50 GB/s against PCIe's 20) while the GPU runs the VRAM pass. The CPU repeats the int8 kernel's
+  sums exactly: the same integer dots per 32-block (AVX-VNNI, the unsigned operand offset by 128 and corrected), the same
+  fused multiply-adds in the same order and warp split, so a row's result does not depend on where its expert ran. The
+  GPU hands a pass over through pinned memory: an export kernel and a sequence number the CPU watches, then a kernel that
+  waits for the CPU's done number (system-scope loads) before taking the outputs back; SiLU and the activations'
+  quantization stay on the GPU.
 - Prompts: chunks of one session a layer at a time, 512 tokens or a tail of 128 to 448 (a multiple of 64; a chunk
   reads most experts whatever its size, so shorter tails go in 16-token steps). With experts in host memory, prompt
   groups of up to `Q4_PREFILL_CHUNKS` chunks go a layer at a time together, each layer's host experts copied to VRAM

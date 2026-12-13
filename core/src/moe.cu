@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "cpuexp.hpp"
 #include "mmg.cuh"
 #include "moe.cuh"
 
@@ -491,7 +492,24 @@ MoeScratch moe_alloc() {
     return s;
 }
 
+void moe_use_cpu(MoeScratch& s, int threads) {
+    s.cpu = cpu_experts_open(threads);
+    if (s.cpu == nullptr) throw std::runtime_error("moe: CPU experts need AVX2, FMA, F16C and AVX-VNNI");
+    const CpuPass pass[2] = {{2 * kExpertFF, kHidden, 4, false}, {kHidden, kExpertFF, 1, true}};  // mmv_int8's splits
+    for (auto& io : s.io)
+        if (cudaHostAlloc(&io, sizeof(CpuIo), cudaHostAllocMapped) != cudaSuccess)
+            throw std::runtime_error("moe: no pinned memory for the CPU experts");
+    s.seq = alloc<uint32_t>(2);
+    cudaMemset(s.seq, 0, 2 * sizeof(uint32_t));
+    check("cpu experts");
+    cpu_experts_watch(s.cpu, pass, s.io, 2);
+}
+
 void moe_free(MoeScratch& s) {
+    cpu_experts_close(s.cpu);
+    for (CpuIo* io : s.io)
+        if (io != nullptr) cudaFreeHost(io);
+    cudaFree(s.seq);
     for (void* p :
          {(void*)s.logits, (void*)s.topk, (void*)s.topw, (void*)s.slot_of, (void*)s.shw, (void*)s.ids, (void*)s.count,
           (void*)s.gu, (void*)s.down, (void*)s.x.frag, (void*)s.x.scale, (void*)s.h.frag, (void*)s.h.scale})
@@ -503,9 +521,54 @@ void moe_free(MoeScratch& s) {
 }
 
 namespace {
-// mm over the batch, or with experts in host memory its VRAM pass on st beside its host pass on s.side (event join e)
-template <class MM>
-void split(MM mm, const MoeWeights& w, MmvBatch b, MoeScratch& s, cudaEvent_t e, cudaStream_t st) {
+// the window's slots, their matrices and activations into io: one set of activations (a.frag, n uint4 and a.scale,
+// ns float4), or with per_slot a set for each slot in host memory (strides fs, ss)
+__global__ void k_cpu_export(CpuIo* io, const int* ids, const int* count, const uint8_t* host, const uint8_t* const* at,
+                             const int* slot_of, int T, QAct a, int n, int64_t fs, int ns, int64_t ss, bool per_slot) {
+    const int nc = *count, tid = blockIdx.x * blockDim.x + threadIdx.x, nt = gridDim.x * blockDim.x;
+    if (blockIdx.x == 0) {
+        for (int k = threadIdx.x; k < nc; k += blockDim.x) io->ids[k] = ids[k], io->host[k] = host[ids[k]];
+        for (int k = threadIdx.x; k < nc; k += blockDim.x) io->at[k] = at[ids[k]];
+        for (int i = threadIdx.x; i < T * kTopK; i += blockDim.x) io->slot_of[i] = slot_of[i];
+        if (threadIdx.x == 0) io->T = T, io->count = nc;
+    }
+    uint4* f = reinterpret_cast<uint4*>(io->frag);
+    float4* sc = reinterpret_cast<float4*>(io->scale);
+    for (int k = 0; k < (per_slot ? nc : 1); ++k) {
+        if (per_slot && !host[ids[k]]) continue;
+        for (int i = tid; i < n; i += nt) f[k * n + i] = a.frag[k * fs + i];
+        for (int i = tid; i < ns; i += nt) sc[k * ns + i] = a.scale[k * ss + i];
+    }
+    __threadfence_system();
+}
+
+// a new seq for the CPU once the export is visible to it (system-scope release)
+__global__ void k_cpu_publish(CpuIo* io, uint32_t* seq) {
+    const uint32_t s = ++*seq;
+    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(&io->seq), "r"(s) : "memory");
+}
+
+// until the CPU has done the pass of the last seq (system-scope acquire loads: never a cached copy)
+__global__ void k_cpu_wait(const CpuIo* io, const uint32_t* seq) {
+    const uint32_t s = *seq;
+    for (uint32_t d = s - 1; d != s;)
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(d) : "l"(&io->done) : "memory");
+}
+
+// the CPU's outputs of the (token, slot) pairs routed to experts in host memory into y ([slot][16][rows])
+__global__ void k_cpu_import(const CpuIo* io, const int* ids, const uint8_t* host, const int* slot_of, int rows,
+                             float* y, int64_t y_stride) {
+    const int t = blockIdx.x / kTopK, k = slot_of[blockIdx.x];
+    if (!host[ids[k]]) return;
+    const float4* src = reinterpret_cast<const float4*>(io->y + ((size_t)k * 16 + t) * rows);
+    float4* dst = reinterpret_cast<float4*>(y + k * y_stride + (size_t)t * rows);
+    for (int i = threadIdx.x; i < rows / 4; i += blockDim.x) dst[i] = __ldcv(src + i);
+}
+
+// mm over the batch, or with experts in host memory its VRAM pass on st beside its host pass on s.side (event join e):
+// the GPU's, or with s.cpu the CPU's (cpu enqueues it on the stream given)
+template <class MM, class CPU>
+void split(MM mm, CPU cpu, const MoeWeights& w, MmvBatch b, MoeScratch& s, cudaEvent_t e, cudaStream_t st) {
     if (w.in_host == nullptr) {
         mm(b, st);
         return;
@@ -516,9 +579,25 @@ void split(MM mm, const MoeWeights& w, MmvBatch b, MoeScratch& s, cudaEvent_t e,
     b.pass = kVramPass;
     mm(b, st);
     b.pass = kHostPass;
-    mm(b, s.side);
+    if (s.cpu != nullptr)
+        cpu(s.side);
+    else
+        mm(b, s.side);
     cudaEventRecord(e, s.side);
     cudaStreamWaitEvent(st, e, 0);
+}
+
+// the CPU's host pass i: export, a new seq for the CPU's watcher, wait for it, import into y
+void cpu_pass(MoeScratch& s, int i, const MoeWeights& w, const uint8_t* const* at, int T, const QAct& a, int K,
+              int rows, bool per_slot, float* y, int64_t y_stride, cudaStream_t st) {
+    if (!w.nl) throw std::runtime_error("moe: CPU experts read IQ4_NL experts only");
+    const int n = (int)(qact_frag_bytes(K) / 16), ns = (int)(qact_scale_bytes(K) / 16);
+    k_cpu_export<<<32, 256, 0, st>>>(s.io[i], s.ids, s.count, w.in_host, at, s.slot_of, T, a, n, per_slot ? n : 0, ns,
+                                     per_slot ? ns : 0, per_slot);
+    k_cpu_publish<<<1, 1, 0, st>>>(s.io[i], s.seq + i);
+    k_cpu_wait<<<1, 1, 0, st>>>(s.io[i], s.seq + i);
+    k_cpu_import<<<T * kTopK, 256, 0, st>>>(s.io[i], s.ids, w.in_host, s.slot_of, rows, y, y_stride);
+    check("cpu pass");
 }
 }  // namespace
 
@@ -536,6 +615,9 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     b.at = w.gu_at;
     const auto mm = w.nl ? mmv_iq4nl_batch : mmv_iq4xs_batch;
     split([&](const MmvBatch& bb, cudaStream_t ss) { mm(w.gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, bb, slots, ss); },
+          [&](cudaStream_t ss) {
+              cpu_pass(s, 0, w, w.gu_at, T, s.x, kHidden, 2 * kExpertFF, false, s.gu, b.y_stride, ss);
+          },
           w, b, s, s.join[0], st);
     quantize_act_batch(s.gu, T, kExpertFF, s.h, s.count, slots, 16 * 2 * kExpertFF, true, st);
     MmvBatch bd = b;
@@ -543,8 +625,10 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     bd.scale_stride = qact_scale_bytes(kExpertFF) / 16;
     bd.y_stride = 16 * kHidden;
     bd.at = w.dn_at;
-    split([&](const MmvBatch& bb, cudaStream_t ss) { mm(w.down, kHidden, kExpertFF, s.h, s.down, bb, slots, ss); }, w,
-          bd, s, s.join[1], st);
+    split(
+        [&](const MmvBatch& bb, cudaStream_t ss) { mm(w.down, kHidden, kExpertFF, s.h, s.down, bb, slots, ss); },
+        [&](cudaStream_t ss) { cpu_pass(s, 1, w, w.dn_at, T, s.h, kExpertFF, kHidden, true, s.down, bd.y_stride, ss); },
+        w, bd, s, s.join[1], st);
     if (y != nullptr) moe_combine(s, T, y, st);
 }
 

@@ -17,6 +17,7 @@ struct Options {
     prefill_chunks: c_int,
     adapt_experts: c_int,
     aux_ctx: c_int,
+    cpu_experts: c_int,
 }
 
 /// How a session samples: temperature 0 is greedy; top_k 1 to 32.
@@ -100,6 +101,8 @@ pub struct Config<'a> {
     pub adapt_experts: bool,
     /// Cells of every session after the first (0: max_ctx), for side requests beside a long conversation.
     pub aux_ctx: usize,
+    /// With experts in host memory: CPU threads that multiply them in decode steps (0: the GPU).
+    pub cpu_experts: usize,
 }
 
 const ERR: usize = 512;
@@ -143,6 +146,7 @@ impl Engine {
             prefill_chunks: c.prefill_chunks as c_int,
             adapt_experts: c.adapt_experts as c_int,
             aux_ctx: c.aux_ctx as c_int,
+            cpu_experts: c.cpu_experts as c_int,
         };
         let mut buf = [0u8; ERR];
         // SAFETY: the strings outlive the call; buf has ERR bytes.

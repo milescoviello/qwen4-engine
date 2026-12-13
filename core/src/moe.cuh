@@ -65,6 +65,8 @@ uint64_t moe_expert_bytes(bool nl);
 /// counts[e] += how often the n tokens' top-k lists (topk, [n][8]) name expert e.
 void moe_count(const int* topk, int n, unsigned long long* counts, cudaStream_t st);
 
+struct CpuExperts;
+struct CpuIo;
 struct MoeScratch {
     float* logits;  // router partials [4][16][257]
     int* topk;      // [16][8]
@@ -78,6 +80,10 @@ struct MoeScratch {
     QAct x, h;
     cudaStream_t side;          // the host pass of the experts in host memory, beside the VRAM pass
     cudaEvent_t fork, join[2];  // around it
+    // with moe_use_cpu: the host passes on the CPU (gate/up, then down), through pinned, mapped io
+    CpuExperts* cpu = nullptr;
+    CpuIo* io[2] = {};
+    uint32_t* seq = nullptr;  // [2] (device): each pass's last seq
 };
 
 /// The MoE phase of a prompt chunk of up to kMaxChunk tokens: each expert reads its weights once for the tokens routed
@@ -100,6 +106,9 @@ void moe_forward_chunk(const MoeWeights& w, const float* x, int n, MoeChunk& s, 
 
 MoeScratch moe_alloc();
 void moe_free(MoeScratch& s);
+/// The host passes of moe_forward on threads CPU workers instead of the GPU (the same bits; see cpuexp.hpp). Throws
+/// when the CPU lacks AVX2, FMA, F16C or AVX-VNNI.
+void moe_use_cpu(MoeScratch& s, int threads);
 /// y[t] = sum over the token's 8 experts of w * expert(x[t]) + sigmoid(gate . x[t]) * shared(x[t]).
 /// With y null the experts' outputs stay in s for moe_combine (or a fused consumer, see HcMoeSum).
 void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, float* y, cudaStream_t st);

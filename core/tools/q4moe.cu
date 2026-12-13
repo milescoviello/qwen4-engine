@@ -245,6 +245,37 @@ int main(int argc, char** argv) {
                     100.0 * bytes / (hus * 1e3) / 862.0, differ ? "  FAIL" : "");
         for (float* p : {hx_d, ya, yb}) cudaFree(p);
     }
+    // the experts in host memory multiplied on the CPU (moe_use_cpu, Q4_CPU_EXPERTS threads, 8 by default): the same
+    // bits as all in VRAM
+    {
+        q4::MoeScratch sc = q4::moe_alloc();
+        q4::moe_use_cpu(sc, std::getenv("Q4_CPU_EXPERTS") ? std::atoi(std::getenv("Q4_CPU_EXPERTS")) : 8);
+        std::printf("%5s %8s %10s %10s %10s\n", "cpu", "differ", "vram us", "gpu-host us", "cpu-host us");
+        for (int n : {1, 5, 9, 16}) {
+            float *hx_d, *ya, *yb, *yc;
+            CK(cudaMalloc(&hx_d, (size_t)n * 2048 * 4));
+            for (float** p : {&ya, &yb, &yc}) CK(cudaMalloc(p, (size_t)n * 2048 * 4));
+            std::vector<float> hx((size_t)n * 2048);
+            for (auto& v : hx) v = nd(rng);
+            CK(cudaMemcpy(hx_d, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+            q4::moe_forward(w, hx_d, n, s, ya, st);
+            q4::moe_forward(wh, hx_d, n, sc, yc, st);
+            CK(cudaStreamSynchronize(st));
+            std::vector<float> a((size_t)n * 2048), c((size_t)n * 2048);
+            CK(cudaMemcpy(a.data(), ya, a.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(c.data(), yc, c.size() * 4, cudaMemcpyDeviceToHost));
+            if (perturb) c[c.size() / 2] += 1.0f;
+            long differ = 0;
+            for (size_t i = 0; i < a.size(); ++i) differ += std::memcmp(&a[i], &c[i], 4) != 0;
+            const double vus = q4bench::kernel_us([&](cudaStream_t s2) { q4::moe_forward(w, hx_d, n, s, ya, s2); });
+            const double hus = q4bench::kernel_us([&](cudaStream_t s2) { q4::moe_forward(wh, hx_d, n, s, yb, s2); });
+            const double cus = q4bench::kernel_us([&](cudaStream_t s2) { q4::moe_forward(wh, hx_d, n, sc, yc, s2); });
+            failures += differ != 0;
+            std::printf("%5d %8ld %10.1f %10.1f %10.1f%s\n", n, differ, vus, hus, cus, differ ? "  FAIL" : "");
+            for (float* p : {hx_d, ya, yb, yc}) cudaFree(p);
+        }
+        q4::moe_free(sc);
+    }
     // 16 experts trade places between VRAM and host memory (moe_swap): the same bits again
     {
         int swapped = 0;

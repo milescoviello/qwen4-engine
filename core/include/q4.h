@@ -27,6 +27,7 @@ typedef struct {
     int prefill_chunks; /* with experts in host memory: prompt chunks read a layer at a time together (0, 1: one) */
     int adapt_experts;  /* with experts in host memory: move the experts decode rounds use most into VRAM */
     int aux_ctx;        /* cells of every session after the first (0: max_ctx), for side requests */
+    int cpu_experts;    /* with experts in host memory: CPU threads that multiply them in decode (0: the GPU) */
 } q4_options;
 
 typedef struct {
