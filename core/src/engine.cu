@@ -487,24 +487,21 @@ struct Engine::Impl {
             }
         }
     }
-    // the n-gram rows of toks[2..n + 2) (toks[0..2): the two tokens before them, -1 for none) into raw in order; a
-    // batch whose rows waited on the disk asks for every row of the next one first (as ple_rows does)
+    // the n-gram rows of toks[2..n + 2) (toks[0..2): the two tokens before them, -1 for none) into raw in order. When
+    // the first rows waited on the disk (the table partly evicted), every other row is asked for before the copies,
+    // so the disk reads them together rather than a fault at a time.
     void ple_flat(const int32_t* toks, int n, uint8_t* raw) const {
-        constexpr int kBatch = 64;
-        const uint8_t* src[kBatch][16];
-        bool slow = false;
-        for (int b = 0; b < n; b += kBatch) {
-            const int m = std::min(kBatch, n - b);
-            for (int t = 0; t < m; ++t) {
-                ple_srcs(toks[b + t + 2], toks[b + t + 1], toks[b + t], src[t]);
-                for (int head = 0; head < 16 && slow; ++head) f.will_need(src[t][head], ple_rb);
-            }
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int t = 0; t < m; ++t)
-                for (int head = 0; head < 16; ++head)
-                    std::memcpy(raw + ((size_t)(b + t) * 16 + head) * ple_rb, src[t][head], ple_rb);
-            slow = std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(2) * (m * 16);
-        }
+        std::vector<const uint8_t*> src((size_t)n * 16);
+        for (int t = 0; t < n; ++t) ple_srcs(toks[t + 2], toks[t + 1], toks[t], &src[(size_t)t * 16]);
+        auto copy = [&](size_t a, size_t b) {
+            for (size_t i = a; i < b; ++i) std::memcpy(raw + i * ple_rb, src[i], ple_rb);
+        };
+        const size_t probe = std::min<size_t>(src.size(), 1024);
+        const auto t0 = std::chrono::steady_clock::now();
+        copy(0, probe);
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(2) * probe)
+            for (size_t i = probe; i < src.size(); ++i) f.will_need(src[i], ple_rb);
+        copy(probe, src.size());
     }
     // the PLE rows of the n tokens after session sl's position, gathered on a thread into the next group's stage
     void prestage(int sl, const int32_t* tokens, int n) {
