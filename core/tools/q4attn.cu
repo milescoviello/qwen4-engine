@@ -287,8 +287,8 @@ int main() {
     };
 
     int failures = kv_test(perturb) + pool_test(perturb);
-    std::printf("%7s %3s %4s %9s %6s %6s %10s %5s\n", "cells", "T", "kind", "score err", "picks", "union", "attn err",
-                "ring");
+    std::printf("%7s %3s %4s %9s %6s %6s %10s %5s %10s\n", "cells", "T", "kind", "score err", "picks", "union",
+                "attn err", "ring", "half err");
     const Case cases[] = {{0, 1, 0},      {37, 4, 0},     {2040, 16, 0},  {2047, 1, 0},   {2048, 1, 0},
                           {2051, 9, 0},   {5000, 8, 0},   {20000, 1, 1},  {20003, 16, 1}, {30000, 4, 2},
                           {65531, 16, 0}, {262000, 8, 0}, {262143, 1, 0}, {100001, 13, 0}};
@@ -379,7 +379,7 @@ int main() {
                 picks_ok = picks_ok && std::all_of(v->begin(), v->end(), [](uint32_t x) { return x == 0; });
         }
         // the attention over the union, against the host's visibility rule
-        double num = 0, den = 0;
+        double num = 0, den = 0, num2 = 0;
         long bad = 0;
         bool ring_same = true;
         if (pos + T <= KVC) {
@@ -401,6 +401,16 @@ int main() {
             q4::op_attention(d_qg, qr, d_rows, T, 1, d_P, d_O2, nullptr);
             CK(cudaMemcpy(O2.data(), d_O2, O2.size() * 4, cudaMemcpyDeviceToHost));
             ring_same = std::memcmp(O.data(), O2.data(), (size_t)T * AH * AD * 4) == 0;
+            // a full window also through the prompt chunks' path (each row over its own pools, fp16), the same from
+            // the ring and the host copy
+            if (T == MAXQT) {
+                std::vector<float> O3(O.size());
+                q4::op_attention(d_qg, qr, d_rows, T, 1, d_P, d_O2, nullptr, false);
+                CK(cudaMemcpy(O3.data(), d_O2, O3.size() * 4, cudaMemcpyDeviceToHost));
+                q4::op_attention(d_qg, qs, d_rows, T, 1, d_P, d_O2, nullptr, false);
+                CK(cudaMemcpy(O2.data(), d_O2, O2.size() * 4, cudaMemcpyDeviceToHost));
+                ring_same = ring_same && std::memcmp(O2.data(), O3.data(), (size_t)T * AH * AD * 4) == 0;
+            }
             for (int t = 0; t < T; ++t) {
                 const int p = pos + t;
                 std::vector<int> cells;
@@ -431,15 +441,19 @@ int main() {
                         bad += !std::isfinite(g);
                         num += (g - o) * (g - o);
                         den += o * o;
+                        if (T == MAXQT) {
+                            const float g2 = O2[((size_t)t * AH + h) * AD + d];
+                            num2 += (g2 - o) * (g2 - o);
+                        }
                     }
                 }
             }
         }
-        const double rel = den > 0 ? std::sqrt(num / den) : 0.0;
-        const bool ok = picks_ok && serr <= 1e-5 && bad == 0 && rel <= 1e-5 && ring_same;
+        const double rel = den > 0 ? std::sqrt(num / den) : 0.0, rel2 = den > 0 ? std::sqrt(num2 / den) : 0.0;
+        const bool ok = picks_ok && serr <= 1e-5 && bad == 0 && rel <= 1e-5 && ring_same && rel2 <= 2e-3;
         failures += !ok;
-        std::printf("%7d %3d %4d %9.1e %6s %6d %10.2e %5s%s\n", pos + T, T, c.kind, serr, picks_ok ? "exact" : "WRONG",
-                    nu, rel, ring_same ? "same" : "DIFF", ok ? "" : "  FAIL");
+        std::printf("%7d %3d %4d %9.1e %6s %6d %10.2e %5s %10.2e%s\n", pos + T, T, c.kind, serr,
+                    picks_ok ? "exact" : "WRONG", nu, rel, ring_same ? "same" : "DIFF", rel2, ok ? "" : "  FAIL");
     }
     // two sessions in one step against each alone: the unions and the attention rows bit for bit the same
     {
@@ -504,9 +518,9 @@ int main() {
         CK(cudaMemcpy(d_pooled, pb.data(), pb.size(), cudaMemcpyHostToDevice));
     }
     // and the attention with all but the ring's cells in host memory (their pools gathered over PCIe first), as GB/s
-    // gathered
-    std::printf("\n%8s %3s %6s %10s %7s %5s %10s %7s %5s %10s %8s\n", "cells", "T", "union", "select us", "GB/s", "%",
-                "attn us", "GB/s", "%", "host us", "PCIe GB/s");
+    // gathered; a full window also by the prompt chunks' path, each row over its own pools (bytes: every row's)
+    std::printf("\n%8s %3s %6s %10s %7s %5s %10s %7s %5s %10s %8s %8s %7s %5s\n", "cells", "T", "union", "select us",
+                "GB/s", "%", "attn us", "GB/s", "%", "host us", "PCIe GB/s", "rows us", "GB/s", "%");
     for (int cells : {2048, 4096, 65536, 262144, MAXC})
         for (int T : {1, 8, 16}) {
             const int pos = cells - T;
@@ -515,18 +529,24 @@ int main() {
                 q4bench::kernel_us([&](cudaStream_t st) { q4::op_qsa_select(d_iq, qs, d_rows, T, 1, st); });
             int nu = cells / IGROUP + 1;
             if (cells / IGROUP > TOP) CK(cudaMemcpy(&nu, s.u.count, 4, cudaMemcpyDeviceToHost));
-            double at_us = 0, host_us = 0;
+            double at_us = 0, host_us = 0, half_us = 0;
             if (cells <= KVC) {
                 at_us = q4bench::kernel_us(
                     [&](cudaStream_t st) { q4::op_attention(d_qg, qs, d_rows, T, 1, d_P, d_O, st); });
                 host_us = q4bench::kernel_us(
                     [&](cudaStream_t st) { q4::op_attention(d_qg, qr, d_rows, T, 1, d_P, d_O, st); });
+                if (T == 16)
+                    half_us = q4bench::kernel_us(
+                        [&](cudaStream_t st) { q4::op_attention(d_qg, qs, d_rows, T, 1, d_P, d_O, st, false); });
             }
             const double sel_gbs = cells / IGROUP > TOP ? (double)cells / IGROUP * ID / (sel_us * 1e3) : 0.0;
             const double at_gbs = at_us > 0 ? (double)nu * IGROUP * AKV * KR * 2 / (at_us * 1e3) : 0.0;
             const double host_gbs = host_us > 0 ? (double)nu * IGROUP * AKV * KR * 2 / (host_us * 1e3) : 0.0;
-            std::printf("%8d %3d %6d %10.1f %7.1f %5.1f %10.1f %7.1f %5.1f %10.1f %8.1f\n", cells, T, nu, sel_us,
-                        sel_gbs, 100.0 * sel_gbs / 862.0, at_us, at_gbs, 100.0 * at_gbs / 862.0, host_us, host_gbs);
+            const double row_pools = std::min(TOP + 1, cells / IGROUP + 1);
+            const double half_gbs = half_us > 0 ? T * row_pools * IGROUP * AKV * KR * 2 / (half_us * 1e3) : 0.0;
+            std::printf("%8d %3d %6d %10.1f %7.1f %5.1f %10.1f %7.1f %5.1f %10.1f %8.1f %8.1f %7.1f %5.1f\n", cells, T,
+                        nu, sel_us, sel_gbs, 100.0 * sel_gbs / 862.0, at_us, at_gbs, 100.0 * at_gbs / 862.0, host_us,
+                        host_gbs, half_us, half_gbs, 100.0 * half_gbs / 862.0);
         }
     std::printf("%s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

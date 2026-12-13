@@ -555,7 +555,7 @@ struct Engine::Impl {
             const size_t t0 = (size_t)w * MAXT;
             op_pool_keys(ikb_c + t0 * ID, f32(l.ikn), qs[il], R, MAXT, st);
             op_qsa_select(iqb_c + t0 * IH * ID, qs[il], R, MAXT, slots, st);
-            op_attention(qg_c + t0 * AH * 2 * AD, qs[il], R, MAXT, slots, apart, attn_c + t0 * AH * AD, st);
+            op_attention(qg_c + t0 * AH * 2 * AD, qs[il], R, MAXT, slots, apart, attn_c + t0 * AH * AD, st, false);
         }
         chunk_fp16(attn_c, AH * AD, C);
         chunk_apply(l.wo, proj_c, C);

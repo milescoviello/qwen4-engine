@@ -86,8 +86,10 @@ void op_store_kv(const float* k, const float* v, const QsaSessions& qs, const St
 /// Floats of the partials op_attention needs.
 uint64_t attn_part_floats();
 /// Each session's gated attention over its union: its token t at p = pos + t sees cell c of pool g when c <= p and t
-/// picked g or g is its own partial pool (p + 1) / 4.
+/// picked g or g is its own partial pool (p + 1) / 4. Not `exact` (a prompt chunk's full window): each token over its
+/// own pools only (deep in a context a window's union is many times a token's), with fp16 queries and probabilities,
+/// rounding-level against the exact path.
 void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, float* part,
-                  float* out, cudaStream_t st);
+                  float* out, cudaStream_t st, bool exact = true);
 
 }  // namespace q4
