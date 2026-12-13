@@ -69,6 +69,9 @@ int q4_restore(q4_engine* e, int session, int id, char* err, size_t err_len);
  * goes to the sessions with hot[s] nonzero, as evenly as their sizes allow; a session keeps what it read and may not
  * have read past its new size. Between rounds; costs a copy of the sessions' newest cells into VRAM. */
 int q4_layout(q4_engine* e, const int* cells, const int* hot, char* err, size_t err_len);
+/* Session dst as if it had read what session src read up to src's checkpoint id (dst's checkpoints dropped): a prompt
+ * that starts like another session's reads only the rest. */
+int q4_copy(q4_engine* e, int src, int id, int dst, char* err, size_t err_len);
 /* A session back to position 0, its checkpoints dropped. */
 int q4_reset(q4_engine* e, int session, char* err, size_t err_len);
 

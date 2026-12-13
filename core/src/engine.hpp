@@ -61,6 +61,9 @@ public:
     void save(int slot, int id);
     /// Session `slot` back to checkpoint `id` (its later cells are written again as it goes on).
     void restore(int slot, int id);
+    /// Session dst as if it had read what session src read up to src's checkpoint `id`: those cells, pooled keys and
+    /// the checkpoint's states; dst's own checkpoints dropped. Src must not have gone back before the checkpoint.
+    void copy_session(int src, int id, int dst);
     /// The argmax of each row of the last step's logits, to host `out` (one per row); waits for the step.
     void argmax(int32_t* out);
     /// The last step's taps ([T][taps][2048], device): the attention input of each layer in EngineOptions::taps.

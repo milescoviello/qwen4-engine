@@ -1,5 +1,6 @@
 /* q4capi: the C interface from C. Greedy decoding through q4_decode must give the tokens of greedy decoding a token at
- * a time through q4_feed; a session restored to a checkpoint must repeat its tokens; two sessions decoded together
+ * a time through q4_feed; a session restored to a checkpoint must repeat its tokens, and one started from another
+ * session's checkpoint (q4_copy) must give that session's tokens; two sessions decoded together
  * must each give what they give alone, the second sized apart (on a longer prompt, with a VRAM ring of the fewest
  * cells, its older cells read from host memory) and refusing a prompt past its cells; sampling with one seed must
  * repeat itself. q4capi MODEL.gguf PACK VOCAB PROMPT.ids N */
@@ -116,6 +117,27 @@ int main(int argc, char** argv) {
         printf("two sessions decoded together (the second %d tokens in, of %d cells, %d in VRAM): %s\n", nl, cells,
                vram, ok ? "each the same as alone" : "DIFFERENT");
         failures += !ok;
+    }
+    /* session 1 starts from session 0's checkpoint after the prompt's first half and reads the rest: the same tokens
+       as reading all of it */
+    {
+        int32_t t[Q4_DECODE_MAX], next;
+        int cnt, got = 0;
+        const int half = np / 2;
+        need(q4_reset(e, 0, err, sizeof err) == 0, "reset");
+        need(q4_feed(e, 0, prompt, half, &greedy, &next, err, sizeof err) == 0, "feed");
+        need(q4_save(e, 0, 5, err, sizeof err) == 0, "save");
+        need(q4_feed(e, 0, prompt + half, np - half, &greedy, &next, err, sizeof err) == 0, "feed");
+        need(q4_copy(e, 0, 5, 1, err, sizeof err) == 0, "copy");
+        need(q4_feed(e, 1, prompt + half, np - half, &greedy, &c[got++], err, sizeof err) == 0, "feed");
+        while (got < n) {
+            need(q4_decode(e, (const int[]){1}, 1, &greedy, t, &cnt, err, sizeof err) == 0, "decode");
+            for (int i = 0; i < cnt && got < n; ++i) c[got++] = t[i];
+        }
+        const int ok = memcmp(c, a, n * sizeof(int32_t)) == 0;
+        printf("a session started from another's checkpoint: %s\n", ok ? "the same" : "DIFFERENT");
+        failures += !ok;
+        need(q4_reset(e, 1, err, sizeof err) == 0, "reset");
     }
     /* a prompt past the short session's cells fails with an error */
     {

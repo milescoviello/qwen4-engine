@@ -1,10 +1,13 @@
-//! The engine thread. Each request goes to the session that saves the most reading: the one with a checkpoint furthest
-//! into its prompt, else the one whose cached tokens are cheapest to write over (those of a conversation idle long count
-//! less), then the one with the most VRAM, waiting for a busy session when every idle one would throw away a recent
-//! conversation. The session goes
-//! back to that checkpoint and reads the rest of the prompt in chunks, between batched rounds of the sessions that are
-//! generating. A session keeps its last two checkpoints: one token before the end of the last prompt it read (so the
-//! same prompt again still has a token to read) and the end of its last reply.
+//! The engine thread. Each request goes to the session that leaves the fewest tokens to read: the prompt past the
+//! checkpoint it restarts from, plus half the cached tokens it writes over (those of a conversation idle long count
+//! less),
+//! then the one with the most VRAM, waiting for a busy session when that would cost far fewer. The session goes back to
+//! that checkpoint, or starts from another session's state when that one read
+//! further into the same prompt (a new conversation with the same tools and system prompt), and reads the rest of the
+//! prompt in chunks, between batched rounds of the sessions that are generating. A session keeps two checkpoints near
+//! the ends of what it read last (one token before the end of the last prompt, so the same prompt again still has a
+//! token to read, and the end of its last reply) and marks where a prompt's second and third messages start (after the
+//! tools, after the system prompt).
 
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
@@ -72,9 +75,14 @@ pub struct Stats {
 }
 
 const FEED: usize = 512; // prompt tokens a session reads between two rounds
+                         // checkpoint ids from MARK on: the starts of a prompt's second and third messages (ids below it near its ends); a
+                         // prompt starts from another session's mark when that saves SHARE_MIN tokens or more (fewer read faster than a copy)
+const MARK: i32 = 2;
+const SHARE_MIN: usize = 2048;
 
 struct Active {
     job: Job,
+    marks: Vec<usize>, // the starts of the prompt's second and third messages (after the tools, the system prompt)
     fed: usize,
     pending: Option<i32>,
     generated: usize,
@@ -104,7 +112,7 @@ impl Default for Session {
 const STALE: Duration = Duration::from_secs(600);
 // resizable sessions: a session used this recently is active (it gets VRAM and a fair share of the cells)
 const ACTIVE: Duration = Duration::from_secs(300);
-// tokens a request may throw away rather than wait for a busy session that would lose fewer
+// tokens a request may cost rather than wait for a busy session that would cost fewer
 const WAIT_OVER: usize = 8192;
 
 /// What a session would give a prompt: the checkpoint it restarts from (tokens not read again), and the cost of the
@@ -128,6 +136,7 @@ struct Sched {
     read: u64,
     probed: Instant, // when the expert counters and VRAM were last read
     ended: u64,      // jobs ended since the start (a waiting job looks for a session again after one ends)
+    open: i32,       // the token that opens a message
     // resizable sessions: the cells all of them hold together (0: fixed sizes) and one may hold, each one's size and
     // whether it has VRAM, as last laid out
     total: usize,
@@ -137,11 +146,45 @@ struct Sched {
 }
 
 impl Sched {
-    fn fit(&self, i: usize, prompt: &[i32]) -> Fit {
+    // each session's tokens shared with a prompt, short of its last token (what a checkpoint may restore)
+    fn keeps(&self, prompt: &[i32]) -> Vec<usize> {
+        self.s
+            .iter()
+            .map(|s| common(&s.history, prompt).min(prompt.len() - 1))
+            .collect()
+    }
+    // session i's own checkpoint furthest into the prompt
+    fn own(&self, i: usize, keeps: &[usize]) -> usize {
+        self.s[i]
+            .ckpts
+            .iter()
+            .map(|c| c.0)
+            .filter(|&p| p <= keeps[i])
+            .max()
+            .unwrap_or(0)
+    }
+    // the mark of another session furthest into the prompt and past `own`: (position, session, id)
+    // (worth a copy: SHARE_MIN tokens or more past `own`), not of a session in `gone`
+    fn shared(&self, i: usize, keeps: &[usize], own: usize, gone: &[usize]) -> Option<(usize, usize, i32)> {
+        (0..self.s.len())
+            .filter(|&j| j != i && !gone.contains(&j))
+            .flat_map(|j| {
+                self.s[j]
+                    .ckpts
+                    .iter()
+                    .filter(move |c| c.1 >= MARK && c.0 >= own + SHARE_MIN && c.0 <= keeps[j])
+                    .map(move |c| (c.0, j, c.1))
+            })
+            .max()
+    }
+    // what session i gives a prompt: its own checkpoint, or another session's mark (then all of its cache goes)
+    fn fit(&self, i: usize, keeps: &[usize]) -> Fit {
         let s = &self.s[i];
-        let keep = common(&s.history, prompt).min(prompt.len() - 1);
-        let reuse = s.ckpts.iter().map(|c| c.0).filter(|&p| p <= keep).max().unwrap_or(0);
-        let lost = s.history.len() - reuse;
+        let own = self.own(i, keeps);
+        let (reuse, lost) = match self.shared(i, keeps, own, &[]) {
+            Some((at, _, _)) => (at, s.history.len()),
+            None => (own, s.history.len() - own),
+        };
         let loss = if s.job.is_none() && s.used.elapsed() >= STALE {
             lost / 10
         } else {
@@ -150,10 +193,11 @@ impl Sched {
         Fit { reuse, loss }
     }
 
-    /// The session for a prompt of n tokens: None to wait (every session that holds it is busy, or the idle ones would
-    /// lose more than WAIT_OVER tokens past what a busy one would).
+    /// The session for a prompt of n tokens: None to wait (every session that holds it is busy, or a busy one would
+    /// cost WAIT_OVER tokens less to read than any idle one).
     fn pick(&self, prompt: &[i32]) -> Option<usize> {
         let n = prompt.len();
+        let keeps = self.keeps(prompt);
         let cells = |i: usize| self.e.session_ctx(i).0;
         let room = |i: usize| self.total > 0 || cells(i) > n + DECODE_MAX;
         // the sessions with room for the prompt and a round after it, else the largest (it ends at its last cell)
@@ -163,16 +207,11 @@ impl Sched {
         } else {
             (0..self.s.len()).filter(|&i| cells(i) == most).collect()
         };
-        // the most reuse, then the least loss, then the most VRAM (a new conversation starts in the big session, a side
-        // request then takes a short one)
-        let key = |i: usize| {
-            let f = self.fit(i, prompt);
-            (
-                std::cmp::Reverse(f.reuse),
-                f.loss,
-                std::cmp::Reverse(self.e.session_ctx(i).1),
-            )
-        };
+        // the fewest tokens to read, now (the prompt past the reuse) and maybe later (half the cached tokens written
+        // over: they may never be asked for again), then the most VRAM (a new conversation starts in the big session, a
+        // side request then takes a short one)
+        let cost = |f: Fit| n - f.reuse + f.loss / 2;
+        let key = |i: usize| (cost(self.fit(i, &keeps)), std::cmp::Reverse(self.e.session_ctx(i).1));
         let idle = holds
             .iter()
             .copied()
@@ -183,9 +222,8 @@ impl Sched {
             .copied()
             .filter(|&i| self.s[i].job.is_some())
             .min_by_key(|&i| key(i));
-        let (fi, waits) = (self.fit(idle, prompt), busy.map(|b| self.fit(b, prompt)));
-        match waits {
-            Some(fb) if fb.reuse > fi.reuse || fi.loss > fb.loss + WAIT_OVER => None,
+        match busy {
+            Some(b) if cost(self.fit(b, &keeps)) + WAIT_OVER < cost(self.fit(idle, &keeps)) => None,
             _ => Some(idle),
         }
     }
@@ -252,33 +290,50 @@ impl Sched {
             .is_ok()
     }
 
-    fn save(&mut self, i: usize) -> Result<(), String> {
+    // a checkpoint at session i's position: ids 0 and 1 in turn near the ends of what it read, or `mark` (MARK + k: the
+    // start of a prompt's message k + 2)
+    fn save_as(&mut self, i: usize, mark: Option<i32>) -> Result<(), String> {
         let pos = self.e.position(i);
         let s = &mut self.s[i];
-        if s.ckpts.last().is_some_and(|c| c.0 == pos) {
+        if s.ckpts.iter().any(|c| c.0 == pos) {
             return Ok(());
         }
-        let id = match (0..2).find(|id| s.ckpts.iter().all(|c| c.1 != *id)) {
-            Some(id) => id,
-            None => s.ckpts.remove(0).1,
+        let id = match mark {
+            Some(id) => {
+                s.ckpts.retain(|c| c.1 != id);
+                id
+            }
+            None => match (0..MARK).find(|id| s.ckpts.iter().all(|c| c.1 != *id)) {
+                Some(id) => id,
+                None => {
+                    let k = s.ckpts.iter().position(|c| c.1 < MARK).unwrap();
+                    s.ckpts.remove(k).1
+                }
+            },
         };
         self.e.save(i, id)?;
         self.s[i].ckpts.push((pos, id));
         Ok(())
     }
-
+    fn save(&mut self, i: usize) -> Result<(), String> {
+        self.save_as(i, None)
+    }
     fn start(&mut self, i: usize, job: Job, plan: Option<(Vec<usize>, Vec<usize>)>) {
         let n = job.prompt.len();
-        let keep = common(&self.s[i].history, &job.prompt).min(n - 1);
+        let keeps = self.keeps(&job.prompt);
         let from = self.s[i]
             .ckpts
             .iter()
-            .filter(|c| c.0 <= keep)
+            .filter(|c| c.0 <= keeps[i])
             .max_by_key(|c| c.0)
             .copied();
-        let r = match from {
-            Some((pos, id)) => self.e.restore(i, id).map(|_| pos),
-            None => self.e.reset(i).map(|_| 0),
+        let own = from.map_or(0, |c| c.0);
+        // a prompt that starts like another session's (the same tools, the same system prompt) begins with its state
+        let gone = plan.as_ref().map_or(&[][..], |p| &p.1[..]);
+        let copy = self.shared(i, &keeps, own, gone);
+        let r = match (copy, from) {
+            (None, Some((pos, id))) => self.e.restore(i, id).map(|_| pos),
+            _ => self.e.reset(i).map(|_| 0),
         };
         let r = r.and_then(|pos| match plan {
             Some((caps, evict)) => {
@@ -287,6 +342,14 @@ impl Sched {
                 }
                 self.lay(caps, i).map(|_| pos)
             }
+            None => Ok(pos),
+        });
+        let r = r.and_then(|pos| match copy {
+            Some((at, j, id)) => self.e.copy_session(j, id, i).map(|_| {
+                self.s[i].ckpts.clear();
+                self.s[i].history = job.prompt[..at].to_vec();
+                at
+            }),
             None => Ok(pos),
         });
         let s = &mut self.s[i];
@@ -300,8 +363,10 @@ impl Sched {
                     cached: pos,
                     session: i,
                 });
+                let marks = (1..n).filter(|&k| job.prompt[k] == self.open).take(2).collect();
                 s.job = Some(Active {
                     job,
+                    marks,
                     fed: pos,
                     pending: None,
                     generated: 0,
@@ -359,20 +424,31 @@ impl Sched {
     fn read(&mut self, i: usize) {
         let a = self.s[i].job.as_ref().unwrap();
         let n = a.job.prompt.len();
-        let end = if a.fed + 1 < n { (a.fed + FEED).min(n - 1) } else { n };
+        let mut end = if a.fed + 1 < n { (a.fed + FEED).min(n - 1) } else { n };
+        // a feed stops at a mark, for a checkpoint other sessions can start from
+        let mark = a.marks.iter().position(|&m| m > a.fed && m <= end);
+        if let Some(k) = mark {
+            end = a.marks[k];
+        }
         let chunk = a.job.prompt[a.fed..end].to_vec();
         let smp = a.job.sampling;
         match self.e.feed(i, &chunk, &smp) {
             Ok(next) => {
                 self.s[i].history.extend_from_slice(&chunk);
                 self.read += chunk.len() as u64;
-                let a = self.s[i].job.as_mut().unwrap();
-                a.fed = end;
+                self.s[i].job.as_mut().unwrap().fed = end;
+                if let Some(k) = mark.filter(|_| end < n) {
+                    if let Err(e) = self.save_as(i, Some(MARK + k as i32)) {
+                        self.finish(i, Err(e));
+                        return;
+                    }
+                }
                 if end + 1 == n {
                     if let Err(e) = self.save(i) {
                         self.finish(i, Err(e));
                     }
                 } else if end == n {
+                    let a = self.s[i].job.as_mut().unwrap();
                     a.pending = Some(next);
                     a.t0 = Instant::now();
                     if let Some(stop) = self.emit(i, &[next]) {
@@ -476,7 +552,8 @@ impl Sched {
 
 /// Runs the engine until every sender of `rx` is gone.
 /// `total`: above 0, the engine is resizable and its sessions share that many cells (each up to its max_ctx).
-pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, total: usize, stats: Arc<Mutex<Stats>>) {
+/// `open`: the token that opens a chat message (a prompt's marks are where its second and third messages start).
+pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, open: i32, total: usize, stats: Arc<Mutex<Stats>>) {
     let n = e.sessions();
     let most = e.max_ctx();
     let mut s = Sched {
@@ -488,6 +565,7 @@ pub fn run(e: Engine, rx: Receiver<Job>, eos: i32, total: usize, stats: Arc<Mute
         read: 0,
         probed: Instant::now() - Duration::from_secs(1),
         ended: 0,
+        open,
         total,
         most,
         caps: vec![0; n],

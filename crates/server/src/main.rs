@@ -366,7 +366,8 @@ async fn main() {
     let (jtx, jrx) = mpsc::channel();
     let eos = tok.eos as i32;
     let st = stats.clone();
-    std::thread::spawn(move || sched::run(engine, jrx, eos, total, st));
+    let open = id("<|im_start|>") as i32;
+    std::thread::spawn(move || sched::run(engine, jrx, eos, open, total, st));
     let app = Arc::new(App {
         jobs: Mutex::new(jtx),
         tok,
