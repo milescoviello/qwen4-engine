@@ -6,6 +6,13 @@ mod pretok;
 pub mod template;
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Mutex;
+
+// a text this long or longer is kept encoded (a conversation's messages come again in every request), up to CACHED
+// tokens in all
+const CACHE_FROM: usize = 1024;
+const CACHED: usize = 1 << 24;
 
 /// GPT-2's byte -> char map (printable bytes as themselves, the rest from U+0100 up).
 fn byte_chars() -> [char; 256] {
@@ -31,6 +38,7 @@ pub struct Tokenizer {
     bytes: [char; 256],
     unbytes: HashMap<char, u8>,
     pub eos: u32,
+    cache: Mutex<(HashMap<u64, Vec<u32>>, usize)>,
 }
 
 #[derive(Debug)]
@@ -98,6 +106,7 @@ impl Tokenizer {
             bytes,
             unbytes,
             eos,
+            cache: Mutex::new((HashMap::new(), 0)),
         })
     }
 
@@ -141,6 +150,27 @@ impl Tokenizer {
     }
 
     /// Text as tokens, special-token text included as plain text (message content can never become a control token).
+    /// encode(), from the texts encoded before when it is one of them (long texts only)
+    pub fn encode_cached(&self, text: &str) -> Vec<u32> {
+        if text.len() < CACHE_FROM {
+            return self.encode(text);
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        let key = h.finish();
+        if let Some(t) = self.cache.lock().unwrap().0.get(&key) {
+            return t.clone();
+        }
+        let t = self.encode(text);
+        let mut c = self.cache.lock().unwrap();
+        if c.1 + t.len() > CACHED {
+            *c = (HashMap::new(), 0);
+        }
+        c.1 += t.len();
+        c.0.insert(key, t.clone());
+        t
+    }
+
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
         for piece in pretok::split(text) {

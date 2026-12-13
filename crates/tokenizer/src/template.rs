@@ -148,7 +148,7 @@ impl Out<'_> {
         for p in self.pieces {
             match p {
                 Piece::Special(t) => out.push(self.tok.id(t).ok_or_else(|| Error(format!("no token {t}")))?),
-                Piece::Text(t) => out.extend(self.tok.encode(&t)),
+                Piece::Text(t) => out.extend(self.tok.encode_cached(&t)),
             }
         }
         Ok(out)
