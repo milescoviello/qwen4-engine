@@ -313,6 +313,7 @@ impl Sched {
                 kept: self.kept(j),
                 used: self.s[j].used,
                 back: self.s[j].back,
+                cap: self.caps[j],
             })
             .collect();
         sizes::size_for(&seats, i, n, max_tokens, self.total, self.most)
