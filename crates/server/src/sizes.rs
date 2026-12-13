@@ -1,5 +1,7 @@
 //! How resizable sessions share one budget of cells: a job's session gets cells for its prompt and some reply beside
-//! what the others keep; for room, idle sessions not active give up their cache, then, for a job within its fair share
+//! what the others keep. While that fits, no session changes size (a resize stops every session for tens of ms):
+//! the others keep theirs and the job's session keeps a larger one. For room, idle sessions shrink to what they read,
+//! then idle sessions not active give up their cache, then, for a job within its fair share
 //! (the total over the active sessions), the active idle ones: those whose client is not coming back for them soon
 //! first, longest unused first. A job past its fair share without
 //! room is too long (the client compacts); one within it waits for the busy sessions.
@@ -25,6 +27,8 @@ pub struct Seat {
     pub used: Instant,
     /// its client comes back for it soon (its last reply called a tool or was cut off)
     pub back: bool,
+    /// its size now
+    pub cap: usize,
 }
 
 /// Where a job's session gets its cells.
@@ -45,6 +49,13 @@ pub fn up(n: usize) -> usize {
 pub fn size_for(seats: &[Seat], i: usize, n: usize, max_tokens: usize, total: usize, most: usize) -> Admit {
     let floor = (n + DECODE_MAX + 1 + MIN_REPLY.min(max_tokens)).min(most);
     let want = up(n + max_tokens.min(REPLY) + DECODE_MAX + 1).clamp(floor, most.max(floor));
+    let now: Vec<usize> = seats.iter().map(|s| s.cap.max(s.kept)).collect();
+    let mine = want.max(seats[i].cap.min(most));
+    if now.iter().sum::<usize>() - now[i] + mine <= total {
+        let mut caps = now;
+        caps[i] = mine;
+        return Admit::Go(caps, Vec::new());
+    }
     let mut caps: Vec<usize> = seats
         .iter()
         .enumerate()
@@ -91,6 +102,7 @@ mod tests {
             kept,
             used: Instant::now() - Duration::from_secs(ago),
             back: false,
+            cap: kept,
         }
     }
     fn empty() -> Seat {
@@ -159,6 +171,30 @@ mod tests {
         assert_eq!(
             size_for(&s, 2, 50 * K, 32000, 4 * STEP, M),
             Admit::Go(vec![2 * STEP, 0, 2 * STEP, 0], vec![1])
+        );
+    }
+
+    #[test]
+    fn while_it_fits_no_session_changes_size() {
+        let mut idle = seat(false, true, STEP, 10);
+        idle.cap = 2 * STEP;
+        let mut big = empty();
+        big.cap = 4 * STEP;
+        let s = [idle, big, empty(), empty()];
+        assert_eq!(
+            size_for(&s, 1, 50 * K, 32000, M, M),
+            Admit::Go(vec![2 * STEP, 4 * STEP, 0, 0], vec![])
+        );
+    }
+
+    #[test]
+    fn idle_sessions_shrink_to_what_they_read_for_room() {
+        let mut idle = seat(false, true, STEP, 10);
+        idle.cap = 3 * STEP;
+        let s = [idle, empty()];
+        assert_eq!(
+            size_for(&s, 1, 50 * K, 32000, 4 * STEP, M),
+            Admit::Go(vec![STEP, 2 * STEP], vec![])
         );
     }
 
