@@ -498,6 +498,12 @@ struct Drafter::Impl {
     int32_t *bm = nullptr, *h_bm = nullptr;
     cudaStream_t ds = nullptr;
     cudaEvent_t in = nullptr, out = nullptr, staged = nullptr;
+    // a context update stages its meta in a slot of its own (kRing in turn), so the host never waits for an earlier
+    // update to reach its copy: a prompt's next chunk is prepared while the last one runs
+    static constexpr int kRing = 64;
+    int32_t* h_ring = nullptr;
+    cudaEvent_t ring_ev[kRing] = {};
+    int ring_at = 0;
     cudaGraphExec_t draft_graph[MAXS + 1] = {}, ctx_graph[MAXS][MAXR + 1] = {};
     float* ctx_in = nullptr;  // the context rows' taps, copied in for the graph
 
@@ -509,7 +515,8 @@ struct Drafter::Impl {
     // runs `g` on the drafter's stream after the caller's stream reaches here, with session sl's meta from h_meta (and
     // n rows of taps copied in first when given), or with the draft groups when sl < 0; then the caller's stream waits
     // for it
-    void run(cudaGraphExec_t g, cudaStream_t st, int sl, const float* taps = nullptr, int n = 0);
+    void run(cudaGraphExec_t g, cudaStream_t st, int sl, const float* taps = nullptr, int n = 0,
+             const int32_t* h_src = nullptr, cudaEvent_t copied = nullptr);
 
     std::vector<void*> owned;  // every device allocation but the rings, freed with the drafter
     // the graphs that hold session sl's rings (its context steps and every draft)
@@ -531,6 +538,9 @@ struct Drafter::Impl {
             if (e != nullptr) cudaEventDestroy(e);
         if (ds != nullptr) cudaStreamDestroy(ds);
         if (h_meta != nullptr) cudaFreeHost(h_meta);
+        if (h_ring != nullptr) cudaFreeHost(h_ring);
+        for (cudaEvent_t e : ring_ev)
+            if (e != nullptr) cudaEventDestroy(e);
         if (h_bm != nullptr) cudaFreeHost(h_bm);
         if (h_out != nullptr) cudaFreeHost(h_out);
         if (h_samp != nullptr) cudaFreeHost(h_samp);
@@ -693,6 +703,8 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions)
     I.bm = I.dalloc<int32_t>(4 * MAXS);
     I.ctx_in = I.dalloc<float>((size_t)MAXR * NTAP * N);
     ck(cudaMallocHost(&I.h_meta, 4 * MAXS * sizeof(int32_t)), "pinned");
+    ck(cudaMallocHost(&I.h_ring, 4 * Impl::kRing * sizeof(int32_t)), "pinned");
+    for (cudaEvent_t& e : I.ring_ev) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
     ck(cudaMallocHost(&I.h_bm, 4 * MAXS * sizeof(int32_t)), "pinned");
     ck(cudaMallocHost(&I.h_out, (5 + 2 * TOPK) * ND * sizeof(int32_t)), "pinned");
     ck(cudaMallocHost(&I.h_samp, 4 * MAXS * sizeof(float)), "pinned");
@@ -838,7 +850,8 @@ void Drafter::Impl::record_draft(int G) {
     check("draft");
 }
 
-void Drafter::Impl::run(cudaGraphExec_t g, cudaStream_t st, int sl, const float* taps, int n) {
+void Drafter::Impl::run(cudaGraphExec_t g, cudaStream_t st, int sl, const float* taps, int n, const int32_t* h_src,
+                        cudaEvent_t copied) {
     if (st != ds) {
         ck(cudaEventRecord(in, st), "order");
         ck(cudaStreamWaitEvent(ds, in), "order");
@@ -846,12 +859,14 @@ void Drafter::Impl::run(cudaGraphExec_t g, cudaStream_t st, int sl, const float*
     if (taps != nullptr)
         ck(cudaMemcpyAsync(ctx_in, taps, (size_t)n * NTAP * N * sizeof(float), cudaMemcpyDeviceToDevice, ds), "taps");
     if (sl >= 0)
-        ck(cudaMemcpyAsync(meta + 4 * sl, h_meta + 4 * sl, 4 * sizeof(int32_t), cudaMemcpyHostToDevice, ds), "meta");
+        ck(cudaMemcpyAsync(meta + 4 * sl, h_src != nullptr ? h_src : h_meta + 4 * sl, 4 * sizeof(int32_t),
+                           cudaMemcpyHostToDevice, ds),
+           "meta");
     else
         ck(cudaMemcpyAsync(bm, h_bm, 4 * MAXS * sizeof(int32_t), cudaMemcpyHostToDevice, ds), "draft groups");
     if (sl < 0)
         ck(cudaMemcpyAsync(samp, h_samp, 4 * MAXS * sizeof(float), cudaMemcpyHostToDevice, ds), "draft sampling");
-    ck(cudaEventRecord(staged, ds), "meta");
+    ck(cudaEventRecord(copied != nullptr ? copied : staged, ds), "meta");
     ck(cudaGraphLaunch(g, ds), "launch");
     if (st != ds) {
         ck(cudaEventRecord(out, ds), "order");
@@ -877,9 +892,12 @@ void Drafter::context(const float* taps, int n, int pos0, cudaStream_t st, int s
     if (slot < 0 || slot >= I.sessions) throw std::runtime_error("drafter: no such session");
     if (I.Ls[0].rk[slot] == nullptr) throw std::runtime_error("drafter: the session is closed");
     capture(I.ds, &I.ctx_graph[slot][n], [&] { I.record_context(n, slot); });
-    ck(cudaEventSynchronize(I.staged), "staging");
-    I.h_meta[4 * slot + 2] = pos0;
-    I.run(I.ctx_graph[slot][n], st, slot, taps, n);
+    const int k = I.ring_at++ % Impl::kRing;
+    ck(cudaEventSynchronize(I.ring_ev[k]), "staging");
+    int32_t* m = I.h_ring + 4 * k;
+    std::memcpy(m, I.h_meta + 4 * slot, 4 * sizeof(int32_t));
+    m[2] = pos0;
+    I.run(I.ctx_graph[slot][n], st, slot, taps, n, m, I.ring_ev[k]);
 }
 
 void Drafter::draft(int anchor, int s, int slot) {
