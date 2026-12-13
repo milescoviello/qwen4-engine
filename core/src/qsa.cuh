@@ -53,13 +53,17 @@ struct KvCache {
 };
 
 /// A QSA layer's per-session pieces for a step: the selection scratch (shared by the layers), the pooled keys
-/// (pooled[g][ID]), the raw-key ring (RING rows of ID) and the K/V.
+/// (pooled[g][ID]), the raw-key ring (RING rows of ID) and the K/V; and the stage (shared by the layers,
+/// stage_bytes()), where a step's union pools that only host memory holds are gathered before its attention reads them.
 struct QsaSessions {
     QsaScratch sc[geo::MAXS];
     uint8_t* pooled[geo::MAXS] = {};
     float* ring[geo::MAXS] = {};
     KvCache kv[geo::MAXS];
+    uint8_t* stage = nullptr;
 };
+/// The stage's bytes: every pool a step's rows can pick (the K and V of both kv heads, a pool's cells).
+uint64_t stage_bytes();
 
 /// Each row's raw indexer key (k [T][ID]) into its session's ring, and the pooled key of every group of 4 a row
 /// completes: the mean of its 4 raw keys, RMS-normed (weight w), roped at the group's first position, as E4M3 bytes

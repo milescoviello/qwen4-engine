@@ -1059,6 +1059,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.resizable = o.resizable;
     I.caps.assign(o.slots, o.resizable ? 0 : o.max_ctx);
     for (int sl = 1; sl < o.slots && !o.resizable && o.aux_ctx > 0; ++sl) I.caps[sl] = o.aux_ctx;
+    uint8_t* stage = dalloc<uint8_t>(stage_bytes());
     for (int il = 0; il < 40; ++il) {
         const bool r = I.L[il].recr;
         I.qkvz.push_back(r ? dalloc<float>(MAXT * QKVZ) : nullptr);
@@ -1067,6 +1068,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         I.conv_state.emplace_back();
         I.S.emplace_back();
         QsaSessions q;
+        q.stage = stage;
         for (int sl = 0; sl < o.slots && !r; ++sl) q.ring[sl] = dalloc<float>((size_t)qsa::RING * ID);
         I.qs.push_back(q);
     }

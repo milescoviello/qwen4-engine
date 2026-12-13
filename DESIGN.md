@@ -132,7 +132,9 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
   into fp16 high and low parts, and each (kv head, token group) splits its chunks over the same 40 blocks in every
   step, so a row's result never depends on the rows beside it (spec decoding and batching stay exact). NVFP4 K/V
   alone moves llama.cpp's own logits by KL 0.026 against its f16 cache (oracle/long.ids), which is what the engine's
-  gate allows for. Past VRAM, each layer keeps a ring of the newest cells and reads older ones from pinned host memory.
+  gate allows for. Past VRAM, each layer keeps a ring of the newest cells and reads older ones from pinned host memory:
+  before a step's attention, the union pools only host memory holds are gathered into a VRAM stage with many loads in
+  flight (PCIe at about 51 GB/s; the attention's own chunked loads got about 12).
   Resizable sessions share one budget of cells: each open session's scratch, pooled keys and ring sit in one VRAM
   allocation that is placed again between rounds when sizes change (pooled keys copied through host memory, rings
   refilled from the host copies), the VRAM cells going to the sessions in use. A closed session holds no VRAM: its
