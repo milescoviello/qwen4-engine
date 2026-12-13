@@ -36,6 +36,8 @@ pub struct Job {
     pub prompt: Vec<i32>,
     pub sampling: Sampling,
     pub max_tokens: usize,
+    /// the least cells its session holds (beside its prompt and output)
+    pub min_ctx: usize,
     pub tx: UnboundedSender<Gen>,
 }
 
@@ -101,6 +103,9 @@ struct Sched {
     counts: Option<String>,
     feed: usize,
     open: Option<i32>,
+    system: Option<i32>,  // the role token of a system message
+    warm: Option<String>, // where a largest session's prompt start goes (warm_start)
+    warmed: Vec<i32>,
 }
 
 impl Sched {
@@ -234,8 +239,11 @@ impl Sched {
                 }
                 s.history.extend_from_slice(&chunk);
                 self.read += chunk.len() as u64;
+                self.s[i].job.as_mut().unwrap().fed = end;
+                if end == n && self.e.session_ctx(i) == self.e.max_ctx() {
+                    self.keep_warm(i);
+                }
                 let a = self.s[i].job.as_mut().unwrap();
-                a.fed = end;
                 if end == n {
                     a.pending = Some(next);
                     a.t0 = Instant::now();
@@ -245,6 +253,29 @@ impl Sched {
                 }
             }
             Err(e) => self.finish(i, Err(e)),
+        }
+    }
+
+    // session i's prompt through the opening token of its first message that is not a system message (the
+    // template's block and a system prompt, which new conversations share) to the warm file, by a rename, when it
+    // changed
+    fn keep_warm(&mut self, i: usize) {
+        let (Some(path), Some(open), Some(a)) = (self.warm.clone(), self.open, self.s[i].job.as_ref()) else {
+            return;
+        };
+        let p = &a.job.prompt;
+        let Some(k) = (1..p.len()).find(|&k| p[k] == open && p.get(k + 1).copied() != self.system) else {
+            return;
+        };
+        let start = p[..=k].to_vec();
+        if start == self.warmed {
+            return;
+        }
+        let tmp = format!("{path}.tmp");
+        let text = serde_json::to_string(&start).expect("token ids serialize");
+        match std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)) {
+            Ok(()) => self.warmed = start,
+            Err(e) => eprintln!("q4serve: warm file {path}: {e}"),
         }
     }
 
@@ -307,15 +338,20 @@ impl Sched {
 /// Runs the engine until every sender of `rx` is gone.
 /// With `counts`, each layer's routed expert counts go to that file (an expert profile) after every job; with prompt
 /// groups (`group` above 1) a session reads its whole prompt between two rounds.
-/// `open`: the token that opens a message (checkpoints at the starts of a prompt's second and third).
+/// `open`: the token that opens a message (checkpoints at the starts of a prompt's second and third) and `system` the
+/// role token of a system message after it; `warm`: the file a largest session's prompt start goes to (see
+/// `warm_start`).
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     e: Engine,
     rx: Receiver<Job>,
     eos: i32,
     open: Option<i32>,
+    system: Option<i32>,
     stats: Arc<Mutex<Stats>>,
     counts: Option<String>,
     group: usize,
+    warm: Option<String>,
 ) {
     let n = e.sessions();
     let mut s = Sched {
@@ -329,6 +365,9 @@ pub fn run(
         // with prompt groups the whole prompt at once: the drafter reads only its last positions
         feed: if group > 1 { usize::MAX } else { FEED },
         open,
+        system,
+        warm,
+        warmed: Vec::new(),
     };
     let mut queue: VecDeque<Job> = VecDeque::new();
     s.publish(0);
@@ -347,7 +386,7 @@ pub fn run(
         // are busy: a side request never takes the conversation's session; among them the least work and loss (the
         // prompt left to read plus the cached tokens written over)
         while let Some(job) = queue.front() {
-            let need = job.prompt.len() + job.max_tokens + DECODE_MAX + 1;
+            let need = (job.prompt.len() + job.max_tokens + DECODE_MAX + 1).max(job.min_ctx);
             let cap = (0..n)
                 .map(|i| s.e.session_ctx(i))
                 .filter(|&c| c >= need)
@@ -392,4 +431,32 @@ fn write_profile(path: &str, c: &[u64]) -> Result<(), String> {
     std::fs::write(&tmp, text)
         .and_then(|_| std::fs::rename(&tmp, path))
         .map_err(|e| e.to_string())
+}
+
+/// A job for the largest session that reads the prompt start kept in the warm file (by an earlier run), so the first
+/// conversation after a start finds it cached; None without a file. The receiver ends with the job.
+pub fn warm_start(path: &str) -> Option<(Job, tokio::sync::mpsc::UnboundedReceiver<Gen>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let prompt: Vec<i32> = match serde_json::from_str(&text) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("q4serve: warm file {path}: {e}");
+            return None;
+        }
+    };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let sampling = Sampling {
+        temperature: 0.0,
+        top_k: 1,
+        top_p: 1.0,
+        seed: 0,
+    };
+    let job = Job {
+        prompt,
+        sampling,
+        max_tokens: 1,
+        min_ctx: usize::MAX,
+        tx,
+    };
+    Some((job, rx))
 }

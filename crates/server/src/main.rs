@@ -139,6 +139,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         prompt,
         sampling: req.sampling,
         max_tokens: req.max_tokens,
+        min_ctx: 0,
         tx,
     };
     if a.jobs.lock().unwrap().send(job).is_err() {
@@ -348,8 +349,24 @@ async fn main() {
     let (jtx, jrx) = mpsc::channel();
     let eos = tok.eos as i32;
     let open = tok.id("<|im_start|>").map(|t| t as i32);
+    let system = tok.id("system").map(|t| t as i32);
     let st = stats.clone();
-    std::thread::spawn(move || sched::run(engine, jrx, eos, open, st, expert_counts, prefill_chunks));
+    let warm = std::env::var("Q4_WARM").ok();
+    if let Some((job, mut rx)) = warm.as_deref().and_then(sched::warm_start) {
+        let (n, t0) = (job.prompt.len(), Instant::now());
+        jtx.send(job).expect("the engine thread takes jobs");
+        tokio::spawn(async move {
+            while let Some(g) = rx.recv().await {
+                match g {
+                    sched::Gen::Done(..) => eprintln!("q4serve: warm start: {n} tokens read in {:.2?}", t0.elapsed()),
+                    sched::Gen::Error(e) => eprintln!("q4serve: warm start: {e}"),
+                    _ => continue,
+                }
+                break;
+            }
+        });
+    }
+    std::thread::spawn(move || sched::run(engine, jrx, eos, open, system, st, expert_counts, prefill_chunks, warm));
     let app = Arc::new(App {
         jobs: Mutex::new(jtx),
         tok,
