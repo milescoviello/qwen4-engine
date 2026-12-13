@@ -7,9 +7,9 @@
 //! waiting for a busy session when that would cost far fewer. The session goes back to that checkpoint, or starts from
 //! another session's state when that one read further into the same prompt (a new conversation with the same tools and
 //! system prompt), and reads the rest of the prompt in chunks, between batched rounds of the sessions that are
-//! generating. A session keeps two checkpoints near the ends of what it read last (one token before the end of the last
-//! prompt, so the same prompt again still has a token to read, and the end of its last reply) and marks where a
-//! prompt's second and third messages start (after the tools, after the system prompt).
+//! generating. A session keeps two checkpoints near the ends of what it read last (where the last prompt's reply opens,
+//! so the same prompt again, or a new message after a reply cut off, reads only what follows; and the end of its last
+//! reply) and marks where a prompt's second and third messages start (after the tools, after the system prompt).
 
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
@@ -94,6 +94,7 @@ const SHARE_MIN: usize = 2048;
 struct Active {
     job: Job,
     marks: Vec<usize>, // the starts of the prompt's second and third messages (after the tools, the system prompt)
+    opens: usize,      // where the reply opens: the start of the prompt's last message
     fed: usize,
     pending: Option<i32>,
     called: bool, // the reply calls a tool
@@ -150,6 +151,16 @@ fn common(a: &[i32], b: &[i32]) -> usize {
 // the starts of a prompt's second and third messages (after the tools, after the system prompt)
 fn marks(prompt: &[i32], open: i32) -> Vec<usize> {
     (1..prompt.len()).filter(|&k| prompt[k] == open).take(2).collect()
+}
+
+// where a prompt's conversation starts: its third message when the second is a system prompt (the same role as the
+// first, the template's), else its second
+fn body(prompt: &[i32], marks: &[usize]) -> usize {
+    match marks {
+        [m2, m3] if prompt[m2 + 1] == prompt[1] => *m3,
+        [m2, ..] => *m2,
+        [] => 0,
+    }
 }
 
 struct Sched {
@@ -245,7 +256,7 @@ impl Sched {
         let prompt = &job.prompt;
         let n = prompt.len();
         let keeps = self.keeps(prompt);
-        let body = marks(prompt, self.t.open).last().copied().unwrap_or(0);
+        let body = body(prompt, &marks(prompt, self.t.open));
         let cells = |i: usize| self.e.session_ctx(i).0;
         let room = |i: usize| self.total > 0 || cells(i) > n + DECODE_MAX;
         // the sessions with room for the prompt and a round after it, else the largest (it ends at its last cell)
@@ -413,10 +424,12 @@ impl Sched {
                     session: i,
                 });
                 let marks = marks(&job.prompt, self.t.open);
-                (s.client, s.body, s.back) = (job.client.clone(), marks.last().copied().unwrap_or(0), false);
+                let opens = (1..n).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(n - 1);
+                (s.client, s.body, s.back) = (job.client.clone(), body(&job.prompt, &marks), false);
                 s.job = Some(Active {
                     job,
                     marks,
+                    opens,
                     fed: pos,
                     pending: None,
                     called: false,
@@ -473,11 +486,11 @@ impl Sched {
         stop
     }
 
-    // one prompt chunk for session i; the chunks stop one token before the end for a checkpoint
+    // one prompt chunk for session i; the chunks stop where the reply opens, for a checkpoint
     fn read(&mut self, i: usize) {
         let a = self.s[i].job.as_ref().unwrap();
-        let n = a.job.prompt.len();
-        let mut end = if a.fed + 1 < n { (a.fed + FEED).min(n - 1) } else { n };
+        let (n, opens) = (a.job.prompt.len(), a.opens);
+        let mut end = if a.fed < opens { (a.fed + FEED).min(opens) } else { n };
         // a feed stops at a mark, for a checkpoint other sessions can start from
         let mark = a.marks.iter().position(|&m| m > a.fed && m <= end);
         if let Some(k) = mark {
@@ -496,16 +509,16 @@ impl Sched {
                         return;
                     }
                 }
-                if end + 1 == n {
-                    if let Err(e) = self.save(i) {
-                        self.finish(i, Err(e));
-                    }
-                } else if end == n {
+                if end == n {
                     let a = self.s[i].job.as_mut().unwrap();
                     a.pending = Some(next);
                     a.t0 = Instant::now();
                     if let Some(stop) = self.emit(i, &[next]) {
                         self.finish(i, Ok(stop));
+                    }
+                } else if end == opens {
+                    if let Err(e) = self.save(i) {
+                        self.finish(i, Err(e));
                     }
                 }
             }
