@@ -1,7 +1,7 @@
 //! End-to-end check of q4serve: starts it on a free port (one session of 65536 cells and three short ones) and tests
 //! the Anthropic Messages API it serves. Greedy replies are the same streamed and not, repeated (from the cache), and
 //! four at once in batched sessions; a side request between two turns of a conversation leaves the conversation's
-//! cache alone; a tool call comes back as a typed tool_use block; a client that goes away frees its session; the
+//! cache alone; a new conversation with the same tools and system prompt starts from another's state; a tool call comes back as a typed tool_use block; a client that goes away frees its session; the
 //! panel's page, its request record and its chats on disk work; the log holds no message text. Then a server of
 //! resizable sessions (four of up to 8192 cells sharing 16384): three long conversations fit, the third taking an
 //! older one's cells; a prompt past its fair share gets the API's prompt-too-long error; the sizes never add up past
@@ -184,6 +184,37 @@ fn run(srv: &Server) {
         "the next turn after a side request reads its earlier turn from the cache",
         kept + 1 >= used,
         || t["usage"].to_string(),
+    );
+    // a second conversation with the same tools and system prompt starts from the first one's state, in a session of
+    // its own: the first one's next turn still reads everything from the cache
+    let system = "You answer briefly. ".repeat(600);
+    let tool = json!({"name": "lookup", "description": "Looks a word up.",
+        "input_schema": {"type": "object", "properties": {"word": {"type": "string"}}}});
+    let conv = |text: &str| {
+        let mut r = greedy(text, 16);
+        r["system"] = json!(system);
+        r["tools"] = json!([tool]);
+        r
+    };
+    let first = conv("Name three colors.");
+    let (_, f) = srv.post("/v1/messages", &first);
+    let (_, g) = srv.post("/v1/messages", &conv("Name three animals."));
+    let fin = f["usage"]["input_tokens"].as_u64().unwrap_or(0);
+    let gc = g["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "a new conversation starts from another's tools and system prompt",
+        gc + 40 >= fin,
+        || format!("{} {}", f["usage"], g["usage"]),
+    );
+    let mut again = first.clone();
+    again["messages"] = json!([first["messages"][0], {"role": "assistant", "content": text_of(&f["content"])},
+                               {"role": "user", "content": "And three more."}]);
+    let (_, h) = srv.post("/v1/messages", &again);
+    let hc = h["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "the first conversation's next turn reads it from the cache",
+        hc + 1 >= fin,
+        || h["usage"].to_string(),
     );
     let prompts = [
         "Name the planets of the solar system in order.",

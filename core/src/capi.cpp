@@ -344,6 +344,20 @@ int q4_restore(q4_engine* E, int session, int id, char* err, size_t len) {
         se.look.truncate(it->second.second);
     });
 }
+int q4_copy(q4_engine* E, int src, int id, int dst, char* err, size_t len) {
+    return guard(err, len, [&] {
+        const Session& s = E->at(src);
+        const auto it = s.saved.find(id);
+        if (it == s.saved.end()) throw std::runtime_error("q4_copy: no such checkpoint");
+        E->at(dst);
+        E->e.copy_session(src, id, dst);
+        Session d;
+        d.pending = it->second.first;
+        d.look = s.look;
+        d.look.truncate(it->second.second);
+        E->ses[dst] = std::move(d);
+    });
+}
 int q4_layout(q4_engine* E, const int* cells, const int* hot, char* err, size_t len) {
     return guard(err, len, [&] {
         bool h[MAXS] = {};

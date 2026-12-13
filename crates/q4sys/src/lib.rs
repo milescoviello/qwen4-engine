@@ -65,6 +65,7 @@ extern "C" {
     fn q4_save(e: *mut RawEngine, s: c_int, id: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_restore(e: *mut RawEngine, s: c_int, id: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_reset(e: *mut RawEngine, s: c_int, err: *mut c_char, len: usize) -> c_int;
+    fn q4_copy(e: *mut RawEngine, src: c_int, id: c_int, dst: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_layout(e: *mut RawEngine, cells: *const c_int, hot: *const c_int, err: *mut c_char, len: usize) -> c_int;
 }
 
@@ -231,6 +232,11 @@ impl Engine {
     pub fn restore(&mut self, session: usize, id: i32) -> Result<(), String> {
         // SAFETY: p is a live engine; the error buffer is ERR bytes.
         call(|e| unsafe { q4_restore(self.p, session as c_int, id, e, ERR) })
+    }
+    /// Session dst as if it had read what session src read up to src's checkpoint id.
+    pub fn copy_session(&mut self, src: usize, id: i32, dst: usize) -> Result<(), String> {
+        // SAFETY: p is a live engine; the error buffer is ERR bytes.
+        call(|e| unsafe { q4_copy(self.p, src as c_int, id, dst as c_int, e, ERR) })
     }
     pub fn reset(&mut self, session: usize) -> Result<(), String> {
         // SAFETY: p is a live engine; the error buffer is ERR bytes.

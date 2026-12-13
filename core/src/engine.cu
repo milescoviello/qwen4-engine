@@ -1269,6 +1269,51 @@ void Engine::restore(int slot, int id) {
     se.history = c.history;
     ck(cudaStreamSynchronize(I.st), "restore");
 }
+void Engine::copy_session(int src, int id, int dst) {
+    Impl& I = *p_;
+    if (src < 0 || src >= I.slots || dst < 0 || dst >= I.slots || src == dst)
+        throw std::runtime_error("engine: copy_session takes two sessions");
+    const auto it = I.ckpt.find({src, id});
+    if (it == I.ckpt.end()) throw std::runtime_error("engine: no such checkpoint");
+    if (I.mode == Recur::Verify) throw std::runtime_error("engine: accept() before a copy");
+    const Impl::Checkpoint& c = it->second;
+    const int P = c.position;
+    if (P > I.cap(dst) || P > I.ses[src].reached)
+        throw std::runtime_error("engine: the checkpoint is past the session's cells");
+    reset(dst);
+    ck(cudaStreamSynchronize(I.st), "copy");
+    I.copy_state(dst, c.buf, false);
+    I.host_need(dst, P);
+    const size_t rb = (size_t)AKV * qsa::KVROW;
+    for (auto& q : I.qs) {
+        const KvCache &from = q.kv[src], &to = q.kv[dst];
+        if (from.k == nullptr) continue;
+        if (q.pooled[src] != nullptr)
+            ck(cudaMemcpyAsync(q.pooled[dst], q.pooled[src], (size_t)(P / IGROUP + 1) * ID, cudaMemcpyDeviceToDevice,
+                               I.st),
+               "copy");
+        // every cell is in the host copy, or (without one) in the ring at its own slot
+        for (int isv = 0; isv < 2; ++isv) {
+            const uint8_t* s = isv ? (from.hv != nullptr ? from.hv : from.v) : (from.hk != nullptr ? from.hk : from.k);
+            uint8_t* d = isv ? (to.hv != nullptr ? to.hv : to.v) : (to.hk != nullptr ? to.hk : to.k);
+            ck(cudaMemcpyAsync(d, s, (size_t)P * rb, cudaMemcpyDefault, I.st), "copy");
+            if (to.hk == nullptr) continue;
+            // the newest cells into the ring from the host copy, in at most two runs of slots
+            uint8_t* ring = isv ? to.v : to.k;
+            for (int lo = std::max(0, P - (to.ring - MAXT)); lo < P;) {
+                const int m = std::min(P - lo, to.ring - lo % to.ring);
+                ck(cudaMemcpyAsync(ring + (size_t)(lo % to.ring) * rb, d + (size_t)lo * rb, m * rb, cudaMemcpyDefault,
+                                   I.st),
+                   "copy");
+                lo += m;
+            }
+        }
+    }
+    Impl::Session& se = I.ses[dst];
+    se.position = se.reached = P;
+    se.history = c.history;
+    ck(cudaStreamSynchronize(I.st), "copy");
+}
 void Engine::argmax(int32_t* out) {
     Impl& I = *p_;
     op_argmax(I.logits, I.V, I.window_T, I.amscr, I.amax, I.st);
