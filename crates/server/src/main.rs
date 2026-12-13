@@ -139,6 +139,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         prompt,
         sampling: req.sampling,
         max_tokens: req.max_tokens,
+        client: body["metadata"]["user_id"].as_str().map(str::to_string),
         tx,
     };
     if a.jobs.lock().unwrap().send(job).is_err() {
@@ -251,7 +252,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         let stop = reason.clone().unwrap_or_else(|e| format!("error: {e}"));
         let line = format!(
             "q4serve: request: {input} prompt tokens ({cached} cached) in {prefill_s:.2} s, \
-             {output} out in {decode_s:.2} s ({rounds} rounds), {stop}"
+             {output} out in {decode_s:.2} s ({rounds} rounds), {stop}, session {session}"
         );
         eprintln!("{line}");
         let at_ms = now_ns() / 1_000_000;
@@ -370,7 +371,8 @@ async fn main() {
     let st = stats.clone();
     let open = id("<|im_start|>") as i32;
     let hot = std::time::Duration::from_secs(hot_s);
-    std::thread::spawn(move || sched::run(engine, jrx, eos, open, total, hot, st));
+    let call = marks.call as i32;
+    std::thread::spawn(move || sched::run(engine, jrx, sched::Tokens { eos, open, call }, total, hot, st));
     let app = Arc::new(App {
         jobs: Mutex::new(jtx),
         tok,

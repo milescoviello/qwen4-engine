@@ -1,13 +1,15 @@
 //! The engine thread. Each request goes to the session that leaves the fewest tokens to read: the prompt past the
-//! checkpoint it restarts from, plus half the cached tokens it writes over (those of a conversation idle long count
-//! less),
-//! then the one with the most VRAM, waiting for a busy session when that would cost far fewer. The session goes back to
-//! that checkpoint, or starts from another session's state when that one read
-//! further into the same prompt (a new conversation with the same tools and system prompt), and reads the rest of the
-//! prompt in chunks, between batched rounds of the sessions that are generating. A session keeps two checkpoints near
-//! the ends of what it read last (one token before the end of the last prompt, so the same prompt again still has a
-//! token to read, and the end of its last reply) and marks where a prompt's second and third messages start (after the
-//! tools, after the system prompt).
+//! checkpoint it restarts from, plus the cached tokens it writes over as likely asked for again (all of a conversation
+//! whose client comes back for it soon, its last reply having called a tool or been cut off; a quarter of one that
+//! ended its turn, or of an older branch of the conversation the request goes on with; a tenth of one idle long; none
+//! of one the request takes over: the same conversation sent again after another system prompt, as for a summary of
+//! it, or a new conversation of the client whose last one there ended its turn), then the one with the most VRAM,
+//! waiting for a busy session when that would cost far fewer. The session goes back to that checkpoint, or starts from
+//! another session's state when that one read further into the same prompt (a new conversation with the same tools and
+//! system prompt), and reads the rest of the prompt in chunks, between batched rounds of the sessions that are
+//! generating. A session keeps two checkpoints near the ends of what it read last (one token before the end of the last
+//! prompt, so the same prompt again still has a token to read, and the end of its last reply) and marks where a
+//! prompt's second and third messages start (after the tools, after the system prompt).
 
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
@@ -45,7 +47,16 @@ pub struct Job {
     pub prompt: Vec<i32>,
     pub sampling: Sampling,
     pub max_tokens: usize,
+    /// who sent it (the API's metadata.user_id): one client's conversations, one after another
+    pub client: Option<String>,
     pub tx: UnboundedSender<Gen>,
+}
+
+/// The tokens the scheduler watches for: the end of a reply, the start of a message, a tool call.
+pub struct Tokens {
+    pub eos: i32,
+    pub open: i32,
+    pub call: i32,
 }
 
 /// Per session, for the status endpoint and the panel.
@@ -85,6 +96,7 @@ struct Active {
     marks: Vec<usize>, // the starts of the prompt's second and third messages (after the tools, the system prompt)
     fed: usize,
     pending: Option<i32>,
+    called: bool, // the reply calls a tool
     generated: usize,
     rounds: usize,
     t0: Instant,
@@ -95,6 +107,9 @@ struct Session {
     ckpts: Vec<(usize, i32)>, // (position, id), oldest first
     job: Option<Active>,
     used: Instant, // when its last job ended
+    client: Option<String>,
+    body: usize, // where its conversation starts, past the tools and the system prompt
+    back: bool,  // its last reply called a tool or was cut off (client gone, max_tokens): the client comes back soon
 }
 
 impl Default for Session {
@@ -104,6 +119,9 @@ impl Default for Session {
             ckpts: Vec::new(),
             job: None,
             used: Instant::now(),
+            client: None,
+            body: 0,
+            back: false,
         }
     }
 }
@@ -129,16 +147,20 @@ fn common(a: &[i32], b: &[i32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+// the starts of a prompt's second and third messages (after the tools, after the system prompt)
+fn marks(prompt: &[i32], open: i32) -> Vec<usize> {
+    (1..prompt.len()).filter(|&k| prompt[k] == open).take(2).collect()
+}
+
 struct Sched {
     e: Engine,
-    eos: i32,
+    t: Tokens,
     s: Vec<Session>,
     stats: Arc<Mutex<Stats>>,
     generated: u64,
     read: u64,
     probed: Instant, // when the expert counters and VRAM were last read
     ended: u64,      // jobs ended since the start (a waiting job looks for a session again after one ends)
-    open: i32,       // the token that opens a message
     // resizable sessions: the cells all of them hold together (0: fixed sizes) and one may hold, each one's size and
     // whether it has VRAM, as last laid out
     total: usize,
@@ -180,27 +202,50 @@ impl Sched {
             })
             .max()
     }
-    // what session i gives a prompt: its own checkpoint, or another session's mark (then all of its cache goes)
-    fn fit(&self, i: usize, keeps: &[usize]) -> Fit {
+    // the job takes over idle session i's conversation, which is not asked for again: it does not go on from it, and
+    // it is that conversation again after another system prompt (half of it at least, and SHARE_MIN tokens, as for a
+    // summary of it), or the client's next one after a reply there that ended its turn
+    fn over(&self, i: usize, job: &Job, body: usize, keeps: &[usize]) -> bool {
+        let s = &self.s[i];
+        let held = s.history.len().saturating_sub(s.body);
+        if s.job.is_some() || held == 0 || keeps[i] > s.body {
+            return false;
+        }
+        let same = common(&job.prompt[body..], &s.history[s.body..]);
+        let again = same >= SHARE_MIN && 2 * same >= held;
+        again || (!s.back && job.client.is_some() && job.client == s.client)
+    }
+    // what session i gives a job: its own checkpoint, or another session's mark (then all of its cache goes), and its
+    // cached tokens the job writes over as likely asked for again
+    fn fit(&self, i: usize, job: &Job, body: usize, keeps: &[usize]) -> Fit {
         let s = &self.s[i];
         let own = self.own(i, keeps);
         let (reuse, lost) = match self.shared(i, keeps, own, &[]) {
             Some((at, _, _)) => (at, s.history.len()),
             None => (own, s.history.len() - own),
         };
-        let loss = if s.job.is_none() && s.used.elapsed() >= STALE {
-            lost / 10
-        } else {
+        // (a job that goes on from the session's own conversation writes over an older branch of it)
+        let loss = if s.job.is_some() {
             lost
+        } else if self.over(i, job, body, keeps) {
+            0
+        } else if s.used.elapsed() >= STALE {
+            lost / 10
+        } else if s.back && own <= s.body {
+            lost
+        } else {
+            lost / 4
         };
         Fit { reuse, loss }
     }
 
-    /// The session for a prompt of n tokens: None to wait (every session that holds it is busy, or a busy one would
-    /// cost WAIT_OVER tokens less to read than any idle one).
-    fn pick(&self, prompt: &[i32]) -> Option<usize> {
+    /// The session for a job: None to wait (every session that holds it is busy, or a busy one would cost WAIT_OVER
+    /// tokens less to read than any idle one).
+    fn pick(&self, job: &Job) -> Option<usize> {
+        let prompt = &job.prompt;
         let n = prompt.len();
         let keeps = self.keeps(prompt);
+        let body = marks(prompt, self.t.open).last().copied().unwrap_or(0);
         let cells = |i: usize| self.e.session_ctx(i).0;
         let room = |i: usize| self.total > 0 || cells(i) > n + DECODE_MAX;
         // the sessions with room for the prompt and a round after it, else the largest (it ends at its last cell)
@@ -210,11 +255,11 @@ impl Sched {
         } else {
             (0..self.s.len()).filter(|&i| cells(i) == most).collect()
         };
-        // the fewest tokens to read, now (the prompt past the reuse) and maybe later (half the cached tokens written
-        // over: they may never be asked for again), then the most VRAM (a new conversation starts in the big session, a
-        // side request then takes a short one)
-        let cost = |f: Fit| n - f.reuse + f.loss / 2;
-        let key = |i: usize| (cost(self.fit(i, &keeps)), std::cmp::Reverse(self.e.session_ctx(i).1));
+        // the fewest tokens to read, now (the prompt past the reuse) and likely later (the cached tokens written over),
+        // then the most VRAM (a new conversation starts in the big session, a side request then takes a short one)
+        let cost = |f: Fit| n - f.reuse + f.loss;
+        let fit = |i: usize| self.fit(i, job, body, &keeps);
+        let key = |i: usize| (cost(fit(i)), std::cmp::Reverse(self.e.session_ctx(i).1));
         let idle = holds
             .iter()
             .copied()
@@ -226,7 +271,7 @@ impl Sched {
             .filter(|&i| self.s[i].job.is_some())
             .min_by_key(|&i| key(i));
         match busy {
-            Some(b) if cost(self.fit(b, &keeps)) + WAIT_OVER < cost(self.fit(idle, &keeps)) => None,
+            Some(b) if cost(fit(b)) + WAIT_OVER < cost(fit(idle)) => None,
             _ => Some(idle),
         }
     }
@@ -256,6 +301,7 @@ impl Sched {
                 active: self.active(j),
                 kept: self.kept(j),
                 used: self.s[j].used,
+                back: self.s[j].back,
             })
             .collect();
         sizes::size_for(&seats, i, n, max_tokens, self.total, self.most)
@@ -366,12 +412,14 @@ impl Sched {
                     cached: pos,
                     session: i,
                 });
-                let marks = (1..n).filter(|&k| job.prompt[k] == self.open).take(2).collect();
+                let marks = marks(&job.prompt, self.t.open);
+                (s.client, s.body, s.back) = (job.client.clone(), marks.last().copied().unwrap_or(0), false);
                 s.job = Some(Active {
                     job,
                     marks,
                     fed: pos,
                     pending: None,
+                    called: false,
                     generated: 0,
                     rounds: 0,
                     t0: Instant::now(),
@@ -387,6 +435,7 @@ impl Sched {
     fn finish(&mut self, i: usize, why: Result<Stop, String>) {
         let Some(a) = self.s[i].job.take() else { return };
         self.s[i].used = Instant::now();
+        self.s[i].back = a.called || matches!(why, Ok(Stop::Gone | Stop::MaxTokens));
         self.ended += 1;
         let saved = if why.is_ok() { self.save(i) } else { Ok(()) };
         let _ = a.job.tx.send(match (why, saved) {
@@ -407,7 +456,8 @@ impl Sched {
         for &t in toks {
             out.push(t as u32);
             a.generated += 1;
-            if t == self.eos {
+            a.called |= t == self.t.call;
+            if t == self.t.eos {
                 stop = Some(Stop::End);
                 break;
             }
@@ -555,29 +605,20 @@ impl Sched {
 
 /// Runs the engine until every sender of `rx` is gone.
 /// `total`: above 0, the engine is resizable and its sessions share that many cells (each up to its max_ctx).
-/// `open`: the token that opens a chat message (a prompt's marks are where its second and third messages start);
+/// `t.open`: the token that opens a chat message (a prompt's marks are where its second and third messages start);
 /// `hot_for`: how long after its last request a resizable session keeps VRAM.
-pub fn run(
-    e: Engine,
-    rx: Receiver<Job>,
-    eos: i32,
-    open: i32,
-    total: usize,
-    hot_for: Duration,
-    stats: Arc<Mutex<Stats>>,
-) {
+pub fn run(e: Engine, rx: Receiver<Job>, t: Tokens, total: usize, hot_for: Duration, stats: Arc<Mutex<Stats>>) {
     let n = e.sessions();
     let most = e.max_ctx();
     let mut s = Sched {
         e,
-        eos,
+        t,
         s: (0..n).map(|_| Session::default()).collect(),
         stats,
         generated: 0,
         read: 0,
         probed: Instant::now() - Duration::from_secs(1),
         ended: 0,
-        open,
         total,
         most,
         caps: vec![0; n],
@@ -604,7 +645,7 @@ pub fn run(
         // only when a job came in or one ended
         if seen != s.ended || waiting != queue.len() {
             while let Some(job) = queue.front() {
-                let Some(i) = s.pick(&job.prompt) else { break };
+                let Some(i) = s.pick(job) else { break };
                 let plan = match s.total > 0 {
                     false => None,
                     true => match s.size_for(i, job.prompt.len(), job.max_tokens) {
