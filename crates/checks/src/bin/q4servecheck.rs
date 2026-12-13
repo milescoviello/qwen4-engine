@@ -4,7 +4,8 @@
 //! cache alone; a new conversation with the same tools and system prompt starts from another's state; a tool call comes back as a typed tool_use block; a client that goes away frees its session; the
 //! panel's page, its request record and its chats on disk work; the log holds no message text; with every session
 //! holding another client's conversation, a client's summary of its conversation (the same messages after another
-//! system prompt) and then its new conversation take that client's session, not another conversation's. Then a server
+//! system prompt) and then its new conversation take that client's session, not another conversation's; after a client
+//! hangs up mid-reply, its new message reads only what follows where that reply opened. Then a server
 //! of resizable sessions (four of up to 8192 cells sharing 16384): three long conversations fit, the third taking an
 //! older one's cells; a prompt past its fair share gets the API's prompt-too-long error; the sizes never add up past
 //! the total; past the hot window only the session in use keeps VRAM.
@@ -20,6 +21,8 @@ use q4checks::{greedy, request, stream, text_of};
 use serde_json::{json, Value};
 
 static SERVER_PID: AtomicU32 = AtomicU32::new(0);
+// the tokens that open a reply: a prompt the cache holds is read again from where its reply opens
+const OPENING: u64 = 8;
 
 struct Server {
     port: u16,
@@ -170,7 +173,9 @@ fn run(srv: &Server) {
     let (_, b) = srv.post("/v1/messages", &req);
     check("the same reply again", text_of(&b["content"]) == ta, String::new);
     let cached = b["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-    check("read from the cache", cached + 1 >= used, || b["usage"].to_string());
+    check("read from the cache", cached + OPENING >= used, || {
+        b["usage"].to_string()
+    });
     let s = streamed_text(&stream(srv.port, &json_stream(&req), None).unwrap_or_else(|e| fail("stream", &e)));
     check("streamed equals not streamed", s == ta, String::new);
     let mut side = greedy("Give this conversation a title of three words.", 16);
@@ -184,7 +189,7 @@ fn run(srv: &Server) {
     let kept = t["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
     check(
         "the next turn after a side request reads its earlier turn from the cache",
-        kept + 1 >= used,
+        kept + OPENING >= used,
         || t["usage"].to_string(),
     );
     // a second conversation with the same tools and system prompt starts from the first one's state, in a session of
@@ -215,7 +220,7 @@ fn run(srv: &Server) {
     let hc = h["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
     check(
         "the first conversation's next turn reads it from the cache",
-        hc + 1 >= fin,
+        hc + OPENING >= fin,
         || h["usage"].to_string(),
     );
     let prompts = [
@@ -409,7 +414,7 @@ fn run_takeover(srv: &Server) {
     let cached = r2["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
     check(
         "after another client's summary, a conversation's next turn reads it from the cache",
-        cached + 1 >= read(&d.1),
+        cached + OPENING >= read(&d.1),
         || r2["usage"].to_string(),
     );
     let (st, r) = srv.post("/v1/messages", &conv("a", "grass ", 1000));
@@ -418,8 +423,37 @@ fn run_takeover(srv: &Server) {
     let cached = r3["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
     check(
         "after another client's new conversation, a conversation's next turn reads it from the cache",
-        cached + 1 >= read(&r2),
+        cached + OPENING >= read(&r2),
         || r3["usage"].to_string(),
+    );
+}
+
+// a client that hangs up mid-reply and then sends a new message reads only that message
+fn run_interrupt(srv: &Server) {
+    let mut first = greedy("Name a color.", 4000);
+    first["system"] = json!("You are a storyteller.");
+    first["messages"] = json!([first["messages"][0], {"role": "assistant", "content": "Blue."},
+        {"role": "user", "content": format!("{}Now write a long story about these waves.", "wave ".repeat(2000))}]);
+    let (_, n) = srv.post("/v1/messages/count_tokens", &first);
+    let _ = stream(srv.port, &json_stream(&first), Some(8));
+    for _ in 0..100 {
+        let st = srv.get("/v1/status")["sessions"].clone();
+        if st.as_array().is_some_and(|a| a.iter().all(|s| s["busy"] == false)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut next = first.clone();
+    let mut m = first["messages"].as_array().cloned().unwrap_or_default();
+    m.push(json!({"role": "user", "content": "[Request interrupted by user]\nA short one, please."}));
+    next["messages"] = json!(m);
+    next["max_tokens"] = json!(16);
+    let (st, r) = srv.post("/v1/messages", &next);
+    let cached = r["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "after a hang-up mid-reply, a new message reads only what follows",
+        st == 200 && cached + OPENING >= n["input_tokens"].as_u64().unwrap_or(u64::MAX),
+        || format!("{} {n}", r["usage"]),
     );
 }
 
@@ -442,6 +476,7 @@ fn main() {
     let mut srv = Server::start(&binary, &fixed);
     run(&srv);
     run_takeover(&srv);
+    run_interrupt(&srv);
     srv.stop();
     let resizable = [
         ("Q4_SESSIONS", "4"),
