@@ -10,6 +10,25 @@ agent sessions in one session with a 1M window; 1000 tok/s in all for four sessi
 prompt reading (about 2 s for a 20k-token agent prompt before the first token); output equal to the llama.cpp reference
 up to rounding. Plan and byte budget: [DESIGN.md](DESIGN.md).
 
+## The owner's requirements (hard rules)
+
+These come from the owner and override any other rule or measurement here. A change that breaks one is not merged.
+
+- Goals: 600 tok/s in one session with a 1M window, at full quality and deep context; 1000 tok/s in all for four
+  sessions of at least 262k each.
+- Performance is useful work per second. A reply that loops, runs on to max_tokens, or makes the engine read a
+  conversation again counts against speed; a change that is faster but loops more or answers worse is not faster.
+  Speed reports include the loop rate, the replies cut at max_tokens and the time spent reading context again.
+- Quality is never traded for speed, and nothing slower is merged.
+- The PLE table is served at full precision (BF16, as the base model ships it).
+- What the owner asks to be installed, kept or used stays in service. A measurement that disagrees goes to the owner;
+  it does not remove it.
+- A conversation is read once. Interrupts, restarts (parking), compactions and a client's edits to earlier messages
+  must not make the engine read it again; a reply after an interrupt starts at once.
+- Sessions share the context budget so that each gets as much as it can; a new session must not cut the context of
+  the ones already running.
+- Reasoning does not loop: no repeated stretches, no filler spirals, no running the same command over and over.
+
 ## Layout
 
 - `core/`: CUDA C++ kernels, GGUF reader, the fp32 reference path; `core/include/q4.h` the C interface (`libq4`).
@@ -44,8 +63,9 @@ benchmarks. It must pass.
 
 - Every fast kernel has a test against the reference path; every fixed bug gets a regression test.
 - Every kernel has a benchmark reporting GB/s and % of 862 GB/s. A slower change is not merged.
-- Quality is fixed: no sampling or weight changes. Rounding-level changes need KL at the noise floor against the
-  reference, then recall and refusal checks before the engine becomes the serving default.
+- Quality is fixed: no sampling or weight changes beyond the owner's requirements above (the opt-in loop guard, the
+  full-precision PLE table). Rounding-level changes need KL at the noise floor against the reference, then recall and
+  refusal checks before the engine becomes the serving default.
 - Speed claims show main and the change, measured on the target GPU in the same run.
 
 ## GitHub workflow
