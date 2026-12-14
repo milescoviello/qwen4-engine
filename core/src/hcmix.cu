@@ -51,6 +51,8 @@ struct Args {
     float* mixed;
     HcProj proj;
     HcMoeSum moe;
+    const char* next;  // the weights the next op reads first, brought into L2 while the mix waits on its barriers
+    int64_t next_lines;
 };
 
 __device__ __forceinline__ uint4 frag4(float x0, float x1, float x2, float x3) {
@@ -193,6 +195,8 @@ __global__ void __launch_bounds__(256, 1) k_hc_mix(Args a) {
         }
     }
     grid.sync();
+    for (int64_t i = (int64_t)blockIdx.x * 256 + threadIdx.x; i < a.next_lines; i += (int64_t)gridDim.x * 256)
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(a.next + i * 128));
     // B: the partials added in order with each stream's inverse RMS; silu(lo / 4) as fragments and to lo_inj, the
     // inject logits to lo_inj
     {
@@ -446,7 +450,8 @@ void hc_free(HcScratch& s) {
 }
 
 void hc_mix(float* res, const float* norm, const uint16_t* down, int down_rows, const uint16_t* up, int T, HcScratch& s,
-            float* lo_inj, float* mixed, const HcProj* proj, const HcMoeSum* moe, cudaStream_t st) {
+            float* lo_inj, float* mixed, const HcProj* proj, const HcMoeSum* moe, const void* next, size_t next_bytes,
+            cudaStream_t st) {
     if (proj != nullptr && moe != nullptr) throw std::runtime_error("hc_mix: a projection or a MoE sum, not both");
     if (T < 1 || T > 16 || down_rows > 512) throw std::runtime_error("hc_mix: bad shape");
     if (proj != nullptr && (proj->K % 512 != 0 || proj->K < 2048))
@@ -478,7 +483,9 @@ void hc_mix(float* res, const float* norm, const uint16_t* down, int down_rows, 
            lo_inj,
            mixed,
            proj ? *proj : HcProj{},
-           moe ? *moe : HcMoeSum{}};
+           moe ? *moe : HcMoeSum{},
+           static_cast<const char*>(next),
+           (int64_t)(next_bytes / 128)};
     void* args[] = {&a};
     if (cudaLaunchCooperativeKernel(fn, grid[v], 256, args, 0, st) != cudaSuccess) check("launch");
     check("hc_mix");
