@@ -79,7 +79,7 @@ def evaluate(model, data, seqs, dev):
                 fn = model.blocks(kv, tok[s], s)[:, 1:]
                 idx = s[:, None] + torch.arange(1, B, device=dev)
                 r = [x.item() for x in model.losses(fn, tok[idx - 1], tok[idx])]
-                ok = (model.walk(fn, tok[s]) == tok[idx]).int().cumprod(1).sum(1).float().mean().item()
+                ok = (model.walk(fn, tok[s])[0] == tok[idx]).int().cumprod(1).sum(1).float().mean().item()
                 tot += np.array(r + [ok]) * len(s)
                 cnt += len(s)
     return tot / max(cnt, 1)
