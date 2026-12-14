@@ -27,11 +27,20 @@ pub struct Record {
     pub prefill_s: f64,
     pub decode_s: f64,
     pub stop: String,
+    pub looped: bool, // the loop guard ended its reasoning
+    pub again: usize, // prompt tokens read again that a cache or a parked file held
 }
 
-/// Totals since the server started, and the best single request's speeds (64+ tokens out; 512+ read)
+/// Totals since the server started, the best single request's speeds (64+ tokens out; 512+ read), and what counts
+/// against speed: reasoning loops the guard ended, replies cut at max_tokens, prompts refused as too long, tokens
+/// read again that a cache or a parked file held (and the reading time they took, in proportion)
 #[derive(Default)]
 struct Totals {
+    looped: u64,
+    cut: u64,
+    refused: u64,
+    again: u64,
+    again_s: f64,
     requests: u64,
     input: u64,
     cached: u64,
@@ -69,6 +78,12 @@ impl Log {
             t.prefill_s + r.prefill_s,
             t.decode_s + r.decode_s,
         );
+        t.looped += r.looped as u64;
+        t.cut += (r.stop == "max_tokens") as u64;
+        t.again += r.again as u64;
+        if r.input > r.cached {
+            t.again_s += r.prefill_s * r.again.min(r.input - r.cached) as f64 / (r.input - r.cached) as f64;
+        }
         if r.output >= 64 && r.decode_s > 0.0 {
             t.best_decode = t.best_decode.max(r.output as f64 / r.decode_s);
         }
@@ -79,6 +94,12 @@ impl Log {
             g.recent.pop_front();
         }
         g.recent.push_back(r);
+    }
+
+    /// a prompt refused as too long beside the other sessions (counted, and a line in the log)
+    pub fn refused(&self, why: &str) {
+        self.0.lock().unwrap().totals.refused += 1;
+        eprintln!("q4serve: refused: {why}");
     }
 
     /// a line for the panel's log (the last LINES kept)
@@ -99,7 +120,7 @@ impl Log {
                 .map(|r| {
                     json!({"id": r.id, "session": r.session, "at_ms": r.at_ms, "input": r.input, "cached": r.cached,
                            "output": r.output, "rounds": r.rounds, "prefill_s": r.prefill_s, "decode_s": r.decode_s,
-                           "stop": r.stop})
+                           "stop": r.stop, "looped": r.looped, "again": r.again})
                 })
                 .collect(),
         )
@@ -109,7 +130,8 @@ impl Log {
         let t = &self.0.lock().unwrap().totals;
         json!({"requests": t.requests, "input": t.input, "cached": t.cached, "output": t.output, "rounds": t.rounds,
                "prefill_s": t.prefill_s, "decode_s": t.decode_s, "best_decode": t.best_decode,
-               "best_read": t.best_read})
+               "best_read": t.best_read, "loops_closed": t.looped, "max_tokens": t.cut, "refused": t.refused,
+               "read_again": t.again, "read_again_s": t.again_s})
     }
 
     pub fn lines(&self) -> Value {
