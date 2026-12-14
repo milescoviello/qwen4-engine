@@ -25,7 +25,9 @@ must_fail cargo test --release -p q4tok --test llama_ids
 must_pass cargo test --release -p q4tok --test chat_ids
 must_fail cargo test --release -p q4tok --test chat_ids
 must_pass cargo test --release --workspace --lib --bins
-if nvidia-smi --query-compute-apps=process_name --format=csv,noheader | grep -qv kwin; then
+# another workload on the GPU: a program other than the desktop holding 1 GiB or more of it
+if nvidia-smi --query-compute-apps=used_memory,process_name --format=csv,noheader,nounits |
+    awk -F', ' '$1 >= 1024 && $2 !~ /kwin/ { found = 1 } END { exit !found }'; then
     echo "check: the GPU is in use"; exit 1
 fi
 must_pass core/build/q4mmv "$Q4_MODEL"
