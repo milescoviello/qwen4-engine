@@ -77,12 +77,14 @@ int q4_layout(q4_engine* e, const int* cells, const int* hot, char* err, size_t 
 /* Session dst as if it had read what session src read up to src's checkpoint id (dst's checkpoints dropped): a prompt
  * that starts like another session's reads only the rest. */
 int q4_copy(q4_engine* e, int src, int id, int dst, char* err, size_t err_len);
-/* Checkpoints ids[0 .. n) (1 to 4) of a session to the file at path: the tokens to the furthest, each one's states, the
+/* Checkpoints ids[0 .. n) (1 to 8) of a session to the file at path: the tokens to the furthest, each one's states, the
  * cells and pooled keys (about 6 KB a cell). q4_unpark puts such a file in a session as that session was at its
  * furthest checkpoint to position upto (the session's own checkpoints dropped; it reads on from there), that position
- * to *position. */
+ * to *position, and the file's checkpoints to there the session's again: the file's i-th as ids[i] (n = 0: none; or n
+ * the file's count, -1 to leave one out). */
 int q4_park(q4_engine* e, int session, const int* ids, int n, const char* path, char* err, size_t err_len);
-int q4_unpark(q4_engine* e, int session, const char* path, int upto, int* position, char* err, size_t err_len);
+int q4_unpark(q4_engine* e, int session, const char* path, int upto, const int* ids, int n, int* position, char* err,
+              size_t err_len);
 /* A session back to position 0, its checkpoints dropped. */
 int q4_reset(q4_engine* e, int session, char* err, size_t err_len);
 

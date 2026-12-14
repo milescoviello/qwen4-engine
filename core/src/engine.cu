@@ -1322,7 +1322,7 @@ struct ParkHead {
     int32_t checkpoints, cells;
 };
 constexpr uint32_t kParkVersion = 1;
-constexpr int kParkMax = 4;  // checkpoints a file
+constexpr int kParkMax = 8;  // checkpoints a file
 namespace {
 struct File {
     FILE* f;
@@ -1346,7 +1346,7 @@ struct File {
 }  // namespace
 void Engine::park(int slot, const std::vector<int>& ids, const std::string& path) {
     Impl& I = *p_;
-    if (ids.empty() || (int)ids.size() > kParkMax) throw std::runtime_error("engine: 1 to 4 checkpoints a park");
+    if (ids.empty() || (int)ids.size() > kParkMax) throw std::runtime_error("engine: 1 to 8 checkpoints a park");
     std::vector<const Impl::Checkpoint*> cs;
     for (int id : ids) {
         const auto it = I.ckpt.find({slot, id});
@@ -1387,7 +1387,11 @@ void Engine::park(int slot, const std::vector<int>& ids, const std::string& path
         }
     }
 }
-std::vector<int32_t> Engine::unpark(int slot, const std::string& path, int upto) {
+int Engine::checkpoint_position(int slot, int id) const {
+    const auto it = p_->ckpt.find({slot, id});
+    return it == p_->ckpt.end() ? -1 : it->second.position;
+}
+std::vector<int32_t> Engine::unpark(int slot, const std::vector<int>& ids, const std::string& path, int upto) {
     Impl& I = *p_;
     if (I.mode == Recur::Verify) throw std::runtime_error("engine: accept() before an unpark");
     File f(path, "rb");
@@ -1398,6 +1402,8 @@ std::vector<int32_t> Engine::unpark(int slot, const std::string& path, int upto)
         h.qsa_layers != I.qsa_layers() || h.kvrow != (uint32_t)qsa::KVROW || h.checkpoints < 1 ||
         h.checkpoints > kParkMax || h.cells < 0)
         throw std::runtime_error("engine: " + path + " is not a session parked by this model");
+    if (!ids.empty() && (int)ids.size() != h.checkpoints)
+        throw std::runtime_error("engine: " + path + " holds " + std::to_string(h.checkpoints) + " checkpoints");
     int pos[kParkMax];
     f.get(pos, (size_t)h.checkpoints * sizeof(int));
     // the furthest checkpoint to `upto`
@@ -1412,13 +1418,30 @@ std::vector<int32_t> Engine::unpark(int slot, const std::string& path, int upto)
     std::vector<int32_t> tokens(P);
     f.get(tokens.data(), (size_t)P * sizeof(int32_t));
     f.skip((size_t)(C - P) * sizeof(int32_t));
-    {
-        std::vector<float> st(nf);
-        f.skip((size_t)k * nf * sizeof(float));
+    std::vector<float> st(nf);
+    for (int i = 0; i < h.checkpoints; ++i) {
+        const bool keep = !ids.empty() && ids[i] >= 0 && pos[i] <= P;
+        if (i != k && !keep) {
+            f.skip(nf * sizeof(float));
+            continue;
+        }
         f.get(st.data(), nf * sizeof(float));
-        f.skip((size_t)(h.checkpoints - 1 - k) * nf * sizeof(float));
-        I.copy_state(slot, st.data(), false);
-        ck(cudaStreamSynchronize(I.st), "unpark");
+        if (i == k) {
+            I.copy_state(slot, st.data(), false);
+            ck(cudaStreamSynchronize(I.st), "unpark");
+        }
+        if (keep) {  // one of the session's checkpoints again (its cells are the session's to P)
+            Impl::Checkpoint& c = I.ckpt[{slot, ids[i]}];
+            if (c.buf == nullptr && !I.spare_ckpt.empty()) {
+                c.buf = I.spare_ckpt.back();
+                I.spare_ckpt.pop_back();
+            } else if (c.buf == nullptr) {
+                ck(cudaMallocHost(&c.buf, nf * sizeof(float)), "checkpoint");
+            }
+            std::memcpy(c.buf, st.data(), nf * sizeof(float));
+            c.position = pos[i];
+            c.history.assign(tokens.begin(), tokens.begin() + pos[i]);
+        }
     }
     I.host_need(slot, P);
     std::vector<uint8_t> tmp;

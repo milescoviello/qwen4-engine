@@ -7,10 +7,11 @@
 //! waiting for a busy session when that would cost far fewer. The session goes back to that checkpoint, or starts from
 //! another session's state when that one read further into the same prompt (a new conversation with the same tools and
 //! system prompt), and reads the rest of the prompt in chunks (the sessions reading in turn), between batched
-//! rounds of the sessions that are generating. A session keeps two checkpoints near the ends of what it read last
+//! rounds of the sessions that are generating. A session keeps four checkpoints near the ends of what it read last
 //! (where the last prompt's reply opens, so the same prompt again, or a new message after a reply cut off, reads only
-//! what follows; and the end of its last reply) and marks where a prompt's second and third messages start (after the
-//! tools, after the system prompt).
+//! what follows; where that prompt's last message and the one before it start, so a request that changes them, as a
+//! client does to mark a reply it interrupted, reads only those messages again; and the end of its last reply) and
+//! marks where a prompt's second and third messages start (after the tools, after the system prompt).
 
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
@@ -97,7 +98,7 @@ pub struct Stats {
 const FEED: usize = 512; // prompt tokens a session reads between two rounds
                          // checkpoint ids from MARK on: the starts of a prompt's second and third messages (ids below it near its ends); a
                          // prompt starts from another session's mark when that saves SHARE_MIN tokens or more (fewer read faster than a copy)
-const MARK: i32 = 2;
+const MARK: i32 = 4;
 const SHARE_MIN: usize = 2048;
 // a conversation of this many tokens or more is parked to a file rather than lost (reading it back takes a second or
 // two, reading it again from the prompt minutes); one parked costs a sixteenth of its tokens when a job writes over it
@@ -107,6 +108,8 @@ struct Active {
     job: Job,
     marks: Vec<usize>, // the starts of the prompt's second and third messages (after the tools, the system prompt)
     opens: usize,      // where the reply opens: the start of the prompt's last message
+    lasts: usize,      // where the message before it starts
+    prevs: usize,      // and the one before that
     fed: usize,
     pending: Option<i32>,
     called: bool, // the reply calls a tool
@@ -371,7 +374,7 @@ impl Sched {
             .is_ok()
     }
 
-    // a checkpoint at session i's position: ids 0 and 1 in turn near the ends of what it read, or `mark` (MARK + k: the
+    // a checkpoint at session i's position: ids 0 to 3 in turn near the ends of what it read, or `mark` (MARK + k: the
     // start of a prompt's message k + 2)
     fn save_as(&mut self, i: usize, mark: Option<i32>) -> Result<(), String> {
         let pos = self.e.position(i);
@@ -413,7 +416,7 @@ impl Sched {
         let r = self
             .e
             .park(j, &ids, &path)
-            .and_then(|_| store.add(path.clone(), stops, s.history[..top].to_vec()));
+            .and_then(|_| store.add(path.clone(), stops, ids, s.history[..top].to_vec()));
         match r {
             Ok(()) => eprintln!(
                 "q4serve: session {j} parked ({top} tokens) in {:.2} s, {} parked",
@@ -426,17 +429,21 @@ impl Sched {
             }
         }
     }
-    // a parked conversation into session i, from its checkpoint at `at`; its files go
+    // a parked conversation into session i, from its checkpoint at `at`, its checkpoints to there session i's again
+    // (its marks too, so a later prompt that parts from it early still starts near); its files go
     fn unpark(&mut self, i: usize, p: &Parked, at: usize, prompt: &[i32]) -> Result<usize, String> {
         let t = Instant::now();
-        let r = self.e.unpark(i, &p.path, at);
+        let r = self.e.unpark(i, &p.path, at, &p.ids);
         Store::remove(p);
         let pos = r?;
         eprintln!(
             "q4serve: session {i} unparked ({pos} tokens) in {:.2} s",
             t.elapsed().as_secs_f64()
         );
-        self.s[i].ckpts.clear();
+        let mut back: Vec<(usize, i32)> = p.stops.iter().copied().zip(p.ids.iter().copied()).collect();
+        back.retain(|c| c.0 <= pos && c.1 >= 0);
+        back.sort_unstable();
+        self.s[i].ckpts = back;
         self.s[i].history = prompt[..pos].to_vec();
         Ok(pos)
     }
@@ -489,6 +496,9 @@ impl Sched {
             (None, Some((p, at))) => self.unpark(i, &p, at, &job.prompt),
             _ => Ok(pos),
         });
+        if let Ok(pos) = r {
+            self.why_read(i, &job.prompt, pos);
+        }
         let s = &mut self.s[i];
         match r {
             Ok(pos) => {
@@ -502,11 +512,15 @@ impl Sched {
                 });
                 let marks = marks(&job.prompt, self.t.open);
                 let opens = (1..n).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(n - 1);
+                let lasts = (1..opens).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(0);
+                let prevs = (1..lasts).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(0);
                 (s.client, s.body, s.back) = (job.client.clone(), body(&job.prompt, &marks), false);
                 s.job = Some(Active {
                     job,
                     marks,
                     opens,
+                    lasts,
+                    prevs,
                     fed: pos,
                     pending: None,
                     called: false,
@@ -563,11 +577,44 @@ impl Sched {
         stop
     }
 
+    // a prompt that reads much more than a cache or a parked file shares with it: where it diverges and the
+    // checkpoints there were, in the log (what a missing checkpoint costs)
+    fn why_read(&self, i: usize, prompt: &[i32], pos: usize) {
+        const MUCH: usize = 16384;
+        let shared = |h: &[i32]| h.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        // the tokens about where the two part, on each side
+        let around = |h: &[i32], n: usize| h[n.saturating_sub(6)..(n + 6).min(h.len())].to_vec();
+        let live = self.s.iter().enumerate().map(|(j, s)| {
+            let stops = s.ckpts.iter().map(|c| c.0).collect::<Vec<_>>();
+            let n = shared(&s.history);
+            (n, format!("session {j}"), stops, around(&s.history, n))
+        });
+        let parked = self.park.as_ref().and_then(|p| p.most_shared(prompt));
+        let best = live
+            .chain(parked.map(|(n, stops, there)| (n, "a parked file".to_string(), stops, there)))
+            .max_by_key(|x| x.0);
+        if let Some((n, from, stops, there)) = best.filter(|b| b.0 > pos + MUCH) {
+            eprintln!(
+                "q4serve: session {i} reads from {pos}: the prompt shares {n} tokens with {from}, its checkpoints at \
+                 {stops:?}; tokens about the parting: there {there:?}, here {:?}",
+                around(prompt, n)
+            );
+        }
+    }
+
     // one prompt chunk for session i; the chunks stop where the reply opens, for a checkpoint
     fn read(&mut self, i: usize) {
         let a = self.s[i].job.as_ref().unwrap();
-        let (n, opens) = (a.job.prompt.len(), a.opens);
-        let mut end = if a.fed < opens { (a.fed + FEED).min(opens) } else { n };
+        let (n, opens, lasts, prevs) = (a.job.prompt.len(), a.opens, a.lasts, a.prevs);
+        let mut end = if a.fed < prevs {
+            (a.fed + FEED).min(prevs)
+        } else if a.fed < lasts {
+            (a.fed + FEED).min(lasts)
+        } else if a.fed < opens {
+            (a.fed + FEED).min(opens)
+        } else {
+            n
+        };
         // a feed stops at a mark, for a checkpoint other sessions can start from
         let mark = a.marks.iter().position(|&m| m > a.fed && m <= end);
         if let Some(k) = mark {
@@ -593,7 +640,7 @@ impl Sched {
                     if let Some(stop) = self.emit(i, &[next]) {
                         self.finish(i, Ok(stop));
                     }
-                } else if end == opens {
+                } else if end == opens || end == lasts || end == prevs {
                     if let Err(e) = self.save(i) {
                         self.finish(i, Err(e));
                     }

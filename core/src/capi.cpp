@@ -370,14 +370,18 @@ int q4_park(q4_engine* E, int session, const int* ids, int n, const char* path, 
         E->e.park(session, std::vector<int>(ids, ids + n), path);
     });
 }
-int q4_unpark(q4_engine* E, int session, const char* path, int upto, int* position, char* err, size_t len) {
+int q4_unpark(q4_engine* E, int session, const char* path, int upto, const int* ids, int n, int* position, char* err,
+              size_t len) {
     return guard(err, len, [&] {
         E->at(session);
-        if (path == nullptr || position == nullptr)
-            throw std::runtime_error("q4_unpark: a path and position are needed");
-        const std::vector<int32_t> t = E->e.unpark(session, path, upto);
+        if (path == nullptr || position == nullptr || n < 0 || (n > 0 && ids == nullptr))
+            throw std::runtime_error("q4_unpark: a path, position and n ids are needed");
+        const std::vector<int> want(ids, ids + n);
+        const std::vector<int32_t> t = E->e.unpark(session, want, path, upto);
         Session d;
         for (int32_t x : t) d.look.push(x);
+        for (int id : want)
+            if (const int p = E->e.checkpoint_position(session, id); id >= 0 && p >= 0) d.saved[id] = {-1, (size_t)p};
         E->ses[session] = std::move(d);
         *position = (int)t.size();
     });

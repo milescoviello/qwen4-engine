@@ -87,6 +87,8 @@ extern "C" {
         session: c_int,
         path: *const c_char,
         upto: c_int,
+        ids: *const c_int,
+        n: c_int,
         position: *mut c_int,
         err: *mut c_char,
         len: usize,
@@ -281,12 +283,31 @@ impl Engine {
         // SAFETY: p is a live engine; ids and the NUL-terminated path outlive the call; ERR bytes of error.
         call(|e| unsafe { q4_park(self.p, session as c_int, ids.as_ptr(), n, p.as_ptr(), e, ERR) })
     }
-    /// A parked file into a session, as that session was at its furthest checkpoint to `upto`; that position.
-    pub fn unpark(&mut self, session: usize, path: &std::path::Path, upto: usize) -> Result<usize, String> {
+    /// A parked file into a session, as that session was at its furthest checkpoint to `upto`, the file's checkpoints
+    /// to there the session's again as `ids` (the file's in order; empty: none, -1: left out); that position.
+    pub fn unpark(
+        &mut self,
+        session: usize,
+        path: &std::path::Path,
+        upto: usize,
+        ids: &[i32],
+    ) -> Result<usize, String> {
         let p = cpath(path)?;
-        let mut pos: c_int = 0;
-        // SAFETY: p is a live engine; the path is a NUL-terminated string that outlives the call; pos is a live int.
-        call(|e| unsafe { q4_unpark(self.p, session as c_int, p.as_ptr(), upto as c_int, &mut pos, e, ERR) })?;
+        let (mut pos, n): (c_int, c_int) = (0, ids.len() as c_int);
+        // SAFETY: p is a live engine; the path and ids outlive the call; pos is a live int; ERR bytes of error.
+        call(|e| unsafe {
+            q4_unpark(
+                self.p,
+                session as c_int,
+                p.as_ptr(),
+                upto as c_int,
+                ids.as_ptr(),
+                n,
+                &mut pos,
+                e,
+                ERR,
+            )
+        })?;
         Ok(pos as usize)
     }
     pub fn reset(&mut self, session: usize) -> Result<(), String> {

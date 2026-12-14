@@ -1,7 +1,7 @@
 //! Parked conversations: a session's cache written to a file when the session goes to another conversation or the
 //! server stops, read back into a session when a prompt goes on from it, instead of read again. The engine writes a
-//! session's checkpoints to NAME.park; beside it NAME.idx holds the checkpoints' positions and the tokens to the
-//! furthest (little-endian i32 counts, then values). The least recently used files go once they pass the budget.
+//! session's checkpoints to NAME.park; beside it NAME.idx holds the checkpoints' positions, the tokens to the
+//! furthest and the checkpoints' ids (little-endian i32 counts, then values; a file of before the ids reads with none). The least recently used files go once they pass the budget.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -10,6 +10,7 @@ pub struct Parked {
     pub path: PathBuf,
     pub tokens: Vec<i32>,
     pub stops: Vec<usize>,
+    pub ids: Vec<i32>, // the checkpoints' ids, as stops (empty: not kept)
     bytes: u64,
     used: SystemTime,
 }
@@ -27,8 +28,8 @@ fn ints(v: &[i32]) -> Vec<u8> {
     b
 }
 
-// the index of a parked file: its checkpoints' positions and its tokens
-fn read_idx(p: &Path) -> Option<(Vec<usize>, Vec<i32>)> {
+// the index of a parked file: its checkpoints' positions, its tokens and its checkpoints' ids
+fn read_idx(p: &Path) -> Option<(Vec<usize>, Vec<i32>, Vec<i32>)> {
     let b = std::fs::read(p).ok()?;
     let mut at = 0;
     let mut list = || -> Option<Vec<i32>> {
@@ -42,8 +43,10 @@ fn read_idx(p: &Path) -> Option<(Vec<usize>, Vec<i32>)> {
         at += 4 * n;
         Some(v)
     };
-    let stops = list()?.into_iter().map(|x| x as usize).collect();
-    Some((stops, list()?))
+    let stops: Vec<usize> = list()?.into_iter().map(|x| x as usize).collect();
+    let tokens = list()?;
+    let ids = list().filter(|v| v.len() == stops.len()).unwrap_or_default();
+    Some((stops, tokens, ids))
 }
 
 impl Store {
@@ -67,10 +70,11 @@ impl Store {
             }
             let meta = std::fs::metadata(&park).ok();
             match (read_idx(&idx), meta) {
-                (Some((stops, tokens)), Some(m)) => items.push(Parked {
+                (Some((stops, tokens, ids)), Some(m)) => items.push(Parked {
                     path: park,
                     tokens,
                     stops,
+                    ids,
                     bytes: m.len(),
                     used: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                 }),
@@ -109,6 +113,19 @@ impl Store {
             .map(|(s, k)| (k, s))
     }
 
+    /// The parked conversation sharing the most tokens with a prompt: how many, its checkpoints' positions, and its
+    /// tokens about where it and the prompt part.
+    pub fn most_shared(&self, prompt: &[i32]) -> Option<(usize, Vec<usize>, Vec<i32>)> {
+        self.items
+            .iter()
+            .map(|p| {
+                let n = p.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+                let there = p.tokens[n.saturating_sub(6)..(n + 6).min(p.tokens.len())].to_vec();
+                (n, p.stops.clone(), there)
+            })
+            .max_by_key(|x| x.0)
+    }
+
     /// A path for the engine to park a session to; add() files it.
     pub fn path_new(&mut self) -> PathBuf {
         self.next += 1;
@@ -116,10 +133,11 @@ impl Store {
     }
 
     /// The file the engine parked at `path`, with its checkpoints' positions and the tokens to the furthest.
-    pub fn add(&mut self, path: PathBuf, stops: Vec<usize>, tokens: Vec<i32>) -> Result<(), String> {
+    pub fn add(&mut self, path: PathBuf, stops: Vec<usize>, ids: Vec<i32>, tokens: Vec<i32>) -> Result<(), String> {
         let idx = path.with_extension("idx");
         let mut b = ints(&stops.iter().map(|&s| s as i32).collect::<Vec<_>>());
         b.extend(ints(&tokens));
+        b.extend(ints(&ids));
         let size = std::fs::metadata(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?
             .len();
@@ -128,6 +146,7 @@ impl Store {
             path,
             tokens,
             stops,
+            ids,
             bytes: size,
             used: SystemTime::now(),
         });
