@@ -24,6 +24,8 @@ must_pass cargo test --release -p q4tok --test llama_ids
 must_fail cargo test --release -p q4tok --test llama_ids
 must_pass cargo test --release -p q4tok --test chat_ids
 must_fail cargo test --release -p q4tok --test chat_ids
+must_pass cargo test --release -p q4tok --test loops
+must_pass cargo test --release -p q4tok --test cached
 must_pass cargo test --release --workspace --lib --bins
 # another workload on the GPU: a program other than the desktop holding 1 GiB or more of it
 if nvidia-smi --query-compute-apps=used_memory,process_name --format=csv,noheader,nounits |
