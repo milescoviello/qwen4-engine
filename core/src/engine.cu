@@ -69,6 +69,7 @@ struct Engine::Impl {
     const TensorInfo* ple_table = nullptr;
     std::unique_ptr<RowReader> ple_reader;  // the table's rows, read from the file
     uint64_t ple_rb = 0;                    // bytes per PLE table row
+    int ple_type = 0;
     std::vector<int64_t> ple_mult, ple_off, ple_vs;
     int64_t eos = 248044;
     int V = 0;
@@ -586,7 +587,7 @@ struct Engine::Impl {
         StepRows* s0 = rows;
         const int ntap = (int)opt.taps.size();
         op_embed(embd.d, embd.type, embd_rb, tok_c, C, res_c, st);
-        if (ple_table != nullptr) op_ple_rows(ple_raw_c, ple_rb, C, ple_c, st);
+        if (ple_table != nullptr) op_ple_rows(ple_raw_c, ple_rb, ple_type, C, ple_c, st);
         for (int il = 0; il < (int)L.size(); ++il) {
             Layer& l = L[il];
             if (il > 0) op_hc_combine(res_c, moey_c, loinj_c + LR, (int)L[il - 1].hcfdi.rows, C, st);
@@ -831,7 +832,7 @@ struct Engine::Impl {
     // the first PLE layer, part 1 the rest
     void body(int T, int part) {
         if (part == 0) op_embed(embd.d, embd.type, embd_rb, tok, T, res, st);
-        if (part == 1 && ple_table != nullptr) op_ple_rows(ple_raw, ple_rb, T, ple_e, st);
+        if (part == 1 && ple_table != nullptr) op_ple_rows(ple_raw, ple_rb, ple_type, T, ple_e, st);
         const int l0 = part == 0 ? 0 : ple_first, l1 = part == 0 ? ple_first : (int)L.size();
         for (int il = l0; il < l1; ++il) {
             Layer& l = L[il];
@@ -979,9 +980,13 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.V = (int)I.head.rows;
     I.ple_table = I.f.find("per_layer_token_embd.weight");
     if (I.ple_table != nullptr) {
-        if (I.ple_table->type != TensorType::Q5_0 || I.ple_table->shape[0] * 16 != NE)
-            throw std::runtime_error("engine: the PLE table must be Q5_0 rows of 128 values");
-        I.ple_rb = (uint64_t)I.ple_table->shape[0] / 32 * 22;
+        const TensorType t = I.ple_table->type;
+        if ((t != TensorType::Q5_0 && t != TensorType::Q8_0 && t != TensorType::BF16) ||
+            I.ple_table->shape[0] * 16 != NE)
+            throw std::runtime_error("engine: the PLE table must be Q5_0, Q8_0 or BF16 rows of 128 values");
+        const BlockGeom g = block_geom(t);
+        I.ple_rb = (uint64_t)(I.ple_table->shape[0] / g.elems * g.bytes);
+        I.ple_type = (int)t;
         I.ple_reader = std::make_unique<RowReader>(I.f.path(), I.f.file_offset(*I.ple_table), (uint32_t)I.ple_rb);
     }
     I.ple_mult = I.f.get_ints("qwen4exp.ple.layer_multipliers");
