@@ -64,12 +64,15 @@ public:
     /// Session dst as if it had read what session src read up to src's checkpoint `id`: those cells, pooled keys and
     /// the checkpoint's states; dst's own checkpoints dropped. Src must not have gone back before the checkpoint.
     void copy_session(int src, int id, int dst);
-    /// Checkpoints `ids` (1 to 4) of session `slot` to the file at `path`: the tokens to the furthest, each one's
+    /// Checkpoints `ids` (1 to 8) of session `slot` to the file at `path`: the tokens to the furthest, each one's
     /// states, the cells and pooled keys.
     void park(int slot, const std::vector<int>& ids, const std::string& path);
     /// Session `slot` as a parked file's session was at its furthest checkpoint to position `upto` (`slot`'s own
-    /// checkpoints dropped); the tokens to there.
-    std::vector<int32_t> unpark(int slot, const std::string& path, int upto);
+    /// checkpoints dropped), the file's checkpoints to there `slot`'s again as ids[i] (the file's i-th; none when
+    /// ids is empty, -1 to leave one out); the tokens to there.
+    std::vector<int32_t> unpark(int slot, const std::vector<int>& ids, const std::string& path, int upto);
+    /// Where session `slot`'s checkpoint `id` is (-1: there is none).
+    int checkpoint_position(int slot, int id) const;
     /// The argmax of each row of the last step's logits, to host `out` (one per row); waits for the step.
     void argmax(int32_t* out);
     /// The last step's taps ([T][taps][2048], device): the attention input of each layer in EngineOptions::taps.

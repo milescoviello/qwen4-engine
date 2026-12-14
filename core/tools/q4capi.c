@@ -156,7 +156,7 @@ int main(int argc, char** argv) {
         need(q4_save(e, 0, 7, err, sizeof err) == 0, "save");
         need(q4_park(e, 0, (const int[]){7, 6}, 2, path, err, sizeof err) == 0, "park");
         need(q4_reset(e, 0, err, sizeof err) == 0, "reset");
-        need(q4_unpark(e, 1, path, half + 63, &pos, err, sizeof err) == 0, "unpark");
+        need(q4_unpark(e, 1, path, half + 63, NULL, 0, &pos, err, sizeof err) == 0, "unpark");
         need(q4_feed(e, 1, prompt + half, np - half, &greedy, &c[got++], err, sizeof err) == 0, "feed");
         while (got < n) {
             need(q4_decode(e, (const int[]){1}, 1, &greedy, t, &cnt, err, sizeof err) == 0, "decode");
@@ -165,6 +165,18 @@ int main(int argc, char** argv) {
         const int ok = pos == half && memcmp(c, a, n * sizeof(int32_t)) == 0;
         printf("a session parked to a file and put in another: %s\n", ok ? "the same" : "DIFFERENT");
         failures += !ok;
+        /* put in at its furthest checkpoint with both checkpoints back, then gone back to the earlier one */
+        got = 0;
+        need(q4_unpark(e, 1, path, half + 64, (const int[]){3, 2}, 2, &pos, err, sizeof err) == 0, "unpark");
+        need(pos == half + 64 && q4_restore(e, 1, 2, err, sizeof err) == 0, "back to the earlier checkpoint");
+        need(q4_feed(e, 1, prompt + half, np - half, &greedy, &c[got++], err, sizeof err) == 0, "feed");
+        while (got < n) {
+            need(q4_decode(e, (const int[]){1}, 1, &greedy, t, &cnt, err, sizeof err) == 0, "decode");
+            for (int i = 0; i < cnt && got < n; ++i) c[got++] = t[i];
+        }
+        const int back = memcmp(c, a, n * sizeof(int32_t)) == 0;
+        printf("a parked file's earlier checkpoint, back after a put-in: %s\n", back ? "the same" : "DIFFERENT");
+        failures += !back;
         FILE* f = fopen(path, "rb");
         need(f != NULL && fseek(f, 0, SEEK_END) == 0, "open the parked file");
         const long size = ftell(f) / 2;
@@ -176,7 +188,7 @@ int main(int argc, char** argv) {
         need(f != NULL && fwrite(head, 1, (size_t)size, f) == (size_t)size, "cut the parked file");
         fclose(f);
         free(head);
-        const int cut = q4_unpark(e, 1, path, half, &pos, err, sizeof err) != 0;
+        const int cut = q4_unpark(e, 1, path, half, NULL, 0, &pos, err, sizeof err) != 0;
         printf("a cut parked file: %s\n", cut ? err : "ACCEPTED");
         failures += !cut;
         remove(path);

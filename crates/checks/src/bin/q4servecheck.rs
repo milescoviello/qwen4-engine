@@ -469,6 +469,35 @@ fn run_interrupt(srv: &Server) {
         st == 200 && cached + OPENING >= n["input_tokens"].as_u64().unwrap_or(u64::MAX),
         || format!("{} {n}", r["usage"]),
     );
+    // a client that marks the interrupted reply inside the last message instead (that message changes): the prompt is
+    // read again from that message's start, not from the start of the conversation's second or third message
+    let mut long = greedy("Name a color.", 4000);
+    long["system"] = json!("You are a storyteller.");
+    let last = format!("{}Now write a long story about these waves.", "wave ".repeat(1500));
+    long["messages"] = json!([long["messages"][0], {"role": "assistant", "content": "Blue. ".repeat(400)},
+        {"role": "user", "content": last}]);
+    let _ = stream(srv.port, &json_stream(&long), Some(8));
+    for _ in 0..100 {
+        let st = srv.get("/v1/status")["sessions"].clone();
+        if st.as_array().is_some_and(|a| a.iter().all(|s| s["busy"] == false)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut short = long.clone();
+    short["messages"][2]["content"] = json!("x");
+    let (_, ns) = srv.post("/v1/messages/count_tokens", &short);
+    let start = ns["input_tokens"].as_u64().unwrap_or(0).saturating_sub(16);
+    let mut changed = long.clone();
+    changed["messages"][2]["content"] = json!(format!("{last}\n[Request interrupted by user]"));
+    changed["max_tokens"] = json!(16);
+    let (st, r) = srv.post("/v1/messages", &changed);
+    let cached = r["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "after a hang-up, the last message changed: read again from its start",
+        st == 200 && cached >= start,
+        || format!("{} (its start about {start})", r["usage"]),
+    );
 }
 
 // two sessions of 16384 cells: a third conversation parks one of the first two, whose next turn comes back from its
@@ -516,7 +545,36 @@ fn run_park(binary: &str, env: &[(&str, &str)]) {
         st == 200 && cached + OPENING >= read(a),
         || t["usage"].to_string(),
     );
+    // a parked conversation read back keeps its checkpoints, marks too: after a stop and a turn from its file, a
+    // prompt that parts from it at its reply (before the checkpoints near its end) starts from the mark where its
+    // first user message starts (after a long system prompt), not from the beginning
+    let mut d = greedy("Name a color.", 16);
+    d["system"] = json!(format!("{}You are agent d.", "lantern ".repeat(9000)));
+    d["metadata"] = json!({"user_id": "d"});
+    let (st, ra) = srv.post("/v1/messages", &d);
+    check("client d's long system prompt", st == 200, || ra.to_string());
     let mut srv = srv;
+    srv.term();
+    let mut srv = Server::start(binary, env);
+    let (st, t) = srv.post("/v1/messages", &turn(&d, &ra, "Again."));
+    let cached = t["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "client d's turn from its file",
+        st == 200 && cached + OPENING >= read(&ra),
+        || t["usage"].to_string(),
+    );
+    let changed = turn(
+        &d,
+        &json!({"content": [{"type": "text", "text": "Changed."}]}),
+        "Again.",
+    );
+    let (st, t) = srv.post("/v1/messages", &changed);
+    let cached = t["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "read back, then parted from at its reply: from the mark at its first user message",
+        st == 200 && cached + 32 >= read(&ra),
+        || t["usage"].to_string(),
+    );
     srv.stop();
 }
 
