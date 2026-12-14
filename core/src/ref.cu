@@ -585,9 +585,10 @@ void RefModel::forward(int32_t token, int pos, float* logits_host, const DumpFn&
                 for (int hh = 0; hh < 8; ++hh) {
                     const int head = (ng - 2) * 8 + hh;
                     const uint64_t rowi = mixed % (uint64_t)I.ple_vs[head] + (uint64_t)I.ple_off[head];
-                    const uint64_t rb = (uint64_t)(I.ple_table->shape[0] / 32) * 22;
+                    const BlockGeom g = block_geom(I.ple_table->type);
+                    const uint64_t rb = (uint64_t)(I.ple_table->shape[0] / g.elems * g.bytes);
                     const uint8_t* row = I.f.data(*I.ple_table) + rowi * rb;
-                    for (int j = 0; j < 128; ++j) e[head * 128 + j] = q4_elem(T_Q5_0, row, j);
+                    for (int j = 0; j < 128; ++j) e[head * 128 + j] = q4_elem((int)I.ple_table->type, row, j);
                 }
             }
             CK(cudaMemcpy(I.ple_e, e.data(), NE * sizeof(float), cudaMemcpyHostToDevice));
