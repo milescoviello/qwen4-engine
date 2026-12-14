@@ -230,16 +230,6 @@ std::pair<uintptr_t, size_t> pages(const void* p, size_t n) {
 
 }  // namespace
 
-void GgufFile::will_need(const void* p, size_t n) const {
-    const auto [a, len] = pages(p, n);
-    madvise(reinterpret_cast<void*>(a), len, MADV_WILLNEED);
-}
-
-void GgufFile::random_access(const TensorInfo& t) const {
-    const auto [a, len] = pages(data(t), t.bytes);
-    madvise(reinterpret_cast<void*>(a), len, MADV_RANDOM);
-}
-
 void GgufFile::release(const TensorInfo& t) const {
     const auto [a, len] = pages(data(t), t.bytes);
     madvise(reinterpret_cast<void*>(a), len, MADV_DONTNEED);

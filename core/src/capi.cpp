@@ -238,6 +238,18 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
         // a sampling session's drafts are drawn from the drafter's distribution q (speculative sampling: each kept
         // with min(1, p / q), a rejection drawn from max(0, p - q)), so the output follows the target's sampling
         // exactly
+        // a copy from each session's context, and the PLE rows of its window's first token and the copy requested
+        // while the drafter runs
+        int32_t cp[MAXS][MAXD];
+        int kc[MAXS];
+        for (int i = 0; i < n; ++i) {
+            Session& se = E->ses[slot[i]];
+            se.look.push(anchor[i]);
+            kc[i] = se.look.drafts(LOOKUP_MIN, MAXD, cp[i]);
+            int32_t w[MAXD + 1] = {anchor[i]};
+            std::copy(cp[i], cp[i] + kc[i], w + 1);
+            E->e.prefetch_rows(slot[i], w, kc[i] + 1);
+        }
         q4::DraftSampling dsamp[MAXS];
         for (int i = 0; i < n; ++i)
             if (s[i].temperature > 0.0f)
@@ -266,15 +278,12 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             const int32_t* gd = sampled ? dq[i].best : dr[i];
             const float* gp = sampled ? dq[i].best_p : pr[i];
             const int gw = sampled ? sure(gp) : want[i];
-            se.look.push(anchor[i]);
-            int32_t cp[MAXD];
-            const int kc = se.look.drafts(LOOKUP_MIN, MAXD, cp);
             int agree = 0;
-            while (agree < std::min(gw, kc) && cp[agree] == gd[agree]) ++agree;
-            if (kc > gw && ((gw > 0 && agree == gw) || gp[0] < LOOKUP_DOUBT)) {
-                std::copy(cp, cp + kc, dr[i]);
-                std::fill(pr[i], pr[i] + kc, (float)se.copy_rate);
-                want[i] = kc, copied[i] = true;
+            while (agree < std::min(gw, kc[i]) && cp[i][agree] == gd[agree]) ++agree;
+            if (kc[i] > gw && ((gw > 0 && agree == gw) || gp[0] < LOOKUP_DOUBT)) {
+                std::copy(cp[i], cp[i] + kc[i], dr[i]);
+                std::fill(pr[i], pr[i] + kc[i], (float)se.copy_rate);
+                want[i] = kc[i], copied[i] = true;
             }
             kept[i] = 1.0;
         }

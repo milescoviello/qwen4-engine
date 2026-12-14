@@ -47,6 +47,9 @@ public:
     void verify(const int32_t* tokens, int T);
     /// After verify: keeps the window's first n tokens (1 <= n <= T) and drops the rest.
     void accept(int n);
+    /// Starts reading the PLE rows a window of these n tokens next in the session will need (a hint: the step reads
+    /// them either way), so they load while other work runs.
+    void prefetch_rows(int session, const int32_t* tokens, int n);
     /// A batched step: session s runs tokens[s][0..T[s]) after its earlier tokens (T[s] 0: not in this step), as the
     /// step's rows in session order, at most 16 in all. With verify the windows are guesses until accept_batch().
     /// forward_device, verify and accept are this for session 0 alone.
@@ -94,6 +97,8 @@ public:
     DeviceTable token_embedding() const;
     /// GPU time of the last step's two graphs, without the host work before and between them (waits for the step).
     float last_gpu_ms() const;
+    /// Host time spent gathering PLE rows from the table, over every step so far.
+    double ple_host_ms() const;
     /// As many K/V cells in VRAM as leave keep_free bytes of it free, up to up_to a session (the rest in pinned host
     /// memory), shared as evenly as the sessions' sizes allow; sized once everything else on the GPU is loaded, before
     /// the first step. Load with vram_cells kMinVramCells for it, so nothing larger is held before.
