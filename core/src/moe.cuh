@@ -40,8 +40,9 @@ struct MoeScratch {
     float* shw;     // [16] sigmoid of the shared gate
     int* ids;       // [129] union in id order, then 256
     int* count;
-    float* gu;    // [129][16][1024]
-    float* down;  // [129][16][2048]
+    unsigned* done;  // the router's finished blocks (zero between launches)
+    float* gu;       // [129][16][1024]
+    float* down;     // [129][16][2048]
     QAct x, h;
 };
 

@@ -123,6 +123,7 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
   finishes, so the memory system never idles at a phase boundary.
 - GEMV-style phases split by output rows across all SMs, IQ4_NL / IQ4_XS / Q5_K / Q6_K decode in registers,
   activations in shared memory (T x 2048 floats = 72 KB at T = 9).
+- Routing: the router's last block to finish takes the window's top-8 and the union (no launch of its own).
 - Experts: the router's top-8 per token, union per layer, one work list; each SM streams whole experts
   (gate+up then down) so expert bytes are read once.
 - Hyper-connection mix: one cooperative kernel, two grid barriers. The down/inject projection runs on res * norm

@@ -17,30 +17,51 @@ void check(const char* w) {
 
 constexpr int kRouterChunks = 4, kChunk = kHidden / kRouterChunks;
 
-// partial[c][t][row] = W[row][chunk c] . x[t][chunk c]; one warp per row, the chunk of every token in shared memory
+// where a decode window's routing goes, and the router's count of finished blocks (zero between launches)
+struct Route {
+    int *topk, *ids, *count, *slot_of;
+    float *topw, *shw;
+    uint32_t* hits;
+    unsigned* done;
+};
+
+__device__ void route_window(const float* __restrict__ partial, int T, const Route& r);
+
+// partial[c][t][row] = W[row][chunk c] . x[t][chunk c]; one warp per row, the chunk of every token in shared memory;
+// the last block to finish routes the window (route_window), so routing is no launch of its own
 __global__ void __launch_bounds__(256)
-    k_router(const float* __restrict__ W, const float* __restrict__ x, int T, float* __restrict__ partial) {
+    k_router(const float* __restrict__ W, const float* __restrict__ x, int T, float* __restrict__ partial, Route r) {
     __shared__ float4 xs[16][kChunk / 4];
+    __shared__ bool last;
     const int c = blockIdx.y, row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     for (int i = threadIdx.x; i < T * kChunk / 4; i += blockDim.x)
         xs[i / (kChunk / 4)][i % (kChunk / 4)] =
             reinterpret_cast<const float4*>(x + (int64_t)(i / (kChunk / 4)) * kHidden + c * kChunk)[i % (kChunk / 4)];
     __syncthreads();
-    if (row >= kMats) return;
-    float4 w[4];
+    if (row < kMats) {
+        float4 w[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        w[i] = __ldg(reinterpret_cast<const float4*>(W + (int64_t)row * kHidden + c * kChunk) + lane + 32 * i);
-    for (int t = 0; t < T; ++t) {
-        float a = 0.0f;
+        for (int i = 0; i < 4; ++i)
+            w[i] = __ldg(reinterpret_cast<const float4*>(W + (int64_t)row * kHidden + c * kChunk) + lane + 32 * i);
+        for (int t = 0; t < T; ++t) {
+            float a = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float4 v = xs[t][lane + 32 * i];
-            a += w[i].x * v.x + w[i].y * v.y + w[i].z * v.z + w[i].w * v.w;
+            for (int i = 0; i < 4; ++i) {
+                const float4 v = xs[t][lane + 32 * i];
+                a += w[i].x * v.x + w[i].y * v.y + w[i].z * v.z + w[i].w * v.w;
+            }
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+            if (lane == 0) partial[((int64_t)c * 16 + t) * kMats + row] = a;
         }
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-        if (lane == 0) partial[((int64_t)c * 16 + t) * kMats + row] = a;
     }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(r.done, 1u) == gridDim.x * gridDim.y - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    route_window(partial, T, r);
+    if (threadIdx.x == 0) *r.done = 0;  // for the next launch
 }
 
 // k_router over a prompt chunk of n tokens: partial[c][t][row], blockIdx.z taking 64 of them with each warp's piece
@@ -82,7 +103,7 @@ __device__ __forceinline__ void route_token(const float* __restrict__ partial, i
     auto logit = [&](int e) {
         float v = 0.0f;
 #pragma unroll
-        for (int c = 0; c < kRouterChunks; ++c) v += partial[((int64_t)c * rs + t) * kMats + e];
+        for (int c = 0; c < kRouterChunks; ++c) v += __ldcg(partial + ((int64_t)c * rs + t) * kMats + e);
         return v;
     };
     float p[8];
@@ -122,48 +143,42 @@ __device__ __forceinline__ void route_token(const float* __restrict__ partial, i
     shw = 1.0f / (1.0f + expf(-logit(kExperts)));
 }
 
-// warp t: route_token; then the union of the window's experts in id order with the shared expert last, and each
-// (token, k)'s slot in it
-__global__ void k_route(const float* __restrict__ partial, int T, int* topk, float* topw, float* shw, int* ids,
-                        int* count, int* slot_of, uint32_t* hits) {
+// the window's routing by a block of 256 threads (warp w routes tokens w, w + 8, ...): route_token, then the union of
+// the window's experts in id order with the shared expert last, and each (token, k)'s slot in it
+__device__ void route_window(const float* __restrict__ partial, int T, const Route& r) {
     __shared__ int used[kExperts], pos[kExperts], tk[16 * kTopK], wsum[kExperts / 32];
-    const int t = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (threadIdx.x < kExperts) used[threadIdx.x] = 0;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    used[threadIdx.x] = 0;
     __syncthreads();
-    if (t < T) {
+    for (int t = w; t < T; t += 8) {
         int id[kTopK];
         float wt[kTopK], sg;
         route_token(partial, 16, t, lane, id, wt, sg);
         if (lane < kTopK) {
-            topk[t * kTopK + lane] = tk[t * kTopK + lane] = id[lane];
-            topw[t * kTopK + lane] = wt[lane];
+            r.topk[t * kTopK + lane] = tk[t * kTopK + lane] = id[lane];
+            r.topw[t * kTopK + lane] = wt[lane];
             used[id[lane]] = 1;
-            if (hits != nullptr) atomicAdd(hits + id[lane], 1u);
+            if (r.hits != nullptr) atomicAdd(r.hits + id[lane], 1u);
         }
-        if (lane == 0) shw[t] = sg;
+        if (lane == 0) r.shw[t] = sg;
     }
     __syncthreads();
     const int e = threadIdx.x;
-    unsigned ballot = 0;
-    if (e < kExperts) {
-        ballot = __ballot_sync(0xffffffffu, used[e]);
-        if (lane == 0) wsum[t] = __popc(ballot);
+    const unsigned ballot = __ballot_sync(0xffffffffu, used[e]);
+    if (lane == 0) wsum[w] = __popc(ballot);
+    __syncthreads();
+    int base = 0;
+    for (int v = 0; v < w; ++v) base += wsum[v];
+    const int p = base + __popc(ballot & ((1u << lane) - 1u));
+    pos[e] = p;
+    if (used[e]) r.ids[p] = e;
+    if (e == kExperts - 1) {
+        const int n = p + used[e];
+        r.ids[n] = kExperts;
+        *r.count = n + 1;
     }
     __syncthreads();
-    if (e < kExperts) {
-        int base = 0;
-        for (int w = 0; w < t; ++w) base += wsum[w];
-        const int p = base + __popc(ballot & ((1u << lane) - 1u));
-        pos[e] = p;
-        if (used[e]) ids[p] = e;
-        if (e == kExperts - 1) {
-            const int n = p + used[e];
-            ids[n] = kExperts;
-            *count = n + 1;
-        }
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < T * kTopK; i += blockDim.x) slot_of[i] = pos[tk[i]];
+    for (int i = threadIdx.x; i < T * kTopK; i += blockDim.x) r.slot_of[i] = pos[tk[i]];
 }
 
 // a warp per token of a prompt chunk: its experts, their weights and the shared gate (route_token)
@@ -293,6 +308,7 @@ MoeScratch moe_alloc() {
     s.shw = alloc<float>(16);
     s.ids = alloc<int>(kMaxSlots);
     s.count = alloc<int>(1);
+    s.done = alloc<unsigned>(1);
     s.gu = alloc<float>((size_t)kMaxSlots * 16 * 2 * kExpertFF);
     s.down = alloc<float>((size_t)kMaxSlots * 16 * kHidden);
     s.x.frag = alloc<uint4>(qact_frag_bytes(kHidden) / 16);
@@ -303,9 +319,9 @@ MoeScratch moe_alloc() {
 }
 
 void moe_free(MoeScratch& s) {
-    for (void* p :
-         {(void*)s.logits, (void*)s.topk, (void*)s.topw, (void*)s.slot_of, (void*)s.shw, (void*)s.ids, (void*)s.count,
-          (void*)s.gu, (void*)s.down, (void*)s.x.frag, (void*)s.x.scale, (void*)s.h.frag, (void*)s.h.scale})
+    for (void* p : {(void*)s.logits, (void*)s.topk, (void*)s.topw, (void*)s.slot_of, (void*)s.shw, (void*)s.ids,
+                    (void*)s.count, (void*)s.done, (void*)s.gu, (void*)s.down, (void*)s.x.frag, (void*)s.x.scale,
+                    (void*)s.h.frag, (void*)s.h.scale})
         cudaFree(p);
     s = MoeScratch{};
 }
@@ -313,8 +329,8 @@ void moe_free(MoeScratch& s) {
 void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, float* y, cudaStream_t st) {
     if (T < 1 || T > 16) throw std::runtime_error("moe_forward: 1 to 16 tokens");
     const int slots = T * kTopK + 1;
-    k_router<<<dim3((kMats + 7) / 8, kRouterChunks), 256, 0, st>>>(w.router, x, T, s.logits);
-    k_route<<<1, 512, 0, st>>>(s.logits, T, s.topk, s.topw, s.shw, s.ids, s.count, s.slot_of, w.hits);
+    const Route r{s.topk, s.ids, s.count, s.slot_of, s.topw, s.shw, w.hits, s.done};
+    k_router<<<dim3((kMats + 7) / 8, kRouterChunks), 256, 0, st>>>(w.router, x, T, s.logits, r);
     check("route");
     quantize_act(x, T, kHidden, s.x, st);
     MmvBatch b{};
