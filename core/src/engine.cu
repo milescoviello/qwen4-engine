@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -21,6 +22,7 @@
 #include "ops.cuh"
 #include "qsa.cuh"
 #include "quant.cuh"
+#include "rows.hpp"
 
 namespace q4 {
 namespace {
@@ -65,7 +67,8 @@ struct Engine::Impl {
     Weight embd, head, ohn, ohd, ohu;
     uint64_t embd_rb = 0;  // bytes per embedding row
     const TensorInfo* ple_table = nullptr;
-    uint64_t ple_rb = 0;  // bytes per PLE table row
+    std::unique_ptr<RowReader> ple_reader;  // the table's rows, read from the file
+    uint64_t ple_rb = 0;                    // bytes per PLE table row
     std::vector<int64_t> ple_mult, ple_off, ple_vs;
     int64_t eos = 248044;
     int V = 0;
@@ -469,39 +472,47 @@ struct Engine::Impl {
         ple_rows(R, T, raw);
         ck(cudaMemcpyAsync(ple_raw, raw, (size_t)T * 16 * ple_rb, cudaMemcpyHostToDevice, st), "ple upload");
     }
-    // T tokens' 16 n-gram rows each, as stored, into raw (host). A row hashes a token with the one or two before it in
-    // its session; a token before the last end token reads as the end token, so only the end token's place among the
-    // two matters. Every row's pages are requested before the first copy, so rows not in the page cache load together.
-    void ple_rows(const StepRows& R, int T, uint8_t* raw) {
-        const uint8_t* table = f.data(*ple_table);
-        const uint8_t* src[MAXT][16];
-        for (int t = 0; t < T; ++t) {
-            const std::vector<int32_t>& h = ses[R.rslot[t]].history;
-            const int n = R.rpos[t] + 1;
-            const uint64_t e = (uint64_t)eos;
-            const uint64_t tk[3] = {(uint64_t)h[n - 1], n >= 2 ? (uint64_t)h[n - 2] : e,
-                                    n >= 3 && h[n - 2] != eos ? (uint64_t)h[n - 3] : e};
-            for (int ng = 2; ng <= 3; ++ng) {
-                uint64_t mixed_id = tk[0] * (uint64_t)ple_mult[0];
-                for (int p = 1; p < ng; ++p) mixed_id ^= tk[p] * (uint64_t)ple_mult[p];
-                for (int hh = 0; hh < 8; ++hh) {
-                    const int head = (ng - 2) * 8 + hh;
-                    const uint64_t row = mixed_id % (uint64_t)ple_vs[head] + (uint64_t)ple_off[head];
-                    src[t][head] = table + row * ple_rb;
-                    if (ple_slow > 0) f.will_need(src[t][head], ple_rb);
-                }
+    // the 16 n-gram rows of the token at x(n - 1), where x(i) is the session's token i: it hashed with the one or two
+    // before it, a token before the last end token reading as the end token (so only the end token's place among the
+    // two matters)
+    template <class X>
+    void ngram_rows(const X& x, int n, uint64_t* idx) const {
+        const uint64_t e = (uint64_t)eos;
+        const uint64_t tk[3] = {(uint64_t)x(n - 1), n >= 2 ? (uint64_t)x(n - 2) : e,
+                                n >= 3 && x(n - 2) != eos ? (uint64_t)x(n - 3) : e};
+        for (int ng = 2; ng <= 3; ++ng) {
+            uint64_t mixed_id = tk[0] * (uint64_t)ple_mult[0];
+            for (int p = 1; p < ng; ++p) mixed_id ^= tk[p] * (uint64_t)ple_mult[p];
+            for (int hh = 0; hh < 8; ++hh) {
+                const int head = (ng - 2) * 8 + hh;
+                idx[head] = mixed_id % (uint64_t)ple_vs[head] + (uint64_t)ple_off[head];
             }
         }
+    }
+    // T tokens' 16 n-gram rows each, as stored, into raw (host), read from the file all at once so those not in the
+    // page cache load together
+    void ple_rows(const StepRows& R, int T, uint8_t* raw) {
         const auto t0 = std::chrono::steady_clock::now();
-        for (int t = 0; t < T; ++t)
-            for (int head = 0; head < 16; ++head)
-                std::memcpy(raw + ((size_t)t * 16 + head) * ple_rb, src[t][head], ple_rb);
-        // rows waited on the disk (the table partly evicted, as when a long context's pinned K/V crowds the RAM): ask
-        // for every row before the copies for the next 64 gathers, so they load together rather than a fault at a time
-        if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(2) * (T * 16))
-            ple_slow = 64;
-        else if (ple_slow > 0)
-            --ple_slow;
+        uint64_t idx[MAXT * 16];
+        for (int t = 0; t < T; ++t) {
+            const std::vector<int32_t>& h = ses[R.rslot[t]].history;
+            ngram_rows([&](int i) { return h[i]; }, R.rpos[t] + 1, idx + t * 16);
+        }
+        ple_reader->read(idx, T * 16, raw);
+        ple_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    // the rows a window of these n tokens after session sl's context will read, requested now (not waited on), so
+    // they are in the page cache or on their way by the step
+    void ple_prefetch(int sl, const int32_t* tokens, int n) {
+        if (ple_table == nullptr) return;
+        if (sl >= (int)ses.size()) throw std::runtime_error("engine: the session is not open");
+        const std::vector<int32_t>& h = ses[sl].history;
+        const int hn = (int)h.size();
+        const auto x = [&](int i) { return i < hn ? h[i] : tokens[i - hn]; };
+        uint64_t idx[MAXT * 16];
+        n = std::min(n, MAXT);
+        for (int t = 0; t < n; ++t) ngram_rows(x, hn + t + 1, idx + t * 16);
+        ple_reader->prefetch(idx, n * 16);
     }
 
     // window w of the chunk: the buffers the window ops read and write
@@ -850,9 +861,7 @@ struct Engine::Impl {
         hc(ohn, ohd, ohu, T, nullptr, 0, (int)L.back().hcfdi.rows);
         matmul(head, mixed, T, logits);
     }
-    // gathers left that ask for their rows first: the table (14 GB) stays on the disk but for the rows read lately, so
-    // the first gathers and those after one waited on the disk ask for every row before the copies
-    int ple_slow = 64;
+    double ple_ms = 0.0;  // host time in ple_rows, all steps
 };
 
 Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
@@ -973,6 +982,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         if (I.ple_table->type != TensorType::Q5_0 || I.ple_table->shape[0] * 16 != NE)
             throw std::runtime_error("engine: the PLE table must be Q5_0 rows of 128 values");
         I.ple_rb = (uint64_t)I.ple_table->shape[0] / 32 * 22;
+        I.ple_reader = std::make_unique<RowReader>(I.f.path(), I.f.file_offset(*I.ple_table), (uint32_t)I.ple_rb);
     }
     I.ple_mult = I.f.get_ints("qwen4exp.ple.layer_multipliers");
     I.ple_off = I.f.get_ints("qwen4exp.ple.head_offsets");
@@ -1032,9 +1042,6 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         ck(cudaEventCreateWithFlags(&I.staged[i], cudaEventDisableTiming), "event");
     }
     while (I.ple_first < (int)I.L.size() && !I.L[I.ple_first].ple) ++I.ple_first;
-    if (I.ple_table != nullptr) {
-        I.f.random_access(*I.ple_table);
-    }
     I.ms = moe_alloc();
     I.hcs = hc_alloc();
     I.mc = moe_chunk_alloc();
@@ -1216,6 +1223,10 @@ void Engine::forward_device(const int32_t* tokens, int T) {
 }
 void Engine::verify(const int32_t* tokens, int T) {
     p_->run1(tokens, T, Recur::Verify);
+}
+void Engine::prefetch_rows(int session, const int32_t* tokens, int n) {
+    if (session < 0 || session >= p_->slots) throw std::runtime_error("engine: no such session");
+    p_->ple_prefetch(session, tokens, n);
 }
 void Engine::accept(int n) {
     const int ns[MAXS] = {n};
@@ -1496,6 +1507,9 @@ cudaStream_t Engine::stream() const {
 }
 DeviceTable Engine::token_embedding() const {
     return DeviceTable{p_->embd.d, p_->embd.type, p_->embd_rb};
+}
+double Engine::ple_host_ms() const {
+    return p_->ple_ms;
 }
 float Engine::last_gpu_ms() const {
     float a = 0.0f, b = 0.0f;

@@ -258,16 +258,24 @@ int main(int argc, char** argv) {
         look.push(out[0]);
     }
     cudaProfilerStart();  // the drafted rounds only, for nsys --capture-range=cudaProfilerApi
+    const double ple0 = e.ple_host_ms();
+    double draft_s = 0.0, verify_s = 0.0;
     const auto t0 = Clock::now();
     while ((int)out.size() < n) {
         int32_t dr[15], cp[15], a[16];
         float pr[q4::Drafter::kDrafts];
+        const auto h0 = Clock::now();
+        const int kc = lookup_min > 0 ? look.drafts(lookup_min, 15, cp) : 0;
+        int32_t pw[16] = {out.back()};
+        std::copy(cp, cp + kc, pw + 1);
+        e.prefetch_rows(0, pw, kc + 1);
         d.draft(out.back(), s);
         d.read(dr, pr);
+        const auto h1 = Clock::now();
+        draft_s += std::chrono::duration<double>(h1 - h0).count();
         int k = 0;
         double cum = 1.0;  // the chance every draft so far is kept
         while (k < q4::Drafter::kDrafts && pr[k] >= conf && cum * pr[k] >= row_min) cum *= pr[k++];
-        const int kc = lookup_min > 0 ? look.drafts(lookup_min, 15, cp) : 0;
         // a copy replaces the drafts when it agrees with every draft the drafter is sure of (or the drafter doubts its
         // first) and runs longer
         int agree = 0;
@@ -280,8 +288,10 @@ int main(int argc, char** argv) {
         looked += copied;
         int32_t w[16] = {out.back()};
         std::copy(dr, dr + k, w + 1);
+        const auto h2 = Clock::now();
         e.verify(w, k + 1);
         e.argmax(a);
+        verify_s += std::chrono::duration<double>(Clock::now() - h2).count();
         vgpu += e.last_gpu_ms();
         vT[k + 1] += 1;
         if (!cont.empty())  // replay: the target's choice is the continuation's next token
@@ -315,6 +325,9 @@ int main(int argc, char** argv) {
         "with drafts:  %d rounds, %.2f tokens a round, %.2f drafts verified a round, %.2f ms a round, %.1f tok/s\n",
         rounds, (double)gen / rounds, (double)drafted / rounds, 1e3 * spec_s / rounds, gen / spec_s);
     if (!skip_greedy) std::printf("tokens equal to plain greedy: %d of %d\n", same, n);
+    std::printf("round wall: draft %.2f ms, verify %.2f ms (GPU %.2f, PLE rows on the host %.3f), the rest %.2f\n",
+                1e3 * draft_s / rounds, 1e3 * verify_s / rounds, vgpu / rounds, (e.ple_host_ms() - ple0) / rounds,
+                1e3 * (spec_s - draft_s - verify_s) / rounds);
     std::printf("verify GPU %.2f ms a round; windows:", vgpu / rounds);
     for (int t = 1; t <= 16; ++t)
         if (vT[t]) std::printf(" T%d=%d", t, vT[t]);
