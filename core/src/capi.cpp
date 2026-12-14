@@ -353,6 +353,27 @@ int q4_copy(q4_engine* E, int src, int id, int dst, char* err, size_t len) {
         E->ses[dst] = std::move(d);
     });
 }
+int q4_park(q4_engine* E, int session, const int* ids, int n, const char* path, char* err, size_t len) {
+    return guard(err, len, [&] {
+        const Session& s = E->at(session);
+        if (path == nullptr || ids == nullptr || n < 1) throw std::runtime_error("q4_park: checkpoints and a path");
+        for (int i = 0; i < n; ++i)
+            if (s.saved.find(ids[i]) == s.saved.end()) throw std::runtime_error("q4_park: no such checkpoint");
+        E->e.park(session, std::vector<int>(ids, ids + n), path);
+    });
+}
+int q4_unpark(q4_engine* E, int session, const char* path, int upto, int* position, char* err, size_t len) {
+    return guard(err, len, [&] {
+        E->at(session);
+        if (path == nullptr || position == nullptr)
+            throw std::runtime_error("q4_unpark: a path and position are needed");
+        const std::vector<int32_t> t = E->e.unpark(session, path, upto);
+        Session d;
+        for (int32_t x : t) d.look.push(x);
+        E->ses[session] = std::move(d);
+        *position = (int)t.size();
+    });
+}
 int q4_layout(q4_engine* E, const int* cells, const int* hot, char* err, size_t len) {
     return guard(err, len, [&] {
         bool h[MAXS] = {};

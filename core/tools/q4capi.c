@@ -1,6 +1,7 @@
 /* q4capi: the C interface from C. Greedy decoding through q4_decode must give the tokens of greedy decoding a token at
  * a time through q4_feed; a session restored to a checkpoint must repeat its tokens, and one started from another
- * session's checkpoint (q4_copy) must give that session's tokens; two sessions decoded together
+ * session's checkpoint (q4_copy), or put in a session from a parked file (q4_park, q4_unpark), must give that
+ * session's tokens; two sessions decoded together
  * must each give what they give alone, the second sized apart (on a longer prompt, with a VRAM ring of the fewest
  * cells, its older cells read from host memory) and refusing a prompt past its cells; sampling with one seed must
  * repeat itself. q4capi MODEL.gguf PACK VOCAB PROMPT.ids N */
@@ -137,6 +138,48 @@ int main(int argc, char** argv) {
         const int ok = memcmp(c, a, n * sizeof(int32_t)) == 0;
         printf("a session started from another's checkpoint: %s\n", ok ? "the same" : "DIFFERENT");
         failures += !ok;
+        need(q4_reset(e, 1, err, sizeof err) == 0, "reset");
+    }
+    /* the same through a file: session 0 parked at that checkpoint, put in session 1 (its older cells in host
+       memory), which reads the rest; a cut file is refused */
+    {
+        int32_t t[Q4_DECODE_MAX], next;
+        int cnt, got = 0, pos = -1;
+        const int half = np / 2;
+        char path[512];
+        const char* dir = getenv("TMPDIR");
+        snprintf(path, sizeof path, "%s/q4capi-park", dir != NULL ? dir : "/tmp");
+        need(q4_reset(e, 0, err, sizeof err) == 0, "reset");
+        need(q4_feed(e, 0, prompt, half, &greedy, &next, err, sizeof err) == 0, "feed");
+        need(q4_save(e, 0, 6, err, sizeof err) == 0, "save");
+        need(q4_feed(e, 0, prompt + half, 64, &greedy, &next, err, sizeof err) == 0, "feed");
+        need(q4_save(e, 0, 7, err, sizeof err) == 0, "save");
+        need(q4_park(e, 0, (const int[]){7, 6}, 2, path, err, sizeof err) == 0, "park");
+        need(q4_reset(e, 0, err, sizeof err) == 0, "reset");
+        need(q4_unpark(e, 1, path, half + 63, &pos, err, sizeof err) == 0, "unpark");
+        need(q4_feed(e, 1, prompt + half, np - half, &greedy, &c[got++], err, sizeof err) == 0, "feed");
+        while (got < n) {
+            need(q4_decode(e, (const int[]){1}, 1, &greedy, t, &cnt, err, sizeof err) == 0, "decode");
+            for (int i = 0; i < cnt && got < n; ++i) c[got++] = t[i];
+        }
+        const int ok = pos == half && memcmp(c, a, n * sizeof(int32_t)) == 0;
+        printf("a session parked to a file and put in another: %s\n", ok ? "the same" : "DIFFERENT");
+        failures += !ok;
+        FILE* f = fopen(path, "rb");
+        need(f != NULL && fseek(f, 0, SEEK_END) == 0, "open the parked file");
+        const long size = ftell(f) / 2;
+        char* head = malloc((size_t)size);
+        need(head != NULL && fseek(f, 0, SEEK_SET) == 0 && fread(head, 1, (size_t)size, f) == (size_t)size,
+             "read the parked file");
+        fclose(f);
+        f = fopen(path, "wb");
+        need(f != NULL && fwrite(head, 1, (size_t)size, f) == (size_t)size, "cut the parked file");
+        fclose(f);
+        free(head);
+        const int cut = q4_unpark(e, 1, path, half, &pos, err, sizeof err) != 0;
+        printf("a cut parked file: %s\n", cut ? err : "ACCEPTED");
+        failures += !cut;
+        remove(path);
         need(q4_reset(e, 1, err, sizeof err) == 0, "reset");
     }
     /* a prompt past the short session's cells fails with an error */

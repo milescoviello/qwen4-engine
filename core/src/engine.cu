@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -313,6 +314,12 @@ struct Engine::Impl {
         ple_hist.p[sl] = mem;
     }
     uint64_t session_extra = 0;  // VRAM an open session takes elsewhere (the drafter's ring), resizable engines
+    // the floats of a checkpoint of session sl: every piece of its state, the QSA layers' raw-key rings included
+    size_t ckpt_floats(int sl) {
+        size_t n = 0;
+        for (auto [p, k] : state_of(sl)) n += k;
+        return n;
+    }
     void copy_state(int sl, float* buf, bool out) {
         size_t at = 0;
         for (auto [p, n] : state_of(sl)) {
@@ -1240,9 +1247,7 @@ void Engine::save(int slot, int id) {
         c.buf = I.spare_ckpt.back();
         I.spare_ckpt.pop_back();
     } else if (c.buf == nullptr) {
-        size_t n = 0;
-        for (auto [p, k] : I.state_of(slot)) n += k;
-        ck(cudaMallocHost(&c.buf, n * sizeof(float)), "checkpoint");
+        ck(cudaMallocHost(&c.buf, I.ckpt_floats(slot) * sizeof(float)), "checkpoint");
     }
     I.copy_state(slot, c.buf, true);
     c.position = I.ses[slot].position;
@@ -1306,6 +1311,145 @@ void Engine::copy_session(int src, int id, int dst) {
     se.position = se.reached = P;
     se.history = c.history;
     ck(cudaStreamSynchronize(I.st), "copy");
+}
+// A parked session's file: this header, its checkpoints' positions, the tokens to the furthest, each checkpoint's
+// states, then per QSA layer the pooled keys and the K and V cells to the furthest
+struct ParkHead {
+    char magic[4];
+    uint32_t version;
+    uint64_t state_floats;
+    uint32_t qsa_layers, kvrow;
+    int32_t checkpoints, cells;
+};
+constexpr uint32_t kParkVersion = 1;
+constexpr int kParkMax = 4;  // checkpoints a file
+namespace {
+struct File {
+    FILE* f;
+    File(const std::string& path, const char* mode) : f(std::fopen(path.c_str(), mode)) {
+        if (f == nullptr) throw std::runtime_error("engine: cannot open " + path);
+    }
+    ~File() {
+        if (f != nullptr) std::fclose(f);
+    }
+    void put(const void* p, size_t n) {
+        if (n > 0 && std::fwrite(p, 1, n, f) != n) throw std::runtime_error("engine: a parked session's file: write");
+    }
+    void get(void* p, size_t n) {
+        if (n > 0 && std::fread(p, 1, n, f) != n) throw std::runtime_error("engine: a parked session's file: short");
+    }
+    void skip(size_t n) {
+        if (n > 0 && std::fseek(f, (long)n, SEEK_CUR) != 0)
+            throw std::runtime_error("engine: a parked session's file: short");
+    }
+};
+}  // namespace
+void Engine::park(int slot, const std::vector<int>& ids, const std::string& path) {
+    Impl& I = *p_;
+    if (ids.empty() || (int)ids.size() > kParkMax) throw std::runtime_error("engine: 1 to 4 checkpoints a park");
+    std::vector<const Impl::Checkpoint*> cs;
+    for (int id : ids) {
+        const auto it = I.ckpt.find({slot, id});
+        if (it == I.ckpt.end()) throw std::runtime_error("engine: no such checkpoint");
+        cs.push_back(&it->second);
+    }
+    const Impl::Checkpoint* top =
+        *std::max_element(cs.begin(), cs.end(), [](const auto* a, const auto* b) { return a->position < b->position; });
+    const int P = top->position;
+    if (P > I.ses[slot].reached) throw std::runtime_error("engine: the session went back before a checkpoint");
+    ck(cudaStreamSynchronize(I.st), "park");
+    const size_t rb = (size_t)AKV * qsa::KVROW, nf = I.ckpt_floats(slot);
+    ParkHead h{{'Q', '4', 'P', 'K'}, kParkVersion,       nf, (uint32_t)I.qsa_layers(),
+               (uint32_t)qsa::KVROW, (int32_t)cs.size(), P};
+    File f(path, "wb");
+    f.put(&h, sizeof h);
+    for (const auto* c : cs) f.put(&c->position, sizeof c->position);
+    f.put(top->history.data(), (size_t)P * sizeof(int32_t));
+    for (const auto* c : cs) f.put(c->buf, nf * sizeof(float));
+    std::vector<uint8_t> tmp;
+    auto from_device = [&](const uint8_t* d, size_t n) {
+        tmp.resize(n);
+        ck(cudaMemcpy(tmp.data(), d, n, cudaMemcpyDeviceToHost), "park");
+        f.put(tmp.data(), n);
+    };
+    for (size_t il = 0; il < I.L.size(); ++il) {
+        if (I.L[il].recr) continue;
+        const QsaSessions& q = I.qs[il];
+        const KvCache& kv = q.kv[slot];
+        if (kv.k == nullptr || q.pooled[slot] == nullptr) throw std::runtime_error("engine: the session is closed");
+        from_device(q.pooled[slot], (size_t)(P / IGROUP + 1) * ID);
+        // every cell is in the host copy, or (without one) in the ring at its own slot
+        for (int isv = 0; isv < 2; ++isv) {
+            if (kv.hk != nullptr)
+                f.put(isv ? kv.hv : kv.hk, (size_t)P * rb);
+            else
+                from_device(isv ? kv.v : kv.k, (size_t)P * rb);
+        }
+    }
+}
+std::vector<int32_t> Engine::unpark(int slot, const std::string& path, int upto) {
+    Impl& I = *p_;
+    if (I.mode == Recur::Verify) throw std::runtime_error("engine: accept() before an unpark");
+    File f(path, "rb");
+    ParkHead h{};
+    f.get(&h, sizeof h);
+    const size_t rb = (size_t)AKV * qsa::KVROW, nf = I.ckpt_floats(slot);
+    if (std::memcmp(h.magic, "Q4PK", 4) != 0 || h.version != kParkVersion || h.state_floats != nf ||
+        h.qsa_layers != I.qsa_layers() || h.kvrow != (uint32_t)qsa::KVROW || h.checkpoints < 1 ||
+        h.checkpoints > kParkMax || h.cells < 0)
+        throw std::runtime_error("engine: " + path + " is not a session parked by this model");
+    int pos[kParkMax];
+    f.get(pos, (size_t)h.checkpoints * sizeof(int));
+    // the furthest checkpoint to `upto`
+    int k = -1;
+    for (int i = 0; i < h.checkpoints; ++i)
+        if (pos[i] <= std::min(upto, h.cells) && (k < 0 || pos[i] > pos[k])) k = i;
+    if (k < 0) throw std::runtime_error("engine: no checkpoint of " + path + " to that position");
+    const int P = pos[k], C = h.cells;
+    if (P > I.cap(slot)) throw std::runtime_error("engine: a parked session past the session's cells");
+    reset(slot);
+    ck(cudaStreamSynchronize(I.st), "unpark");
+    std::vector<int32_t> tokens(P);
+    f.get(tokens.data(), (size_t)P * sizeof(int32_t));
+    f.skip((size_t)(C - P) * sizeof(int32_t));
+    {
+        std::vector<float> st(nf);
+        f.skip((size_t)k * nf * sizeof(float));
+        f.get(st.data(), nf * sizeof(float));
+        f.skip((size_t)(h.checkpoints - 1 - k) * nf * sizeof(float));
+        I.copy_state(slot, st.data(), false);
+        ck(cudaStreamSynchronize(I.st), "unpark");
+    }
+    I.host_need(slot, P);
+    std::vector<uint8_t> tmp;
+    for (size_t il = 0; il < I.L.size(); ++il) {
+        if (I.L[il].recr) continue;
+        const QsaSessions& q = I.qs[il];
+        const KvCache& kv = q.kv[slot];
+        if (kv.k == nullptr || q.pooled[slot] == nullptr) throw std::runtime_error("engine: the session is closed");
+        tmp.resize((size_t)(C / IGROUP + 1) * ID);
+        f.get(tmp.data(), tmp.size());
+        ck(cudaMemcpy(q.pooled[slot], tmp.data(), (size_t)(P / IGROUP + 1) * ID, cudaMemcpyHostToDevice), "unpark");
+        for (int isv = 0; isv < 2; ++isv) {
+            uint8_t* ring = isv ? kv.v : kv.k;
+            if (kv.hk == nullptr) {
+                tmp.resize((size_t)P * rb);
+                f.get(tmp.data(), tmp.size());
+                ck(cudaMemcpy(ring, tmp.data(), tmp.size(), cudaMemcpyHostToDevice), "unpark");
+            } else {
+                uint8_t* host = isv ? kv.hv : kv.hk;
+                f.get(host, (size_t)P * rb);
+                // the newest cells into the ring from the host copy
+                I.copy_cells(ring, kv.ring, host, 0, std::max(0, P - (kv.ring - MAXT)), P, I.st);
+            }
+            f.skip((size_t)(C - P) * rb);
+        }
+    }
+    Impl::Session& se = I.ses[slot];
+    se.position = se.reached = P;
+    se.history = tokens;
+    ck(cudaStreamSynchronize(I.st), "unpark");
+    return tokens;
 }
 void Engine::argmax(int32_t* out) {
     Impl& I = *p_;

@@ -8,7 +8,9 @@
 //! hangs up mid-reply, its new message reads only what follows where that reply opened. Then a server
 //! of resizable sessions (four of up to 8192 cells sharing 16384): three long conversations fit, the third taking an
 //! older one's cells; a prompt past its fair share gets the API's prompt-too-long error; the sizes never add up past
-//! the total; past the hot window only the session in use keeps VRAM.
+//! the total; past the hot window only the session in use keeps VRAM. Then two sessions of 16384 cells: a third long
+//! conversation parks one of the first two to a file, which its next turn reads back, and after a stop a new server
+//! reads a conversation back from its file.
 //!   q4servecheck Q4SERVE   (with Q4_MODEL, Q4_DF2 and Q4_DF2_VOCAB set)
 
 use std::io::{BufRead, BufReader};
@@ -325,6 +327,11 @@ fn run(srv: &Server) {
 }
 
 impl Server {
+    // the stop signal, and the wait while it parks its sessions
+    fn term(&mut self) {
+        let _ = Command::new("kill").arg(self.proc.id().to_string()).status();
+        let _ = self.proc.wait();
+    }
     fn stop(&mut self) {
         let _ = self.proc.kill();
         let _ = self.proc.wait();
@@ -371,21 +378,30 @@ fn run_resizable(srv: &Server) {
 
 // four clients' conversations fill the four sessions; the summary and the new conversation of one of them leave the
 // smallest of the others in its cache
+// client `who`'s conversation: n words, then a request for a one-word reply
+fn conv(who: &str, word: &str, n: usize) -> Value {
+    let mut r = greedy(&format!("{}Reply with one word.", word.repeat(n)), 16);
+    r["system"] = json!(format!("You are agent {who}."));
+    r["metadata"] = json!({"user_id": who});
+    r
+}
+
+// the conversation of request r with its reply and a new user message
+fn turn(r: &Value, reply: &Value, text: &str) -> Value {
+    let mut t = r.clone();
+    let mut m = r["messages"].as_array().cloned().unwrap_or_default();
+    m.push(json!({"role": "assistant", "content": text_of(&reply["content"])}));
+    m.push(json!({"role": "user", "content": text}));
+    t["messages"] = json!(m);
+    t
+}
+
+// the prompt tokens of a reply, cached or not
+fn read(a: &Value) -> u64 {
+    a["usage"]["input_tokens"].as_u64().unwrap_or(0) + a["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0)
+}
+
 fn run_takeover(srv: &Server) {
-    let conv = |who: &str, word: &str, n: usize| {
-        let mut r = greedy(&format!("{}Reply with one word.", word.repeat(n)), 16);
-        r["system"] = json!(format!("You are agent {who}."));
-        r["metadata"] = json!({"user_id": who});
-        r
-    };
-    let turn = |r: &Value, reply: &Value, text: &str| {
-        let mut t = r.clone();
-        let mut m = r["messages"].as_array().cloned().unwrap_or_default();
-        m.push(json!({"role": "assistant", "content": text_of(&reply["content"])}));
-        m.push(json!({"role": "user", "content": text}));
-        t["messages"] = json!(m);
-        t
-    };
     let first: Vec<(Value, Value)> = [
         ("a", "apple ", 3000),
         ("b", "river ", 3000),
@@ -400,9 +416,7 @@ fn run_takeover(srv: &Server) {
         (r, a)
     })
     .collect();
-    let read = |a: &Value| {
-        a["usage"]["input_tokens"].as_u64().unwrap_or(0) + a["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0)
-    };
+
     let (a, d) = (&first[0], &first[3]);
     let mut summary = turn(&a.0, &a.1, "Summarize the conversation above in one word.");
     summary["max_tokens"] = json!(64);
@@ -457,6 +471,55 @@ fn run_interrupt(srv: &Server) {
     );
 }
 
+// two sessions of 16384 cells: a third conversation parks one of the first two, whose next turn comes back from its
+// file; after a stop (the sessions parked), a new server reads a conversation back from its file too
+fn run_park(binary: &str, env: &[(&str, &str)]) {
+    let mut srv = Server::start(binary, env);
+    let first: Vec<(Value, Value)> = [("a", "apple "), ("b", "river "), ("c", "stone ")]
+        .iter()
+        .map(|&(who, w)| {
+            let r = conv(who, w, 9000);
+            let (st, a) = srv.post("/v1/messages", &r);
+            check(&format!("client {who}'s long conversation"), st == 200, || {
+                a.to_string()
+            });
+            (r, a)
+        })
+        .collect();
+    let logged = |srv: &Server, what: &str| srv.log.lock().unwrap().iter().any(|l| l.contains(what));
+    check(
+        "a third long conversation parks one of two",
+        logged(&srv, "parked ("),
+        || srv.log.lock().unwrap().join("\n"),
+    );
+    for (r, a) in &first[..2] {
+        let (st, t) = srv.post("/v1/messages", &turn(r, a, "Again."));
+        let cached = t["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+        check(
+            "each of the first two goes on from its cache or its file",
+            st == 200 && cached + OPENING >= read(a),
+            || t["usage"].to_string(),
+        );
+    }
+    check(
+        "a parked conversation read back",
+        logged(&srv, "unparked ("),
+        String::new,
+    );
+    srv.term();
+    let srv = Server::start(binary, env);
+    let (r, a) = &first[2];
+    let (st, t) = srv.post("/v1/messages", &turn(r, a, "Again."));
+    let cached = t["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "after a stop, a conversation goes on from its file",
+        st == 200 && cached + OPENING >= read(a),
+        || t["usage"].to_string(),
+    );
+    let mut srv = srv;
+    srv.stop();
+}
+
 fn json_stream(body: &Value) -> Value {
     let mut b = body.clone();
     b["stream"] = json!(true);
@@ -467,11 +530,14 @@ fn main() {
     let binary = std::env::args()
         .nth(1)
         .unwrap_or_else(|| fail("usage", "q4servecheck Q4SERVE"));
+    let park = std::env::temp_dir().join(format!("q4park-{}", std::process::id()));
+    let park = park.to_str().unwrap_or_else(|| fail("the park folder", "not UTF-8"));
     let fixed = [
         ("Q4_SESSIONS", "4"),
         ("Q4_CTX", "65536"),
         ("Q4_AUX_CTX", "16384"),
         ("Q4_AUX_VRAM_CELLS", "2048"),
+        ("Q4_PARK", park),
     ];
     let mut srv = Server::start(&binary, &fixed);
     run(&srv);
@@ -483,9 +549,13 @@ fn main() {
         ("Q4_CTX", "8192"),
         ("Q4_TOTAL_CTX", "16384"),
         ("Q4_HOT_S", "2"),
+        ("Q4_PARK", park),
     ];
     let mut srv = Server::start(&binary, &resizable);
     run_resizable(&srv);
     srv.stop();
+    let _ = std::fs::remove_dir_all(park);
+    run_park(&binary, &[("Q4_SESSIONS", "2"), ("Q4_CTX", "16384"), ("Q4_PARK", park)]);
+    let _ = std::fs::remove_dir_all(park);
     println!("serve_check: ok");
 }
