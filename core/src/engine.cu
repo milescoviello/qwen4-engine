@@ -75,6 +75,10 @@ struct Engine::Impl {
     int V = 0;
     cudaStream_t st = nullptr, side[2] = {};
     cudaEvent_t forked = nullptr, joined[2] = {};
+    // the commit's branches: each layer's recurrent states are their own, so their commits run side by side
+    static constexpr int kCommitWays = 8;
+    cudaStream_t cside[kCommitWays] = {};
+    cudaEvent_t cjoined[kCommitWays] = {};
     cudaEvent_t ev[4] = {};  // around the last step's two graphs
 
     QAct qa;
@@ -786,16 +790,25 @@ struct Engine::Impl {
         run(tk, Ts, m);
     }
 
-    // each session's recurrent states over the first n[s] tokens of its window in the last (verified) step
+    // each session's recurrent states over the first n[s] tokens of its window in the last (verified) step; no
+    // commit reads another's output, so they spread over kCommitWays branches
     void commit_body() {
+        ck(cudaEventRecord(forked, st), "fork");
+        for (cudaStream_t s : cside) ck(cudaStreamWaitEvent(s, forked), "fork");
+        int b = 0;
+        const auto next = [&] { return cside[b++ % kCommitWays]; };
         for (int il = 0; il < (int)L.size(); ++il) {
             Layer& l = L[il];
             if (l.ple)
                 op_ple_conv(nullptr, ple_gvn, ple_hist, reinterpret_cast<const uint16_t*>(l.pleconv.d), nullptr,
-                            Recur::Commit, rows, slots, st);
+                            Recur::Commit, rows, slots, next());
             if (!l.recr) continue;
-            op_gdn_conv(qkvz[il], conv_state[il], f32(l.conv), nullptr, Recur::Commit, rows, slots, st);
-            op_gdn_step(convout[il], bab[il], f32(l.dt), f32(l.a), S[il], nullptr, Recur::Commit, rows, slots, st);
+            op_gdn_conv(qkvz[il], conv_state[il], f32(l.conv), nullptr, Recur::Commit, rows, slots, next());
+            op_gdn_step(convout[il], bab[il], f32(l.dt), f32(l.a), S[il], nullptr, Recur::Commit, rows, slots, next());
+        }
+        for (int i = 0; i < kCommitWays; ++i) {
+            ck(cudaEventRecord(cjoined[i], cside[i]), "join");
+            ck(cudaStreamWaitEvent(st, cjoined[i]), "join");
         }
     }
 
@@ -872,6 +885,8 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     for (auto& s : I.side) ck(cudaStreamCreate(&s), "stream");
     ck(cudaEventCreateWithFlags(&I.forked, cudaEventDisableTiming), "event");
     for (auto& e : I.joined) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
+    for (auto& s : I.cside) ck(cudaStreamCreate(&s), "stream");
+    for (auto& e : I.cjoined) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
     const auto recr = I.f.get_ints("qwen4exp.attention.recurrent_layers");
     I.L.resize(40);
     for (int il = 0; il < 40; ++il) {
