@@ -73,7 +73,14 @@ drafter doubts its first) and runs longer: agent sessions repeat files, tool out
 its drafts are drawn from the drafter's own distribution q (its 16 candidates at the session's temperature, top-k and
 top-p) and each is kept with min(1, p / q), a rejection drawn from max(0, p - q) (speculative sampling): a token is kept
 with 1 - TV(p, q) rather than p of the drafter's best, and the output follows p exactly. The copy is checked against the
-drafter's greedy walk, which the draws do not touch, so the drafts left are still draws from q. Drafter weights never
+drafter's greedy walk, which the draws do not touch, so the drafts left are still draws from q. With the server's loop
+guard on (`Q4_LOOP_GUARD=1`; off by default, since it changes the sampling), while a sampled reply reasons (until
+`</think>`), p is under it: the logit of a token that would make the reasoning's end repeat an
+earlier stretch of it, or of an earlier reply's reasoning in the context (an agent that copies its last turn's reasoning
+runs the same command over and over), 12 tokens or longer drops by 0.8 1.75^(len - 12) before the top-k and top-p cut (DRY-style; a
+loop the model is sure of would leave no other token after the cut; the answer and tool calls are not guarded, since
+they must repeat text verbatim), so a reasoning cycle breaks by its third turn; drafts are checked against that p, so
+the output still follows it exactly. Drafter weights never
 change the output (every token is checked by the target), so the drafter may be stored in any precision. It was trained against the base model; `train/` fine-tunes it on this target's own
 greedy continuations (block cross-entropy over the draft vocabulary plus the selector's over its 16 candidates).
 

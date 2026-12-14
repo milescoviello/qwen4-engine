@@ -3,6 +3,7 @@
 // rejection is drawn from max(0, p - q) (speculative sampling). Either way each token follows p exactly.
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -50,6 +51,85 @@ inline int32_t draw(const Dist& d, Rng& r, int32_t without = -1) {
         if ((u -= d.p[i]) < 0.0) return d.ids[i];
     }
     return last;
+}
+
+// The loop guard on a reply's reasoning (DRY-style): the logit of a candidate that would make the text's end repeat an
+// earlier stretch of it, already kLoopFree tokens or more long, drops by 0.8 1.75^(len - kLoopFree), before the top-k
+// and top-p cut (a loop the model is sure of leaves no other candidate after the cut). A path or a name said again
+// passes; a cycle the reasoning keeps going round is broken by its third turn.
+constexpr int kLoopFree = 12, kLoopMax = 64;
+constexpr size_t kLoopWindow = 8192;  // the reasoning's last tokens the guard looks back over
+inline void loop_penalties(const int32_t* ids, int k, const std::vector<int32_t>& text, float* pen) {
+    const int n = (int)text.size();
+    std::fill(pen, pen + k, 0.0f);
+    for (int i = n - 1; i >= kLoopFree; --i) {
+        int m = 0;
+        while (m < kLoopMax && i - 1 - m >= 0 && text[i - 1 - m] == text[n - 1 - m]) ++m;
+        if (m < kLoopFree) continue;
+        const float p = 0.8f * std::pow(1.75f, (float)(m - kLoopFree));
+        for (int j = 0; j < k; ++j)
+            if (ids[j] == text[i]) pen[j] = std::max(pen[j], p);
+    }
+}
+
+/// The text the loop guard looks back over: the reasoning (between `begin` and `end`) in the history before the reply
+/// at `from`, each span sealed by a -1 no token matches, then the reply; up to kLoopWindow tokens of each part. Tool
+/// output and the user's words are not in it: reasoning may quote them.
+inline std::vector<int32_t> loop_text(const std::vector<int32_t>& h, size_t from, int32_t begin, int32_t end) {
+    std::vector<int32_t> t;
+    bool in = false;
+    for (size_t k = from - std::min(from, kLoopWindow); k < from; ++k) {
+        if (h[k] == begin) {
+            in = true;
+        } else if (in && h[k] == end) {
+            in = false;
+            t.push_back(-1);
+        } else if (in) {
+            t.push_back(h[k]);
+        }
+    }
+    if (in) t.push_back(-1);
+    t.insert(t.end(), h.begin() + (ptrdiff_t)std::max(from, h.size() - std::min(h.size(), kLoopWindow)), h.end());
+    return t;
+}
+
+/// A row's distribution from its n largest logits v (ids id, largest first): greedy (temperature 0) its best token,
+/// else softmax at the temperature over the top_k, cut at top_p; with `guard` (the reasoning so far), under the loop
+/// guard.
+inline Dist top_dist(const float* v0, const int32_t* id0, int n, float temperature, int top_k, float top_p,
+                     const std::vector<int32_t>* guard) {
+    std::vector<float> v(v0, v0 + n);
+    std::vector<int32_t> id(id0, id0 + n);
+    if (guard != nullptr) {
+        std::vector<float> pen(n);
+        loop_penalties(id.data(), n, *guard, pen.data());
+        std::vector<int> o(n);
+        for (int j = 0; j < n; ++j) o[j] = j, v[j] -= pen[j];
+        std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return v[a] > v[b]; });
+        std::vector<float> v2(n);
+        std::vector<int32_t> id2(n);
+        for (int j = 0; j < n; ++j) v2[j] = v[o[j]], id2[j] = id[o[j]];
+        v.swap(v2), id.swap(id2);
+    }
+    Dist d;
+    if (temperature <= 0.0f) {
+        d.ids = {id[0]};
+        d.p = {1.0};
+        return d;
+    }
+    const int k = std::min(std::max(top_k, 1), n);
+    double z = 0.0;
+    std::vector<double> e(k);
+    for (int j = 0; j < k; ++j) z += e[j] = std::exp((double)(v[j] - v[0]) / temperature);
+    double c = 0.0;
+    for (int j = 0; j < k; ++j) {
+        d.ids.push_back(id[j]);
+        d.p.push_back(e[j] / z);
+        c += e[j] / z;
+        if (c >= top_p) break;
+    }
+    for (auto& p : d.p) p /= c;
+    return d;
 }
 
 /// The token at a fixed draft d: -1 when d is kept, else the token drawn in its place.

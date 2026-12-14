@@ -16,6 +16,7 @@ public:
         if (h_.size() >= 5) last_[key(h_.data() + h_.size() - 5)] = (int)h_.size() - 2;  // the 4-gram before the newest
     }
     size_t size() const { return h_.size(); }
+    const std::vector<int32_t>& tokens() const { return h_; }
     /// Back to the first n tokens (a checkpoint restored); entries past them are skipped when looked up.
     void truncate(size_t n) {
         if (n < h_.size()) h_.resize(n);

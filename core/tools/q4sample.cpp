@@ -1,6 +1,8 @@
 // q4sample: drafted tokens must follow the target's distribution p exactly. For pairs of a target p and a drafter q
 // (near, far, partly outside p, p a single token), draws a draft from q (or fixes it), verifies it, and compares the
 // tokens out with p by a chi-square test; Q4_PERTURB verifies with a q other than the one drawn from, which must fail.
+// The loop guard must cut a candidate that goes on round a cycle or a run and leave one that says a phrase again;
+// Q4_PERTURB skips it, which must fail.
 //   q4sample
 #include <cmath>
 #include <cstdio>
@@ -33,6 +35,37 @@ std::vector<long> tally(const q4::Dist& p, int32_t t, std::vector<long> c) {
     while (j < p.ids.size() && p.ids[j] != t) ++j;
     ++c[j];
     return c;
+}
+
+// the loop guard: after a text, the model nearly sure (99%) of the token that goes on with what the text repeats,
+// a second token far behind; under the guard (before the top-p cut, which alone would leave the first) the second
+bool loop_guard(bool perturb) {
+    const auto after = [&](const std::vector<int32_t>& text, int32_t on) {
+        const float v[3] = {10.0f, 5.5f, 1.0f};
+        const int32_t id[3] = {on, 999, 998};
+        const q4::Dist d = q4::top_dist(v, id, 3, 1.0f, 20, 0.95f, perturb ? nullptr : &text);
+        return d.of(on);
+    };
+    std::vector<int32_t> cycle, phrase, run(30, 5);
+    for (int k = 0; k < 2 * 20 + 5; ++k) cycle.push_back(10 + k % 20);  // a 20-token cycle, twice and on
+    for (int k = 0; k < 40; ++k) phrase.push_back(k < 6 || k >= 34 ? 50 + k % 6 : 200 + k);  // a 6-token phrase again
+    const double pc = after(cycle, 15), pp = after(phrase, 50), pr = after(run, 5);
+    // an earlier reply's reasoning copied: in the history <think> A </think>, tool output O, <think>, then the reply
+    // goes on with A's first 20 tokens; a reply quoting 20 tokens of O is not held back
+    constexpr int32_t B = 900, E = 901;
+    std::vector<int32_t> h = {B};
+    for (int k = 0; k < 40; ++k) h.push_back(300 + k);
+    h.push_back(E);
+    for (int k = 0; k < 40; ++k) h.push_back(400 + k);
+    h.push_back(B);
+    const size_t from = h.size();
+    std::vector<int32_t> copied = h, quoted = h;
+    for (int k = 0; k < 20; ++k) copied.push_back(300 + k), quoted.push_back(400 + k);
+    const double pa = after(q4::loop_text(copied, from, B, E), 320), po = after(q4::loop_text(quoted, from, B, E), 420);
+    const bool ok = pc < 0.005 && pp == 1.0 && pr < 0.005 && pa < 0.005 && po == 1.0;
+    std::printf("%-28s cycle %.2e, phrase %.3f, run %.2e, earlier reasoning %.2e, tool output %.3f  %s\n", "loop guard",
+                pc, pp, pr, pa, po, ok ? "ok" : "FAIL");
+    return ok;
 }
 
 }  // namespace
@@ -91,6 +124,7 @@ int main() {
         std::snprintf(what, sizeof what, "%s, fixed", cs.name);
         failures += !fits(p, fixed, what);
     }
+    failures += !loop_guard(perturb);
     std::printf("%s\n", failures ? "FAIL" : "pass");
     return failures != 0;
 }
