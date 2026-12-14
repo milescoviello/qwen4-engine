@@ -87,22 +87,31 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
             ref[s].push_back(a);
         }
     }
-    // each session's prompt alone in windows of up to 16 (its rows only), the drafter's context alongside
     e.reset();
     std::vector<int> pos(ns);
     std::vector<q4::Lookup> look(ns);
     std::vector<double> copy_rate(ns, 0.9);
+    // each session's prompt as the server reads it (q4_feed): chunks, the tail in windows of up to 16 (its rows
+    // only), the drafter's context alongside
     for (int s = 0; s < ns; ++s) {
         int32_t a[16];
-        for (size_t i = 0; i < pr[s].size(); i += 16) {
-            const int T = (int)std::min<size_t>(16, pr[s].size() - i);
-            const int32_t* tk[MAXS] = {};
-            int Ts[MAXS] = {};
-            tk[s] = pr[s].data() + i, Ts[s] = T;
-            e.step_batch(tk, Ts, false);
-            d.context(e.taps(), T, (int)i, e.stream(), s);
+        for (size_t i = 0, T = 0; i < pr[s].size(); i += T) {
+            const int C = q4::Engine::chunk_size(pr[s].size() - i);
+            if (C > 0) {
+                T = C;
+                e.prefill_chunk(s, pr[s].data() + i, C);
+                for (int r = 0; r < C; r += 16)
+                    d.context(e.chunk_taps() + (size_t)r * NTAP * NE, 16, (int)i + r, e.stream(), s);
+            } else {
+                T = std::min<size_t>(16, pr[s].size() - i);
+                const int32_t* tk[MAXS] = {};
+                int Ts[MAXS] = {};
+                tk[s] = pr[s].data() + i, Ts[s] = (int)T;
+                e.step_batch(tk, Ts, false);
+                d.context(e.taps(), (int)T, (int)i, e.stream(), s);
+            }
             e.argmax(a);
-            if (i + T == pr[s].size()) out[s] = {a[T - 1]};
+            if (i + T == pr[s].size()) out[s] = {a[std::min<size_t>(T, 16) - 1]};
         }
         pos[s] = (int)pr[s].size();
         for (int32_t t : pr[s]) look[s].push(t);
