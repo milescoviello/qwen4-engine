@@ -101,7 +101,8 @@ struct Engine::Impl {
     BAct ba;
     float *bscratch, *res, *loinj, *mixed, *out, *gdo, *qg, *kk, *vv, *iqb, *ikb, *attn, *logits, *ple_e, *ple_k,
         *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist, *tapbuf, *apart, *amscr;
-    int* alist = nullptr;  // op_attention_tok's lists
+    int* alist = nullptr;       // op_attention_tok's lists
+    uint8_t* astage = nullptr;  // and its copies of the cells in host memory
     int32_t *tok, *amax, *h_n, *h_amax;
     StepRows* rows;  // the step's rows on the device
     // pinned staging, two sets so a step never overwrites what the previous one is still copying
@@ -579,8 +580,8 @@ struct Engine::Impl {
             op_pool_keys(ikb_c + t0 * ID, f32(l.ikn), qs[il], R, MAXT, st);
             op_qsa_select(iqb_c + t0 * IH * ID, qs[il], R, MAXT, slots, st);
             if (opt.attn_tok > 0)
-                op_attention_tok(qg_c + t0 * AH * 2 * AD, qs[il], R, MAXT, slots, apart, alist, attn_c + t0 * AH * AD,
-                                 st);
+                op_attention_tok(qg_c + t0 * AH * 2 * AD, qs[il], R, MAXT, slots, apart, alist, astage,
+                                 attn_c + t0 * AH * AD, st);
             else
                 op_attention(qg_c + t0 * AH * 2 * AD, qs[il], R, MAXT, slots, apart, attn_c + t0 * AH * AD, st);
         }
@@ -855,7 +856,7 @@ struct Engine::Impl {
         op_rope(qg, AH * 2 * AD, 2 * AD, AH, rows, T, st);
         join();
         if (opt.attn_tok > 1)
-            op_attention_tok(qg, qs[il], rows, T, slots, apart, alist, attn, st);
+            op_attention_tok(qg, qs[il], rows, T, slots, apart, alist, astage, attn, st);
         else
             op_attention(qg, qs[il], rows, T, slots, apart, attn, st);
         prep(l.wo, attn, T, st);  // the output projection runs inside the next mix
@@ -1159,7 +1160,10 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.ikb = dalloc<float>(MAXT * ID);
     I.attn = dalloc<float>(MAXT * AH * AD);
     I.apart = dalloc<float>(attn_part_floats());
-    if (o.attn_tok > 0) I.alist = dalloc<int>(attn_tok_ints());
+    if (o.attn_tok > 0) {
+        I.alist = dalloc<int>(attn_tok_ints());
+        I.astage = dalloc<uint8_t>(attn_tok_stage_bytes());
+    }
     I.amscr = dalloc<float>(argmax_scratch_floats(MAXT));
     I.topscr = dalloc<float>(topn_scratch_floats(MAXT));
     I.topv = dalloc<float>(MAXT * 32);

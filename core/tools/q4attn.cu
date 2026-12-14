@@ -256,7 +256,9 @@ int main() {
     CK(cudaMalloc(&d_O, 16ull * AH * AD * 4));
     CK(cudaMalloc(&d_P, q4::attn_part_floats() * 4));
     int* d_L;
+    uint8_t* d_S;
     CK(cudaMalloc(&d_L, q4::attn_tok_ints() * 4));
+    CK(cudaMalloc(&d_S, q4::attn_tok_stage_bytes()));
     CK(cudaMemcpy(d_iq, iq.data(), iq.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_qg, qg.data(), qg.size() * 4, cudaMemcpyHostToDevice));
     k_fill<<<1024, 256>>>(d_K, (int64_t)KVC * AKV * KR, KSEED);
@@ -406,9 +408,9 @@ int main() {
             // each row over its own pools: the same from the ring, and the same as the row alone in a window of one
             // (its picks the union's, the token's bit), whatever rows are beside it
             std::vector<float> Ot(O.size()), Ot2(O.size()), O1((size_t)AH * AD);
-            q4::op_attention_tok(d_qg, qs, d_rows, T, 1, d_P, d_L, d_O, nullptr);
+            q4::op_attention_tok(d_qg, qs, d_rows, T, 1, d_P, d_L, d_S, d_O, nullptr);
             CK(cudaMemcpy(Ot.data(), d_O, Ot.size() * 4, cudaMemcpyDeviceToHost));
-            q4::op_attention_tok(d_qg, qr, d_rows, T, 1, d_P, d_L, d_O2, nullptr);
+            q4::op_attention_tok(d_qg, qr, d_rows, T, 1, d_P, d_L, d_S, d_O2, nullptr);
             CK(cudaMemcpy(Ot2.data(), d_O2, Ot2.size() * 4, cudaMemcpyDeviceToHost));
             ring_same = ring_same && std::memcmp(Ot.data(), Ot2.data(), (size_t)T * AH * AD * 4) == 0;
             for (int t = 0; t < T && !dense; ++t) {
@@ -422,7 +424,8 @@ int main() {
                 CK(cudaMemcpy(s.u.masks, m1.data(), m1.size() * 4, cudaMemcpyHostToDevice));
                 const int n1 = (int)p1.size();
                 CK(cudaMemcpy(s.u.count, &n1, 4, cudaMemcpyHostToDevice));
-                q4::op_attention_tok(d_qg + (size_t)t * AH * 2 * AD, qs, rows_for(p, 1), 1, 1, d_P, d_L, d_O2, nullptr);
+                q4::op_attention_tok(d_qg + (size_t)t * AH * 2 * AD, qs, rows_for(p, 1), 1, 1, d_P, d_L, d_S, d_O2,
+                                     nullptr);
                 CK(cudaMemcpy(O1.data(), d_O2, O1.size() * 4, cudaMemcpyDeviceToHost));
                 alone = alone && std::memcmp(O1.data(), Ot.data() + (size_t)t * AH * AD, O1.size() * 4) == 0;
             }
@@ -530,8 +533,8 @@ int main() {
         for (size_t i = 0; i < base.size(); ++i) pb[i] = f2e(base[i]);
         CK(cudaMemcpy(d_pooled, pb.data(), pb.size(), cudaMemcpyHostToDevice));
     }
-    std::printf("\n%8s %3s %6s %10s %7s %5s %10s %7s %5s %10s %7s %5s\n", "cells", "T", "union", "select us", "GB/s",
-                "%", "attn us", "GB/s", "%", "tok us", "GB/s", "%");
+    std::printf("\n%8s %3s %6s %10s %7s %5s %10s %7s %5s %10s %7s %5s %9s %9s\n", "cells", "T", "union", "select us",
+                "GB/s", "%", "attn us", "GB/s", "%", "tok us", "GB/s", "%", "ring attn", "ring tok");
     for (int cells : {2048, 4096, 65536, 262144, MAXC})
         for (int T : {1, 8, 16}) {
             const int pos = cells - T;
@@ -540,19 +543,24 @@ int main() {
                 q4bench::kernel_us([&](cudaStream_t st) { q4::op_qsa_select(d_iq, qs, d_rows, T, 1, st); });
             int nu = cells / IGROUP + 1;
             if (cells / IGROUP > TOP) CK(cudaMemcpy(&nu, s.u.count, 4, cudaMemcpyDeviceToHost));
-            double at_us = 0, tok_us = 0;
+            double at_us = 0, tok_us = 0, rat_us = 0, rtok_us = 0;
             if (cells <= KVC) {
                 at_us = q4bench::kernel_us(
                     [&](cudaStream_t st) { q4::op_attention(d_qg, qs, d_rows, T, 1, d_P, d_O, st); });
                 tok_us = q4bench::kernel_us(
-                    [&](cudaStream_t st) { q4::op_attention_tok(d_qg, qs, d_rows, T, 1, d_P, d_L, d_O, st); });
+                    [&](cudaStream_t st) { q4::op_attention_tok(d_qg, qs, d_rows, T, 1, d_P, d_L, d_S, d_O, st); });
+                // the same with the cells past a RING-cell VRAM ring read from mapped host memory
+                rat_us = q4bench::kernel_us(
+                    [&](cudaStream_t st) { q4::op_attention(d_qg, qr, d_rows, T, 1, d_P, d_O, st); });
+                rtok_us = q4bench::kernel_us(
+                    [&](cudaStream_t st) { q4::op_attention_tok(d_qg, qr, d_rows, T, 1, d_P, d_L, d_S, d_O, st); });
             }
             const double sel_gbs = cells / IGROUP > TOP ? (double)cells / IGROUP * ID / (sel_us * 1e3) : 0.0;
             const double at_gbs = at_us > 0 ? (double)nu * IGROUP * AKV * KR * 2 / (at_us * 1e3) : 0.0;
             const double tok_gbs = tok_us > 0 ? at_gbs * at_us / tok_us : 0.0;
-            std::printf("%8d %3d %6d %10.1f %7.1f %5.1f %10.1f %7.1f %5.1f %10.1f %7.1f %5.1f\n", cells, T, nu, sel_us,
-                        sel_gbs, 100.0 * sel_gbs / 862.0, at_us, at_gbs, 100.0 * at_gbs / 862.0, tok_us, tok_gbs,
-                        100.0 * tok_gbs / 862.0);
+            std::printf("%8d %3d %6d %10.1f %7.1f %5.1f %10.1f %7.1f %5.1f %10.1f %7.1f %5.1f %9.1f %9.1f\n", cells, T,
+                        nu, sel_us, sel_gbs, 100.0 * sel_gbs / 862.0, at_us, at_gbs, 100.0 * at_gbs / 862.0, tok_us,
+                        tok_gbs, 100.0 * tok_gbs / 862.0, rat_us, rtok_us);
         }
     std::printf("%s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

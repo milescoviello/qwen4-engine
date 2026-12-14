@@ -147,7 +147,11 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
   tokens) and two sessions decoded together differ from each alone (q4capi on oracle/long.ids). `Q4_ATTN_TOK=2` runs
   decode steps the per-row way as well, which makes both the same again; `Q4_ATTN_TOK=1` prompts only. On a 4070 Ti a
   120K-token agent prompt reads in 39.1 s instead of 45.4 (attention 11.7% of the GPU time instead of about a third);
-  a 16-row window over 65K cells takes 97 us instead of 419, a single row the same 20 us.
+  a 16-row window over 65K cells takes 97 us instead of 419, a single row the same 20 us. Rows share most of their
+  picks, so cells in host memory (past a session's VRAM ring) are first copied once for the window, the union's
+  pools to a VRAM stage, and the rows read them from there: with a 4096-cell ring a 16-row window over 65K cells
+  takes 1.39 ms instead of 1.98 (the window kernel 3.07), and decode on a short session with most of its cells in host
+  memory runs about 3% faster.
 - Head: Q6_K GEMV over 248,320 rows for T tokens, fused argmax / sampling.
 - Experts in host memory, decode (`Q4_CPU_EXPERTS`): a step's host pass runs on CPU threads that read the tiled bytes
   from pinned RAM (about 50 GB/s against PCIe's 20) while the GPU runs the VRAM pass. The CPU repeats the int8 kernel's
