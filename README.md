@@ -33,7 +33,8 @@ rules for working here.
   `Q4_TOTAL_CTX` (above 0: sessions sized as they are used, sharing that many cells, each up to `Q4_CTX`; the VRAM
   goes to the sessions used in the last `Q4_HOT_S` seconds, 60; a conversation of 8192 tokens or more is parked to a
   file in `Q4_PARK` (default `$XDG_CACHE_HOME/q4serve/park`, up to `Q4_PARK_GB`, 16, 0 turns it off, leaving
-  `Q4_PARK_FREE_GB`, 20, of its disk free) when its session goes to another or the server stops, and read back, not read again, when a prompt goes on from it; a
+  `Q4_PARK_FREE_GB`, 20, of its disk free) when its session goes to another or the server stops, and read back, not read again, when a prompt goes on from it (the file stays until a later one of the same
+  conversation replaces it); a
   prompt past its fair share while the others hold
   theirs gets the API's prompt-too-long error, so the client compacts), `Q4_VRAM_CELLS` and `Q4_VRAM_FREE_MIB` (VRAM
   left free once loaded, 500: fewer VRAM cells if needed) and `Q4_LOOP_GUARD` (1: sampled reasoning is kept from

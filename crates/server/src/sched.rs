@@ -97,7 +97,8 @@ pub struct Stats {
 
 const FEED: usize = 512; // prompt tokens a session reads between two rounds
                          // checkpoint ids from MARK on: the starts of a prompt's second and third messages (ids below it near its ends); a
-                         // prompt starts from another session's mark when that saves SHARE_MIN tokens or more (fewer read faster than a copy)
+                         // prompt starts from another session's mark or a parked file when that saves SHARE_MIN tokens or more (fewer read
+                         // faster than a copy)
 const MARK: i32 = 4;
 const SHARE_MIN: usize = 2048;
 // a conversation of this many tokens or more is parked to a file rather than lost (reading it back takes a second or
@@ -438,12 +439,17 @@ impl Sched {
         }
     }
     // a parked conversation into session i, from its checkpoint at `at`, its checkpoints to there session i's again
-    // (its marks too, so a later prompt that parts from it early still starts near); its files go
-    fn unpark(&mut self, i: usize, p: &Parked, at: usize, prompt: &[i32]) -> Result<usize, String> {
+    // (its marks too, so a later prompt that parts from it early still starts near); the file stays parked, for a
+    // prompt that shares only its start or a session lost before it parks again (one that cannot be read goes)
+    fn unpark(&mut self, i: usize, p: Parked, at: usize, prompt: &[i32]) -> Result<usize, String> {
         let t = Instant::now();
-        let r = self.e.unpark(i, &p.path, at, &p.ids);
-        Store::remove(p);
-        let pos = r?;
+        let pos = match self.e.unpark(i, &p.path, at, &p.ids) {
+            Ok(pos) => pos,
+            Err(e) => {
+                Store::remove(&p);
+                return Err(e);
+            }
+        };
         eprintln!(
             "q4serve: session {i} unparked ({pos} tokens) in {:.2} s",
             t.elapsed().as_secs_f64()
@@ -453,6 +459,9 @@ impl Sched {
         back.sort_unstable();
         self.s[i].ckpts = back;
         self.s[i].history = prompt[..pos].to_vec();
+        if let Some(store) = self.park.as_mut() {
+            store.back(p);
+        }
         Ok(pos)
     }
 
@@ -472,7 +481,7 @@ impl Sched {
         let gone = plan.as_ref().map_or(&[][..], |p| &p.1[..]);
         let copy = self.shared(i, &keeps, own, gone);
         let parked = self.park.as_ref().and_then(|p| p.best(&job.prompt));
-        let parked = parked.filter(|&(_, at)| at > own.max(copy.map_or(0, |c| c.0)));
+        let parked = parked.filter(|&(_, at)| at >= SHARE_MIN && at > own.max(copy.map_or(0, |c| c.0)));
         // out of the store at once: what is parked next may not push it out
         let parked = parked.and_then(|(k, at)| Some((self.park.as_mut()?.take(k), at)));
         let copy = copy.filter(|_| parked.is_none());
@@ -495,15 +504,25 @@ impl Sched {
             }
             None => Ok(pos),
         });
-        let r = r.and_then(|pos| match (copy, parked) {
-            (Some((at, j, id)), _) => self.e.copy_session(j, id, i).map(|_| {
-                self.s[i].ckpts.clear();
-                self.s[i].history = job.prompt[..at].to_vec();
-                at
+        let r = match (copy, parked) {
+            (Some((at, j, id)), _) => r.and_then(|_| {
+                self.e.copy_session(j, id, i).map(|_| {
+                    self.s[i].ckpts.clear();
+                    self.s[i].history = job.prompt[..at].to_vec();
+                    at
+                })
             }),
-            (None, Some((p, at))) => self.unpark(i, &p, at, &job.prompt),
-            _ => Ok(pos),
-        });
+            (None, Some((p, at))) => match r {
+                Ok(_) => self.unpark(i, p, at, &job.prompt),
+                Err(e) => {
+                    if let Some(store) = self.park.as_mut() {
+                        store.back(p);
+                    }
+                    Err(e)
+                }
+            },
+            (None, None) => r,
+        };
         if let Ok(pos) = r {
             self.why_read(i, &job.prompt, pos);
         }
