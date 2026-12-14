@@ -11,7 +11,6 @@ namespace q4 {
 struct HcScratch {
     float* rinv = nullptr;  // [16][4]
     float* part = nullptr;  // [K chunk][16][rows]
-    uint4* lf = nullptr;    // silu(lo / 4) as bf16 fragments
 };
 
 /// A projection the mix runs first: y = w . x over the window (w tiled IQ4_XS, or IQ4_NL with nl; 2048 rows of K; x its

@@ -46,7 +46,6 @@ struct Args {
     int T;
     float* rinv;
     float* part;
-    uint4* lf;
     float* lo_inj;
     float* mixed;
     HcProj proj;
@@ -58,6 +57,28 @@ __device__ __forceinline__ uint4 frag4(float x0, float x1, float x2, float x3) {
     split2(x0, x1, h0, l0);
     split2(x2, x3, h1, l1);
     return make_uint4(h0, h1, l0, l1);
+}
+
+// rows r .. r + 3 of token t's low rank and inject logits: the partials of the down projection added in order with each
+// stream's inverse RMS, silu(x / 4) for the low rank (rows below LR)
+template <class Args>
+__device__ __forceinline__ void lo_quad(const Args& a, int t, int r, float (&v)[4]) {
+    v[0] = v[1] = v[2] = v[3] = 0.0f;
+#pragma unroll
+    for (int bc = 0; bc < BC; ++bc) {
+        const float sc = a.rinv[t * HC + bc / (BC / HC)];
+        const float4 p = *reinterpret_cast<const float4*>(a.part + ((int64_t)bc * 16 + t) * PS + r);
+        v[0] += sc * p.x;
+        v[1] += sc * p.y;
+        v[2] += sc * p.z;
+        v[3] += sc * p.w;
+    }
+    if (r < LR)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float x = v[j] * (1.0f / HC);
+            v[j] = x * sigm(x);
+        }
 }
 
 // Weights are the A operand (16 rows), tokens the B operand (8 per tile). Within each 16-wide K step a lane takes the
@@ -193,39 +214,31 @@ __global__ void __launch_bounds__(256, 1) k_hc_mix(Args a) {
         }
     }
     grid.sync();
-    // B: the partials added in order with each stream's inverse RMS; silu(lo / 4) as fragments and to lo_inj, the
-    // inject logits to lo_inj
+    // B: the partials added in order with each stream's inverse RMS, silu(lo / 4) for the low rank, to lo_inj (with
+    // the inject logits) for the next launch, over the grid; the up projection's blocks form their own fragments of
+    // the low rank the same way, so no barrier waits for this
     {
-        const int quads = (a.rows + 3) / 4, items = NT * 8 * quads;
+        const int quads = (a.rows + 3) / 4, items = a.T * quads;
         for (int i = blockIdx.x * 256 + threadIdx.x; i < items; i += gridDim.x * 256) {
             const int q = i % quads, t = i / quads, r = 4 * q;
-            float v[4] = {0.f, 0.f, 0.f, 0.f};
-            if (t < a.T) {
+            float v[4];
+            lo_quad(a, t, r, v);
 #pragma unroll
-                for (int bc = 0; bc < BC; ++bc) {
-                    const float sc = a.rinv[t * HC + bc / (BC / HC)];
-                    const float4 p = *reinterpret_cast<const float4*>(a.part + ((int64_t)bc * 16 + t) * PS + r);
-                    v[0] += sc * p.x;
-                    v[1] += sc * p.y;
-                    v[2] += sc * p.z;
-                    v[3] += sc * p.w;
-                }
-                if (r < LR)
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float x = v[j] * (1.0f / HC);
-                        v[j] = x * sigm(x);
-                    }
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    if (r + j < a.rows) a.lo_inj[(int64_t)t * a.rows + r + j] = v[j];
-            }
-            if (r < LR)
-                a.lf[((int64_t)(t >> 3) * LS + q / 4) * 32 + 4 * (t & 7) + q % 4] = frag4(v[0], v[1], v[2], v[3]);
+            for (int j = 0; j < 4; ++j)
+                if (r + j < a.rows) a.lo_inj[(int64_t)t * a.rows + r + j] = v[j];
         }
     }
-    grid.sync();
     // C: up (K = 256), warp = 16 positions of one stream, block = 2 position tiles x 4 streams; then the mix
+    __shared__ uint4 lf[NT][LS][32];
+    if ((int)blockIdx.x < NE / 32) {
+        for (int i = threadIdx.x; i < NT * 8 * (LR / 4); i += 256) {
+            const int q = i % (LR / 4), t = i / (LR / 4);
+            float v[4] = {0.f, 0.f, 0.f, 0.f};
+            if (t < a.T) lo_quad(a, t, 4 * q, v);
+            lf[t >> 3][q / 4][4 * (t & 7) + q % 4] = frag4(v[0], v[1], v[2], v[3]);
+        }
+        __syncthreads();
+    }
     for (int bp = blockIdx.x; bp < NE / 32; bp += gridDim.x) {
         const int j = w & 3, i0 = bp * 32 + (w >> 2) * 16;
         uint2 wt[2][LS];
@@ -241,7 +254,7 @@ __global__ void __launch_bounds__(256, 1) k_hc_mix(Args a) {
             const uint32_t A[4] = {wt[0][s].x, wt[1][s].x, wt[0][s].y, wt[1][s].y};
 #pragma unroll
             for (int tt = 0; tt < NT; ++tt) {
-                const uint4 f = a.lf[((int64_t)tt * LS + s) * 32 + lane];
+                const uint4 f = lf[tt][s][lane];
                 mma_bf16(acc[tt], A, f.x, f.y);
                 mma_bf16(acc[tt], A, f.z, f.w);
             }
@@ -432,8 +445,7 @@ void check(const char* w) {
 HcScratch hc_alloc() {
     HcScratch s;
     if (cudaMalloc(&s.rinv, 16 * HC * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&s.part, (size_t)BC * 16 * PS * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&s.lf, 2ull * (LR / 16) * 32 * sizeof(uint4)) != cudaSuccess)
+        cudaMalloc(&s.part, (size_t)BC * 16 * PS * sizeof(float)) != cudaSuccess)
         throw std::runtime_error("hc_alloc: out of VRAM");
     return s;
 }
@@ -441,7 +453,6 @@ HcScratch hc_alloc() {
 void hc_free(HcScratch& s) {
     cudaFree(s.rinv);
     cudaFree(s.part);
-    cudaFree(s.lf);
     s = HcScratch{};
 }
 
@@ -474,7 +485,6 @@ void hc_mix(float* res, const float* norm, const uint16_t* down, int down_rows, 
            T,
            s.rinv,
            s.part,
-           s.lf,
            lo_inj,
            mixed,
            proj ? *proj : HcProj{},
