@@ -82,5 +82,5 @@ benchmarks. It must pass.
 
 ## GPU use
 
-Run GPU tests only when no other workload (a model server, a game, another GPU app) is on the GPU: check
-`nvidia-smi` first. Leave nothing running.
+Run GPU tests only when no other workload (a model server, a game, another GPU app holding 1 GiB or more) is on the
+GPU: check `nvidia-smi` first. Leave nothing running.
