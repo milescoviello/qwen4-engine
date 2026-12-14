@@ -72,6 +72,24 @@ extern "C" {
     fn q4_reset(e: *mut RawEngine, s: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_copy(e: *mut RawEngine, src: c_int, id: c_int, dst: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_layout(e: *mut RawEngine, cells: *const c_int, hot: *const c_int, err: *mut c_char, len: usize) -> c_int;
+    fn q4_park(
+        e: *mut RawEngine,
+        session: c_int,
+        ids: *const c_int,
+        n: c_int,
+        path: *const c_char,
+        err: *mut c_char,
+        len: usize,
+    ) -> c_int;
+    fn q4_unpark(
+        e: *mut RawEngine,
+        session: c_int,
+        path: *const c_char,
+        upto: c_int,
+        position: *mut c_int,
+        err: *mut c_char,
+        len: usize,
+    ) -> c_int;
 }
 
 pub struct Engine {
@@ -116,6 +134,12 @@ fn call(f: impl FnOnce(*mut c_char) -> c_int) -> Result<(), String> {
     } else {
         Err(message(&buf))
     }
+}
+
+// a path as the C interface takes it
+fn cpath(p: &std::path::Path) -> Result<CString, String> {
+    let s = p.to_str().ok_or_else(|| format!("{}: not UTF-8", p.display()))?;
+    CString::new(s).map_err(|e| e.to_string())
 }
 
 impl Engine {
@@ -242,6 +266,22 @@ impl Engine {
     pub fn copy_session(&mut self, src: usize, id: i32, dst: usize) -> Result<(), String> {
         // SAFETY: p is a live engine; the error buffer is ERR bytes.
         call(|e| unsafe { q4_copy(self.p, src as c_int, id, dst as c_int, e, ERR) })
+    }
+    /// Checkpoints ids (1 to 4) of a session to a file: the tokens to the furthest, each one's states, the cells and
+    /// pooled keys.
+    pub fn park(&mut self, session: usize, ids: &[i32], path: &std::path::Path) -> Result<(), String> {
+        let p = cpath(path)?;
+        let n = ids.len() as c_int;
+        // SAFETY: p is a live engine; ids and the NUL-terminated path outlive the call; ERR bytes of error.
+        call(|e| unsafe { q4_park(self.p, session as c_int, ids.as_ptr(), n, p.as_ptr(), e, ERR) })
+    }
+    /// A parked file into a session, as that session was at its furthest checkpoint to `upto`; that position.
+    pub fn unpark(&mut self, session: usize, path: &std::path::Path, upto: usize) -> Result<usize, String> {
+        let p = cpath(path)?;
+        let mut pos: c_int = 0;
+        // SAFETY: p is a live engine; the path is a NUL-terminated string that outlives the call; pos is a live int.
+        call(|e| unsafe { q4_unpark(self.p, session as c_int, p.as_ptr(), upto as c_int, &mut pos, e, ERR) })?;
+        Ok(pos as usize)
     }
     pub fn reset(&mut self, session: usize) -> Result<(), String> {
         // SAFETY: p is a live engine; the error buffer is ERR bytes.

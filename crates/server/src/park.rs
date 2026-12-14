@@ -1,0 +1,164 @@
+//! Parked conversations: a session's cache written to a file when the session goes to another conversation or the
+//! server stops, read back into a session when a prompt goes on from it, instead of read again. The engine writes a
+//! session's checkpoints to NAME.park; beside it NAME.idx holds the checkpoints' positions and the tokens to the
+//! furthest (little-endian i32 counts, then values). The least recently used files go once they pass the budget.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+pub struct Parked {
+    pub path: PathBuf,
+    pub tokens: Vec<i32>,
+    pub stops: Vec<usize>,
+    bytes: u64,
+    used: SystemTime,
+}
+
+pub struct Store {
+    dir: PathBuf,
+    budget: u64,
+    items: Vec<Parked>,
+    next: u64,
+}
+
+fn ints(v: &[i32]) -> Vec<u8> {
+    let mut b = (v.len() as i32).to_le_bytes().to_vec();
+    v.iter().for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
+    b
+}
+
+// the index of a parked file: its checkpoints' positions and its tokens
+fn read_idx(p: &Path) -> Option<(Vec<usize>, Vec<i32>)> {
+    let b = std::fs::read(p).ok()?;
+    let mut at = 0;
+    let mut list = || -> Option<Vec<i32>> {
+        let n = i32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize;
+        at += 4;
+        let v = b
+            .get(at..at + 4 * n)?
+            .chunks(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        at += 4 * n;
+        Some(v)
+    };
+    let stops = list()?.into_iter().map(|x| x as usize).collect();
+    Some((stops, list()?))
+}
+
+impl Store {
+    /// The files parked in `dir` (made if missing); a file without its index, or the other way round, goes.
+    pub fn open(dir: PathBuf, budget: u64) -> Result<Store, String> {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut items = Vec::new();
+        let mut next = 0;
+        for ent in std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
+            let path = ent.path();
+            let (Some(stem), Some(ext)) = (path.file_stem(), path.extension()) else {
+                continue;
+            };
+            next = next.max(stem.to_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) + 1);
+            let (park, idx) = (path.with_extension("park"), path.with_extension("idx"));
+            if ext != "park" {
+                if !park.exists() {
+                    let _ = std::fs::remove_file(&path);
+                }
+                continue;
+            }
+            let meta = std::fs::metadata(&park).ok();
+            match (read_idx(&idx), meta) {
+                (Some((stops, tokens)), Some(m)) => items.push(Parked {
+                    path: park,
+                    tokens,
+                    stops,
+                    bytes: m.len(),
+                    used: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                }),
+                _ => {
+                    let _ = std::fs::remove_file(&park);
+                    let _ = std::fs::remove_file(&idx);
+                }
+            }
+        }
+        let mut s = Store {
+            dir,
+            budget,
+            items,
+            next,
+        };
+        s.trim();
+        Ok(s)
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// The parked conversation a prompt goes on from furthest: its place here and its furthest checkpoint within the
+    /// prompt's tokens shared with it, short of the prompt's last token.
+    pub fn best(&self, prompt: &[i32]) -> Option<(usize, usize)> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(|(k, p)| {
+                let shared = p.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+                let upto = shared.min(prompt.len().saturating_sub(1));
+                p.stops.iter().filter(|&&s| s <= upto).max().map(|&s| (s, k))
+            })
+            .max()
+            .map(|(s, k)| (k, s))
+    }
+
+    /// A path for the engine to park a session to; add() files it.
+    pub fn path_new(&mut self) -> PathBuf {
+        self.next += 1;
+        self.dir.join(format!("{}.park", self.next - 1))
+    }
+
+    /// The file the engine parked at `path`, with its checkpoints' positions and the tokens to the furthest.
+    pub fn add(&mut self, path: PathBuf, stops: Vec<usize>, tokens: Vec<i32>) -> Result<(), String> {
+        let idx = path.with_extension("idx");
+        let mut b = ints(&stops.iter().map(|&s| s as i32).collect::<Vec<_>>());
+        b.extend(ints(&tokens));
+        let size = std::fs::metadata(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len();
+        std::fs::write(&idx, b).map_err(|e| format!("{}: {e}", idx.display()))?;
+        self.items.push(Parked {
+            path,
+            tokens,
+            stops,
+            bytes: size,
+            used: SystemTime::now(),
+        });
+        self.trim();
+        Ok(())
+    }
+
+    /// Parked conversation k out of the store; its files go once it is back in a session (remove()).
+    pub fn take(&mut self, k: usize) -> Parked {
+        self.items.remove(k)
+    }
+
+    pub fn remove(p: &Parked) {
+        let _ = std::fs::remove_file(&p.path);
+        let _ = std::fs::remove_file(p.path.with_extension("idx"));
+    }
+
+    // the least recently used go until the rest fit the budget
+    fn trim(&mut self) {
+        self.items.sort_by_key(|p| std::cmp::Reverse(p.used));
+        let mut total = 0;
+        let mut keep = self.items.len();
+        for (k, p) in self.items.iter().enumerate() {
+            total += p.bytes;
+            if total > self.budget {
+                keep = k;
+                break;
+            }
+        }
+        for p in self.items.drain(keep..) {
+            Store::remove(&p);
+        }
+    }
+}

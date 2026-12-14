@@ -4,7 +4,9 @@
 //! sessions that side requests take), Q4_AUX_VRAM_CELLS (the most K/V cells each of those keeps in VRAM; 0: no limit),
 //! Q4_TOTAL_CTX (above 0: sessions sized as they are used, sharing that many cells, each up to Q4_CTX; a session past
 //! its fair share when the others need theirs gets the prompt-too-long error, so the client compacts), Q4_HOT_S (how long
-//! after its last request a resizable session keeps VRAM, 60),
+//! after its last request a resizable session keeps VRAM, 60), Q4_PARK and Q4_PARK_GB (where conversations of 8192
+//! tokens or more are parked when their session goes to another or the server stops, read back when a prompt goes on
+//! from them; default the user's cache folder, a folder a model file; up to 16 GB, 0: none),
 //! Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
 //! (VRAM left free once loaded, by fewer VRAM cells if needed: the desktop needs room to wake its screens; 500),
 //! Q4_MODEL_NAME, Q4_HOST (the address it listens on, 127.0.0.1; 0.0.0.0 for every interface the firewall lets
@@ -16,6 +18,7 @@ mod api;
 mod blocks;
 mod out;
 mod panel;
+mod park;
 mod sched;
 mod sizes;
 
@@ -35,7 +38,7 @@ use serde_json::{json, Value};
 use tokio_stream::wrappers::ReceiverStream;
 
 struct App {
-    jobs: Mutex<mpsc::Sender<sched::Job>>,
+    jobs: Mutex<mpsc::Sender<sched::Work>>,
     tok: Tokenizer,
     stats: Arc<Mutex<sched::Stats>>,
     marks: out::Marks,
@@ -153,7 +156,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         client: body["metadata"]["user_id"].as_str().map(str::to_string),
         tx,
     };
-    if a.jobs.lock().unwrap().send(job).is_err() {
+    if a.jobs.lock().unwrap().send(sched::Work::Job(job)).is_err() {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded_error",
@@ -333,6 +336,7 @@ async fn main() {
     let aux_vram: usize = env("Q4_AUX_VRAM_CELLS", "0").parse().expect("Q4_AUX_VRAM_CELLS: cells");
     let total: usize = env("Q4_TOTAL_CTX", "0").parse().expect("Q4_TOTAL_CTX: cells");
     let hot_s: u64 = env("Q4_HOT_S", "60").parse().expect("Q4_HOT_S: seconds");
+    let park_gb: u64 = env("Q4_PARK_GB", "16").parse().expect("Q4_PARK_GB: GB");
     let vram_free: usize = env("Q4_VRAM_FREE_MIB", "500").parse().expect("Q4_VRAM_FREE_MIB: MiB");
     let loop_guard = match env("Q4_LOOP_GUARD", "0").as_str() {
         "0" => false,
@@ -389,7 +393,11 @@ async fn main() {
     let open = id("<|im_start|>") as i32;
     let hot = std::time::Duration::from_secs(hot_s);
     let call = marks.call as i32;
-    std::thread::spawn(move || sched::run(engine, jrx, sched::Tokens { eos, open, call }, total, hot, st));
+    let park = (park_gb > 0).then(|| park_store(&model, park_gb));
+    let parked = park.as_ref().map_or(0, |p| p.len());
+    let engine =
+        std::thread::spawn(move || sched::run(engine, jrx, sched::Tokens { eos, open, call }, total, hot, park, st));
+    let stop_tx = jtx.clone();
     let app = Arc::new(App {
         jobs: Mutex::new(jtx),
         tok,
@@ -425,6 +433,52 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
         .expect("q4serve: cannot bind the address");
-    eprintln!("q4serve: listening on {host}:{port}, {sessions} sessions of {max_ctx} cells");
-    axum::serve(listener, router).await.expect("q4serve: server failed");
+    eprintln!("q4serve: listening on {host}:{port}, {sessions} sessions of {max_ctx} cells, {parked} parked");
+    let stop = stop_tx;
+    let shutdown = async move {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("q4serve: the stop signal");
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        eprintln!("q4serve: stopping (the sessions parked first)");
+        let _ = stop.send(sched::Work::Stop);
+    };
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .expect("q4serve: server failed");
+    let _ = engine.join();
+}
+
+// the parked conversations of this model file (its name, size and change time name their folder): Q4_PARK, else the
+// user's cache folder; up to Q4_PARK_GB
+fn park_store(model: &str, gb: u64) -> park::Store {
+    let meta = std::fs::metadata(model).unwrap_or_else(|e| {
+        eprintln!("q4serve: {model}: {e}");
+        std::process::exit(1)
+    });
+    let since = |t: std::io::Result<SystemTime>| t.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    let name = std::path::Path::new(model)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model");
+    let id = format!(
+        "{name}-{}-{}",
+        meta.len(),
+        since(meta.modified()).map_or(0, |d| d.as_secs())
+    );
+    let base = std::env::var("Q4_PARK")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::var("XDG_CACHE_HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::path::PathBuf::from(env("HOME", ".")).join(".cache"))
+                .join("q4serve/park")
+        });
+    park::Store::open(base.join(id), gb << 30).unwrap_or_else(|e| {
+        eprintln!("q4serve: the parked conversations: {e}");
+        std::process::exit(1)
+    })
 }

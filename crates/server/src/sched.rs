@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use q4sys::{Engine, Sampling, DECODE_MAX};
 
+use crate::park::{Parked, Store};
 use crate::sizes::{self, up, Admit, Seat, STEP};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -51,6 +52,12 @@ pub struct Job {
     /// who sent it (the API's metadata.user_id): one client's conversations, one after another
     pub client: Option<String>,
     pub tx: UnboundedSender<Gen>,
+}
+
+/// What the engine thread is sent: a job, or the server stopping (its sessions are parked first).
+pub enum Work {
+    Job(Job),
+    Stop,
 }
 
 /// The tokens the scheduler watches for: the end of a reply, the start of a message, a tool call.
@@ -91,6 +98,9 @@ const FEED: usize = 512; // prompt tokens a session reads between two rounds
                          // prompt starts from another session's mark when that saves SHARE_MIN tokens or more (fewer read faster than a copy)
 const MARK: i32 = 2;
 const SHARE_MIN: usize = 2048;
+// a conversation of this many tokens or more is parked to a file rather than lost (reading it back takes a second or
+// two, reading it again from the prompt minutes); one parked costs a sixteenth of its tokens when a job writes over it
+const PARK_MIN: usize = 8192;
 
 struct Active {
     job: Job,
@@ -180,6 +190,7 @@ struct Sched {
     caps: Vec<usize>,
     hot: Vec<bool>,
     hot_for: Duration,
+    park: Option<Store>,
 }
 
 impl Sched {
@@ -229,12 +240,13 @@ impl Sched {
     }
     // what session i gives a job: its own checkpoint, or another session's mark (then all of its cache goes), and its
     // cached tokens the job writes over as likely asked for again
-    fn fit(&self, i: usize, job: &Job, body: usize, keeps: &[usize]) -> Fit {
+    fn fit(&self, i: usize, job: &Job, body: usize, keeps: &[usize], parked: usize) -> Fit {
         let s = &self.s[i];
         let own = self.own(i, keeps);
         let (reuse, lost) = match self.shared(i, keeps, own, &[]) {
-            Some((at, _, _)) => (at, s.history.len()),
-            None => (own, s.history.len() - own),
+            Some((at, _, _)) if at >= parked => (at, s.history.len()),
+            _ if parked > own => (parked, s.history.len()),
+            _ => (own, s.history.len() - own),
         };
         // (a job that goes on from the session's own conversation writes over an older branch of it)
         let loss = if s.job.is_some() {
@@ -248,6 +260,11 @@ impl Sched {
         } else {
             lost / 4
         };
+        let loss = if self.park.is_some() && lost >= PARK_MIN {
+            loss / 16
+        } else {
+            loss
+        };
         Fit { reuse, loss }
     }
 
@@ -258,6 +275,7 @@ impl Sched {
         let n = prompt.len();
         let keeps = self.keeps(prompt);
         let body = body(prompt, &marks(prompt, self.t.open));
+        let parked = self.park.as_ref().and_then(|p| p.best(prompt)).map_or(0, |b| b.1);
         let cells = |i: usize| self.e.session_ctx(i).0;
         let room = |i: usize| self.total > 0 || cells(i) > n + DECODE_MAX;
         // the sessions with room for the prompt and a round after it, else the largest (it ends at its last cell)
@@ -270,7 +288,7 @@ impl Sched {
         // the fewest tokens to read, now (the prompt past the reuse) and likely later (the cached tokens written over),
         // then the most VRAM (a new conversation starts in the big session, a side request then takes a short one)
         let cost = |f: Fit| n - f.reuse + f.loss;
-        let fit = |i: usize| self.fit(i, job, body, &keeps);
+        let fit = |i: usize| self.fit(i, job, body, &keeps, parked);
         let key = |i: usize| (cost(fit(i)), std::cmp::Reverse(self.e.session_ctx(i).1));
         let idle = holds
             .iter()
@@ -380,6 +398,48 @@ impl Sched {
     fn save(&mut self, i: usize) -> Result<(), String> {
         self.save_as(i, None)
     }
+    // session j's conversation (PARK_MIN tokens or more, with checkpoints) to a file before it is written over
+    fn park_session(&mut self, j: usize) {
+        let s = &self.s[j];
+        let Some(store) = self.park.as_mut() else { return };
+        if s.history.len() < PARK_MIN || s.ckpts.is_empty() || s.job.is_some() {
+            return;
+        }
+        let (ids, stops): (Vec<i32>, Vec<usize>) = s.ckpts.iter().map(|c| (c.1, c.0)).unzip();
+        let top = stops.iter().copied().max().unwrap_or(0);
+        let path = store.path_new();
+        let t = Instant::now();
+        let r = self
+            .e
+            .park(j, &ids, &path)
+            .and_then(|_| store.add(path.clone(), stops, s.history[..top].to_vec()));
+        match r {
+            Ok(()) => eprintln!(
+                "q4serve: session {j} parked ({top} tokens) in {:.2} s, {} parked",
+                t.elapsed().as_secs_f64(),
+                store.len()
+            ),
+            Err(e) => {
+                eprintln!("q4serve: parking session {j}: {e}");
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    // a parked conversation into session i, from its checkpoint at `at`; its files go
+    fn unpark(&mut self, i: usize, p: &Parked, at: usize, prompt: &[i32]) -> Result<usize, String> {
+        let t = Instant::now();
+        let r = self.e.unpark(i, &p.path, at);
+        Store::remove(p);
+        let pos = r?;
+        eprintln!(
+            "q4serve: session {i} unparked ({pos} tokens) in {:.2} s",
+            t.elapsed().as_secs_f64()
+        );
+        self.s[i].ckpts.clear();
+        self.s[i].history = prompt[..pos].to_vec();
+        Ok(pos)
+    }
+
     fn start(&mut self, i: usize, job: Job, plan: Option<(Vec<usize>, Vec<usize>)>) {
         let n = job.prompt.len();
         let keeps = self.keeps(&job.prompt);
@@ -390,29 +450,43 @@ impl Sched {
             .max_by_key(|c| c.0)
             .copied();
         let own = from.map_or(0, |c| c.0);
-        // a prompt that starts like another session's (the same tools, the same system prompt) begins with its state
+        let body_of = body(&job.prompt, &marks(&job.prompt, self.t.open));
+        // a prompt that starts like another session's (the same tools, the same system prompt) begins with its state,
+        // one that goes on from a parked conversation further with that
         let gone = plan.as_ref().map_or(&[][..], |p| &p.1[..]);
         let copy = self.shared(i, &keeps, own, gone);
-        let r = match (copy, from) {
-            (None, Some((pos, id))) => self.e.restore(i, id).map(|_| pos),
+        let parked = self.park.as_ref().and_then(|p| p.best(&job.prompt));
+        let parked = parked.filter(|&(_, at)| at > own.max(copy.map_or(0, |c| c.0)));
+        // out of the store at once: what is parked next may not push it out
+        let parked = parked.and_then(|(k, at)| Some((self.park.as_mut()?.take(k), at)));
+        let copy = copy.filter(|_| parked.is_none());
+        // another conversation's cache the job writes over goes to a file first (not an older branch of the one it
+        // goes on with)
+        if (copy.is_some() || parked.is_some() || own <= self.s[i].body) && !self.over(i, &job, body_of, &keeps) {
+            self.park_session(i);
+        }
+        let r = match (copy, &parked, from) {
+            (None, None, Some((pos, id))) => self.e.restore(i, id).map(|_| pos),
             _ => self.e.reset(i).map(|_| 0),
         };
         let r = r.and_then(|pos| match plan {
             Some((caps, evict)) => {
                 for j in evict {
+                    self.park_session(j);
                     self.s[j] = Session::default();
                 }
                 self.lay(caps, i).map(|_| pos)
             }
             None => Ok(pos),
         });
-        let r = r.and_then(|pos| match copy {
-            Some((at, j, id)) => self.e.copy_session(j, id, i).map(|_| {
+        let r = r.and_then(|pos| match (copy, parked) {
+            (Some((at, j, id)), _) => self.e.copy_session(j, id, i).map(|_| {
                 self.s[i].ckpts.clear();
                 self.s[i].history = job.prompt[..at].to_vec();
                 at
             }),
-            None => Ok(pos),
+            (None, Some((p, at))) => self.unpark(i, &p, at, &job.prompt),
+            _ => Ok(pos),
         });
         let s = &mut self.s[i];
         match r {
@@ -622,7 +696,17 @@ impl Sched {
 /// `total`: above 0, the engine is resizable and its sessions share that many cells (each up to its max_ctx).
 /// `t.open`: the token that opens a chat message (a prompt's marks are where its second and third messages start);
 /// `hot_for`: how long after its last request a resizable session keeps VRAM.
-pub fn run(e: Engine, rx: Receiver<Job>, t: Tokens, total: usize, hot_for: Duration, stats: Arc<Mutex<Stats>>) {
+/// `park`: where sessions given up are parked (None: nowhere). Returns once told to stop (its sessions parked) or every
+/// sender of `rx` is gone.
+pub fn run(
+    e: Engine,
+    rx: Receiver<Work>,
+    t: Tokens,
+    total: usize,
+    hot_for: Duration,
+    park: Option<Store>,
+    stats: Arc<Mutex<Stats>>,
+) {
     let n = e.sessions();
     let most = e.max_ctx();
     let mut s = Sched {
@@ -639,6 +723,7 @@ pub fn run(e: Engine, rx: Receiver<Job>, t: Tokens, total: usize, hot_for: Durat
         caps: vec![0; n],
         hot: vec![false; n],
         hot_for,
+        park,
     };
     s.caps = (0..n).map(|i| s.e.session_ctx(i).0).collect();
     let mut queue: VecDeque<Job> = VecDeque::new();
@@ -648,14 +733,26 @@ pub fn run(e: Engine, rx: Receiver<Job>, t: Tokens, total: usize, hot_for: Durat
     s.publish(0);
     loop {
         // wait for work only when there is none; then take whatever else has come in
+        let mut stop = false;
         if queue.is_empty() && s.s.iter().all(|x| x.job.is_none()) {
             match rx.recv() {
-                Ok(j) => queue.push_back(j),
+                Ok(Work::Job(j)) => queue.push_back(j),
+                Ok(Work::Stop) => stop = true,
                 Err(_) => return,
             }
         }
-        while let Ok(j) = rx.try_recv() {
-            queue.push_back(j);
+        while let Ok(w) = rx.try_recv() {
+            match w {
+                Work::Job(j) => queue.push_back(j),
+                Work::Stop => stop = true,
+            }
+        }
+        if stop {
+            for i in 0..n {
+                s.finish(i, Ok(Stop::Gone));
+                s.park_session(i);
+            }
+            return;
         }
         // queued jobs in order, each to the session that saves the most reading (or waiting for one); looked at again
         // only when a job came in or one ended
