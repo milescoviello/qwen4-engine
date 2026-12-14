@@ -207,7 +207,7 @@ int main(int argc, char** argv) {
         auto windows = [&](cudaStream_t s) {
             for (int w = 0; w < nwin; ++w)
                 q4::hc_mix(res + (size_t)w * 16 * 8192, norm, down, rows, upw, 16, hs, lw + (size_t)w * 16 * rows,
-                           mw + (size_t)w * 16 * 2048, nullptr, nullptr, s);
+                           mw + (size_t)w * 16 * 2048, nullptr, nullptr, nullptr, 0, s);
         };
         auto chunk = [&](cudaStream_t s) { q4::hc_mix_chunk(res, norm, down, rows, upw, T, cs, lc, mc, s); };
         windows(nullptr);

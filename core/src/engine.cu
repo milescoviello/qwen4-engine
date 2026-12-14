@@ -454,7 +454,7 @@ struct Engine::Impl {
     // with moe_inj_stride > 0 instead, first the last MoE phase's sum, added with the inject logits of the mix before
     // it
     void hc(const Weight& norm, const Weight& down, const Weight& up, int T, const Weight* proj = nullptr,
-            int inj_stride = 0, int moe_inj_stride = 0) {
+            int inj_stride = 0, int moe_inj_stride = 0, const void* next = nullptr, size_t next_bytes = 0) {
         if (down.type != (int)TensorType::BF16 || up.type != (int)TensorType::BF16)
             throw std::runtime_error("engine: hyper-connection matrices must be BF16");
         HcProj p;
@@ -464,8 +464,15 @@ struct Engine::Impl {
         const HcMoeSum m{ms.down, ms.topw, ms.slot_of, ms.shw, ms.count, loinj + LR, moe_inj_stride};
         hc_mix(res, f32(norm), reinterpret_cast<const uint16_t*>(down.d), (int)down.rows,
                reinterpret_cast<const uint16_t*>(up.d), T, hcs, loinj, mixed, proj ? &p : nullptr,
-               moe_inj_stride > 0 ? &m : nullptr, st);
+               moe_inj_stride > 0 ? &m : nullptr, next, std::min(next_bytes, kHcNext), st);
     }
+    static size_t wbytes(const Weight& w) {
+        const BlockGeom g = block_geom((TensorType)w.type);
+        return g.elems > 0 ? (size_t)(w.rows * (w.K / g.elems) * g.bytes) : 0;
+    }
+    // bytes of the next op's weights a mix brings into L2 while it waits on its barriers (4 MB measured best: 0, 4
+    // and 8 MB on the code, e01 and e08 replays, 1% faster rounds at 4 or 8)
+    static constexpr size_t kHcNext = 4u << 20;
 
     // the step's n-gram rows, as stored, from the host table through pinned memory to the device (the next part
     // dequantizes them)
@@ -846,7 +853,8 @@ struct Engine::Impl {
                 }
                 ple(l, T);
             }
-            hc(l.hcan, l.hcadi, l.hcaup, T, nullptr, 0, l.ple ? 0 : moe_stride);
+            const Weight& first = l.recr ? l.qkvz : l.wq;
+            hc(l.hcan, l.hcadi, l.hcaup, T, nullptr, 0, l.ple ? 0 : moe_stride, first.d, wbytes(first));
             if (tap_slot[il] >= 0)
                 ck(cudaMemcpy2DAsync(tapbuf + (size_t)tap_slot[il] * NE, opt.taps.size() * NE * sizeof(float), mixed,
                                      NE * sizeof(float), NE * sizeof(float), T, cudaMemcpyDeviceToDevice, st),
@@ -855,11 +863,12 @@ struct Engine::Impl {
                 gdn(l, il, T);
             else
                 qsa(l, il, T);
-            hc(l.hcfn, l.hcfdi, l.hcfup, T, l.recr ? &l.sout : &l.wo, (int)l.hcadi.rows);
+            hc(l.hcfn, l.hcfdi, l.hcfup, T, l.recr ? &l.sout : &l.wo, (int)l.hcadi.rows, 0, l.moe.router,
+               (size_t)kMats * kHidden * sizeof(float));
             moe_forward(l.moe, mixed, T, ms, nullptr, st);
         }
         if (part == 0) return;
-        hc(ohn, ohd, ohu, T, nullptr, 0, (int)L.back().hcfdi.rows);
+        hc(ohn, ohd, ohu, T, nullptr, 0, (int)L.back().hcfdi.rows, head.d, wbytes(head));
         matmul(head, mixed, T, logits);
     }
     double ple_ms = 0.0;  // host time in ple_rows, all steps

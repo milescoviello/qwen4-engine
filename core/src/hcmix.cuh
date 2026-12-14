@@ -45,7 +45,8 @@ void hc_free(HcScratch& s);
 /// down has 256 rows plus 4 inject rows in the layers, 256 in the final mixer. With proj, the projection first (see
 /// HcProj).
 void hc_mix(float* res, const float* norm, const uint16_t* down, int down_rows, const uint16_t* up, int T, HcScratch& s,
-            float* lo_inj, float* mixed, const HcProj* proj, const HcMoeSum* moe, cudaStream_t st);
+            float* lo_inj, float* mixed, const HcProj* proj, const HcMoeSum* moe, const void* next, size_t next_bytes,
+            cudaStream_t st);
 
 /// Scratch of hc_mix_chunk for up to max_tokens tokens.
 struct HcChunkScratch {
