@@ -53,11 +53,12 @@ __device__ float block_sum(float v) {
     v = lane < (int)(blockDim.x >> 5) ? s[lane] : 0.0f;
     return warp_sum(v);
 }
-// each block's tokens: its group's anchor, then mask tokens
+// each block's tokens: its group's anchor, then mask tokens; a row's values over N / 256 blocks, one each a thread, so
+// the reads of the table (in host memory, over PCIe) are all in flight at once
 __global__ void k_embed(const uint8_t* E, int type, uint64_t rb, const int* bm, int mask, float* h) {
-    const int r = blockIdx.x;
+    const int r = blockIdx.x, i = blockIdx.y * blockDim.x + threadIdx.x;
     const uint8_t* row = E + (uint64_t)(r % B == 0 ? bm[4 * (r / B) + 1] : mask) * rb;
-    for (int i = threadIdx.x; i < N; i += blockDim.x) h[(int64_t)r * N + i] = q4_elem(type, row, i);
+    h[(int64_t)r * N + i] = q4_elem(type, row, i);
 }
 
 // y = x rsqrt(mean x^2 + eps) w, a block per row
@@ -806,7 +807,7 @@ void Drafter::Impl::mm(const uint8_t* W, int rows, int K, int R, float* y) {
 // of every row, then each session's selector walk
 void Drafter::Impl::record_draft(int G) {
     const int R = G * B;
-    k_embed<<<R, 256, 0, ds>>>(embd, embd_type, embd_rb, bm, mask, h);
+    k_embed<<<dim3(R, N / 256), 256, 0, ds>>>(embd, embd_type, embd_rb, bm, mask, h);
     k_rms<<<R, 256, 0, ds>>>(h, Ls[0].in_ln, xn);
     for (int l = 0; l < L; ++l) {
         const Layer& y = Ls[l];
