@@ -136,6 +136,18 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
   step, so a row's result never depends on the rows beside it (spec decoding and batching stay exact). NVFP4 K/V
   alone moves llama.cpp's own logits by KL 0.026 against its f16 cache (oracle/long.ids), which is what the engine's
   gate allows for. Past VRAM, each layer keeps a ring of the newest cells and reads older ones from pinned host memory.
+- Prompt attention a row at a time (`Q4_ATTN_TOK`): past 2048 positions a 16-token window's union holds about four
+  times the 513 groups any one of its tokens sees (2,161 on average over a 120K-token agent prompt), and the window
+  kernel multiplies every row against all of it. The per-row kernel first lists each row's own groups from the union
+  (its picks in group order, then its own partial group), then one block per (row, kv head, split) runs the same
+  dequantize and tensor-core steps over that list alone: the tile's 16 rows are the kv head's 8 query heads' high
+  parts and then their low parts, so one MMA covers both and the two halves are added. A row's chunks then depend on
+  its own picks only. With the window kernel, past 2048 positions a chunk also holds other rows' picks, which moves a
+  row's rounding with the rows beside it: drafted greedy decoding then differs from a token at a time (q4capi at 5,000
+  tokens) and two sessions decoded together differ from each alone (q4capi on oracle/long.ids). `Q4_ATTN_TOK=2` runs
+  decode steps the per-row way as well, which makes both the same again; `Q4_ATTN_TOK=1` prompts only. On a 4070 Ti a
+  120K-token agent prompt reads in 39.1 s instead of 45.4 (attention 11.7% of the GPU time instead of about a third);
+  a 16-row window over 65K cells takes 97 us instead of 419, a single row the same 20 us.
 - Head: Q6_K GEMV over 248,320 rows for T tokens, fused argmax / sampling.
 - Experts in host memory, decode (`Q4_CPU_EXPERTS`): a step's host pass runs on CPU threads that read the tiled bytes
   from pinned RAM (about 50 GB/s against PCIe's 20) while the GPU runs the VRAM pass. The CPU repeats the int8 kernel's

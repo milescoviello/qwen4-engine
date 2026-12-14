@@ -112,6 +112,7 @@ struct q4_engine {
         eo.adapt_experts = o.adapt_experts != 0;
         eo.aux_ctx = o.aux_ctx;
         eo.cpu_experts = o.cpu_experts;
+        eo.attn_tok = o.attn_tok;
         if (o.expert_profile != nullptr) eo.expert_profile = o.expert_profile;
         if (o.drafter != nullptr)
             for (int t : q4::Df2Pack(o.drafter).cfg_ints("taps"))

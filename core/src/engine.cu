@@ -101,6 +101,7 @@ struct Engine::Impl {
     BAct ba;
     float *bscratch, *res, *loinj, *mixed, *out, *gdo, *qg, *kk, *vv, *iqb, *ikb, *attn, *logits, *ple_e, *ple_k,
         *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist, *tapbuf, *apart, *amscr;
+    int* alist = nullptr;  // op_attention_tok's lists
     int32_t *tok, *amax, *h_n, *h_amax;
     StepRows* rows;  // the step's rows on the device
     // pinned staging, two sets so a step never overwrites what the previous one is still copying
@@ -577,7 +578,11 @@ struct Engine::Impl {
             const size_t t0 = (size_t)w * MAXT;
             op_pool_keys(ikb_c + t0 * ID, f32(l.ikn), qs[il], R, MAXT, st);
             op_qsa_select(iqb_c + t0 * IH * ID, qs[il], R, MAXT, slots, st);
-            op_attention(qg_c + t0 * AH * 2 * AD, qs[il], R, MAXT, slots, apart, attn_c + t0 * AH * AD, st);
+            if (opt.attn_tok > 0)
+                op_attention_tok(qg_c + t0 * AH * 2 * AD, qs[il], R, MAXT, slots, apart, alist, attn_c + t0 * AH * AD,
+                                 st);
+            else
+                op_attention(qg_c + t0 * AH * 2 * AD, qs[il], R, MAXT, slots, apart, attn_c + t0 * AH * AD, st);
         }
         chunk_fp16(attn_c, AH * AD, C);
         chunk_apply(l.wo, proj_c, C);
@@ -846,7 +851,10 @@ struct Engine::Impl {
         op_rms_heads(qg, AH * 2 * AD, 2 * AD, AD, AH, f32(l.qn), T, st);
         op_rope(qg, AH * 2 * AD, 2 * AD, AH, rows, T, st);
         join();
-        op_attention(qg, qs[il], rows, T, slots, apart, attn, st);
+        if (opt.attn_tok > 1)
+            op_attention_tok(qg, qs[il], rows, T, slots, apart, alist, attn, st);
+        else
+            op_attention(qg, qs[il], rows, T, slots, apart, attn, st);
         prep(l.wo, attn, T, st);  // the output projection runs inside the next mix
     }
 
@@ -1148,6 +1156,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.ikb = dalloc<float>(MAXT * ID);
     I.attn = dalloc<float>(MAXT * AH * AD);
     I.apart = dalloc<float>(attn_part_floats());
+    if (o.attn_tok > 0) I.alist = dalloc<int>(attn_tok_ints());
     I.amscr = dalloc<float>(argmax_scratch_floats(MAXT));
     I.topscr = dalloc<float>(topn_scratch_floats(MAXT));
     I.topv = dalloc<float>(MAXT * 32);
@@ -1491,6 +1500,7 @@ void expert_options_from_env(EngineOptions& o) {
     if (const char* v = std::getenv("Q4_EXPERT_ADAPT")) o.adapt_experts = std::atoi(v) != 0;
     if (const char* v = std::getenv("Q4_AUX_CTX")) o.aux_ctx = std::atoi(v);
     if (const char* v = std::getenv("Q4_CPU_EXPERTS")) o.cpu_experts = std::atoi(v);
+    if (const char* v = std::getenv("Q4_ATTN_TOK")) o.attn_tok = std::atoi(v);
 }
 
 const float* Engine::taps() const {

@@ -18,6 +18,7 @@ struct Options {
     adapt_experts: c_int,
     aux_ctx: c_int,
     cpu_experts: c_int,
+    attn_tok: c_int,
 }
 
 /// How a session samples: temperature 0 is greedy; top_k 1 to 32.
@@ -103,6 +104,8 @@ pub struct Config<'a> {
     pub aux_ctx: usize,
     /// With experts in host memory: CPU threads that multiply them in decode steps (0: the GPU).
     pub cpu_experts: usize,
+    /// Attention a row at a time over its own pools: 1 prompts, 2 decode steps too (0: over the window's union).
+    pub attn_tok: usize,
 }
 
 const ERR: usize = 512;
@@ -147,6 +150,7 @@ impl Engine {
             adapt_experts: c.adapt_experts as c_int,
             aux_ctx: c.aux_ctx as c_int,
             cpu_experts: c.cpu_experts as c_int,
+            attn_tok: c.attn_tok as c_int,
         };
         let mut buf = [0u8; ERR];
         // SAFETY: the strings outlive the call; buf has ERR bytes.

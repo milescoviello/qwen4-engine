@@ -36,10 +36,14 @@ struct EngineOptions {
     // with experts in host memory: the decode steps' matmuls of those experts on this many CPU threads (from RAM,
     // beside the GPU's VRAM pass) instead of the GPU over PCIe; the same bits (moe_use_cpu). 0: on the GPU
     int cpu_experts = 0;
+    // attention a row at a time over its own pools (op_attention_tok) instead of over the window's union: a quarter
+    // or so of the work past 2048 positions, the rounding a row's own. 1: prompt chunks, 2: decode steps as well
+    int attn_tok = 0;
 };
 
-/// expert_vram_mib, expert_profile, prefill_chunks, adapt_experts, aux_ctx and cpu_experts from Q4_EXPERT_VRAM_MIB,
-/// Q4_EXPERT_PROFILE, Q4_PREFILL_CHUNKS, Q4_EXPERT_ADAPT, Q4_AUX_CTX and Q4_CPU_EXPERTS where set.
+/// expert_vram_mib, expert_profile, prefill_chunks, adapt_experts, aux_ctx, cpu_experts and attn_tok from
+/// Q4_EXPERT_VRAM_MIB, Q4_EXPERT_PROFILE, Q4_PREFILL_CHUNKS, Q4_EXPERT_ADAPT, Q4_AUX_CTX, Q4_CPU_EXPERTS and
+/// Q4_ATTN_TOK where set.
 void expert_options_from_env(EngineOptions& o);
 
 /// A table of rows on the device: GGUF row type and bytes per row.

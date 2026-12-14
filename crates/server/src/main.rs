@@ -307,6 +307,7 @@ async fn main() {
     let adapt_experts = env("Q4_EXPERT_ADAPT", "0") != "0";
     let aux_ctx: usize = env("Q4_AUX_CTX", "0").parse().expect("Q4_AUX_CTX: cells");
     let cpu_experts: usize = env("Q4_CPU_EXPERTS", "0").parse().expect("Q4_CPU_EXPERTS: threads");
+    let attn_tok: usize = env("Q4_ATTN_TOK", "0").parse().expect("Q4_ATTN_TOK: 0, 1 or 2");
     let port: u16 = env("Q4_PORT", "8092").parse().expect("Q4_PORT: a port");
     let sessions: usize = env("Q4_SESSIONS", "4").parse().expect("Q4_SESSIONS: 1 to 4");
     let max_ctx: usize = env("Q4_CTX", "262144").parse().expect("Q4_CTX: cells a session");
@@ -337,6 +338,7 @@ async fn main() {
         adapt_experts,
         aux_ctx,
         cpu_experts,
+        attn_tok,
     };
     let engine = q4sys::Engine::open(&cfg).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
