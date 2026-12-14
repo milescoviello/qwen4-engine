@@ -47,6 +47,7 @@ extern "C" {
     fn q4_vram_info(free_mib: *mut c_int, total_mib: *mut c_int) -> c_int;
     fn q4_sessions(e: *const RawEngine) -> c_int;
     fn q4_position(e: *const RawEngine, session: c_int) -> c_int;
+    fn q4_loop_closed(e: *const RawEngine, session: c_int) -> c_int;
     fn q4_feed(
         e: *mut RawEngine,
         s: c_int,
@@ -203,6 +204,11 @@ impl Engine {
         }
         v.truncate(n as usize);
         Ok(v)
+    }
+    /// Whether the loop guard ended the session's current reply's reasoning, stuck in a loop.
+    pub fn loop_closed(&self, session: usize) -> bool {
+        // SAFETY: p is a live engine; the C side checks the session.
+        unsafe { q4_loop_closed(self.p, session as c_int) == 1 }
     }
     pub fn position(&self, session: usize) -> usize {
         // SAFETY: p is a live engine; the C side checks the session.

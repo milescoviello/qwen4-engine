@@ -93,11 +93,36 @@ inline std::vector<int32_t> loop_text(const std::vector<int32_t>& h, size_t from
     return t;
 }
 
+// A reasoning stuck in a loop that keeps rephrasing a few words ("Let me do it. OK. Calling.", which the penalties
+// above cannot break: no long stretch repeats exactly): the reply's last kStuckWindow tokens hold fewer than
+// kStuckDistinct distinct tokens, and so did the window kStuckHold tokens before. On real agent reasoning a healthy
+// window holds 70 to 190 distinct tokens of 256, code and lists included; the loops, mostly an agent narrating a tool
+// call it never makes, under 40.
+constexpr int kStuckWindow = 256, kStuckDistinct = 40, kStuckHold = 64;
+inline bool loop_stuck(const std::vector<int32_t>& text) {
+    const int n = (int)text.size();
+    int start = n;  // the reply's own reasoning: after the last seal of an earlier reply's
+    while (start > 0 && text[start - 1] != -1) --start;
+    if (n - start < kStuckWindow + kStuckHold) return false;
+    const auto distinct = [&](int end) {
+        std::vector<int32_t> w(text.begin() + end - kStuckWindow, text.begin() + end);
+        std::sort(w.begin(), w.end());
+        return (int)(std::unique(w.begin(), w.end()) - w.begin());
+    };
+    return distinct(n) < kStuckDistinct && distinct(n - kStuckHold) < kStuckDistinct;
+}
+
 /// A row's distribution from its n largest logits v (ids id, largest first): greedy (temperature 0) its best token,
 /// else softmax at the temperature over the top_k, cut at top_p; with `guard` (the reasoning so far), under the loop
-/// guard.
+/// guard; `close` (the token that ends the reasoning, when it is stuck in a loop: loop_stuck) alone, if not -1.
 inline Dist top_dist(const float* v0, const int32_t* id0, int n, float temperature, int top_k, float top_p,
-                     const std::vector<int32_t>* guard) {
+                     const std::vector<int32_t>* guard, int32_t close) {
+    if (close >= 0) {
+        Dist d;
+        d.ids = {close};
+        d.p = {1.0};
+        return d;
+    }
     std::vector<float> v(v0, v0 + n);
     std::vector<int32_t> id(id0, id0 + n);
     if (guard != nullptr) {

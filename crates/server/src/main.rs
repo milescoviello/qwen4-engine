@@ -52,6 +52,15 @@ struct App {
     t0: Instant,
 }
 
+// Q4_LOOP_GUARD=1: sampled reasoning is kept out of loops, and an earlier reply's looped reasoning is cut from the prompt
+fn loop_guard() -> bool {
+    match env("Q4_LOOP_GUARD", "0").as_str() {
+        "0" => false,
+        "1" => true,
+        v => panic!("Q4_LOOP_GUARD: 0 or 1, not {v}"),
+    }
+}
+
 fn env(k: &str, d: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| d.to_string())
 }
@@ -108,7 +117,7 @@ async fn status(State(a): State<Arc<App>>) -> Json<Value> {
 }
 
 fn prompt_of(a: &App, req: &api::Request) -> Result<Vec<i32>, Response> {
-    let toks = render(&a.tok, &req.messages, &req.tools, req.effort, true)
+    let toks = render(&a.tok, &req.messages, &req.tools, req.effort, true, a.loop_guard)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e.0))?;
     if toks.len() + 9 > a.max_ctx {
         let m = format!("prompt is too long: {} tokens > {} maximum", toks.len(), a.max_ctx - 9);
@@ -119,7 +128,7 @@ fn prompt_of(a: &App, req: &api::Request) -> Result<Vec<i32>, Response> {
 
 async fn count_tokens(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Response {
     match api::parse(&body, 0) {
-        Ok(req) => match render(&a.tok, &req.messages, &req.tools, req.effort, true) {
+        Ok(req) => match render(&a.tok, &req.messages, &req.tools, req.effort, true, a.loop_guard) {
             Ok(t) => Json(json!({"input_tokens": t.len()})).into_response(),
             Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e.0),
         },
@@ -193,6 +202,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         let mut ended = false;
         let mut t_first = None;
         let mut rounds = 0usize;
+        let mut looped = false;
         let send = |etx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>, name: String, v: Value| {
             let ev = Event::default().event(name).data(v.to_string());
             let etx = etx.clone();
@@ -228,9 +238,9 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                         parser.push(t, &app.tok.token_bytes(t), &mut evs);
                     }
                 }
-                sched::Gen::Done(stop, r) => {
+                sched::Gen::Done(stop, r, closed) => {
                     parser.finish(&mut evs);
-                    (done, ended, rounds) = (Ok(stop), true, r);
+                    (done, ended, rounds, looped) = (Ok(stop), true, r, closed);
                 }
                 sched::Gen::Error(e) | sched::Gen::Refused(e) => (done, ended) = (Err(e), true),
             }
@@ -266,7 +276,8 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         let stop = reason.clone().unwrap_or_else(|e| format!("error: {e}"));
         let line = format!(
             "q4serve: request: {input} prompt tokens ({cached} cached) in {prefill_s:.2} s, \
-             {output} out in {decode_s:.2} s ({rounds} rounds), {stop}, session {session}"
+             {output} out in {decode_s:.2} s ({rounds} rounds), {stop}, session {session}{}",
+            if looped { ", reasoning loop closed" } else { "" }
         );
         eprintln!("{line}");
         let at_ms = now_ns() / 1_000_000;
@@ -314,7 +325,7 @@ fn render_stdin() {
         std::process::exit(1)
     });
     let ids = api::parse(&body, 0)
-        .and_then(|r| render(&tok, &r.messages, &r.tools, r.effort, true).map_err(|e| e.0))
+        .and_then(|r| render(&tok, &r.messages, &r.tools, r.effort, true, loop_guard()).map_err(|e| e.0))
         .unwrap_or_else(|e| {
             eprintln!("q4serve render: {e}");
             std::process::exit(1)
@@ -338,11 +349,7 @@ async fn main() {
     let hot_s: u64 = env("Q4_HOT_S", "60").parse().expect("Q4_HOT_S: seconds");
     let park_gb: u64 = env("Q4_PARK_GB", "16").parse().expect("Q4_PARK_GB: GB");
     let vram_free: usize = env("Q4_VRAM_FREE_MIB", "500").parse().expect("Q4_VRAM_FREE_MIB: MiB");
-    let loop_guard = match env("Q4_LOOP_GUARD", "0").as_str() {
-        "0" => false,
-        "1" => true,
-        v => panic!("Q4_LOOP_GUARD: 0 or 1, not {v}"),
-    };
+    let loop_guard = loop_guard();
     let tok = Tokenizer::from_gguf(&model).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
         std::process::exit(1)

@@ -40,8 +40,9 @@ constexpr int LOOKUP_MIN = 8, MAXD = Q4_DECODE_MAX - 1;
 constexpr float LOOKUP_DOUBT = 0.5f;
 
 // a row's distribution from its top TOPN logits (largest first), under the loop guard with `guard`
-Dist dist(const float* v, const int32_t* id, const q4_sampling& s, const std::vector<int32_t>* guard = nullptr) {
-    return q4::top_dist(v, id, TOPN, s.temperature, s.top_k, s.top_p, guard);
+Dist dist(const float* v, const int32_t* id, const q4_sampling& s, const std::vector<int32_t>* guard = nullptr,
+          bool stuck = false) {
+    return q4::top_dist(v, id, TOPN, s.temperature, s.top_k, s.top_p, guard, stuck ? s.think_end : -1);
 }
 
 struct Session {
@@ -53,6 +54,7 @@ struct Session {
     double copy_rate = 0.9;                           // the rate a copied draft is kept
     size_t reply_from = 0;                            // where the reply began (the end of the last prompt read)
     bool reasoning = false;                           // the reply is in its reasoning, under the loop guard
+    bool closed = false;                              // the guard ended this reply's reasoning, stuck in a loop
     void seed_once(const q4_sampling& s) {
         if (!seeded) rng.seed(s.seed), seeded = true;
     }
@@ -162,6 +164,9 @@ int q4_vram_info(int* free_mib, int* total_mib) {
     *total_mib = (int)(t >> 20);
     return 0;
 }
+int q4_loop_closed(const q4_engine* e, int session) {
+    return session >= 0 && session < (int)e->ses.size() && e->ses[session].closed ? 1 : 0;
+}
 int q4_sessions(const q4_engine* e) {
     return (int)e->ses.size();
 }
@@ -204,6 +209,7 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
         }
         se.reply_from = se.look.size();
         se.reasoning = s->think_end >= 0;
+        se.closed = false;
         *next = se.pending;
     });
 }
@@ -298,7 +304,9 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             std::vector<int32_t> tx;
             if (se.reasoning) tx = q4::loop_text(se.look.tokens(), se.reply_from, s[i].think_begin, s[i].think_end);
             const auto row = [&](int r) {
-                return dist(v + (base + r) * TOPN, id + (base + r) * TOPN, s[i], se.reasoning ? &tx : nullptr);
+                const bool stuck = se.reasoning && s[i].think_end >= 0 && q4::loop_stuck(tx);
+                se.closed = se.closed || stuck;
+                return dist(v + (base + r) * TOPN, id + (base + r) * TOPN, s[i], se.reasoning ? &tx : nullptr, stuck);
             };
             for (; m < k[i] && nt < 0; ++m) {
                 const Dist pd = row(m);

@@ -43,7 +43,7 @@ bool loop_guard(bool perturb) {
     const auto after = [&](const std::vector<int32_t>& text, int32_t on) {
         const float v[3] = {10.0f, 5.5f, 1.0f};
         const int32_t id[3] = {on, 999, 998};
-        const q4::Dist d = q4::top_dist(v, id, 3, 1.0f, 20, 0.95f, perturb ? nullptr : &text);
+        const q4::Dist d = q4::top_dist(v, id, 3, 1.0f, 20, 0.95f, perturb ? nullptr : &text, -1);
         return d.of(on);
     };
     std::vector<int32_t> cycle, phrase, run(30, 5);
@@ -65,6 +65,35 @@ bool loop_guard(bool perturb) {
     const bool ok = pc < 0.005 && pp == 1.0 && pr < 0.005 && pa < 0.005 && po == 1.0;
     std::printf("%-28s cycle %.2e, phrase %.3f, run %.2e, earlier reasoning %.2e, tool output %.3f  %s\n", "loop guard",
                 pc, pp, pr, pa, po, ok ? "ok" : "FAIL");
+    return ok;
+}
+
+// a stuck reasoning ends: 400 tokens rephrasing 12 words (in a varying order) close the reasoning at once; a healthy
+// one (300 different tokens), code-like text (60 different tokens over and over) and a stuck earlier reply's reasoning
+// followed by a short healthy reply do not
+bool loop_close(bool perturb) {
+    constexpr int32_t E = 901;
+    const auto closes = [&](const std::vector<int32_t>& text) {
+        const float v[2] = {10.0f, 1.0f};
+        const int32_t id[2] = {500, 501};
+        const bool stuck = !perturb && q4::loop_stuck(text);
+        return q4::top_dist(v, id, 2, 1.0f, 20, 0.95f, &text, stuck ? E : -1).of(E) == 1.0;
+    };
+    q4::Rng r;
+    r.seed(7);
+    std::vector<int32_t> stuck, healthy, code, earlier;
+    for (int k = 0; k < 400; ++k) {
+        stuck.push_back(10 + (int32_t)(r.uniform() * 12));
+        healthy.push_back(1000 + (int32_t)(r.uniform() * 300));
+        code.push_back(2000 + (int32_t)(r.uniform() * 60));
+    }
+    earlier = stuck;
+    earlier.push_back(-1);
+    earlier.insert(earlier.end(), healthy.begin(), healthy.begin() + 200);
+    const bool s = closes(stuck), h = closes(healthy), c = closes(code), e = closes(earlier);
+    const bool ok = s && !h && !c && !e;
+    std::printf("%-28s stuck %d, healthy %d, code %d, after an earlier stuck reply %d  %s\n", "loop close", s, h, c, e,
+                ok ? "ok" : "FAIL");
     return ok;
 }
 
@@ -125,6 +154,7 @@ int main() {
         failures += !fits(p, fixed, what);
     }
     failures += !loop_guard(perturb);
+    failures += !loop_close(perturb);
     std::printf("%s\n", failures ? "FAIL" : "pass");
     return failures != 0;
 }

@@ -125,6 +125,7 @@ fn write_json(v: &Value, s: &mut String) {
 enum Piece {
     Special(&'static str),
     Text(String),
+    Ids(Vec<u32>),
 }
 
 struct Out<'a> {
@@ -143,16 +144,51 @@ impl Out<'_> {
             self.pieces.push(Piece::Text(t.to_string()));
         }
     }
+    fn ids(&mut self, v: Vec<u32>) {
+        self.pieces.push(Piece::Ids(v));
+    }
     fn tokens(self) -> Result<Vec<u32>, Error> {
         let mut out = Vec::new();
         for p in self.pieces {
             match p {
                 Piece::Special(t) => out.push(self.tok.id(t).ok_or_else(|| Error(format!("no token {t}")))?),
                 Piece::Text(t) => out.extend(self.tok.encode_cached(&t)),
+                Piece::Ids(v) => out.extend(v),
             }
         }
         Ok(out)
     }
+}
+
+/// Where a reasoning's loop starts (its length when there is none): the first point from which its next STUCK_WINDOW
+/// tokens hold fewer than STUCK_DISTINCT distinct tokens, and so do those STUCK_HOLD later (the engine's loop guard
+/// ends a reasoning there). An earlier reply's loop left in the prompt primes more: in real agent sessions 0.3% of
+/// reasoning blocks loop with no loop earlier in the conversation, 14% after one, 40% or more after two.
+pub fn loop_start(ids: &[u32]) -> usize {
+    const STUCK_WINDOW: usize = 256;
+    const STUCK_DISTINCT: usize = 40;
+    const STUCK_HOLD: usize = 64;
+    let n = ids.len();
+    if n < STUCK_WINDOW + STUCK_HOLD {
+        return n;
+    }
+    // under[e]: the window of STUCK_WINDOW tokens ending at e holds fewer than STUCK_DISTINCT distinct tokens
+    let mut count = std::collections::HashMap::<u32, u32>::new();
+    let mut under = vec![false; n + 1];
+    for e in 0..n {
+        *count.entry(ids[e]).or_insert(0) += 1;
+        if e >= STUCK_WINDOW {
+            let c = count.get_mut(&ids[e - STUCK_WINDOW]).unwrap();
+            *c -= 1;
+            if *c == 0 {
+                count.remove(&ids[e - STUCK_WINDOW]);
+            }
+        }
+        under[e + 1] = e + 1 >= STUCK_WINDOW && count.len() < STUCK_DISTINCT;
+    }
+    (STUCK_WINDOW + STUCK_HOLD..=n)
+        .find(|&e| under[e] && under[e - STUCK_HOLD])
+        .map_or(n, |e| e - STUCK_WINDOW - STUCK_HOLD)
 }
 
 fn tools_block(o: &mut Out, tools: &[Value]) {
@@ -226,13 +262,15 @@ fn ordered(messages: &[Message]) -> Vec<&Message> {
 }
 
 /// The prompt for `messages` (after the template's own system block: effort, then the tools), ending with the
-/// assistant's turn opened when `generate`.
+/// assistant's turn opened when `generate`; with `trim_loops`, an earlier reply's reasoning only up to where it went
+/// round a loop (loop_start).
 pub fn render(
     tok: &Tokenizer,
     messages: &[Message],
     tools: &[Value],
     effort: Effort,
     generate: bool,
+    trim_loops: bool,
 ) -> Result<Vec<u32>, Error> {
     let mut o = Out {
         tok,
@@ -259,7 +297,10 @@ pub fn render(
                 o.sp("<|im_start|>");
                 o.tx("assistant\n");
                 o.sp("<think>");
-                if !(effort == Effort::Off && reasoning.is_empty()) {
+                if trim_loops {
+                    let ids = tok.encode_cached(reasoning);
+                    o.ids(ids[..loop_start(&ids)].to_vec());
+                } else if !(effort == Effort::Off && reasoning.is_empty()) {
                     o.tx(reasoning);
                 }
                 o.sp("</think>");
