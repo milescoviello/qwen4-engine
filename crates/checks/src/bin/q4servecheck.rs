@@ -578,6 +578,24 @@ fn run_park(binary: &str, env: &[(&str, &str)]) {
     srv.stop();
 }
 
+// a free-disk floor the disk cannot keep: a third long conversation parks nothing, and the log says why
+fn run_park_floor(binary: &str, env: &[(&str, &str)]) {
+    let mut srv = Server::start(binary, env);
+    for (who, w) in [("a", "apple "), ("b", "river "), ("c", "stone ")] {
+        let (st, a) = srv.post("/v1/messages", &conv(who, w, 9000));
+        check(&format!("client {who}'s long conversation"), st == 200, || {
+            a.to_string()
+        });
+    }
+    let log = srv.log.lock().unwrap().clone();
+    check(
+        "with the disk short of the floor, nothing parks",
+        log.iter().any(|l| l.contains("not parked")) && !log.iter().any(|l| l.contains("parked (")),
+        || log.join("\n"),
+    );
+    srv.stop();
+}
+
 fn json_stream(body: &Value) -> Value {
     let mut b = body.clone();
     b["stream"] = json!(true);
@@ -613,7 +631,26 @@ fn main() {
     run_resizable(&srv);
     srv.stop();
     let _ = std::fs::remove_dir_all(park);
-    run_park(&binary, &[("Q4_SESSIONS", "2"), ("Q4_CTX", "16384"), ("Q4_PARK", park)]);
+    // the folder is in the temporary filesystem, which may hold less than the default floor
+    run_park(
+        &binary,
+        &[
+            ("Q4_SESSIONS", "2"),
+            ("Q4_CTX", "16384"),
+            ("Q4_PARK", park),
+            ("Q4_PARK_FREE_GB", "0"),
+        ],
+    );
+    let _ = std::fs::remove_dir_all(park);
+    run_park_floor(
+        &binary,
+        &[
+            ("Q4_SESSIONS", "2"),
+            ("Q4_CTX", "16384"),
+            ("Q4_PARK", park),
+            ("Q4_PARK_FREE_GB", "1000000"),
+        ],
+    );
     let _ = std::fs::remove_dir_all(park);
     println!("serve_check: ok");
 }

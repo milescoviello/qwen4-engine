@@ -103,6 +103,10 @@ const SHARE_MIN: usize = 2048;
 // a conversation of this many tokens or more is parked to a file rather than lost (reading it back takes a second or
 // two, reading it again from the prompt minutes); one parked costs a sixteenth of its tokens when a job writes over it
 const PARK_MIN: usize = 8192;
+// about what a parked file of `cells` cells and `ckpts` checkpoints takes (each checkpoint's states, 6 KB a cell)
+fn park_bytes(cells: usize, ckpts: usize) -> u64 {
+    (cells as u64) * 6144 + (ckpts as u64) * (80 << 20)
+}
 
 struct Active {
     job: Job,
@@ -411,6 +415,10 @@ impl Sched {
         }
         let (ids, stops): (Vec<i32>, Vec<usize>) = s.ckpts.iter().map(|c| (c.1, c.0)).unzip();
         let top = stops.iter().copied().max().unwrap_or(0);
+        if !store.room(park_bytes(top, ids.len())) {
+            eprintln!("q4serve: session {j} not parked: the disk is short of its free floor (Q4_PARK_FREE_GB)");
+            return;
+        }
         let path = store.path_new();
         let t = Instant::now();
         let r = self

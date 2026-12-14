@@ -45,6 +45,7 @@ extern "C" {
     fn q4_session_ctx(e: *const RawEngine, session: c_int, vram: *mut c_int) -> c_int;
     fn q4_expert_hits(e: *const RawEngine, out: *mut u32, cap: c_int) -> c_int;
     fn q4_vram_info(free_mib: *mut c_int, total_mib: *mut c_int) -> c_int;
+    fn q4_disk_free(path: *const c_char) -> i64;
     fn q4_sessions(e: *const RawEngine) -> c_int;
     fn q4_position(e: *const RawEngine, session: c_int) -> c_int;
     fn q4_loop_closed(e: *const RawEngine, session: c_int) -> c_int;
@@ -333,6 +334,14 @@ impl Drop for Engine {
         // SAFETY: p came from q4_open and is closed once.
         unsafe { q4_close(self.p) }
     }
+}
+
+/// Bytes free to this user on the filesystem that holds `path`.
+pub fn disk_free(path: &std::path::Path) -> Result<u64, String> {
+    let p = cpath(path)?;
+    // SAFETY: the NUL-terminated path outlives the call.
+    let n = unsafe { q4_disk_free(p.as_ptr()) };
+    u64::try_from(n).map_err(|_| format!("{}: no filesystem size", path.display()))
 }
 
 /// Free and total VRAM of the device, in MiB.
