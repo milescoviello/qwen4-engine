@@ -125,6 +125,8 @@ pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
         seed,
         think_end: -1,
         think_begin: -1,
+        filler: [-1; 8],
+        n_filler: 0,
     };
     Ok(Request {
         messages,

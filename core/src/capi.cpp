@@ -44,7 +44,9 @@ constexpr float LOOKUP_DOUBT = 0.5f;
 // a row's distribution from its top TOPN logits (largest first), under the loop guard with `guard`
 Dist dist(const float* v, const int32_t* id, const q4_sampling& s, const std::vector<int32_t>* guard = nullptr,
           bool stuck = false) {
-    return q4::top_dist(v, id, TOPN, s.temperature, s.top_k, s.top_p, guard, stuck ? s.think_end : -1);
+    const bool full = guard != nullptr && s.n_filler > 0 && q4::filler_full(*guard, s.filler, s.n_filler);
+    return q4::top_dist(v, id, TOPN, s.temperature, s.top_k, s.top_p, guard, stuck ? s.think_end : -1,
+                        full ? s.filler : nullptr, full ? s.n_filler : 0);
 }
 
 struct Session {
@@ -58,6 +60,7 @@ struct Session {
     bool reasoning = false;                           // the reply is in its reasoning, under the loop guard
     bool closed = false;                              // the guard ended this reply's reasoning, stuck in a loop
     void seed_once(const q4_sampling& s) {
+        if (s.n_filler < 0 || s.n_filler > 8) throw std::runtime_error("q4_sampling: 0 to 8 filler tokens");
         if (!seeded) rng.seed(s.seed), seeded = true;
     }
 };

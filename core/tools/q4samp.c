@@ -35,7 +35,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "q4samp: %s\n", err);
         return 1;
     }
-    const q4_sampling s = {1.0f, 20, 0.95f, seed, -1, -1};
+    const q4_sampling s = {1.0f, 20, 0.95f, seed, -1, -1, {0}, 0};
     int32_t t[Q4_DECODE_MAX], next;
     int s0 = 0, got = 1, rounds = 0, cnt;
     if (q4_feed(e, 0, prompt, np, &s, &next, err, sizeof err) != 0) {

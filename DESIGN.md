@@ -85,7 +85,10 @@ they must repeat text verbatim), so a reasoning cycle breaks by its third turn; 
 words (its last 256 tokens fewer than 40 distinct, 64 tokens before too: an agent narrating a tool call it never makes)
 ends there (p is `</think>` alone; the server's log marks such a request), and an earlier reply's reasoning goes into
 the prompt only up to where it went round such a loop (a loop left in the context primes more: in real agent sessions
-0.3% of reasoning blocks loop with no loop earlier in the conversation, 14% after one, 40% or more after two); drafts are checked against that p, so the output still follows it exactly. Drafter weights never
+0.3% of reasoning blocks loop with no loop earlier in the conversation, 14% after one, 40% or more after two); a
+filler word is capped too: once the reply's last 64 reasoning tokens hold two of the vocabulary's "hmm" tokens, they
+are no candidates (filler spirals, "Hmm — hmm, hmm.", grow the same way: about 0.5% of reasoning words at a
+conversation's start, 15 to 30% late in the ones that spiral); drafts are checked against that p, so the output still follows it exactly. Drafter weights never
 change the output (every token is checked by the target), so the drafter may be stored in any precision. It was trained against the base model; `train/` fine-tunes it on this target's own
 greedy continuations (block cross-entropy over the draft vocabulary plus the selector's over its 16 candidates).
 

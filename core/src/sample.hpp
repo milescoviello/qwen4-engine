@@ -112,11 +112,27 @@ inline bool loop_stuck(const std::vector<int32_t>& text) {
     return distinct(n) < kStuckDistinct && distinct(n - kStuckHold) < kStuckDistinct;
 }
 
+// Filler spirals ("Hmm — hmm, hmm. Hmm — hmm."): a filler word between thoughts that grows as the reasoning kept in
+// the conversation primes more of it (on real agent sessions about 0.5% of reasoning words at a conversation's start,
+// 15 to 30% late in the ones that spiral). Under the guard, once the reply's own reasoning holds kFillerMax filler
+// tokens in its last kFillerWindow, they are no candidates.
+constexpr int kFillerWindow = 64, kFillerMax = 2;
+inline bool filler_full(const std::vector<int32_t>& text, const int32_t* filler, int nf) {
+    const int n = (int)text.size();
+    int start = n;
+    while (start > 0 && text[start - 1] != -1) --start;
+    int c = 0;
+    for (int i = std::max(start, n - kFillerWindow); i < n; ++i)
+        c += std::find(filler, filler + nf, text[i]) != filler + nf;
+    return c >= kFillerMax;
+}
+
 /// A row's distribution from its n largest logits v (ids id, largest first): greedy (temperature 0) its best token,
 /// else softmax at the temperature over the top_k, cut at top_p; with `guard` (the reasoning so far), under the loop
-/// guard; `close` (the token that ends the reasoning, when it is stuck in a loop: loop_stuck) alone, if not -1.
+/// guard, the `drop` tokens (nd of them) no candidates unless nothing else is; `close` (the token that ends the
+/// reasoning, when it is stuck in a loop: loop_stuck) alone, if not -1.
 inline Dist top_dist(const float* v0, const int32_t* id0, int n, float temperature, int top_k, float top_p,
-                     const std::vector<int32_t>* guard, int32_t close) {
+                     const std::vector<int32_t>* guard, int32_t close, const int32_t* drop = nullptr, int nd = 0) {
     if (close >= 0) {
         Dist d;
         d.ids = {close};
@@ -128,8 +144,11 @@ inline Dist top_dist(const float* v0, const int32_t* id0, int n, float temperatu
     if (guard != nullptr) {
         std::vector<float> pen(n);
         loop_penalties(id.data(), n, *guard, pen.data());
+        const auto dropped = [&](int j) { return std::find(drop, drop + nd, id[j]) != drop + nd; };
+        int kept = 0;
+        for (int j = 0; j < n; ++j) kept += !dropped(j);
         std::vector<int> o(n);
-        for (int j = 0; j < n; ++j) o[j] = j, v[j] -= pen[j];
+        for (int j = 0; j < n; ++j) o[j] = j, v[j] = kept > 0 && dropped(j) ? -INFINITY : v[j] - pen[j];
         std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return v[a] > v[b]; });
         std::vector<float> v2(n);
         std::vector<int32_t> id2(n);
@@ -142,7 +161,8 @@ inline Dist top_dist(const float* v0, const int32_t* id0, int n, float temperatu
         d.p = {1.0};
         return d;
     }
-    const int k = std::min(std::max(top_k, 1), n);
+    int k = std::min(std::max(top_k, 1), n);
+    while (k > 1 && std::isinf(v[k - 1])) --k;  // dropped candidates sort last
     double z = 0.0;
     std::vector<double> e(k);
     for (int j = 0; j < k; ++j) z += e[j] = std::exp((double)(v[j] - v[0]) / temperature);
