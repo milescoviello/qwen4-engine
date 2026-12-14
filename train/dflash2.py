@@ -203,16 +203,19 @@ class DFlash2(torch.nn.Module):
         return ce, sel, acc1, accs
 
     def walk(self, fn, anchors):
-        """The engine's draft: the selector's greedy walk over the draft rows from each block's anchor ([nb, ND])."""
+        """The engine's draft: the selector's greedy walk over the draft rows from each block's anchor ([nb, ND]),
+        and the first step's candidates and their scores ([nb, TOPK] each)."""
         logits = fn.float() @ self.head.t()
         top = logits.topk(TOPK, -1)
         hs = fn.float() @ self.w("candidate_selector.hidden_projection.weight").float().t()
-        prev, out = anchors, []
+        prev, out, first = anchors, [], None
         for i in range(fn.shape[1]):
             cand = self.vocab[top.indices[:, i]]
             pred = self.w("candidate_selector.predecessor_codebook")[prev].float()
             succ = self.w("candidate_selector.successor_codebook")[cand].float()
             score = top.values[:, i] + torch.einsum("nkr,nr->nk", succ, pred * hs[:, i])
+            if i == 0:
+                first = (cand, score)
             prev = cand.gather(-1, score.argmax(-1, keepdim=True)).squeeze(-1)
             out.append(prev)
-        return torch.stack(out, 1)
+        return torch.stack(out, 1), first
