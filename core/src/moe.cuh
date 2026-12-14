@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "mmv.cuh"
@@ -86,11 +87,17 @@ struct MoeScratch {
     uint32_t* seq = nullptr;  // [2] (device): each pass's last seq
 };
 
-/// The MoE phase of a prompt chunk of up to kMaxChunk tokens: each expert reads its weights once for the tokens routed
-/// to it (in slots of up to 16), the shared expert for all of them.
+/// The MoE phase of a prompt chunk of up to kMaxChunk tokens (or of adjacent chunks, up to the cap it was allocated
+/// for): each expert reads its weights once for the tokens routed to it (in slots of up to 16), the shared expert for
+/// all of them.
 constexpr int kMaxChunk = 512;
 constexpr int kMaxChunkSlots = kMaxChunk * kTopK / 16 + kExperts + kMaxChunk / 16;
+/// slots for n tokens
+constexpr int chunk_slots(int n) {
+    return n * kTopK / 16 + kExperts + n / 16;
+}
 struct MoeChunk {
+    int cap;        // tokens a call (a multiple of kMaxChunk)
     uint2* xh;      // the chunk's tokens as fp16 windows (prep_h)
     float* logits;  // router partials [4][kMaxChunk][257]
     int* topk;      // [kMaxChunk][8]
@@ -99,9 +106,13 @@ struct MoeChunk {
     float* out;  // [token][9][kHidden]: each (token, expert) pair's output, the shared expert last
     uint2* act;  // without thread-block clusters (below sm_90): each slot's down activations between two launches
 };
-MoeChunk moe_chunk_alloc();
+/// cap tokens a call; past the first kMaxChunk only runs of chunks use the buffers (moe_chunk_tail lists those parts)
+MoeChunk moe_chunk_alloc(int cap = kMaxChunk);
 void moe_chunk_free(MoeChunk& s);
-/// y[t] for the chunk's n tokens x[t], as moe_forward and moe_combine give a window's up to rounding (fp16 experts).
+/// the parts of s only calls of more than kMaxChunk tokens use: {address, bytes} each
+std::vector<std::pair<void*, uint64_t>> moe_chunk_tail(const MoeChunk& s);
+/// y[t] for the n tokens x[t] (up to s.cap), as moe_forward and moe_combine give a window's up to rounding (fp16
+/// experts); the router runs kMaxChunk tokens at a time.
 void moe_forward_chunk(const MoeWeights& w, const float* x, int n, MoeChunk& s, float* y, cudaStream_t st);
 
 MoeScratch moe_alloc();

@@ -160,7 +160,11 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
   reads most experts whatever its size, so shorter tails go in 16-token steps). With experts in host memory, prompt
   groups of up to `Q4_PREFILL_CHUNKS` chunks go a layer at a time together, each layer's host experts copied to VRAM
   once for the group, so a group's last chunk can be any multiple of 16; a checkpoint can be taken inside a group (the
-  chunk holding it split there, each layer's recurrent state copied out after that chunk). The projections and
+  chunk holding it split there, each layer's recurrent state copied out after that chunk). A group's MoE runs over up
+  to four adjacent chunks at a time (their rows follow each other), so each expert's weights are read once for them
+  instead of once a chunk: on a 4070 Ti a 120K-token prompt reads in 35.7 s instead of 39.1 and an 11.5K-token one in
+  3.31 s instead of 3.63. Its scratch past the first chunk is lent to experts between groups like the group's buffers
+  (the two-level int8 experts were tried for these runs too: their per-32-block rescaling makes them 17% slower). The projections and
   experts run on the fp16 tensor cores:
   weights dequantized to fp16 in registers, activations fp16, fp32 accumulation over all of K (the two-level int8
   path's per-32-block rescaling bound it), so the chunk equals 16-token steps up to rounding, held to KL against them

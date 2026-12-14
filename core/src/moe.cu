@@ -632,24 +632,39 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     if (y != nullptr) moe_combine(s, T, y, st);
 }
 
-MoeChunk moe_chunk_alloc() {
+MoeChunk moe_chunk_alloc(int cap) {
+    if (cap < kMaxChunk || cap % kMaxChunk != 0) throw std::runtime_error("moe_chunk_alloc: a multiple of kMaxChunk");
     MoeChunk s{};
-    s.xh = alloc<uint2>((size_t)kMaxChunk / 16 * 2 * (kHidden / 16) * 32);
+    s.cap = cap;
+    const int slots = chunk_slots(cap);
+    s.xh = alloc<uint2>((size_t)cap / 16 * 2 * (kHidden / 16) * 32);
     s.logits = alloc<float>((size_t)kRouterChunks * kMaxChunk * kMats);
-    s.topk = alloc<int>(kMaxChunk * kTopK);
-    s.topw = alloc<float>(kMaxChunk * kTopK);
-    s.shw = alloc<float>(kMaxChunk);
-    s.mat = alloc<int>(kMaxChunkSlots);
-    s.ntok = alloc<int>(kMaxChunkSlots);
-    s.tok = alloc<int>(kMaxChunkSlots * 16);
-    s.pair = alloc<int>(kMaxChunkSlots * 16);
+    s.topk = alloc<int>(cap * kTopK);
+    s.topw = alloc<float>(cap * kTopK);
+    s.shw = alloc<float>(cap);
+    s.mat = alloc<int>(slots);
+    s.ntok = alloc<int>(slots);
+    s.tok = alloc<int>(slots * 16);
+    s.pair = alloc<int>(slots * 16);
     s.count = alloc<int>(1);
-    s.out = alloc<float>((size_t)kMaxChunk * (kTopK + 1) * kHidden);
+    s.out = alloc<float>((size_t)cap * (kTopK + 1) * kHidden);
     int dev = 0, major = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    if (major < 9) s.act = alloc<uint2>(kMaxChunkSlots * experts_act_bytes() / sizeof(uint2));
+    if (major < 9) s.act = alloc<uint2>(slots * experts_act_bytes() / sizeof(uint2));
     return s;
+}
+
+std::vector<std::pair<void*, uint64_t>> moe_chunk_tail(const MoeChunk& s) {
+    if (s.cap == kMaxChunk) return {};
+    const uint64_t row = (uint64_t)(kTopK + 1) * kHidden * sizeof(float), win = 2 * (kHidden / 16) * 32 * sizeof(uint2);
+    std::vector<std::pair<void*, uint64_t>> t = {
+        {s.out + (size_t)kMaxChunk * (kTopK + 1) * kHidden, (uint64_t)(s.cap - kMaxChunk) * row},
+        {s.xh + (size_t)kMaxChunk / 16 * win / sizeof(uint2), (uint64_t)(s.cap - kMaxChunk) / 16 * win}};
+    if (s.act != nullptr)
+        t.push_back({s.act + (size_t)kMaxChunkSlots * experts_act_bytes() / sizeof(uint2),
+                     (uint64_t)(chunk_slots(s.cap) - kMaxChunkSlots) * experts_act_bytes()});
+    return t;
 }
 
 void moe_chunk_free(MoeChunk& s) {
@@ -660,13 +675,18 @@ void moe_chunk_free(MoeChunk& s) {
 }
 
 void moe_forward_chunk(const MoeWeights& w, const float* x, int n, MoeChunk& s, float* y, cudaStream_t st) {
-    if (n < 1 || n > kMaxChunk) throw std::runtime_error("moe_forward_chunk: 1 to kMaxChunk tokens");
-    k_router_chunk<<<dim3((kMats + 7) / 8, kRouterChunks, (n + 63) / 64), 256, 0, st>>>(w.router, x, n, s.logits);
-    k_route_chunk<<<(n + 7) / 8, 256, 0, st>>>(s.logits, n, s.topk, s.topw, s.shw);
+    if (n < 1 || n > s.cap) throw std::runtime_error("moe_forward_chunk: 1 to cap tokens");
+    for (int t0 = 0; t0 < n; t0 += kMaxChunk) {
+        const int m = std::min(kMaxChunk, n - t0);
+        k_router_chunk<<<dim3((kMats + 7) / 8, kRouterChunks, (m + 63) / 64), 256, 0, st>>>(
+            w.router, x + (size_t)t0 * kHidden, m, s.logits);
+        k_route_chunk<<<(m + 7) / 8, 256, 0, st>>>(s.logits, m, s.topk + t0 * kTopK, s.topw + t0 * kTopK, s.shw + t0);
+    }
     check("chunk route");
     prep_h(x, n, kHidden, s.xh, st);
     k_group<<<1, 1024, 0, st>>>(s.topk, n, s.mat, s.ntok, s.tok, s.pair, s.count);
-    experts_chunk(w, s.xh, s.mat, s.count, s.ntok, s.tok, s.pair, kMaxChunkSlots, s.out, s.act, st);
+    experts_chunk(w, s.xh, s.mat, s.count, s.ntok, s.tok, s.pair, chunk_slots(std::max(n, kMaxChunk)), s.out, s.act,
+                  st);
     k_combine_chunk<<<dim3(kHidden / 256, n), 256, 0, st>>>(s.out, s.topw, s.shw, y);
     check("chunk combine");
 }

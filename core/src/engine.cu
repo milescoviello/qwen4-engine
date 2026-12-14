@@ -667,9 +667,12 @@ struct Engine::Impl {
             }
             if (staged) ck(cudaStreamWaitEvent(st, stage_ready, 0), "stage");
             const MoeWeights v = staged ? moe_staged(w) : w;
-            for (int k = 0; k < g; ++k) {
+            // runs of adjacent chunks (their rows follow each other) up to mc.cap tokens: each expert's weights are
+            // read once a run
+            for (int k = 0, e; k < g; k = e) {
+                for (e = k + 1; e < g && at[e + 1] - at[k] <= mc.cap;) ++e;
                 use_chunk(k);
-                moe_forward_chunk(v, mixed_c, size(k), mc, moey_c, st);
+                moe_forward_chunk(v, mixed_c, at[e] - at[k], mc, moey_c, st);
             }
         }
         use_chunk(g - 1);
@@ -1203,8 +1206,9 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     if (o.cpu_experts > 0 && o.expert_vram_mib > 0) moe_use_cpu(I.ms, o.cpu_experts);
     if (o.count_experts || o.adapt_experts) I.counts = dalloc<unsigned long long>(I.L.size() * kExperts);
     I.hcs = hc_alloc();
-    I.mc = moe_chunk_alloc();
     const size_t P = std::max(o.prefill_chunks, 1), ntap = std::max<size_t>(o.taps.size(), 1);
+    // a group's MoE runs over up to four adjacent chunks at a time (lent to experts between groups past the first)
+    I.mc = moe_chunk_alloc((int)std::min<size_t>(P, 4) * kChunk);
     I.gcap = (int)P;
     I.cb = {dalloc<int32_t>(P * kChunk),         dalloc<StepRows>(P * Impl::CW),
             dalloc<StepRows>(P + Impl::kSplits), dalloc<uint8_t>(std::max<size_t>(P * kChunk * 16 * I.ple_rb, 1)),
@@ -1265,6 +1269,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             carve(I.cb.res + c0 * HCD, fb * HCD), carve(I.cb.mixed + c0 * NE, fb * NE);
             carve(I.cb.moey + c0 * NE, fb * NE), carve(I.cb.ple + c0 * NE, fb * NE);
             carve(I.cb.tap + c0 * ntap * NE, fb * ntap * NE);
+            for (const auto& [p, b] : moe_chunk_tail(I.mc)) carve(p, b);
             I.lent.assign(I.pool.size(), Impl::Lent{});
         }
     }
