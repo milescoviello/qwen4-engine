@@ -1,7 +1,9 @@
 //! Parked conversations: a session's cache written to a file when the session goes to another conversation or the
 //! server stops, read back into a session when a prompt goes on from it, instead of read again. The engine writes a
 //! session's checkpoints to NAME.park; beside it NAME.idx holds the checkpoints' positions, the tokens to the
-//! furthest and the checkpoints' ids (little-endian i32 counts, then values; a file of before the ids reads with none). The least recently used files go once they pass the budget.
+//! furthest and the checkpoints' ids (little-endian i32 counts, then values; a file of before the ids reads with none).
+//! The least recently used files go once they pass the budget, or once the disk has less than its floor free (a file
+//! that would take it below parks not at all).
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -18,6 +20,7 @@ pub struct Parked {
 pub struct Store {
     dir: PathBuf,
     budget: u64,
+    floor: u64,
     items: Vec<Parked>,
     next: u64,
 }
@@ -51,7 +54,7 @@ fn read_idx(p: &Path) -> Option<(Vec<usize>, Vec<i32>, Vec<i32>)> {
 
 impl Store {
     /// The files parked in `dir` (made if missing); a file without its index, or the other way round, goes.
-    pub fn open(dir: PathBuf, budget: u64) -> Result<Store, String> {
+    pub fn open(dir: PathBuf, budget: u64, floor: u64) -> Result<Store, String> {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut items = Vec::new();
         let mut next = 0;
@@ -87,6 +90,7 @@ impl Store {
         let mut s = Store {
             dir,
             budget,
+            floor,
             items,
             next,
         };
@@ -124,6 +128,25 @@ impl Store {
                 (n, p.stops.clone(), there)
             })
             .max_by_key(|x| x.0)
+    }
+
+    /// Room for a file of about `need` bytes: the least recently used go until the disk keeps its floor free with it
+    /// written (false, with all of them gone, when even that is not enough, or the free space cannot be read).
+    pub fn room(&mut self, need: u64) -> bool {
+        let Ok(free) = q4sys::disk_free(&self.dir) else {
+            return false;
+        };
+        // what a removal frees counts at once (the filesystem may report it later)
+        let mut free = free;
+        self.items.sort_by_key(|p| std::cmp::Reverse(p.used));
+        while free < self.floor + need {
+            let Some(p) = self.items.pop() else {
+                return false;
+            };
+            Store::remove(&p);
+            free += p.bytes;
+        }
+        true
     }
 
     /// A path for the engine to park a session to; add() files it.

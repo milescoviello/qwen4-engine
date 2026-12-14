@@ -1,6 +1,8 @@
 // capi.cpp - see q4.h. Sampling: a row's distribution is the softmax of its top_k logits at the temperature, cut to the
 // smallest prefix holding top_p; a draft d is kept with probability p(d) (the drafter proposes deterministically, so
 // this is exact), a rejected row draws from p without d, and a fully kept window draws one more from its last row.
+#include <sys/statvfs.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -166,6 +168,11 @@ int q4_vram_info(int* free_mib, int* total_mib) {
 }
 int q4_loop_closed(const q4_engine* e, int session) {
     return session >= 0 && session < (int)e->ses.size() && e->ses[session].closed ? 1 : 0;
+}
+int64_t q4_disk_free(const char* path) {
+    struct statvfs v{};
+    if (path == nullptr || statvfs(path, &v) != 0) return -1;
+    return (int64_t)v.f_bavail * (int64_t)v.f_frsize;
 }
 int q4_sessions(const q4_engine* e) {
     return (int)e->ses.size();

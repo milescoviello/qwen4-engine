@@ -48,6 +48,8 @@ int q4_session_ctx(const q4_engine* e, int session, int* vram);
 int q4_expert_hits(const q4_engine* e, uint32_t* out, int cap);
 /* free and total VRAM of the device in MiB; 0, or -1 on a CUDA error */
 int q4_vram_info(int* free_mib, int* total_mib);
+/* Bytes free to an unprivileged writer on the filesystem that holds path; -1 when it cannot be read. */
+int64_t q4_disk_free(const char* path);
 int q4_sessions(const q4_engine* e);
 /* the cells a session has read */
 int q4_position(const q4_engine* e, int session);

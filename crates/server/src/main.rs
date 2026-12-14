@@ -6,7 +6,8 @@
 //! its fair share when the others need theirs gets the prompt-too-long error, so the client compacts), Q4_HOT_S (how long
 //! after its last request a resizable session keeps VRAM, 60), Q4_PARK and Q4_PARK_GB (where conversations of 8192
 //! tokens or more are parked when their session goes to another or the server stops, read back when a prompt goes on
-//! from them; default the user's cache folder, a folder a model file; up to 16 GB, 0: none),
+//! from them; default the user's cache folder, a folder a model file; up to 16 GB, 0: none), Q4_PARK_FREE_GB (the disk
+//! space parking leaves free, 20 GB),
 //! Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
 //! (VRAM left free once loaded, by fewer VRAM cells if needed: the desktop needs room to wake its screens; 500),
 //! Q4_MODEL_NAME, Q4_HOST (the address it listens on, 127.0.0.1; 0.0.0.0 for every interface the firewall lets
@@ -400,7 +401,8 @@ async fn main() {
     let open = id("<|im_start|>") as i32;
     let hot = std::time::Duration::from_secs(hot_s);
     let call = marks.call as i32;
-    let park = (park_gb > 0).then(|| park_store(&model, park_gb));
+    let park_free: u64 = env("Q4_PARK_FREE_GB", "20").parse().expect("Q4_PARK_FREE_GB: GB");
+    let park = (park_gb > 0).then(|| park_store(&model, park_gb, park_free));
     let parked = park.as_ref().map_or(0, |p| p.len());
     let engine =
         std::thread::spawn(move || sched::run(engine, jrx, sched::Tokens { eos, open, call }, total, hot, park, st));
@@ -460,8 +462,8 @@ async fn main() {
 }
 
 // the parked conversations of this model file (its name, size and change time name their folder): Q4_PARK, else the
-// user's cache folder; up to Q4_PARK_GB
-fn park_store(model: &str, gb: u64) -> park::Store {
+// user's cache folder; up to Q4_PARK_GB, leaving Q4_PARK_FREE_GB of the disk free
+fn park_store(model: &str, gb: u64, free_gb: u64) -> park::Store {
     let meta = std::fs::metadata(model).unwrap_or_else(|e| {
         eprintln!("q4serve: {model}: {e}");
         std::process::exit(1)
@@ -484,7 +486,7 @@ fn park_store(model: &str, gb: u64) -> park::Store {
                 .unwrap_or_else(|_| std::path::PathBuf::from(env("HOME", ".")).join(".cache"))
                 .join("q4serve/park")
         });
-    park::Store::open(base.join(id), gb << 30).unwrap_or_else(|e| {
+    park::Store::open(base.join(id), gb << 30, free_gb << 30).unwrap_or_else(|e| {
         eprintln!("q4serve: the parked conversations: {e}");
         std::process::exit(1)
     })
