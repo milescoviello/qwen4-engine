@@ -33,8 +33,9 @@ pub enum Gen {
     Tokens(Vec<u32>),
     /// the prompt does not fit beside the other sessions (before Start): the API's prompt-too-long error
     Refused(String),
-    /// the reply ended; its decode rounds (every token after the first comes from one)
-    Done(Stop, usize),
+    /// the reply ended; its decode rounds (every token after the first comes from one), and whether the loop guard
+    /// ended its reasoning, stuck in a loop
+    Done(Stop, usize, bool),
     Error(String),
 }
 
@@ -528,7 +529,7 @@ impl Sched {
         self.ended += 1;
         let saved = if why.is_ok() { self.save(i) } else { Ok(()) };
         let _ = a.job.tx.send(match (why, saved) {
-            (Ok(stop), Ok(())) => Gen::Done(stop, a.rounds),
+            (Ok(stop), Ok(())) => Gen::Done(stop, a.rounds, self.e.loop_closed(i)),
             (Err(e), _) | (_, Err(e)) => {
                 let _ = self.e.reset(i);
                 self.s[i] = Session::default();

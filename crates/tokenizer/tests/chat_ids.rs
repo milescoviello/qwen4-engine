@@ -45,7 +45,7 @@ fn same_ids_as_the_gguf_template() {
         let c: Value = serde_json::from_str(line).unwrap();
         let msgs: Vec<Message> = c["messages"].as_array().unwrap().iter().map(message).collect();
         let tools: Vec<Value> = c["tools"].as_array().cloned().unwrap_or_default();
-        let got = render(&tok, &msgs, &tools, effort(c["effort"].as_str().unwrap()), true).unwrap();
+        let got = render(&tok, &msgs, &tools, effort(c["effort"].as_str().unwrap()), true, false).unwrap();
         let mut want: Vec<u32> = c["ids"]
             .as_array()
             .unwrap()

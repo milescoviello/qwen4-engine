@@ -79,8 +79,11 @@ guard on (`Q4_LOOP_GUARD=1`; off by default, since it changes the sampling), whi
 earlier stretch of it, or of an earlier reply's reasoning in the context (an agent that copies its last turn's reasoning
 runs the same command over and over), 12 tokens or longer drops by 0.8 1.75^(len - 12) before the top-k and top-p cut (DRY-style; a
 loop the model is sure of would leave no other token after the cut; the answer and tool calls are not guarded, since
-they must repeat text verbatim), so a reasoning cycle breaks by its third turn; drafts are checked against that p, so
-the output still follows it exactly. Drafter weights never
+they must repeat text verbatim), so a reasoning cycle breaks by its third turn; and a reasoning stuck rephrasing a few
+words (its last 256 tokens fewer than 40 distinct, 64 tokens before too: an agent narrating a tool call it never makes)
+ends there (p is `</think>` alone; the server's log marks such a request), and an earlier reply's reasoning goes into
+the prompt only up to where it went round such a loop (a loop left in the context primes more: in real agent sessions
+0.3% of reasoning blocks loop with no loop earlier in the conversation, 14% after one, 40% or more after two); drafts are checked against that p, so the output still follows it exactly. Drafter weights never
 change the output (every token is checked by the target), so the drafter may be stored in any precision. It was trained against the base model; `train/` fine-tunes it on this target's own
 greedy continuations (block cross-entropy over the draft vocabulary plus the selector's over its 16 candidates).
 

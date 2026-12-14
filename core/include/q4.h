@@ -51,6 +51,8 @@ int q4_vram_info(int* free_mib, int* total_mib);
 int q4_sessions(const q4_engine* e);
 /* the cells a session has read */
 int q4_position(const q4_engine* e, int session);
+/* 1 when the loop guard ended the session's current reply's reasoning, stuck in a loop (q4_sampling.think_end). */
+int q4_loop_closed(const q4_engine* e, int session);
 
 /* Session s reads tokens[0..n) after its position and samples the token after them into *next, which is pending: the
  * next q4_decode reads it (a later q4_feed drops it). */
