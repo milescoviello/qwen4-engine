@@ -158,7 +158,9 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
   over is parked to a file (its checkpoints' states, the QSA layers' K/V cells and pooled keys, its tokens; written
   whole, then marked done), so a prompt that goes on from it is read back at disk speed rather than read again; read
   back, its checkpoints are the session's again (the marks too), so a later prompt that parts from it early still
-  starts near.
+  starts near. A file read back stays: a new conversation with the same system prompt starts from its mark without
+  taking it from its own conversation; a later file of that conversation (its tokens and checkpoints a superset)
+  replaces it.
 - Head: Q6_K GEMV over 248,320 rows for T tokens, fused argmax / sampling.
 - Prompts: chunks of one session a layer at a time, 512 tokens or a tail of 128 to 448 (a multiple of 64; a chunk
   reads most experts whatever its size, so shorter tails go in 16-token steps). The projections and experts run on

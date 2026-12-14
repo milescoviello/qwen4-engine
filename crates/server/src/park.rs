@@ -1,5 +1,6 @@
 //! Parked conversations: a session's cache written to a file when the session goes to another conversation or the
-//! server stops, read back into a session when a prompt goes on from it, instead of read again. The engine writes a
+//! server stops, read back into a session when a prompt goes on from it, instead of read again. A file read back
+//! stays (another conversation may share only its start); a later file of the same conversation replaces it. The engine writes a
 //! session's checkpoints to NAME.park; beside it NAME.idx holds the checkpoints' positions, the tokens to the
 //! furthest and the checkpoints' ids (little-endian i32 counts, then values; a file of before the ids reads with none).
 //! The least recently used files go once they pass the budget, or once the disk has less than its floor free (a file
@@ -155,7 +156,8 @@ impl Store {
         self.dir.join(format!("{}.park", self.next - 1))
     }
 
-    /// The file the engine parked at `path`, with its checkpoints' positions and the tokens to the furthest.
+    /// The file the engine parked at `path`, with its checkpoints' positions and the tokens to the furthest. A file it
+    /// covers (its tokens the start of this one's, its checkpoints this one's too) goes.
     pub fn add(&mut self, path: PathBuf, stops: Vec<usize>, ids: Vec<i32>, tokens: Vec<i32>) -> Result<(), String> {
         let idx = path.with_extension("idx");
         let mut b = ints(&stops.iter().map(|&s| s as i32).collect::<Vec<_>>());
@@ -165,6 +167,13 @@ impl Store {
             .map_err(|e| format!("{}: {e}", path.display()))?
             .len();
         std::fs::write(&idx, b).map_err(|e| format!("{}: {e}", idx.display()))?;
+        self.items.retain(|q| {
+            let covered = tokens.starts_with(&q.tokens) && q.stops.iter().all(|s| stops.contains(s));
+            if covered {
+                Store::remove(q);
+            }
+            !covered
+        });
         self.items.push(Parked {
             path,
             tokens,
@@ -177,9 +186,21 @@ impl Store {
         Ok(())
     }
 
-    /// Parked conversation k out of the store; its files go once it is back in a session (remove()).
+    /// Parked conversation k out of the store while a session reads it (what parks meanwhile cannot push it out);
+    /// back() files it again.
     pub fn take(&mut self, k: usize) -> Parked {
         self.items.remove(k)
+    }
+
+    /// A file take() gave, back in the store as the most recently used.
+    pub fn back(&mut self, mut p: Parked) {
+        p.used = SystemTime::now();
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(&p.path)
+            .and_then(|f| f.set_modified(p.used));
+        self.items.push(p);
+        self.trim();
     }
 
     pub fn remove(p: &Parked) {

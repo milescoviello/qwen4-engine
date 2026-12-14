@@ -568,11 +568,32 @@ fn run_park(binary: &str, env: &[(&str, &str)]) {
         &json!({"content": [{"type": "text", "text": "Changed."}]}),
         "Again.",
     );
-    let (st, t) = srv.post("/v1/messages", &changed);
-    let cached = t["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let (st, tc) = srv.post("/v1/messages", &changed);
+    let cached = tc["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
     check(
         "read back, then parted from at its reply: from the mark at its first user message",
         st == 200 && cached + 32 >= read(&ra),
+        || tc["usage"].to_string(),
+    );
+    // after a stop, client e shares only d's system prompt: it starts from d's file at the mark, and the file stays,
+    // so d's conversation still goes on from it whole
+    srv.term();
+    let mut srv = Server::start(binary, env);
+    let mut e = greedy("Name a fruit.", 16);
+    e["system"] = d["system"].clone();
+    e["metadata"] = json!({"user_id": "e"});
+    let (st, re) = srv.post("/v1/messages", &e);
+    let cached = re["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "client e, d's system prompt: from d's file at the mark",
+        st == 200 && cached + 32 >= read(&ra),
+        || re["usage"].to_string(),
+    );
+    let (st, t) = srv.post("/v1/messages", &turn(&changed, &tc, "More."));
+    let cached = t["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "a file another conversation read part of: its own conversation still goes on from it",
+        st == 200 && cached + OPENING >= read(&tc),
         || t["usage"].to_string(),
     );
     srv.stop();
