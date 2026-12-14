@@ -157,9 +157,9 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
   from pinned RAM (about 50 GB/s against PCIe's 20) while the GPU runs the VRAM pass. The CPU repeats the int8 kernel's
   sums exactly: the same integer dots per 32-block (AVX-VNNI, the unsigned operand offset by 128 and corrected), the same
   fused multiply-adds in the same order and warp split, so a row's result does not depend on where its expert ran. The
-  GPU hands a pass over through pinned memory: an export kernel and a sequence number the CPU watches, then a kernel that
-  waits for the CPU's done number (system-scope loads) before taking the outputs back; SiLU and the activations'
-  quantization stay on the GPU.
+  GPU hands a pass over through pinned memory: an export kernel (only the window's tokens' activations: a quarter of the
+  fragments at 4 tokens) and a sequence number the CPU watches, then a kernel that waits for the CPU's done number
+  (system-scope loads) before taking the outputs back; SiLU and the activations' quantization stay on the GPU.
 - Prompts: chunks of one session a layer at a time, 512 tokens or a tail of 128 to 448 (a multiple of 64; a chunk
   reads most experts whatever its size, so shorter tails go in 16-token steps). With experts in host memory, prompt
   groups of up to `Q4_PREFILL_CHUNKS` chunks go a layer at a time together, each layer's host experts copied to VRAM

@@ -532,12 +532,17 @@ __global__ void k_cpu_export(CpuIo* io, const int* ids, const int* count, const 
         for (int i = threadIdx.x; i < T * kTopK; i += blockDim.x) io->slot_of[i] = slot_of[i];
         if (threadIdx.x == 0) io->T = T, io->count = nc;
     }
+    // only the window's T tokens cross: a fragment [plane][kb][lane] holds token 8 plane + lane / 4, a scale [kb][row]
+    // tokens row and row + 8
     uint4* f = reinterpret_cast<uint4*>(io->frag);
     float4* sc = reinterpret_cast<float4*>(io->scale);
+    const int per_plane = n / 2;
     for (int k = 0; k < (per_slot ? nc : 1); ++k) {
         if (per_slot && !host[ids[k]]) continue;
-        for (int i = tid; i < n; i += nt) f[k * n + i] = a.frag[k * fs + i];
-        for (int i = tid; i < ns; i += nt) sc[k * ns + i] = a.scale[k * ss + i];
+        for (int i = tid; i < n; i += nt)
+            if (i / per_plane * 8 + i % 32 / 4 < T) f[k * n + i] = a.frag[k * fs + i];
+        for (int i = tid; i < ns; i += nt)
+            if (i % 8 < T) sc[k * ns + i] = a.scale[k * ss + i];
     }
     __threadfence_system();
 }
