@@ -564,21 +564,29 @@ struct Drafter::Impl {
         ck(cudaMemcpy(d, pack.data(t), t.bytes, cudaMemcpyHostToDevice), name.c_str());
         return d;
     }
-    // Q8_0 matrices stacked by rows (the same K), tiled for mmv_q8
-    uint8_t* q8(const std::vector<std::string>& names, int K) {
+    // the pack's matrices are all q8_0 or all iq4_nl (pack_iq4nl.py): the drafter's precision, which its drafts' kept
+    // rate may feel but the output does not (the target checks every draft)
+    bool nl = false;
+    uint64_t tiled(int64_t rows, int K) const { return nl ? tiled_iq4nl_bytes(rows, K) : tiled_q8_bytes(rows, K); }
+    void mv(const uint8_t* W, int rows, int K, const QAct& a, float* y) {
+        (nl ? mmv_iq4nl : mmv_q8)(W, rows, K, a, y, ds);
+    }
+    // matrices stacked by rows (the same K), tiled for the pack's format
+    uint8_t* mat(const std::vector<std::string>& names, int K) {
         std::vector<uint8_t> raw;
         int64_t rows = 0;
         for (const auto& name : names) {
             const Df2Tensor& t = pack.need(name);
-            if (t.dtype != "q8_0" || t.cols != K) throw std::runtime_error("drafter: unexpected " + name);
+            if (t.dtype != (nl ? "iq4_nl" : "q8_0") || t.cols != K)
+                throw std::runtime_error("drafter: unexpected " + name);
             raw.insert(raw.end(), pack.data(t), pack.data(t) + t.bytes);
             rows += t.rows;
         }
         uint8_t* r = nullptr;
         ck(cudaMalloc(&r, raw.size()), "upload");
-        uint8_t* w = dalloc<uint8_t>(tiled_q8_bytes(rows, K));
+        uint8_t* w = dalloc<uint8_t>(tiled(rows, K));
         ck(cudaMemcpy(r, raw.data(), raw.size(), cudaMemcpyHostToDevice), "upload");
-        tile_q8(r, rows, K, w, nullptr);
+        (nl ? tile_iq4nl : tile_q8)(r, rows, K, w, nullptr);
         ck(cudaDeviceSynchronize(), "tile");
         cudaFree(r);
         return w;
@@ -607,18 +615,19 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions)
     I.embd = tg.embd;
     I.embd_type = tg.embd_type;
     I.embd_rb = tg.embd_row_bytes;
-    I.fc = I.q8({"fc.weight"}, NTAP * N);
+    I.nl = I.pack.need("fc.weight").dtype == "iq4_nl";
+    I.fc = I.mat({"fc.weight"}, NTAP * N);
     I.hidden_norm = I.f32("hidden_norm.weight", N);
     I.norm = I.f32("norm.weight", N);
     for (int l = 0; l < L; ++l) {
         const std::string p = "layers." + std::to_string(l) + ".";
         Impl::Layer& y = I.Ls[l];
-        y.akp = I.q8({p + "attention_conv.kernel_projection.weight"}, N);
-        y.mkp = I.q8({p + "mlp_conv.kernel_projection.weight"}, N);
-        y.qkv = I.q8({p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"}, N);
-        y.o = I.q8({p + "self_attn.o_proj.weight"}, NH * HD);
-        y.gu = I.q8({p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}, N);
-        y.down = I.q8({p + "mlp.down_proj.weight"}, FF);
+        y.akp = I.mat({p + "attention_conv.kernel_projection.weight"}, N);
+        y.mkp = I.mat({p + "mlp_conv.kernel_projection.weight"}, N);
+        y.qkv = I.mat({p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"}, N);
+        y.o = I.mat({p + "self_attn.o_proj.weight"}, NH * HD);
+        y.gu = I.mat({p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}, N);
+        y.down = I.mat({p + "mlp.down_proj.weight"}, FF);
         y.in_ln = I.f32(p + "input_layernorm.weight", N);
         y.post_ln = I.f32(p + "post_attention_layernorm.weight", N);
         y.qn = I.f32(p + "self_attn.q_norm.weight", HD);
@@ -627,7 +636,7 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions)
         y.mbase = I.f32(p + "mlp_conv.base_kernel", 4 * N);
     }
     for (int sl = 0; sl < sessions; ++sl) open(sl);
-    I.hp = I.q8({"candidate_selector.hidden_projection.weight"}, N);
+    I.hp = I.mat({"candidate_selector.hidden_projection.weight"}, N);
     for (auto [dst, name] :
          {std::pair<__nv_bfloat16**, const char*>{&I.pred, "candidate_selector.predecessor_codebook"},
           {&I.succ, "candidate_selector.successor_codebook"}}) {
@@ -763,9 +772,10 @@ const int32_t* Drafter::candidate_tokens() const {
     return p_->topt + TOPK;
 }
 uint64_t Drafter::draft_bytes() const {
-    const uint64_t layer = tiled_q8_bytes(CS, N) * 2 + tiled_q8_bytes(QKV, N) + tiled_q8_bytes(N, NH * HD) +
-                           tiled_q8_bytes(2 * FF, N) + tiled_q8_bytes(N, FF);
-    return L * layer + tiled_q8_bytes(RANK, N) + tiled_q6k_bytes(p_->nvocab, N);
+    const Impl& I = *p_;
+    const uint64_t layer =
+        I.tiled(CS, N) * 2 + I.tiled(QKV, N) + I.tiled(N, NH * HD) + I.tiled(2 * FF, N) + I.tiled(N, FF);
+    return L * layer + I.tiled(RANK, N) + tiled_q6k_bytes(I.nvocab, N);
 }
 const float* Drafter::selector_rows() const {
     return p_->hsel + RANK;
@@ -774,13 +784,13 @@ const float* Drafter::selector_rows() const {
 void Drafter::Impl::record_context(int n, int sl) {
     const int32_t* meta = this->meta + 4 * sl;
     quantize_act(ctx_in, n, NTAP * N, qt, ds);
-    mmv_q8(fc, N, NTAP * N, qt, fcy, ds);
+    mv(fc, N, NTAP * N, qt, fcy);
     k_rms<<<n, 256, 0, ds>>>(fcy, hidden_norm, cxn);
     quantize_act(cxn, n, N, qa, ds);
     for (int l = 0; l < L; ++l) {
         const Layer& y = Ls[l];
         // the k and v rows of the stacked q/k/v matrix: tiles NH * HD / 8 onward
-        mmv_q8(y.qkv + tiled_q8_bytes(NH * HD, N), 2 * NKV * HD, N, qa, kvy, ds);
+        mv(y.qkv + tiled(NH * HD, N), 2 * NKV * HD, N, qa, kvy);
         k_ring<<<dim3(n, NKV), HD, 0, ds>>>(kvy, y.kn, meta, y.rk[sl], y.rv[sl]);
     }
     check("context");
@@ -798,9 +808,9 @@ void Drafter::Impl::quant(const float* x, int R, int K, bool swiglu) {
 }
 void Drafter::Impl::mm(const uint8_t* W, int rows, int K, int R, float* y) {
     if (R > MAXR)
-        mmv_q8_pair(W, rows, K, qa, qb, y, y + (int64_t)MAXR * rows, ds);
+        (nl ? mmv_iq4nl_pair : mmv_q8_pair)(W, rows, K, qa, qb, y, y + (int64_t)MAXR * rows, ds);
     else
-        mmv_q8(W, rows, K, qa, y, ds);
+        mv(W, rows, K, qa, y);
 }
 
 // a draft of G groups (one session's block each): the blocks' rows together through every layer, the head and top 16

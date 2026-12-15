@@ -42,11 +42,13 @@ Df2Pack::Df2Pack(const std::string& path) {
             if (!ls || t.rows < 1 || t.cols < 1 || data_start_ + t.offset + t.bytes > size_)
                 throw std::runtime_error("df2pack: bad tensor line: " + line);
             const uint64_t n = (uint64_t)t.rows * t.cols;
-            const uint64_t want = t.dtype == "q8_0"   ? n / 32 * 34
-                                  : t.dtype == "f32"  ? n * 4
-                                  : t.dtype == "bf16" ? n * 2
-                                                      : 0;
-            if (want == 0 || want != t.bytes || (t.dtype == "q8_0" && t.cols % 32 != 0))
+            const bool blocks = t.dtype == "q8_0" || t.dtype == "iq4_nl";
+            const uint64_t want = t.dtype == "q8_0"     ? n / 32 * 34
+                                  : t.dtype == "iq4_nl" ? n / 32 * 18
+                                  : t.dtype == "f32"    ? n * 4
+                                  : t.dtype == "bf16"   ? n * 2
+                                                        : 0;
+            if (want == 0 || want != t.bytes || (blocks && t.cols % 32 != 0))
                 throw std::runtime_error("df2pack: unexpected type or size for " + t.name);
             index_[t.name] = tensors_.size();
             tensors_.push_back(t);
