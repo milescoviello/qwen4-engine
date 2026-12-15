@@ -89,7 +89,9 @@ the prompt only up to where it went round such a loop (a loop left in the contex
 filler word is capped too: once the reply's last 64 reasoning tokens hold two of the vocabulary's "hmm" tokens, they
 are no candidates (filler spirals, "Hmm — hmm, hmm.", grow the same way: about 0.5% of reasoning words at a
 conversation's start, 15 to 30% late in the ones that spiral); drafts are checked against that p, so the output still follows it exactly. Drafter weights never
-change the output (every token is checked by the target), so the drafter may be stored in any precision. It was trained against the base model; `train/` fine-tunes it on this target's own
+change the output (every token is checked by the target), so the drafter may be stored in any precision: a pack's
+matrices are each Q8_0 or IQ4_NL (`train/pack_iq4nl.py`; the MLP's alone in IQ4_NL keeps the drafts kept as often and
+reads a third fewer bytes). It was trained against the base model; `train/` fine-tunes it on this target's own
 greedy continuations (block cross-entropy over the draft vocabulary plus the selector's over its 16 candidates).
 
 ## Byte budget per verify round (code prompt, measured on Strata 12-08)
