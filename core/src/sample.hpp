@@ -174,8 +174,10 @@ inline std::vector<uint8_t> line_breaks(const std::vector<std::string>& tokens) 
 // Filler spirals ("Hmm — hmm, hmm. Hmm — hmm."): a filler word between thoughts that grows as the reasoning kept in
 // the conversation primes more of it (on real agent sessions about 0.5% of reasoning words at a conversation's start,
 // 15 to 30% late in the ones that spiral). Under the guard, once the reply's own reasoning holds kFillerMax filler
-// tokens in its last kFillerWindow, they are no candidates.
-constexpr int kFillerWindow = 64, kFillerMax = 2;
+// tokens in its last kFillerWindow, they are no candidates. Sound reasoning holds at most 3 in any 64 tokens (the hard
+// benchmark's replies without the cap); a cap at 2 fired inside it and cost answers (27 of 52 solved against 32
+// without it), while the spirals reach 4 to 30.
+constexpr int kFillerWindow = 64, kFillerMax = 4;
 inline bool filler_full(const std::vector<int32_t>& text, const int32_t* filler, int nf) {
     const int n = (int)text.size();
     int start = n;

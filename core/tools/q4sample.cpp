@@ -124,8 +124,9 @@ bool loop_close(bool perturb) {
     return ok;
 }
 
-// a filler spiral is capped: with two filler tokens in the reply's last 64, a third is no candidate; one there, or an
-// earlier reply's (before its seal), leaves it be; with only filler candidates, they stay
+// a filler spiral is capped: with four filler tokens in the reply's last 64, a fifth is no candidate; three there (as
+// sound reasoning has at most), or an earlier reply's (before its seal), leave it be; with only filler candidates, they
+// stay
 bool filler_cap(bool perturb) {
     const int32_t F[2] = {700, 701};
     const auto dist = [&](const std::vector<int32_t>& text, const int32_t* ids) {
@@ -135,8 +136,8 @@ bool filler_cap(bool perturb) {
     };
     std::vector<int32_t> spiral, once;
     for (int k = 0; k < 100; ++k) spiral.push_back(1000 + k), once.push_back(1000 + k);
-    spiral[90] = 700, spiral[70] = 701;
-    once[90] = 700, once[20] = 701;
+    spiral[90] = 700, spiral[80] = 701, spiral[70] = 700, spiral[60] = 701;  // four in the last 64
+    once[90] = 700, once[80] = 701, once[70] = 700, once[20] = 701;          // three in the last 64
     std::vector<int32_t> earlier = spiral;
     earlier.push_back(-1);
     for (int k = 0; k < 30; ++k) earlier.push_back(2000 + k);
@@ -144,8 +145,8 @@ bool filler_cap(bool perturb) {
     const double ps = dist(spiral, mixed).of(700), po = dist(once, mixed).of(700), pe = dist(earlier, mixed).of(700);
     const double pf = dist(spiral, only).of(700) + dist(spiral, only).of(701);
     const bool ok = ps == 0.0 && po > 0.9 && pe > 0.9 && pf > 0.99;
-    std::printf("%-28s spiral %.3f, one %.3f, earlier reply %.3f, only filler %.3f  %s\n", "filler cap", ps, po, pe, pf,
-                ok ? "ok" : "FAIL");
+    std::printf("%-28s spiral %.3f, three %.3f, earlier reply %.3f, only filler %.3f  %s\n", "filler cap", ps, po, pe,
+                pf, ok ? "ok" : "FAIL");
     return ok;
 }
 
