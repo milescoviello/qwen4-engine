@@ -37,7 +37,8 @@ rules for working here.
   conversation replaces it); a
   prompt past its fair share while the others hold
   theirs gets the API's prompt-too-long error, so the client compacts), `Q4_VRAM_CELLS` and `Q4_VRAM_FREE_MIB` (VRAM
-  left free once loaded, 500: fewer VRAM cells if needed) and `Q4_LOOP_GUARD` (1: sampled reasoning is kept from
+  left free once loaded, 500: fewer VRAM cells if needed), `Q4_STAGE_CACHE` (host K/V pools each session keeps in VRAM
+  per attention layer for the next step, a power of 2, about 2.3 KB a pool; 0, the default, none) and `Q4_LOOP_GUARD` (1: sampled reasoning is kept from
   repeating itself or an earlier reply's reasoning, a stuck one ended, its filler words capped, and earlier replies'
   looped reasoning cut from the prompt: a sampling change off by default; DESIGN.md) set it up. Its control panel is at `/`: a live console (decode and prompt
   reading speed, how busy each expert is, VRAM, sessions, recent requests with counts only, totals, the log) and a chat
