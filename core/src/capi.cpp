@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "df2.hpp"
@@ -87,6 +88,7 @@ struct q4_engine {
     q4::Engine e;
     std::unique_ptr<q4::Drafter> d;
     std::vector<Session> ses;
+    std::vector<uint8_t> brk;  // the tokens that end a line or a sentence (the loop guard's stuck check)
     int max_ctx, ntap;
 
     static q4::EngineOptions opts(const q4_options& o) {
@@ -104,6 +106,10 @@ struct q4_engine {
         return eo;
     }
     explicit q4_engine(const q4_options& o) : f(o.model), e(opts(o)), ses(o.sessions), max_ctx(o.max_ctx) {
+        const auto tokens = f.meta().find("tokenizer.ggml.tokens");
+        if (tokens == f.meta().end() || !std::holds_alternative<std::vector<std::string>>(tokens->second))
+            throw std::runtime_error("q4_open: the model has no tokenizer.ggml.tokens");
+        brk = q4::line_breaks(std::get<std::vector<std::string>>(tokens->second));
         const q4::DeviceTable emb = e.token_embedding();
         d = std::make_unique<q4::Drafter>(
             o.drafter, q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, o.draft_vocab}, o.sessions);
@@ -323,7 +329,7 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             std::vector<int32_t> tx;
             if (se.reasoning) tx = q4::loop_text(se.look.tokens(), se.reply_from, s[i].think_begin, s[i].think_end);
             const auto row = [&](int r) {
-                const bool stuck = se.reasoning && s[i].think_end >= 0 && q4::loop_stuck(tx);
+                const bool stuck = se.reasoning && s[i].think_end >= 0 && q4::loop_stuck(tx, E->brk);
                 se.closed = se.closed || stuck;
                 return dist(v + (base + r) * TOPN, id + (base + r) * TOPN, s[i], se.reasoning ? &tx : nullptr, stuck);
             };

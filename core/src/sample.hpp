@@ -3,8 +3,10 @@
 // rejection is drawn from max(0, p - q) (speculative sampling). Either way each token follows p exactly.
 #pragma once
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace q4 {
@@ -55,17 +57,32 @@ inline int32_t draw(const Dist& d, Rng& r, int32_t without = -1) {
 
 // The loop guard on a reply's reasoning (DRY-style): the logit of a candidate that would make the text's end repeat an
 // earlier stretch of it, already kLoopFree tokens or more long, drops by 0.8 1.75^(len - kLoopFree), before the top-k
-// and top-p cut (a loop the model is sure of leaves no other candidate after the cut). A path or a name said again
-// passes; a cycle the reasoning keeps going round is broken by its third turn.
+// and top-p cut (a loop the model is sure of leaves no other candidate after the cut), when the stretch is in an
+// earlier reply's reasoning (an agent that copies its last turn's reasoning runs the same command over and over) or
+// when the reply has said it twice in a row and kLoopFree tokens of a third (a cycle, or a run of one token).
+// Said once more, a line, a number or a block of code passes: on hard math, code and long-context questions sound
+// reasoning restates what it checks, a third of real agent reasoning blocks hold such a repeat, and holding them back
+// cost answers.
 constexpr int kLoopFree = 12, kLoopMax = 64;
 constexpr size_t kLoopWindow = 8192;  // the reasoning's last tokens the guard looks back over
+// the reply's last 2 d + kLoopFree tokens (all after `start`) go round one stretch of d: twice, and kLoopFree tokens on
+// (a line said twice and the next starting the same way is no cycle yet)
+inline bool loop_cycle(const std::vector<int32_t>& text, int start, int d) {
+    const int n = (int)text.size();
+    if (n - 2 * d - kLoopFree < start) return false;
+    for (int j = 1; j <= d + kLoopFree; ++j)
+        if (text[n - j] != text[n - j - d]) return false;
+    return true;
+}
 inline void loop_penalties(const int32_t* ids, int k, const std::vector<int32_t>& text, float* pen) {
     const int n = (int)text.size();
     std::fill(pen, pen + k, 0.0f);
+    int start = n;  // the reply's own reasoning: after the last seal of an earlier reply's
+    while (start > 0 && text[start - 1] != -1) --start;
     for (int i = n - 1; i >= kLoopFree; --i) {
         int m = 0;
         while (m < kLoopMax && i - 1 - m >= 0 && text[i - 1 - m] == text[n - 1 - m]) ++m;
-        if (m < kLoopFree) continue;
+        if (m < kLoopFree || (i > start && (n - i < kLoopFree || !loop_cycle(text, start, n - i)))) continue;
         const float p = 0.8f * std::pow(1.75f, (float)(m - kLoopFree));
         for (int j = 0; j < k; ++j)
             if (ids[j] == text[i]) pen[j] = std::max(pen[j], p);
@@ -95,21 +112,63 @@ inline std::vector<int32_t> loop_text(const std::vector<int32_t>& h, size_t from
 
 // A reasoning stuck in a loop that keeps rephrasing a few words ("Let me do it. OK. Calling.", which the penalties
 // above cannot break: no long stretch repeats exactly): the reply's last kStuckWindow tokens hold fewer than
-// kStuckDistinct distinct tokens, and so did the window kStuckHold tokens before. On real agent reasoning a healthy
-// window holds 70 to 190 distinct tokens of 256, code and lists included; the loops, mostly an agent narrating a tool
-// call it never makes, under 40.
-constexpr int kStuckWindow = 256, kStuckDistinct = 40, kStuckHold = 64;
-inline bool loop_stuck(const std::vector<int32_t>& text) {
+// kStuckDistinct distinct tokens, at least half of them end a kStuckGram-token phrase said earlier in the window, and
+// at least kStuckSaid of them are in sentences or lines (ending at a `brk` token: brk[id] nonzero) said whole earlier
+// in it; and so did the window kStuckHold tokens before. On real agent reasoning a healthy window holds 70 to 190
+// distinct tokens of 256; the loops, mostly an agent narrating a tool call it never makes, under 40, saying the same
+// short sentences again and again. Working with numbers and writing code also use few distinct tokens and repeat short
+// phrases, but their lines change (a table's counter, a carry's limb): those closed sound reasoning.
+constexpr int kStuckWindow = 256, kStuckDistinct = 40, kStuckHold = 64, kStuckGram = 4, kStuckSaid = 64;
+inline bool loop_stuck(const std::vector<int32_t>& text, const std::vector<uint8_t>& brk) {
     const int n = (int)text.size();
     int start = n;  // the reply's own reasoning: after the last seal of an earlier reply's
     while (start > 0 && text[start - 1] != -1) --start;
     if (n - start < kStuckWindow + kStuckHold) return false;
-    const auto distinct = [&](int end) {
-        std::vector<int32_t> w(text.begin() + end - kStuckWindow, text.begin() + end);
-        std::sort(w.begin(), w.end());
-        return (int)(std::unique(w.begin(), w.end()) - w.begin());
+    const auto hash = [&](int b, int e) {
+        uint64_t h = 1469598103934665603ull;
+        for (int k = b; k < e; ++k) h = (h ^ (uint32_t)text[k]) * 1099511628211ull;
+        return h ^ (uint64_t)(e - b) << 56;
     };
-    return distinct(n) < kStuckDistinct && distinct(n - kStuckHold) < kStuckDistinct;
+    const auto stuck = [&](int end) {
+        const int b = end - kStuckWindow;
+        std::vector<int32_t> w(text.begin() + b, text.begin() + end);
+        std::sort(w.begin(), w.end());
+        if (std::unique(w.begin(), w.end()) - w.begin() >= kStuckDistinct) return false;
+        std::vector<uint64_t> seen;
+        int again = 0;
+        for (int i = b + kStuckGram - 1; i < end; ++i) {
+            const uint64_t h = hash(i - kStuckGram + 1, i + 1);
+            again += std::find(seen.begin(), seen.end(), h) != seen.end();
+            seen.push_back(h);
+        }
+        if (2 * again < kStuckWindow) return false;
+        seen.clear();
+        int said = 0;
+        for (int i = b, s0 = b; i < end; ++i) {
+            const int32_t t = text[i];
+            if (t < 0 || (size_t)t >= brk.size() || brk[t] == 0) continue;
+            const uint64_t h = hash(s0, i + 1);
+            if (std::find(seen.begin(), seen.end(), h) != seen.end()) said += i + 1 - s0;
+            seen.push_back(h);
+            s0 = i + 1;
+        }
+        return said >= kStuckSaid;
+    };
+    return stuck(n) && stuck(n - kStuckHold);
+}
+
+/// Per vocabulary id, nonzero for a token that ends a line or a sentence (loop_stuck's `brk`): its text holds a
+/// newline, or ends with '.', '!' or '?' and has no letter or digit. Byte-level BPE texts ('\xC4\x8A' is the newline).
+inline std::vector<uint8_t> line_breaks(const std::vector<std::string>& tokens) {
+    std::vector<uint8_t> brk(tokens.size(), 0);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const std::string& s = tokens[i];
+        bool alnum = false;
+        for (const char ch : s) alnum = alnum || std::isalnum((unsigned char)ch);
+        const char last = s.empty() ? 0 : s.back();
+        brk[i] = s.find("\xC4\x8A") != std::string::npos || (!alnum && (last == '.' || last == '!' || last == '?'));
+    }
+    return brk;
 }
 
 // Filler spirals ("Hmm — hmm, hmm. Hmm — hmm."): a filler word between thoughts that grows as the reasoning kept in

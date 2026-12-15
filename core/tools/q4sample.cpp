@@ -1,10 +1,12 @@
 // q4sample: drafted tokens must follow the target's distribution p exactly. For pairs of a target p and a drafter q
 // (near, far, partly outside p, p a single token), draws a draft from q (or fixes it), verifies it, and compares the
 // tokens out with p by a chi-square test; Q4_PERTURB verifies with a q other than the one drawn from, which must fail.
-// The loop guard must cut a candidate that goes on round a cycle or a run and leave one that says a phrase again, and
-// drop a filler word past two in the reply's last 64 reasoning tokens; Q4_PERTURB skips both, which must fail.
+// The loop guard must cut a candidate that goes on into a cycle's third turn, a run, or an earlier reply's reasoning,
+// and leave one that says a phrase, a stretch or a block again (once more, or straight after itself); it must drop a
+// filler word past two in the reply's last 64 reasoning tokens; Q4_PERTURB skips both, which must fail.
 //   q4sample
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -46,10 +48,16 @@ bool loop_guard(bool perturb) {
         const q4::Dist d = q4::top_dist(v, id, 3, 1.0f, 20, 0.95f, perturb ? nullptr : &text, -1);
         return d.of(on);
     };
-    std::vector<int32_t> cycle, phrase, run(30, 5);
-    for (int k = 0; k < 2 * 20 + 5; ++k) cycle.push_back(10 + k % 20);  // a 20-token cycle, twice and on
+    std::vector<int32_t> cycle, phrase, run(40, 5), again, twice, listed;
+    for (int k = 0; k < 2 * 20 + 15; ++k) cycle.push_back(10 + k % 20);  // a 20-token cycle, twice and 15 on
     for (int k = 0; k < 40; ++k) phrase.push_back(k < 6 || k >= 34 ? 50 + k % 6 : 200 + k);  // a 6-token phrase again
-    const double pc = after(cycle, 15), pp = after(phrase, 50), pr = after(run, 5);
+    // a 20-token stretch said again after 30 other tokens, and straight after itself (a line checked, code rewritten)
+    for (int k = 0; k < 20 + 30 + 15; ++k) again.push_back(k < 20 ? 100 + k : k < 50 ? 600 + k : 100 + k - 50);
+    for (int k = 0; k < 20 + 15; ++k) twice.push_back(100 + k % 20);
+    // a listed line said twice (the text has it twice), then the next line, which starts the same way
+    for (int k = 0; k < 20 + 20 + 4; ++k) listed.push_back(100 + k % 20);
+    const double pc = after(cycle, 25), pp = after(phrase, 50), pr = after(run, 5), pg = after(again, 115),
+                 pt = after(twice, 115), pl = after(listed, 104);
     // an earlier reply's reasoning copied: in the history <think> A </think>, tool output O, <think>, then the reply
     // goes on with A's first 20 tokens; a reply quoting 20 tokens of O is not held back
     constexpr int32_t B = 900, E = 901;
@@ -62,38 +70,57 @@ bool loop_guard(bool perturb) {
     std::vector<int32_t> copied = h, quoted = h;
     for (int k = 0; k < 20; ++k) copied.push_back(300 + k), quoted.push_back(400 + k);
     const double pa = after(q4::loop_text(copied, from, B, E), 320), po = after(q4::loop_text(quoted, from, B, E), 420);
-    const bool ok = pc < 0.005 && pp == 1.0 && pr < 0.005 && pa < 0.005 && po == 1.0;
-    std::printf("%-28s cycle %.2e, phrase %.3f, run %.2e, earlier reasoning %.2e, tool output %.3f  %s\n", "loop guard",
-                pc, pp, pr, pa, po, ok ? "ok" : "FAIL");
+    const bool ok =
+        pc < 0.005 && pp == 1.0 && pr < 0.005 && pa < 0.005 && po == 1.0 && pg == 1.0 && pt == 1.0 && pl == 1.0;
+    std::printf(
+        "%-28s cycle %.2e, phrase %.3f, run %.2e, earlier reasoning %.2e, tool output %.3f, stretch again %.3f, "
+        "twice %.3f, a line twice and the next %.3f  %s\n",
+        "loop guard", pc, pp, pr, pa, po, pg, pt, pl, ok ? "ok" : "FAIL");
     return ok;
 }
 
-// a stuck reasoning ends: 400 tokens rephrasing 12 words (in a varying order) close the reasoning at once; a healthy
-// one (300 different tokens), code-like text (60 different tokens over and over) and a stuck earlier reply's reasoning
-// followed by a short healthy reply do not
+// a stuck reasoning ends: 400 tokens cycling through a few short sentences in a varying order close the reasoning at
+// once; a healthy one (300 different tokens), code-like text (60 different tokens over and over), working with numbers
+// (14 different tokens, few phrases again), a table (few tokens, its phrases again, each line new) and a stuck earlier
+// reply's reasoning followed by a short healthy reply do not
 bool loop_close(bool perturb) {
-    constexpr int32_t E = 901;
+    constexpr int32_t E = 901, NL = 1;  // NL ends a line or a sentence
+    std::vector<uint8_t> brk(4000, 0);
+    brk[NL] = 1;
     const auto closes = [&](const std::vector<int32_t>& text) {
         const float v[2] = {10.0f, 1.0f};
         const int32_t id[2] = {500, 501};
-        const bool stuck = !perturb && q4::loop_stuck(text);
+        const bool stuck = !perturb && q4::loop_stuck(text, brk);
         return q4::top_dist(v, id, 2, 1.0f, 20, 0.95f, &text, stuck ? E : -1).of(E) == 1.0;
     };
     q4::Rng r;
     r.seed(7);
-    std::vector<int32_t> stuck, healthy, code, earlier;
+    std::vector<int32_t> stuck, healthy, code, numbers, table, earlier;
+    const std::vector<std::vector<int32_t>> phrases = {
+        {10, 11, 12, 13, NL}, {14, 11, 12, 15, 16, NL}, {17, 18, 12, 13, 19, NL}};
+    while (stuck.size() < 400) {
+        const auto& p = phrases[(size_t)(r.uniform() * 3)];
+        stuck.insert(stuck.end(), p.begin(), p.end());
+    }
     for (int k = 0; k < 400; ++k) {
-        stuck.push_back(10 + (int32_t)(r.uniform() * 12));
         healthy.push_back(1000 + (int32_t)(r.uniform() * 300));
         code.push_back(2000 + (int32_t)(r.uniform() * 60));
+        numbers.push_back(3000 + (int32_t)(r.uniform() * 14));
+    }
+    // a table: "k=<counter>: <value> sq <value>, mu=<sign> -> <value>" a line, the counter going up, few values
+    for (int k = 10; table.size() < 400; ++k) {
+        const int32_t v = 3000 + (int32_t)(r.uniform() * 3);
+        const std::vector<int32_t> line = {20, 3000 + k / 10, 3000 + k % 10, 21, v, 22, v, 23, 24, 25, v, NL};
+        table.insert(table.end(), line.begin(), line.end());
     }
     earlier = stuck;
     earlier.push_back(-1);
     earlier.insert(earlier.end(), healthy.begin(), healthy.begin() + 200);
-    const bool s = closes(stuck), h = closes(healthy), c = closes(code), e = closes(earlier);
-    const bool ok = s && !h && !c && !e;
-    std::printf("%-28s stuck %d, healthy %d, code %d, after an earlier stuck reply %d  %s\n", "loop close", s, h, c, e,
-                ok ? "ok" : "FAIL");
+    const bool s = closes(stuck), h = closes(healthy), c = closes(code), m = closes(numbers), t = closes(table),
+               e = closes(earlier);
+    const bool ok = s && !h && !c && !m && !t && !e;
+    std::printf("%-28s stuck %d, healthy %d, code %d, numbers %d, table %d, after an earlier stuck reply %d  %s\n",
+                "loop close", s, h, c, m, t, e, ok ? "ok" : "FAIL");
     return ok;
 }
 
