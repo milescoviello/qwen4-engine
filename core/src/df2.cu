@@ -470,13 +470,22 @@ struct Drafter::Impl {
     const uint8_t* embd;
     int embd_type;
     uint64_t embd_rb;
+    // a tiled matrix and its format (q8_0, or iq4_nl: pack_iq4nl.py; the drafter's precision, which its drafts' kept
+    // rate may feel but the output does not, the target checking every draft)
+    struct Mat {
+        uint8_t* w = nullptr;
+        bool nl = false;
+        int64_t rows = 0;
+        int K = 0;
+    };
     struct Layer {
-        uint8_t *akp, *mkp, *qkv, *o, *gu, *down;
+        Mat akp, mkp, qkv, o, gu, down;
         float *in_ln, *post_ln, *qn, *kn, *abase, *mbase;
         float *rk[MAXS] = {}, *rv[MAXS] = {};  // each open session's K/V ring
     };
     Layer Ls[L];
-    uint8_t *fc, *hp, *head;
+    Mat fc, hp;
+    uint8_t* head;
     float *hidden_norm, *norm;
     __nv_bfloat16 *pred, *succ;
     int32_t* vocab;
@@ -512,7 +521,7 @@ struct Drafter::Impl {
     void record_draft(int G);
     // y[r][o] = W[o] . x[r] for the R rows of x quantized by quant (in halves of MAXR rows)
     void quant(const float* x, int R, int K, bool swiglu = false);
-    void mm(const uint8_t* W, int rows, int K, int R, float* y);
+    void mm(const Mat& W, int rows, int K, int R, float* y);
     // runs `g` on the drafter's stream after the caller's stream reaches here, with session sl's meta from h_meta (and
     // n rows of taps copied in first when given), or with the draft groups when sl < 0; then the caller's stream waits
     // for it
@@ -564,32 +573,34 @@ struct Drafter::Impl {
         ck(cudaMemcpy(d, pack.data(t), t.bytes, cudaMemcpyHostToDevice), name.c_str());
         return d;
     }
-    // the pack's matrices are all q8_0 or all iq4_nl (pack_iq4nl.py): the drafter's precision, which its drafts' kept
-    // rate may feel but the output does not (the target checks every draft)
-    bool nl = false;
-    uint64_t tiled(int64_t rows, int K) const { return nl ? tiled_iq4nl_bytes(rows, K) : tiled_q8_bytes(rows, K); }
-    void mv(const uint8_t* W, int rows, int K, const QAct& a, float* y) {
+    static uint64_t tiled(int64_t rows, int K, bool nl) {
+        return nl ? tiled_iq4nl_bytes(rows, K) : tiled_q8_bytes(rows, K);
+    }
+    static uint64_t bytes(const Mat& m) { return tiled(m.rows, m.K, m.nl); }
+    void mv(const uint8_t* W, bool nl, int rows, int K, const QAct& a, float* y) {
         (nl ? mmv_iq4nl : mmv_q8)(W, rows, K, a, y, ds);
     }
-    // matrices stacked by rows (the same K), tiled for the pack's format
-    uint8_t* mat(const std::vector<std::string>& names, int K) {
+    // matrices stacked by rows (the same K and format), tiled
+    Mat mat(const std::vector<std::string>& names, int K) {
         std::vector<uint8_t> raw;
-        int64_t rows = 0;
+        Mat m;
+        m.K = K;
+        m.nl = pack.need(names[0]).dtype == "iq4_nl";
         for (const auto& name : names) {
             const Df2Tensor& t = pack.need(name);
-            if (t.dtype != (nl ? "iq4_nl" : "q8_0") || t.cols != K)
+            if (t.dtype != (m.nl ? "iq4_nl" : "q8_0") || t.cols != K)
                 throw std::runtime_error("drafter: unexpected " + name);
             raw.insert(raw.end(), pack.data(t), pack.data(t) + t.bytes);
-            rows += t.rows;
+            m.rows += t.rows;
         }
         uint8_t* r = nullptr;
         ck(cudaMalloc(&r, raw.size()), "upload");
-        uint8_t* w = dalloc<uint8_t>(tiled(rows, K));
+        m.w = dalloc<uint8_t>(bytes(m));
         ck(cudaMemcpy(r, raw.data(), raw.size(), cudaMemcpyHostToDevice), "upload");
-        (nl ? tile_iq4nl : tile_q8)(r, rows, K, w, nullptr);
+        (m.nl ? tile_iq4nl : tile_q8)(r, m.rows, K, m.w, nullptr);
         ck(cudaDeviceSynchronize(), "tile");
         cudaFree(r);
-        return w;
+        return m;
     }
 };
 
@@ -615,7 +626,6 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions)
     I.embd = tg.embd;
     I.embd_type = tg.embd_type;
     I.embd_rb = tg.embd_row_bytes;
-    I.nl = I.pack.need("fc.weight").dtype == "iq4_nl";
     I.fc = I.mat({"fc.weight"}, NTAP * N);
     I.hidden_norm = I.f32("hidden_norm.weight", N);
     I.norm = I.f32("norm.weight", N);
@@ -773,9 +783,10 @@ const int32_t* Drafter::candidate_tokens() const {
 }
 uint64_t Drafter::draft_bytes() const {
     const Impl& I = *p_;
-    const uint64_t layer =
-        I.tiled(CS, N) * 2 + I.tiled(QKV, N) + I.tiled(N, NH * HD) + I.tiled(2 * FF, N) + I.tiled(N, FF);
-    return L * layer + I.tiled(RANK, N) + tiled_q6k_bytes(I.nvocab, N);
+    uint64_t b = Impl::bytes(I.fc) + Impl::bytes(I.hp) + tiled_q6k_bytes(I.nvocab, N);
+    for (const auto& y : I.Ls)
+        for (const Impl::Mat* m : {&y.akp, &y.mkp, &y.qkv, &y.o, &y.gu, &y.down}) b += Impl::bytes(*m);
+    return b;
 }
 const float* Drafter::selector_rows() const {
     return p_->hsel + RANK;
@@ -784,13 +795,13 @@ const float* Drafter::selector_rows() const {
 void Drafter::Impl::record_context(int n, int sl) {
     const int32_t* meta = this->meta + 4 * sl;
     quantize_act(ctx_in, n, NTAP * N, qt, ds);
-    mv(fc, N, NTAP * N, qt, fcy);
+    mv(fc.w, fc.nl, N, NTAP * N, qt, fcy);
     k_rms<<<n, 256, 0, ds>>>(fcy, hidden_norm, cxn);
     quantize_act(cxn, n, N, qa, ds);
     for (int l = 0; l < L; ++l) {
         const Layer& y = Ls[l];
         // the k and v rows of the stacked q/k/v matrix: tiles NH * HD / 8 onward
-        mv(y.qkv + tiled(NH * HD, N), 2 * NKV * HD, N, qa, kvy);
+        mv(y.qkv.w + tiled(NH * HD, N, y.qkv.nl), y.qkv.nl, 2 * NKV * HD, N, qa, kvy);
         k_ring<<<dim3(n, NKV), HD, 0, ds>>>(kvy, y.kn, meta, y.rk[sl], y.rv[sl]);
     }
     check("context");
@@ -806,11 +817,11 @@ void Drafter::Impl::quant(const float* x, int R, int K, bool swiglu) {
             quantize_act(x + (int64_t)r * K, n, K, q, ds);
     }
 }
-void Drafter::Impl::mm(const uint8_t* W, int rows, int K, int R, float* y) {
+void Drafter::Impl::mm(const Mat& W, int rows, int K, int R, float* y) {
     if (R > MAXR)
-        (nl ? mmv_iq4nl_pair : mmv_q8_pair)(W, rows, K, qa, qb, y, y + (int64_t)MAXR * rows, ds);
+        (W.nl ? mmv_iq4nl_pair : mmv_q8_pair)(W.w, rows, K, qa, qb, y, y + (int64_t)MAXR * rows, ds);
     else
-        mv(W, rows, K, qa, y);
+        mv(W.w, W.nl, rows, K, qa, y);
 }
 
 // a draft of G groups (one session's block each): the blocks' rows together through every layer, the head and top 16

@@ -5,6 +5,7 @@ Trainable: fc, the norms, every layer's matrices and conv base kernels, the sele
 target): the token embedding rows and the output head rows of the draft vocabulary.
 """
 
+import re
 import struct
 
 import numpy as np
@@ -92,13 +93,14 @@ class Pack:
         q = blocks[:, 2:].copy().view(np.int8).astype(np.float32)
         return torch.from_numpy((d * q).reshape(rows, cols))
 
-    def to_iq4nl(self, path):
-        """A copy of this pack with every q8_0 matrix as iq4_nl (the drafter's weights in 4.5 bits instead of 8.5; its
-        drafts are checked by the target, so the output does not change)"""
+    def to_iq4nl(self, path, only=None):
+        """A copy of this pack with its q8_0 matrices (those whose name matches the regex `only`, if given) as iq4_nl
+        (the drafter's weights in 4.5 bits instead of 8.5; its drafts are checked by the target, so the output does
+        not change)"""
         out, meta = bytearray(), {}
         for name, (dtype, rows, cols, off, nbytes) in self.tensors.items():
             raw = np.asarray(self.data[self.start + off : self.start + off + nbytes])
-            if dtype == "q8_0":
+            if dtype == "q8_0" and (only is None or re.search(only, name)):
                 b = raw.reshape(-1, 34)
                 x = b[:, :2].copy().view(np.float16).astype(np.float32) * b[:, 2:].copy().view(np.int8)
                 blob, dtype = iq4nl_encode(x.reshape(rows, cols)), "iq4_nl"
