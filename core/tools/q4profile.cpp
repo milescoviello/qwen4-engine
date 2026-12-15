@@ -1,5 +1,5 @@
-// q4profile: each layer's routed experts counted over prompts (read in chunks, then greedy steps) and written as an
-// expert profile (place.hpp); prints each prompt's greedy tokens and the speed of its steps.
+// q4profile: each layer's experts routed in the greedy steps after each prompt (the prompt read in chunks) counted and
+// written as an expert profile (place.hpp); prints each prompt's greedy tokens and the speed of its steps.
 //   q4profile MODEL.gguf OUT_PROFILE IDS...
 // Q4_PROFILE_STEPS greedy steps after each prompt (256); Q4_EXPERT_VRAM_MIB and Q4_EXPERT_PROFILE place the experts.
 #include <cuda_runtime.h>
@@ -83,6 +83,23 @@ int main(int argc, char** argv) {
         std::printf("ids:");
         for (int32_t t : out) std::printf(" %d", t);
         std::printf("\n");
+    }
+    // the time of one step for several window sizes after 16 tokens of the last prompt (the round cost a draft policy
+    // weighs)
+    e.reset();
+    e.forward_device(prompts.back().data(), std::min<int>(16, (int)prompts.back().size()));
+    for (int T : {1, 2, 3, 4, 6, 8, 12, 16}) {
+        std::vector<double> ms;
+        for (int it = 0; it < 12; ++it) {
+            cudaDeviceSynchronize();
+            const auto t0 = std::chrono::steady_clock::now();
+            e.verify(prompts.back().data() + it, T);
+            cudaDeviceSynchronize();
+            ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            e.accept(1);
+        }
+        std::sort(ms.begin(), ms.end());
+        std::printf("window of %2d: %6.2f ms a step (median of 12)\n", T, ms[6]);
     }
     q4::write_profile(argv[2], e.expert_counts(), 40);
     return 0;

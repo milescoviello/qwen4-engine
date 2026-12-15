@@ -116,6 +116,7 @@ int main(int argc, char** argv) {
     const int n = argc > 3 ? std::atoi(argv[3]) : 32;
     q4::EngineOptions o;
     o.gguf = argv[1];
+    q4::expert_options_from_env(o);
     o.max_ctx = ((int)p.size() + n + 64 + 63) / 64 * 64;
     if (const char* v = std::getenv("Q4_VRAM_CELLS")) o.vram_cells = std::atoi(v);
     q4::Engine e(o);

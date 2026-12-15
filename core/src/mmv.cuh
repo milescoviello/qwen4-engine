@@ -17,14 +17,19 @@ struct QAct {
 
 /// Several matrices of one stacked tensor in one launch: slot s uses matrix ids[s] (s when null), slots at or past
 /// *count do nothing, and each slot's activations and outputs sit at the given strides (0 = shared). With `at` (a
-/// device table) matrix m's tiles start at at[m], in VRAM or in mapped host memory, instead of in W.
+/// device table) matrix m's tiles start at at[m], in VRAM or in mapped host memory, instead of in W. With `host` (a
+/// device flag per matrix: in host memory) the batch runs as two passes on two streams: kVramPass skips the host
+/// matrices, kHostPass streams only them with a small grid (fewer readers keep PCIe near its peak).
 struct MmvBatch {
     const int* ids = nullptr;
     const int* count = nullptr;
     uint64_t frag_stride = 0, scale_stride = 0;
     int64_t y_stride = 0;
     const uint8_t* const* at = nullptr;
+    const uint8_t* host = nullptr;
+    int pass = 0;
 };
+constexpr int kVramPass = 1, kHostPass = 2;
 
 /// Per slot: 2 planes x K/32 x 32 lanes x 16 B of fragments, K/32 x 8 float4 of scales.
 uint64_t qact_frag_bytes(int K);

@@ -160,8 +160,21 @@ fn run(srv: &Server) {
     );
     let (_, b) = srv.post("/v1/messages", &req);
     check("the same reply again", text_of(&b["content"]) == ta, String::new);
-    let cached = b["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-    check("read from the cache", cached + 1 >= used, || b["usage"].to_string());
+    // a prompt longer than its reply, sent twice: the second goes back to the session that read it (less to read and
+    // less cache written over than a fresh one) and reads it from the checkpoint at the last multiple of 16 before its
+    // end
+    let long = greedy(
+        &format!("{}\nHow many words are above?", "alpha beta gamma delta ".repeat(60)),
+        16,
+    );
+    let (_, l1) = srv.post("/v1/messages", &long);
+    let u = &l1["usage"];
+    let n_long = u["input_tokens"].as_u64().unwrap_or(0) + u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let (_, l2) = srv.post("/v1/messages", &long);
+    let cached = l2["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check("read from the cache", n_long > 16 && cached + 16 > n_long, || {
+        format!("{} of {n_long}", l2["usage"])
+    });
     let s = streamed_text(&stream(srv.port, &json_stream(&req), None).unwrap_or_else(|e| fail("stream", &e)));
     check("streamed equals not streamed", s == ta, String::new);
     let prompts = [

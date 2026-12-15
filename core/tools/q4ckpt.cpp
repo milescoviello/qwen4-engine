@@ -61,6 +61,7 @@ int main(int argc, char** argv) {
     const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
     q4::EngineOptions o;
     o.gguf = argv[1];
+    q4::expert_options_from_env(o);
     o.slots = 2;
     o.max_ctx = std::max(2048, ((int)prompt.size() + 3 * n + 64 + 63) / 64 * 64);
     q4::Engine e(o);

@@ -77,6 +77,14 @@ void op_store_kv(const float* k, const float* v, const QsaSessions& qs, const St
 
 /// Floats of the partials op_attention needs.
 uint64_t attn_part_floats();
+/// op_attention with each row's attention over its own pools alone (in a fixed order, so a row's result does not
+/// depend on the rows beside it), a quarter or so of the work of the window's union at long contexts; lists:
+/// attn_tok_ints() ints of scratch. Rounding as k_attn_part's, the cells' grouping its own. Cells in host memory are
+/// first copied, once for the window, into stage (attn_tok_stage_bytes(); the same bytes, so the same results).
+uint64_t attn_tok_ints();
+uint64_t attn_tok_stage_bytes();
+void op_attention_tok(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, float* part,
+                      int* lists, uint8_t* stage, float* out, cudaStream_t st);
 /// Each session's gated attention over its union: its token t at p = pos + t sees cell c of pool g when c <= p and t
 /// picked g or g is its own partial pool (p + 1) / 4.
 void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, float* part,

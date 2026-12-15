@@ -136,10 +136,40 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
   step, so a row's result never depends on the rows beside it (spec decoding and batching stay exact). NVFP4 K/V
   alone moves llama.cpp's own logits by KL 0.026 against its f16 cache (oracle/long.ids), which is what the engine's
   gate allows for. Past VRAM, each layer keeps a ring of the newest cells and reads older ones from pinned host memory.
+- Prompt attention a row at a time (`Q4_ATTN_TOK`): past 2048 positions a 16-token window's union holds about four
+  times the 513 groups any one of its tokens sees (2,161 on average over a 120K-token agent prompt), and the window
+  kernel multiplies every row against all of it. The per-row kernel first lists each row's own groups from the union
+  (its picks in group order, then its own partial group), then one block per (row, kv head, split) runs the same
+  dequantize and tensor-core steps over that list alone: the tile's 16 rows are the kv head's 8 query heads' high
+  parts and then their low parts, so one MMA covers both and the two halves are added. A row's chunks then depend on
+  its own picks only. With the window kernel, past 2048 positions a chunk also holds other rows' picks, which moves a
+  row's rounding with the rows beside it: drafted greedy decoding then differs from a token at a time (q4capi at 5,000
+  tokens) and two sessions decoded together differ from each alone (q4capi on oracle/long.ids). `Q4_ATTN_TOK=2` runs
+  decode steps the per-row way as well, which makes both the same again; `Q4_ATTN_TOK=1` prompts only. On a 4070 Ti a
+  120K-token agent prompt reads in 39.1 s instead of 45.4 (attention 11.7% of the GPU time instead of about a third);
+  a 16-row window over 65K cells takes 97 us instead of 419, a single row the same 20 us. Rows share most of their
+  picks, so cells in host memory (past a session's VRAM ring) are first copied once for the window, the union's
+  pools to a VRAM stage, and the rows read them from there: with a 4096-cell ring a 16-row window over 65K cells
+  takes 1.39 ms instead of 1.98 (the window kernel 3.07), and decode on a short session with most of its cells in host
+  memory runs about 3% faster.
 - Head: Q6_K GEMV over 248,320 rows for T tokens, fused argmax / sampling.
+- Experts in host memory, decode (`Q4_CPU_EXPERTS`): a step's host pass runs on CPU threads that read the tiled bytes
+  from pinned RAM (about 50 GB/s against PCIe's 20) while the GPU runs the VRAM pass. The CPU repeats the int8 kernel's
+  sums exactly: the same integer dots per 32-block (AVX-VNNI, the unsigned operand offset by 128 and corrected), the same
+  fused multiply-adds in the same order and warp split, so a row's result does not depend on where its expert ran. The
+  GPU hands a pass over through pinned memory: an export kernel (only the window's tokens' activations: a quarter of the
+  fragments at 4 tokens) and a sequence number the CPU watches, then a kernel that waits for the CPU's done number
+  (system-scope loads) before taking the outputs back; SiLU and the activations' quantization stay on the GPU.
 - Prompts: chunks of one session a layer at a time, 512 tokens or a tail of 128 to 448 (a multiple of 64; a chunk
-  reads most experts whatever its size, so shorter tails go in 16-token steps). The projections and experts run on
-  the fp16 tensor cores:
+  reads most experts whatever its size, so shorter tails go in 16-token steps). With experts in host memory, prompt
+  groups of up to `Q4_PREFILL_CHUNKS` chunks go a layer at a time together, each layer's host experts copied to VRAM
+  once for the group, so a group's last chunk can be any multiple of 16; a checkpoint can be taken inside a group (the
+  chunk holding it split there, each layer's recurrent state copied out after that chunk). A group's MoE runs over up
+  to four adjacent chunks at a time (their rows follow each other), so each expert's weights are read once for them
+  instead of once a chunk: on a 4070 Ti a 120K-token prompt reads in 35.7 s instead of 39.1 and an 11.5K-token one in
+  3.31 s instead of 3.63. Its scratch past the first chunk is lent to experts between groups like the group's buffers
+  (the two-level int8 experts were tried for these runs too: their per-32-block rescaling makes them 17% slower). The projections and
+  experts run on the fp16 tensor cores:
   weights dequantized to fp16 in registers, activations fp16, fp32 accumulation over all of K (the two-level int8
   path's per-32-block rescaling bound it), so the chunk equals 16-token steps up to rounding, held to KL against them
   and to the recall and refusal checks. The projections are a tiled GEMM (8 warps of weight tiles by 8 windows, the

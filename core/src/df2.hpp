@@ -19,7 +19,8 @@ struct DrafterTarget {
     int embd_type = 0;
     uint64_t embd_row_bytes = 0;
     const GgufFile* gguf = nullptr;
-    std::string vocab_file;  // int32 token ids: the head rows the drafter scores
+    std::string vocab_file;       // int32 token ids: the head rows the drafter scores
+    bool host_codebooks = false;  // the selector's codebooks (only gathered rows are read) in pinned host memory
 };
 
 /// How a draft's tokens are chosen: seed 0 the selector's best (greedy), else a draw from its scores' softmax at this
@@ -50,6 +51,11 @@ public:
     /// Rows [0, n) of taps ([row][tap][2048] floats, device) at positions pos0.. into each layer's K/V ring of
     /// session `slot`; n <= 16. Runs after the work queued on st so far, and st's later work waits for it.
     void context(const float* taps, int n, int pos0, cudaStream_t st, int slot = 0);
+    /// The context positions the drafter keeps (its attention window is 2048): a row's K/V depend on its taps alone,
+    /// so rows more than this before the last are overwritten unread.
+    static constexpr int kRing = 4096;
+    /// The context a draft attends: the positions in (s - kWindow, s) before its anchor s.
+    static constexpr int kWindow = 2048;
     /// The block after `anchor` (the session's newest target token, at position s), after the drafter's earlier work
     /// only: kDrafts tokens and the selector's probability of each.
     void draft(int anchor, int s, int slot = 0);

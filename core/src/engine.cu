@@ -8,6 +8,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 #include "engine.hpp"
 #include "gguf.hpp"
@@ -63,7 +64,28 @@ struct Engine::Impl {
         MoeWeights moe;
     };
     std::vector<Layer> L;
-    unsigned long long* counts = nullptr;  // [layer][256] routing counts with opt.count_experts
+    std::vector<uint64_t> last_counts;  // adapt_experts: the counts at its last call and each expert's decaying score
+    std::vector<double> score;
+    // VRAM only a prompt group uses (staging, the group's chunk buffers), lent between groups to copies of experts in
+    // host memory: a slot an expert each, and which (layer, expert) holds it
+    struct Lent {
+        int l = -1, e = -1;
+    };
+    std::vector<uint8_t*> pool;
+    std::vector<Lent> lent;
+    // takes back every loan (the tables only: each expert's host copy stays), before a group writes over the slots
+    void revoke_loans() {
+        std::vector<char> touched(L.size(), 0);
+        for (Lent& x : lent) {
+            if (x.l < 0) continue;
+            moe_unloan(L[x.l].moe, x.e);
+            touched[x.l] = 1;
+            x = Lent{};
+        }
+        for (size_t l = 0; l < L.size(); ++l)
+            if (touched[l]) moe_commit(L[l].moe, st);
+    }
+    unsigned long long* counts = nullptr;  // [layer][256] decode windows' routing counts with opt.count_experts
     Weight embd, head, ohn, ohd, ohu;
     uint64_t embd_rb = 0;  // bytes per embedding row
     const TensorInfo* ple_table = nullptr;
@@ -79,6 +101,8 @@ struct Engine::Impl {
     BAct ba;
     float *bscratch, *res, *loinj, *mixed, *out, *gdo, *qg, *kk, *vv, *iqb, *ikb, *attn, *logits, *ple_e, *ple_k,
         *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gv, *ple_gvn, *ple_hist, *tapbuf, *apart, *amscr;
+    int* alist = nullptr;       // op_attention_tok's lists
+    uint8_t* astage = nullptr;  // and its copies of the cells in host memory
     int32_t *tok, *amax, *h_n, *h_amax;
     StepRows* rows;  // the step's rows on the device
     // pinned staging, two sets so a step never overwrites what the previous one is still copying
@@ -103,12 +127,23 @@ struct Engine::Impl {
     std::vector<int> host_cells;
     static constexpr int kHostStep = 1 << 16;  // cells (a whole number of 4 KB pages of K/V rows)
     uint8_t* kv_mem = nullptr;                 // the VRAM of every ring
-    // every QSA layer's K/V of each session: `cells` of them in VRAM (the newest), all of max_ctx in pinned host memory
-    // when that is fewer (reserved here, pinned by host_need)
+    // the VRAM ring of session sl when the first holds `cells`: a short session (aux_ctx) keeps at most kAuxRing, its
+    // side requests reading older cells from host memory
+    static constexpr int kAuxRing = 4096;
+    int ring_of(int sl, int cells) const {
+        return std::min(sl == 0 || opt.aux_ctx <= 0 ? cells : std::min(cells, kAuxRing), ctx_of(sl));
+    }
+    // every QSA layer's K/V of each session: its ring of them in VRAM (the newest), all of its cells in pinned host
+    // memory when the ring is shorter (reserved here, pinned by host_need)
     void alloc_kv(int cells) {
-        const bool host = cells < opt.max_ctx;
-        // a prompt chunk stores all its cells before its windows' attention reads them
-        if (host && cells < kChunk + 2 * MAXT) throw std::runtime_error("engine: VRAM cells under a prompt chunk");
+        bool host = false;
+        for (int sl = 0; sl < opt.slots; ++sl) {
+            const int ring = ring_of(sl, cells);
+            if (ring >= ctx_of(sl)) continue;
+            host = true;
+            // a prompt chunk stores all its cells before its windows' attention reads them
+            if (ring < kChunk + 2 * MAXT) throw std::runtime_error("engine: VRAM cells under a prompt chunk");
+        }
         if (host && host_cells.empty()) {
             int dev = 0, direct = 0;
             ck(cudaGetDevice(&dev), "device");
@@ -117,22 +152,24 @@ struct Engine::Impl {
             host_cells.assign(opt.slots, 0);
         }
         // one allocation for all of them: cudaMalloc rounds each up to whole 2 MiB pages
-        const int ring = host ? cells : opt.max_ctx;
-        const size_t half = (size_t)ring * AKV * qsa::KVROW;
+        const size_t rb = (size_t)AKV * qsa::KVROW;
         size_t n = 0;
-        for (const auto& l : L) n += l.recr ? 0 : 2 * opt.slots;
-        kv_mem = dalloc<uint8_t>(n * half);
+        for (const auto& l : L)
+            for (int sl = 0; sl < opt.slots && !l.recr; ++sl) n += 2 * (size_t)ring_of(sl, cells) * rb;
+        kv_mem = dalloc<uint8_t>(n);
         uint8_t* at = kv_mem;
         for (size_t il = 0; il < L.size(); ++il)
             for (int sl = 0; sl < opt.slots && !L[il].recr; ++sl) {
                 KvCache& c = qs[il].kv[sl];
+                const int ring = ring_of(sl, cells);
+                const size_t half = (size_t)ring * rb;
                 c.ring = ring;
                 c.k = at;
                 c.v = at + half;
                 at += 2 * half;
-                if (host && c.hk == nullptr) {
+                if (ring < ctx_of(sl) && c.hk == nullptr) {
                     // address space for every cell (the device reads them at their host addresses)
-                    const size_t bytes = (size_t)opt.max_ctx * AKV * qsa::KVROW;
+                    const size_t bytes = (size_t)opt.max_ctx * rb;
                     for (uint8_t** hp : {&c.hk, &c.hv}) {
                         void* h = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -142,17 +179,23 @@ struct Engine::Impl {
                 }
             }
     }
-    // every cell fits in VRAM: no host copies (their address space given back)
-    void drop_host_kv() {
+    // the sessions whose cells all fit their ring keep no host copies (their address space given back)
+    void drop_host_kv(int cells) {
         const size_t bytes = (size_t)opt.max_ctx * AKV * qsa::KVROW;
-        for (auto& q : qs)
-            for (int sl = 0; sl < opt.slots; ++sl)
+        bool any = false;
+        for (int sl = 0; sl < opt.slots; ++sl) {
+            if (ring_of(sl, cells) < ctx_of(sl)) {
+                any = true;
+                continue;
+            }
+            for (auto& q : qs)
                 for (uint8_t** hp : {&q.kv[sl].hk, &q.kv[sl].hv})
                     if (*hp != nullptr) {
                         munmap(*hp, bytes);
                         *hp = nullptr;
                     }
-        host_cells.clear();
+        }
+        if (!any) host_cells.clear();
     }
     void host_need(int sl, int cells) {
         if (host_cells.empty() || cells <= host_cells[sl]) return;
@@ -189,6 +232,37 @@ struct Engine::Impl {
             }
         v.emplace_back(ple_hist + (size_t)sl * 9 * HCD, (size_t)9 * HCD);
         return v;
+    }
+    // checkpoint (slot, id)'s pinned buffer: its own, a dropped one's, or a new one
+    float* ckpt_buf(int slot, int id) {
+        Checkpoint& c = ckpt[{slot, id}];
+        if (c.buf == nullptr && !spare_ckpt.empty()) {
+            c.buf = spare_ckpt.back();
+            spare_ckpt.pop_back();
+        } else if (c.buf == nullptr) {
+            size_t n = 0;
+            for (auto [p, k] : state_of(slot)) n += k;
+            ck(cudaMallocHost(&c.buf, n * sizeof(float)), "checkpoint");
+        }
+        return c.buf;
+    }
+    // layer il's pieces of state_of(sl) (and the PLE history with its layer) into a checkpoint's buffer as they stand
+    // after the chunk just read: the state at that chunk's end, as later chunks write only later cells
+    void snap_layer(int il, int sl, float* buf) {
+        const std::vector<std::pair<float*, size_t>> v = state_of(sl);
+        auto put = [&](size_t i, size_t at) {
+            ck(cudaMemcpyAsync(buf + at, v[i].first, v[i].second * sizeof(float), cudaMemcpyDeviceToHost, st),
+               "checkpoint");
+        };
+        size_t i = 0, at = 0;
+        for (int j = 0; j < il; ++j)
+            for (int p = L[j].recr ? 2 : 1; p > 0; --p) at += v[i++].second;
+        for (int p = L[il].recr ? 2 : 1; p > 0; --p, at += v[i++].second) put(i, at);
+        if (L[il].ple) {
+            size_t end = 0;
+            for (size_t j = 0; j + 1 < v.size(); ++j) end += v[j].second;
+            put(v.size() - 1, end);
+        }
     }
     void copy_state(int sl, float* buf, bool out) {
         size_t at = 0;
@@ -227,9 +301,40 @@ struct Engine::Impl {
     StepRows* rows_all = nullptr;
     HcChunkScratch hcc;
     MoeChunk mc;
-    cudaGraphExec_t chunk_graph[Engine::kChunk / 64 + 1] = {};  // by chunk size / 64
+    cudaGraphExec_t chunk_graph[Engine::kChunk / 16 + 1] = {};  // by chunk size / 16
+    // prompt groups (experts in host memory, opt.prefill_chunks > 1): the buffers that live across layers hold gcap
+    // chunks' tokens in a row (a group's chunks one after another, of any sizes; a lone chunk at the start) and a
+    // whole-chunk StepRows for each of up to gcap + kSplits chunks; the VRAM copy of a layer's host experts and the
+    // stream that brings it; the host side of two groups (one staged while the other runs)
+    static constexpr int kSplits = 8;  // snapshot points a group takes
+    struct ChunkBufs {
+        int32_t* tok;
+        StepRows *rows, *all;
+        uint8_t* ple_raw;
+        float *res, *mixed, *loinj, *moey, *ple, *tap;
+    } cb{};
+    int gcap = 1;
+    std::vector<int> gat = {0};  // the last group's chunk starts and end
+    uint8_t* staging = nullptr;
+    cudaStream_t copy_st = nullptr;
+    cudaEvent_t stage_free = nullptr, stage_ready = nullptr;
+    // a group's host side: its chunks' tokens and rows, and the PLE rows of all its tokens in order (from a thread
+    // started while the group before ran, when it holds pre_n tokens of session pre_sl from pre_pos)
+    struct GroupStage {
+        std::vector<ChunkStage> c;
+        uint8_t* ple = nullptr;
+        cudaEvent_t copied = nullptr;
+        std::thread pre;
+        int pre_sl = -1, pre_pos = -1, pre_n = 0;
+    } gstage[2];
+    int gsel = 0;
 
     explicit Impl(const EngineOptions& o) : f(o.gguf), opt(o) {}
+    ~Impl() {
+        for (GroupStage& g : gstage)
+            if (g.pre.joinable()) g.pre.join();
+    }
+    int ctx_of(int sl) const { return sl == 0 || opt.aux_ctx <= 0 ? opt.max_ctx : std::min(opt.aux_ctx, opt.max_ctx); }
 
     // the routed experts each layer keeps in VRAM; empty: all of them
     std::vector<ExpertRow> expert_homes() {
@@ -350,24 +455,12 @@ struct Engine::Impl {
     // its session; a token before the last end token reads as the end token, so only the end token's place among the
     // two matters. Every row's pages are requested before the first copy, so rows not in the page cache load together.
     void ple_rows(const StepRows& R, int T, uint8_t* raw) {
-        const uint8_t* table = f.data(*ple_table);
         const uint8_t* src[MAXT][16];
         for (int t = 0; t < T; ++t) {
             const std::vector<int32_t>& h = ses[R.rslot[t]].history;
             const int n = R.rpos[t] + 1;
-            const uint64_t e = (uint64_t)eos;
-            const uint64_t tk[3] = {(uint64_t)h[n - 1], n >= 2 ? (uint64_t)h[n - 2] : e,
-                                    n >= 3 && h[n - 2] != eos ? (uint64_t)h[n - 3] : e};
-            for (int ng = 2; ng <= 3; ++ng) {
-                uint64_t mixed_id = tk[0] * (uint64_t)ple_mult[0];
-                for (int p = 1; p < ng; ++p) mixed_id ^= tk[p] * (uint64_t)ple_mult[p];
-                for (int hh = 0; hh < 8; ++hh) {
-                    const int head = (ng - 2) * 8 + hh;
-                    const uint64_t row = mixed_id % (uint64_t)ple_vs[head] + (uint64_t)ple_off[head];
-                    src[t][head] = table + row * ple_rb;
-                    if (ple_slow > 0) f.will_need(src[t][head], ple_rb);
-                }
-            }
+            ple_srcs(h[n - 1], n >= 2 ? h[n - 2] : -1, n >= 3 ? h[n - 3] : -1, src[t]);
+            for (int head = 0; head < 16 && ple_slow > 0; ++head) f.will_need(src[t][head], ple_rb);
         }
         const auto t0 = std::chrono::steady_clock::now();
         for (int t = 0; t < T; ++t)
@@ -379,6 +472,53 @@ struct Engine::Impl {
             ple_slow = 64;
         else if (ple_slow > 0)
             --ple_slow;
+    }
+
+    // a token's 16 n-gram rows in the table, from it and the two tokens before it (-1: none)
+    void ple_srcs(int32_t t0, int32_t t1, int32_t t2, const uint8_t** src) const {
+        const uint8_t* table = f.data(*ple_table);
+        const uint64_t e = (uint64_t)eos;
+        const uint64_t tk[3] = {(uint64_t)t0, t1 >= 0 ? (uint64_t)t1 : e,
+                                t1 >= 0 && t2 >= 0 && t1 != eos ? (uint64_t)t2 : e};
+        for (int ng = 2; ng <= 3; ++ng) {
+            uint64_t mixed_id = tk[0] * (uint64_t)ple_mult[0];
+            for (int p = 1; p < ng; ++p) mixed_id ^= tk[p] * (uint64_t)ple_mult[p];
+            for (int hh = 0; hh < 8; ++hh) {
+                const int head = (ng - 2) * 8 + hh;
+                src[head] = table + (mixed_id % (uint64_t)ple_vs[head] + (uint64_t)ple_off[head]) * ple_rb;
+            }
+        }
+    }
+    // the n-gram rows of toks[2..n + 2) (toks[0..2): the two tokens before them, -1 for none) into raw in order. When
+    // the first rows waited on the disk (the table partly evicted), every other row is asked for before the copies,
+    // so the disk reads them together rather than a fault at a time.
+    void ple_flat(const int32_t* toks, int n, uint8_t* raw) const {
+        std::vector<const uint8_t*> src((size_t)n * 16);
+        for (int t = 0; t < n; ++t) ple_srcs(toks[t + 2], toks[t + 1], toks[t], &src[(size_t)t * 16]);
+        auto copy = [&](size_t a, size_t b) {
+            for (size_t i = a; i < b; ++i) std::memcpy(raw + i * ple_rb, src[i], ple_rb);
+        };
+        const size_t probe = std::min<size_t>(src.size(), 1024);
+        const auto t0 = std::chrono::steady_clock::now();
+        copy(0, probe);
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(2) * probe)
+            for (size_t i = probe; i < src.size(); ++i) f.will_need(src[i], ple_rb);
+        copy(probe, src.size());
+    }
+    // the PLE rows of the n tokens after session sl's position, gathered on a thread into the next group's stage
+    void prestage(int sl, const int32_t* tokens, int n) {
+        if (ple_table == nullptr || staging == nullptr) return;
+        GroupStage& gs = gstage[gsel];
+        if (gs.pre.joinable()) gs.pre.join();
+        n = std::min(n, gcap * kChunk);
+        const Session& se = ses[sl];
+        std::vector<int32_t> toks(n + 2);
+        toks[0] = se.position >= 2 ? se.history[se.position - 2] : -1;
+        toks[1] = se.position >= 1 ? se.history[se.position - 1] : -1;
+        std::copy(tokens, tokens + n, toks.begin() + 2);
+        ck(cudaEventSynchronize(gs.copied), "group staging");  // its last group's uploads are done
+        gs.pre_sl = sl, gs.pre_pos = se.position, gs.pre_n = n;
+        gs.pre = std::thread([this, &gs, toks = std::move(toks), n] { ple_flat(toks.data(), n, gs.ple); });
     }
 
     // window w of the chunk: the buffers the window ops read and write
@@ -439,7 +579,11 @@ struct Engine::Impl {
             const size_t t0 = (size_t)w * MAXT;
             op_pool_keys(ikb_c + t0 * ID, f32(l.ikn), qs[il], R, MAXT, st);
             op_qsa_select(iqb_c + t0 * IH * ID, qs[il], R, MAXT, slots, st);
-            op_attention(qg_c + t0 * AH * 2 * AD, qs[il], R, MAXT, slots, apart, attn_c + t0 * AH * AD, st);
+            if (opt.attn_tok > 0)
+                op_attention_tok(qg_c + t0 * AH * 2 * AD, qs[il], R, MAXT, slots, apart, alist, astage,
+                                 attn_c + t0 * AH * AD, st);
+            else
+                op_attention(qg_c + t0 * AH * 2 * AD, qs[il], R, MAXT, slots, apart, attn_c + t0 * AH * AD, st);
         }
         chunk_fp16(attn_c, AH * AD, C);
         chunk_apply(l.wo, proj_c, C);
@@ -447,82 +591,150 @@ struct Engine::Impl {
     // a full chunk of one session, a layer at a time: the mixes, projections, GDN and MoE over the whole chunk (each
     // weight read once), PLE and the QSA kernels a 16-token window at a time; the last window's head
     void chunk_body(int C) {
-        const int cw = C / MAXT;
         float *r0 = res, *m0 = mixed, *l0 = loinj, *p0 = ple_e;
         StepRows* s0 = rows;
-        const int ntap = (int)opt.taps.size();
+        chunk_begin(C);
+        for (int il = 0; il < (int)L.size(); ++il) {
+            chunk_pre(il, C);
+            moe_forward_chunk(L[il].moe, mixed_c, C, mc, moey_c, st);
+        }
+        chunk_end(C);
+        res = r0, mixed = m0, loinj = l0, ple_e = p0, rows = s0;
+    }
+    void chunk_begin(int C) {
         op_embed(embd.d, embd.type, embd_rb, tok_c, C, res_c, st);
         if (ple_table != nullptr) op_ple_rows(ple_raw_c, ple_rb, C, ple_c, st);
-        for (int il = 0; il < (int)L.size(); ++il) {
-            Layer& l = L[il];
-            if (il > 0) op_hc_combine(res_c, moey_c, loinj_c + LR, (int)L[il - 1].hcfdi.rows, C, st);
-            if (l.ple)
-                for (int w = 0; w < cw; ++w) {
-                    chunk_window(w);
-                    ple(l, MAXT);
-                }
-            hc_mix_chunk(res_c, f32(l.hcan), reinterpret_cast<const uint16_t*>(l.hcadi.d), (int)l.hcadi.rows,
-                         reinterpret_cast<const uint16_t*>(l.hcaup.d), C, hcc, loinj_c, mixed_c, st);
-            if (tap_slot[il] >= 0)
-                ck(cudaMemcpy2DAsync(tap_c + (size_t)tap_slot[il] * NE, ntap * NE * sizeof(float), mixed_c,
-                                     NE * sizeof(float), NE * sizeof(float), C, cudaMemcpyDeviceToDevice, st),
-                   "tap");
-            if (l.recr)
-                chunk_gdn(l, il, C);
-            else
-                chunk_qsa(l, il, C);
-            op_hc_combine(res_c, proj_c, loinj_c + LR, (int)l.hcadi.rows, C, st);
-            hc_mix_chunk(res_c, f32(l.hcfn), reinterpret_cast<const uint16_t*>(l.hcfdi.d), (int)l.hcfdi.rows,
-                         reinterpret_cast<const uint16_t*>(l.hcfup.d), C, hcc, loinj_c, mixed_c, st);
-            moe_forward_chunk(l.moe, mixed_c, C, mc, moey_c, st);
-            if (counts != nullptr) moe_count(mc.topk, C, counts + il * kExperts, st);
-        }
-        // the whole-chunk mixes leave each token's inject logits at a stride of the matrix's rows
+    }
+    // layer il of the chunk up to its MoE input (mixed_c)
+    void chunk_pre(int il, int C) {
+        const int cw = C / MAXT, ntap = (int)opt.taps.size();
+        Layer& l = L[il];
+        if (il > 0) op_hc_combine(res_c, moey_c, loinj_c + LR, (int)L[il - 1].hcfdi.rows, C, st);
+        if (l.ple)
+            for (int w = 0; w < cw; ++w) {
+                chunk_window(w);
+                ple(l, MAXT);
+            }
+        hc_mix_chunk(res_c, f32(l.hcan), reinterpret_cast<const uint16_t*>(l.hcadi.d), (int)l.hcadi.rows,
+                     reinterpret_cast<const uint16_t*>(l.hcaup.d), C, hcc, loinj_c, mixed_c, st);
+        if (tap_slot[il] >= 0)
+            ck(cudaMemcpy2DAsync(tap_c + (size_t)tap_slot[il] * NE, ntap * NE * sizeof(float), mixed_c,
+                                 NE * sizeof(float), NE * sizeof(float), C, cudaMemcpyDeviceToDevice, st),
+               "tap");
+        if (l.recr)
+            chunk_gdn(l, il, C);
+        else
+            chunk_qsa(l, il, C);
+        op_hc_combine(res_c, proj_c, loinj_c + LR, (int)l.hcadi.rows, C, st);
+        hc_mix_chunk(res_c, f32(l.hcfn), reinterpret_cast<const uint16_t*>(l.hcfdi.d), (int)l.hcfdi.rows,
+                     reinterpret_cast<const uint16_t*>(l.hcfup.d), C, hcc, loinj_c, mixed_c, st);
+    }
+    // the whole-chunk mixes leave each token's inject logits at a stride of the matrix's rows; the last window's head
+    void chunk_end(int C) {
+        const int cw = C / MAXT;
         chunk_window(cw - 1);
         const int fr = (int)L.back().hcfdi.rows;
         op_hc_combine(res, moey_c + (size_t)(cw - 1) * MAXT * NE, loinj_c + (size_t)(cw - 1) * MAXT * fr + LR, fr, MAXT,
                       st);
         hc(ohn, ohd, ohu, MAXT);
         matmul(head, mixed, MAXT, logits);
+    }
+    // the chunks from at[k] to at[k + 1] a layer at a time: each layer's work up to the MoE for every chunk while the
+    // copy stream brings the layer's host experts into staging, then every chunk's MoE from there (the host experts
+    // cross PCIe once for the group); the last chunk's head. After chunk k of each layer, with snap[k], that layer's
+    // part of session sl's state goes there.
+    void group_body(const std::vector<int>& at, const std::vector<float*>& snap, int sl) {
+        const int g = (int)at.size() - 1;
+        auto size = [&](int k) { return at[k + 1] - at[k]; };
+        float *r0 = res, *m0 = mixed, *l0 = loinj, *p0 = ple_e;
+        StepRows* s0 = rows;
+        for (int k = 0; k < g; ++k) {
+            use_chunk(k);
+            chunk_begin(size(k));
+        }
+        for (int il = 0; il < (int)L.size(); ++il) {
+            const MoeWeights& w = L[il].moe;
+            const bool staged = w.gu_stage != nullptr;
+            if (staged) {
+                ck(cudaEventRecord(stage_free, st), "stage");
+                ck(cudaStreamWaitEvent(copy_st, stage_free, 0), "stage");
+                ck(cudaMemcpyAsync(staging, w.host_mem, w.host_bytes, cudaMemcpyHostToDevice, copy_st), "stage");
+                ck(cudaEventRecord(stage_ready, copy_st), "stage");
+            }
+            for (int k = 0; k < g; ++k) {
+                use_chunk(k);
+                chunk_pre(il, size(k));
+                if (snap[k] != nullptr) snap_layer(il, sl, snap[k]);
+            }
+            if (staged) ck(cudaStreamWaitEvent(st, stage_ready, 0), "stage");
+            const MoeWeights v = staged ? moe_staged(w) : w;
+            // runs of adjacent chunks (their rows follow each other) up to mc.cap tokens: each expert's weights are
+            // read once a run
+            for (int k = 0, e; k < g; k = e) {
+                for (e = k + 1; e < g && at[e + 1] - at[k] <= mc.cap;) ++e;
+                use_chunk(k);
+                moe_forward_chunk(v, mixed_c, at[e] - at[k], mc, moey_c, st);
+            }
+        }
+        use_chunk(g - 1);
+        chunk_end(size(g - 1));
+        use_chunk(0);
         res = r0, mixed = m0, loinj = l0, ple_e = p0, rows = s0;
     }
-
-    // a chunk of C tokens of session sl
-    void chunk(int sl, const int32_t* tokens, int C) {
-        if (mode == Recur::Verify) throw std::runtime_error("engine: accept() the verified window before a prefill");
-        if (C < Engine::kMinChunk || C > Engine::kChunk || C % 64 != 0)
-            throw std::runtime_error("engine: a chunk is a multiple of 64 tokens, kMinChunk to kChunk");
-        Session& se = ses[sl];
-        if (se.position + C > opt.max_ctx) throw std::runtime_error("engine: past max_ctx");
-        host_need(sl, se.position + C);
+    // the buffers of the last group's chunk k: its tokens' rows from gat[k]
+    void use_chunk(int k) {
+        const size_t t = gat[k];
+        tok_c = cb.tok + t, rows_c = cb.rows + t / MAXT, rows_all = cb.all + k;
+        ple_raw_c = cb.ple_raw + t * 16 * ple_rb;
+        res_c = cb.res + t * HCD, mixed_c = cb.mixed + t * NE, loinj_c = cb.loinj + t * 512, moey_c = cb.moey + t * NE;
+        ple_c = cb.ple + t * NE, tap_c = cb.tap + t * std::max<size_t>(opt.taps.size(), 1) * NE;
+    }
+    // the host side of a chunk of C tokens of session sl at position pos: its tokens, a StepRows per window and one
+    // for the whole chunk, with ple its PLE rows
+    void stage_chunk(ChunkStage& c, int sl, int pos, const int32_t* tokens, int C, bool ple = true) {
         const int cw = C / MAXT;
-        ChunkStage& c = cs[cstage];
-        cstage ^= 1;
-        ck(cudaEventSynchronize(c.copied), "chunk staging");
-        se.window_start = se.position;
-        se.history.insert(se.history.end(), tokens, tokens + C);
         std::memcpy(c.tok, tokens, C * sizeof(int32_t));
         for (int w = 0; w < cw; ++w) {
             StepRows& R = c.rows[w];
             R = StepRows{};
             R.T[sl] = MAXT;
-            R.pos[sl] = se.position + w * MAXT;
+            R.pos[sl] = pos + w * MAXT;
             R.ahead[sl] = C - (w + 1) * MAXT;
             for (int s = 0, r = 0; s < MAXS; ++s) R.r0[s] = r, r += R.T[s];
             for (int t = 0; t < MAXT; ++t) R.rpos[t] = R.pos[sl] + t, R.rslot[t] = sl;
-            if (ple_table != nullptr) ple_rows(R, MAXT, c.ple + (size_t)w * MAXT * 16 * ple_rb);
+            if (ple_table != nullptr && ple) ple_rows(R, MAXT, c.ple + (size_t)w * MAXT * 16 * ple_rb);
         }
         *c.all = StepRows{};
         c.all->T[sl] = C;
-        c.all->pos[sl] = se.position;
+        c.all->pos[sl] = pos;
         for (int s = 0, r = 0; s < MAXS; ++s) c.all->r0[s] = r, r += c.all->T[s];
+    }
+    // into the current chunk's buffers (use_chunk), the PLE rows from ple
+    void upload_chunk(const ChunkStage& c, int C, const uint8_t* ple) {
         ck(cudaMemcpyAsync(tok_c, c.tok, C * sizeof(int32_t), cudaMemcpyHostToDevice, st), "tokens");
-        ck(cudaMemcpyAsync(rows_c, c.rows, cw * sizeof(StepRows), cudaMemcpyHostToDevice, st), "rows");
+        ck(cudaMemcpyAsync(rows_c, c.rows, C / MAXT * sizeof(StepRows), cudaMemcpyHostToDevice, st), "rows");
         ck(cudaMemcpyAsync(rows_all, c.all, sizeof(StepRows), cudaMemcpyHostToDevice, st), "rows");
         if (ple_table != nullptr)
-            ck(cudaMemcpyAsync(ple_raw_c, c.ple, (size_t)C * 16 * ple_rb, cudaMemcpyHostToDevice, st), "ple upload");
+            ck(cudaMemcpyAsync(ple_raw_c, ple, (size_t)C * 16 * ple_rb, cudaMemcpyHostToDevice, st), "ple upload");
+    }
+
+    // a chunk of C tokens of session sl
+    void chunk(int sl, const int32_t* tokens, int C) {
+        if (mode == Recur::Verify) throw std::runtime_error("engine: accept() the verified window before a prefill");
+        if (C < MAXT || C > Engine::kChunk || C % MAXT != 0)
+            throw std::runtime_error("engine: a chunk is a multiple of 16 tokens, up to kChunk");
+        Session& se = ses[sl];
+        if (se.position + C > ctx_of(sl)) throw std::runtime_error("engine: past the session's cells");
+        host_need(sl, se.position + C);
+        ChunkStage& c = cs[cstage];
+        cstage ^= 1;
+        ck(cudaEventSynchronize(c.copied), "chunk staging");
+        se.window_start = se.position;
+        se.history.insert(se.history.end(), tokens, tokens + C);
+        stage_chunk(c, sl, se.position, tokens, C);
+        upload_chunk(c, C, c.ple);
         ck(cudaEventRecord(c.copied, st), "chunk staging");
-        cudaGraphExec_t& graph = chunk_graph[C / 64];
+        cudaGraphExec_t& graph = chunk_graph[C / MAXT];
         if (graph == nullptr) {
             cudaGraph_t g;
             ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
@@ -535,6 +747,65 @@ struct Engine::Impl {
         mode = Recur::Step;
         window_T = MAXT;
         se.position += C;
+        se.reached = std::max(se.reached, se.position);
+    }
+
+    // n tokens of session sl as one prompt group (group_body) in the chunks group_plan makes of it, with checkpoint
+    // ids[i] at snapshot point snaps[i]
+    void group(int sl, const int32_t* tokens, int n, const int* snaps, const int* ids, int ns) {
+        if (mode == Recur::Verify) throw std::runtime_error("engine: accept() the verified window before a prefill");
+        if (ns > kSplits) throw std::runtime_error("engine: up to 8 snapshot points a group");
+        std::vector<int> at(gcap + ns + 1);
+        if (staging == nullptr || Engine::group_plan(n, gcap, snaps, ns, at.data()) != n)
+            throw std::runtime_error("engine: a prompt group is up to prefill_chunks chunks (group_plan)");
+        at.resize(std::find(at.begin(), at.end(), n) - at.begin() + 1);
+        const int g = (int)at.size() - 1;
+        std::vector<float*> snap(g, nullptr);
+        for (int i = 0; i < ns; ++i) {
+            const auto k = std::find(at.begin() + 1, at.end(), snaps[i]);
+            if (k == at.end() || (i > 0 && snaps[i] <= snaps[i - 1]))
+                throw std::runtime_error("engine: snapshot points ascend within the group, at chunk ends");
+            snap[k - at.begin() - 1] = ckpt_buf(sl, ids[i]);
+        }
+        Session& se = ses[sl];
+        const int pos0 = se.position;
+        if (se.position + n > ctx_of(sl)) throw std::runtime_error("engine: past the session's cells");
+        revoke_loans();
+        host_need(sl, se.position + n);
+        GroupStage& gs = gstage[gsel];
+        gsel ^= 1;
+        if (gs.pre.joinable()) gs.pre.join();
+        ck(cudaEventSynchronize(gs.copied), "group staging");
+        if (ple_table != nullptr && !(gs.pre_sl == sl && gs.pre_pos == pos0 && gs.pre_n >= n)) {
+            std::vector<int32_t> toks(n + 2);
+            toks[0] = pos0 >= 2 ? se.history[pos0 - 2] : -1;
+            toks[1] = pos0 >= 1 ? se.history[pos0 - 1] : -1;
+            std::copy(tokens, tokens + n, toks.begin() + 2);
+            ple_flat(toks.data(), n, gs.ple);
+        }
+        gs.pre_sl = -1;
+        se.window_start = se.position;
+        se.history.insert(se.history.end(), tokens, tokens + n);
+        gat = at;  // the chunks' buffers (use_chunk)
+        for (int k = 0; k < g; ++k) {
+            const int C = at[k + 1] - at[k];
+            stage_chunk(gs.c[k], sl, pos0 + at[k], tokens + at[k], C, false);
+            use_chunk(k);
+            upload_chunk(gs.c[k], C, gs.ple + (size_t)at[k] * 16 * ple_rb);
+        }
+        use_chunk(0);
+        ck(cudaEventRecord(gs.copied, st), "group staging");
+        // launched as it goes, not as a graph: a group's graph holds about 100 MiB of VRAM for each size (tens of
+        // thousands of nodes), and the launches cost little beside the second or so a group takes
+        group_body(at, snap, sl);
+        for (int i = 0; i < ns; ++i) {
+            Checkpoint& c = ckpt[{sl, ids[i]}];
+            c.position = pos0 + snaps[i];
+            c.history.assign(se.history.begin(), se.history.begin() + c.position);
+        }
+        mode = Recur::Step;
+        window_T = MAXT;
+        se.position += n;
         se.reached = std::max(se.reached, se.position);
     }
 
@@ -584,7 +855,10 @@ struct Engine::Impl {
         op_rms_heads(qg, AH * 2 * AD, 2 * AD, AD, AH, f32(l.qn), T, st);
         op_rope(qg, AH * 2 * AD, 2 * AD, AH, rows, T, st);
         join();
-        op_attention(qg, qs[il], rows, T, slots, apart, attn, st);
+        if (opt.attn_tok > 1)
+            op_attention_tok(qg, qs[il], rows, T, slots, apart, alist, astage, attn, st);
+        else
+            op_attention(qg, qs[il], rows, T, slots, apart, attn, st);
         prep(l.wo, attn, T, st);  // the output projection runs inside the next mix
     }
 
@@ -595,8 +869,8 @@ struct Engine::Impl {
         int T = 0;
         for (int sl = 0; sl < MAXS; ++sl) {
             if (Ts[sl] < 0 || (sl >= slots && Ts[sl] != 0)) throw std::runtime_error("engine: no such session");
-            if (ses.size() > (size_t)sl && ses[sl].position + Ts[sl] > opt.max_ctx)
-                throw std::runtime_error("engine: past max_ctx");
+            if (ses.size() > (size_t)sl && ses[sl].position + Ts[sl] > ctx_of(sl))
+                throw std::runtime_error("engine: past the session's cells");
             if (Ts[sl] > 0) host_need(sl, ses[sl].position + Ts[sl]);
             T += Ts[sl];
         }
@@ -744,6 +1018,16 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     const auto recr = I.f.get_ints("qwen4exp.attention.recurrent_layers");
     I.L.resize(40);
     const std::vector<ExpertRow> home = I.expert_homes();
+    if (o.prefill_chunks > 1) {
+        if (home.empty()) throw std::runtime_error("engine: prefill_chunks above 1 needs experts in host memory");
+        int most = 0;
+        for (const ExpertRow& r : home) most = std::max(most, (int)std::count(r.begin(), r.end(), false));
+        const bool nl = I.f.need("blk.0.ffn_gate_exps.weight").type == TensorType::IQ4_NL;
+        I.staging = dalloc<uint8_t>((size_t)most * moe_expert_bytes(nl));
+        ck(cudaStreamCreateWithFlags(&I.copy_st, cudaStreamNonBlocking), "stream");
+        ck(cudaEventCreateWithFlags(&I.stage_free, cudaEventDisableTiming), "event");
+        ck(cudaEventCreateWithFlags(&I.stage_ready, cudaEventDisableTiming), "event");
+    }
     for (int il = 0; il < 40; ++il) {
         auto& l = I.L[il];
         const std::string b = "blk." + std::to_string(il) + ".";
@@ -824,7 +1108,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         mr.sh_down = sd;
         mr.router = reinterpret_cast<const float*>(rt);
         mr.sh_router = reinterpret_cast<const float*>(srt);
-        l.moe = moe_prepare(mr, I.st, home.empty() ? nullptr : home[il].data());
+        l.moe = moe_prepare(mr, I.st, home.empty() ? nullptr : home[il].data(), I.staging);
         for (uint8_t* p : {g, u, dn, sg, su, sd, rt, srt}) cudaFree(p);
     }
     {
@@ -833,8 +1117,16 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         I.embd.K = (int)t.shape[0];
         I.embd.rows = t.shape[1];
         I.embd_rb = t.bytes / (uint64_t)t.shape[1];
-        I.embd.d = dalloc<uint8_t>(t.bytes);
-        ck(cudaMemcpy(I.embd.d, I.f.data(t), t.bytes, cudaMemcpyHostToDevice), "token_embd");
+        if (o.expert_vram_mib > 0) {
+            // a card short of VRAM reads a step's few rows from pinned host memory and spends the room on experts
+            uint8_t* h = nullptr;
+            ck(cudaHostAlloc(&h, t.bytes, cudaHostAllocMapped), "token_embd");
+            std::memcpy(h, I.f.data(t), t.bytes);
+            ck(cudaHostGetDevicePointer(&I.embd.d, h, 0), "token_embd");
+        } else {
+            I.embd.d = dalloc<uint8_t>(t.bytes);
+            ck(cudaMemcpy(I.embd.d, I.f.data(t), t.bytes, cudaMemcpyHostToDevice), "token_embd");
+        }
         I.f.release(t);
     }
     I.head = I.load("output.weight");
@@ -868,6 +1160,10 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     I.ikb = dalloc<float>(MAXT * ID);
     I.attn = dalloc<float>(MAXT * AH * AD);
     I.apart = dalloc<float>(attn_part_floats());
+    if (o.attn_tok > 0) {
+        I.alist = dalloc<int>(attn_tok_ints());
+        I.astage = dalloc<uint8_t>(attn_tok_stage_bytes());
+    }
     I.amscr = dalloc<float>(argmax_scratch_floats(MAXT));
     I.topscr = dalloc<float>(topn_scratch_floats(MAXT));
     I.topv = dalloc<float>(MAXT * 32);
@@ -911,12 +1207,19 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         I.f.random_access(*I.ple_table);
     }
     I.ms = moe_alloc();
-    if (o.count_experts) I.counts = dalloc<unsigned long long>(I.L.size() * kExperts);
+    if (o.cpu_experts > 0 && o.expert_vram_mib > 0) moe_use_cpu(I.ms, o.cpu_experts);
+    if (o.count_experts || o.adapt_experts) I.counts = dalloc<unsigned long long>(I.L.size() * kExperts);
     I.hcs = hc_alloc();
-    I.mc = moe_chunk_alloc();
-    I.tok_c = dalloc<int32_t>(kChunk);
-    I.rows_c = dalloc<StepRows>(Impl::CW);
-    I.ple_raw_c = dalloc<uint8_t>(std::max<size_t>((size_t)kChunk * 16 * I.ple_rb, 1));
+    const size_t P = std::max(o.prefill_chunks, 1), ntap = std::max<size_t>(o.taps.size(), 1);
+    // a group's MoE runs over up to four adjacent chunks at a time (lent to experts between groups past the first)
+    I.mc = moe_chunk_alloc((int)std::min<size_t>(P, 4) * kChunk);
+    I.gcap = (int)P;
+    I.cb = {dalloc<int32_t>(P * kChunk),         dalloc<StepRows>(P * Impl::CW),
+            dalloc<StepRows>(P + Impl::kSplits), dalloc<uint8_t>(std::max<size_t>(P * kChunk * 16 * I.ple_rb, 1)),
+            dalloc<float>(P * kChunk * HCD),     dalloc<float>(P * kChunk * NE),
+            dalloc<float>(P * kChunk * 512),     dalloc<float>(P * kChunk * NE),
+            dalloc<float>(P * kChunk * NE),      dalloc<float>(P * kChunk * ntap * NE)};
+    I.use_chunk(0);
     for (auto& c : I.cs) {
         ck(cudaMallocHost(&c.tok, kChunk * sizeof(int32_t)), "pinned");
         ck(cudaMallocHost(&c.rows, Impl::CW * sizeof(StepRows)), "pinned");
@@ -924,12 +1227,6 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         ck(cudaMallocHost(&c.ple, std::max<size_t>((size_t)kChunk * 16 * I.ple_rb, 1)), "pinned");
         ck(cudaEventCreateWithFlags(&c.copied, cudaEventDisableTiming), "event");
     }
-    I.res_c = dalloc<float>((size_t)kChunk * HCD);
-    I.mixed_c = dalloc<float>((size_t)kChunk * NE);
-    I.loinj_c = dalloc<float>((size_t)kChunk * 512);
-    I.moey_c = dalloc<float>((size_t)kChunk * NE);
-    I.ple_c = dalloc<float>((size_t)kChunk * NE);
-    I.tap_c = dalloc<float>((size_t)kChunk * std::max<size_t>(o.taps.size(), 1) * NE);
     I.qkvz_c = dalloc<float>((size_t)kChunk * QKVZ);
     I.convout_c = dalloc<float>((size_t)kChunk * QKV);
     I.bab_c = dalloc<float>((size_t)kChunk * 2 * VH);
@@ -950,10 +1247,38 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     }
     I.xh = dalloc<uint2>((size_t)Impl::CW * 2 * (4096 / 16) * 32);
     I.xb_f = dalloc<uint4>(Impl::CW * bact_bytes(NE) / 16);
-    I.rows_all = dalloc<StepRows>(1);
     I.hcc = hc_chunk_alloc(kChunk);
+    if (o.prefill_chunks > 1) {
+        for (auto& g : I.gstage) {
+            g.c.resize(P + Impl::kSplits);
+            for (auto& c : g.c) {
+                ck(cudaMallocHost(&c.tok, kChunk * sizeof(int32_t)), "pinned");
+                ck(cudaMallocHost(&c.rows, Impl::CW * sizeof(StepRows)), "pinned");
+                ck(cudaMallocHost(&c.all, sizeof(StepRows)), "pinned");
+            }
+            ck(cudaMallocHost(&g.ple, std::max<size_t>((size_t)o.prefill_chunks * kChunk * 16 * I.ple_rb, 1)),
+               "pinned");
+            ck(cudaEventCreateWithFlags(&g.copied, cudaEventDisableTiming), "event");
+        }
+        if (o.adapt_experts) {
+            const uint64_t slot = moe_expert_bytes(I.f.need("blk.0.ffn_gate_exps.weight").type == TensorType::IQ4_NL);
+            auto carve = [&](void* p, uint64_t bytes) {
+                for (uint64_t at = 0; at + slot <= bytes; at += slot) I.pool.push_back(static_cast<uint8_t*>(p) + at);
+            };
+            uint64_t most = 0;  // the staging buffer's size
+            for (const auto& l : I.L) most = std::max(most, l.moe.host_bytes);
+            carve(I.staging, most - most % slot);
+            // past the first chunk's rows (a lone chunk's own)
+            const size_t c0 = kChunk, fb = (P - 1) * kChunk * sizeof(float);
+            carve(I.cb.res + c0 * HCD, fb * HCD), carve(I.cb.mixed + c0 * NE, fb * NE);
+            carve(I.cb.moey + c0 * NE, fb * NE), carve(I.cb.ple + c0 * NE, fb * NE);
+            carve(I.cb.tap + c0 * ntap * NE, fb * ntap * NE);
+            for (const auto& [p, b] : moe_chunk_tail(I.mc)) carve(p, b);
+            I.lent.assign(I.pool.size(), Impl::Lent{});
+        }
+    }
     std::vector<QsaScratch> sc;
-    for (int sl = 0; sl < o.slots; ++sl) sc.push_back(qsa_alloc(o.max_ctx));
+    for (int sl = 0; sl < o.slots; ++sl) sc.push_back(qsa_alloc(I.ctx_of(sl)));
     for (int il = 0; il < 40; ++il) {
         const bool r = I.L[il].recr;
         I.qkvz.push_back(r ? dalloc<float>(MAXT * QKVZ) : nullptr);
@@ -964,7 +1289,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         QsaSessions q;
         for (int sl = 0; sl < o.slots && !r; ++sl) {
             q.sc[sl] = sc[sl];
-            q.pooled[sl] = dalloc<uint8_t>((size_t)(o.max_ctx / IGROUP + 1) * ID);
+            q.pooled[sl] = dalloc<uint8_t>((size_t)(I.ctx_of(sl) / IGROUP + 1) * ID);
             q.ring[sl] = dalloc<float>((size_t)qsa::RING * ID);
         }
         I.qs.push_back(q);
@@ -982,14 +1307,19 @@ void Engine::fit_vram(uint64_t keep_free, int up_to) {
     I.kv_mem = nullptr;
     size_t fr = 0, total = 0;
     ck(cudaMemGetInfo(&fr, &total), "memory");
-    const uint64_t per = (uint64_t)layers * I.opt.slots * 2 * AKV * qsa::KVROW;  // VRAM a cell of every session takes
-    const uint64_t keep = keep_free + (2u << 20);                                // and the allocation's last page
+    // VRAM a cell takes in every QSA layer, for each session that grows with the first (short sessions: their rings)
+    const uint64_t cell = (uint64_t)layers * 2 * AKV * qsa::KVROW;
+    const bool shorts = I.opt.aux_ctx > 0;
+    const uint64_t per = cell * (shorts ? 1 : I.opt.slots);
+    uint64_t fixed = 0;
+    for (int sl = 1; sl < I.opt.slots && shorts; ++sl) fixed += cell * I.ring_of(sl, I.opt.max_ctx);
+    const uint64_t keep = keep_free + fixed + (2u << 20);  // and the allocation's last page
     const int64_t room = fr > keep ? (int64_t)((fr - keep) / per) : 0;
     const int cells = (int)std::min<int64_t>({room, (int64_t)up_to, (int64_t)I.opt.max_ctx});
     if (cells < kMinVramCells)
         throw std::runtime_error("engine: no room for the K/V with " + std::to_string(keep_free >> 20) +
                                  " MiB of VRAM kept free");
-    if (cells == I.opt.max_ctx) I.drop_host_kv();
+    I.drop_host_kv(cells);
     I.alloc_kv(cells);
 }
 int Engine::vram_cells() const {
@@ -1000,6 +1330,10 @@ int Engine::vram_cells() const {
 
 Engine::~Engine() = default;
 
+int Engine::session_ctx(int slot) const {
+    if (slot < 0 || slot >= p_->slots) throw std::runtime_error("engine: no such session");
+    return p_->ctx_of(slot);
+}
 int Engine::n_vocab() const {
     return p_->V;
 }
@@ -1038,16 +1372,8 @@ void Engine::save(int slot, int id) {
     Impl& I = *p_;
     if (slot < 0 || slot >= I.slots) throw std::runtime_error("engine: no such session");
     if (I.mode == Recur::Verify) throw std::runtime_error("engine: accept() before a checkpoint");
+    I.copy_state(slot, I.ckpt_buf(slot, id), true);
     Impl::Checkpoint& c = I.ckpt[{slot, id}];
-    if (c.buf == nullptr && !I.spare_ckpt.empty()) {
-        c.buf = I.spare_ckpt.back();
-        I.spare_ckpt.pop_back();
-    } else if (c.buf == nullptr) {
-        size_t n = 0;
-        for (auto [p, k] : I.state_of(slot)) n += k;
-        ck(cudaMallocHost(&c.buf, n * sizeof(float)), "checkpoint");
-    }
-    I.copy_state(slot, c.buf, true);
     c.position = I.ses[slot].position;
     c.history = I.ses[slot].history;
     ck(cudaStreamSynchronize(I.st), "checkpoint");
@@ -1095,9 +1421,95 @@ std::vector<uint64_t> Engine::expert_counts() const {
     return c;
 }
 
+int Engine::adapt_experts(int max_swaps) {
+    Impl& I = *p_;
+    if (!I.opt.adapt_experts || I.counts == nullptr) return 0;
+    // a score halves in about seven calls; a host expert moves in only when it beats the one it replaces by a margin
+    // the counting noise does not explain (about three standard deviations of a Poisson count, and a fifth more): a
+    // call sees about one use of a typical expert, so smaller margins traded experts back and forth at every call
+    constexpr double kDecay = 0.9;
+    auto beats = [](double out, double in) {
+        return out > 1.2 * in + 1.0 && (out - in) * (out - in) > 9.0 * (out + in);
+    };
+    const std::vector<uint64_t> c = expert_counts();
+    if (I.score.empty()) I.score.assign(c.size(), 0.0), I.last_counts.assign(c.size(), 0);
+    for (size_t i = 0; i < c.size(); ++i) {
+        I.score[i] = I.score[i] * kDecay + (double)(c[i] - I.last_counts[i]);
+        I.last_counts[i] = c[i];
+    }
+    struct Swap {
+        double gain;
+        int l, a, b;
+    };
+    std::vector<Swap> sw;
+    for (int l = 0; l < (int)I.L.size(); ++l) {
+        const MoeWeights& w = I.L[l].moe;
+        if (w.home == nullptr) continue;
+        const double* sc = I.score.data() + (size_t)l * kExperts;
+        std::vector<int> in, out;
+        for (int e = 0; e < kExperts; ++e) (moe_in_vram(w, e) ? in : out).push_back(e);
+        std::sort(in.begin(), in.end(), [&](int x, int y) { return sc[x] < sc[y]; });
+        std::sort(out.begin(), out.end(), [&](int x, int y) { return sc[x] > sc[y]; });
+        for (size_t k = 0; k < std::min(in.size(), out.size()) && beats(sc[out[k]], sc[in[k]]); ++k)
+            sw.push_back({sc[out[k]] - sc[in[k]], l, in[k], out[k]});
+    }
+    std::sort(sw.begin(), sw.end(), [](const Swap& x, const Swap& y) { return x.gain > y.gain; });
+    if ((int)sw.size() > max_swaps) sw.resize(max_swaps);
+    std::vector<char> touched(I.L.size(), 0);
+    for (const Swap& x : sw) {
+        if (moe_loaned(I.L[x.l].moe, x.b))
+            for (Impl::Lent& y : I.lent)
+                if (y.l == x.l && y.e == x.b) {
+                    moe_unloan(I.L[x.l].moe, x.b);
+                    y = Impl::Lent{};
+                }
+        moe_swap(I.L[x.l].moe, x.a, x.b, I.st);
+        touched[x.l] = 1;
+    }
+    // the lent slots: the host experts that score best across the layers, a held one replaced when a candidate beats it
+    // as a swap would (at most max_swaps copies)
+    if (!I.pool.empty()) {
+        std::vector<std::pair<double, int>> cand;  // (score, layer * kExperts + expert) of host experts not on loan
+        for (int l = 0; l < (int)I.L.size(); ++l)
+            for (int e = 0; e < kExperts && I.L[l].moe.home != nullptr; ++e)
+                if (!moe_in_vram(I.L[l].moe, e) && !moe_loaned(I.L[l].moe, e))
+                    cand.push_back({I.score[(size_t)l * kExperts + e], l * kExperts + e});
+        std::sort(cand.begin(), cand.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+        std::vector<int> slots(I.lent.size());
+        for (size_t k = 0; k < slots.size(); ++k) slots[k] = (int)k;
+        auto held = [&](int k) {
+            const Impl::Lent& x = I.lent[k];
+            return x.l < 0 ? -1.0 : I.score[(size_t)x.l * kExperts + x.e];
+        };
+        std::sort(slots.begin(), slots.end(), [&](int x, int y) { return held(x) < held(y); });
+        int copies = 0;
+        for (size_t k = 0; k < slots.size() && k < cand.size() && copies < max_swaps; ++k) {
+            const double hs = held(slots[k]);
+            if (!beats(cand[k].first, std::max(hs, 0.0))) break;
+            Impl::Lent& x = I.lent[slots[k]];
+            if (x.l >= 0) {
+                moe_unloan(I.L[x.l].moe, x.e);
+                touched[x.l] = 1;
+            }
+            x = Impl::Lent{cand[k].second / kExperts, cand[k].second % kExperts};
+            moe_loan(I.L[x.l].moe, x.e, I.pool[slots[k]], I.st);
+            touched[x.l] = 1;
+            ++copies;
+        }
+    }
+    for (size_t l = 0; l < I.L.size(); ++l)
+        if (touched[l]) moe_commit(I.L[l].moe, I.st);
+    return (int)sw.size();
+}
+
 void expert_options_from_env(EngineOptions& o) {
     if (const char* v = std::getenv("Q4_EXPERT_VRAM_MIB")) o.expert_vram_mib = std::atoi(v);
     if (const char* v = std::getenv("Q4_EXPERT_PROFILE")) o.expert_profile = v;
+    if (const char* v = std::getenv("Q4_PREFILL_CHUNKS")) o.prefill_chunks = std::atoi(v);
+    if (const char* v = std::getenv("Q4_EXPERT_ADAPT")) o.adapt_experts = std::atoi(v) != 0;
+    if (const char* v = std::getenv("Q4_AUX_CTX")) o.aux_ctx = std::atoi(v);
+    if (const char* v = std::getenv("Q4_CPU_EXPERTS")) o.cpu_experts = std::atoi(v);
+    if (const char* v = std::getenv("Q4_ATTN_TOK")) o.attn_tok = std::atoi(v);
 }
 
 const float* Engine::taps() const {
@@ -1109,6 +1521,34 @@ void Engine::prefill_chunk(int slot, const int32_t* tokens, int n) {
 }
 const float* Engine::chunk_taps() const {
     return p_->tap_c;
+}
+void Engine::prefill_group(int slot, const int32_t* tokens, int n, const int* snaps, const int* ids, int ns) {
+    if (slot < 0 || slot >= p_->slots) throw std::runtime_error("engine: no such session");
+    p_->group(slot, tokens, n, snaps, ids, ns);
+}
+int Engine::group_chunks() const {
+    return p_->staging == nullptr ? 1 : p_->gcap;
+}
+void Engine::prestage_group(int slot, const int32_t* tokens, int n) {
+    if (slot < 0 || slot >= p_->slots) throw std::runtime_error("engine: no such session");
+    p_->prestage(slot, tokens, n);
+}
+const float* Engine::group_taps(int row) const {
+    const Impl& I = *p_;
+    if (row < 0 || row >= I.gat.back()) throw std::runtime_error("engine: no such row in the last group");
+    return I.cb.tap + (size_t)row * std::max<size_t>(I.opt.taps.size(), 1) * NE;
+}
+int Engine::group_plan(size_t left, int chunks, const int* snaps, int ns, int* starts) {
+    const int n = (int)(std::min<size_t>(left, (size_t)chunks * kChunk) / MAXT * MAXT);
+    if (n < kMinChunk) return 0;
+    int at = 0, k = 0;
+    for (int s = 0; at < n; ++k) {
+        if (starts != nullptr) starts[k] = at;
+        while (s < ns && snaps[s] <= at) ++s;
+        at = std::min({n, at + kChunk, s < ns ? snaps[s] : n});
+    }
+    if (starts != nullptr) starts[k] = at;
+    return at;
 }
 cudaStream_t Engine::stream() const {
     return p_->st;

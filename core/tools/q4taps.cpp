@@ -99,13 +99,14 @@ int main(int argc, char** argv) {
     q4::Df2Pack probe(argv[2]);
     q4::EngineOptions o;
     o.gguf = argv[1];
+    q4::expert_options_from_env(o);
     o.max_ctx = std::max(2048, ((int)longest + n + 32 + 63) / 64 * 64);
     for (int t : probe.cfg_ints("taps")) o.taps.push_back(t + 1);  // a tap is the next layer's attention input
     const int ntap = (int)o.taps.size();
     q4::Engine e(o);
     q4::GgufFile f(argv[1]);
     const q4::DeviceTable emb = e.token_embedding();
-    q4::Drafter d(argv[2], q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, argv[3]});
+    q4::Drafter d(argv[2], q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, argv[3], o.expert_vram_mib > 0});
     TapWriter taps(out_dir + "/taps.bf16", ntap);
     std::FILE* tf = std::fopen((out_dir + "/tokens.i32").c_str(), "wb");
     std::FILE* sf = std::fopen((out_dir + "/seqs.txt").c_str(), "w");
