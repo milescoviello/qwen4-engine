@@ -5,6 +5,7 @@ Trainable: fc, the norms, every layer's matrices and conv base kernels, the sele
 target): the token embedding rows and the output head rows of the draft vocabulary.
 """
 
+import re
 import struct
 
 import numpy as np
@@ -15,9 +16,54 @@ N, L, NH, NKV, HD, FF, WIN, B = 2048, 5, 16, 2, 128, 6144, 2048, 8
 NG, RANK, TOPK, THETA, EPS = N // 16, 256, 16, 1e7, 1e-6
 
 
+IQ4NL = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float32)
+MIDS = (IQ4NL[1:] + IQ4NL[:-1]) / 2  # a value's nearest code: how many midpoints lie below it
+
+
+def iq4nl_decode(raw, rows, cols):
+    """GGUF IQ4_NL blocks of 18 bytes (fp16 scale, 16 bytes: element j in the low nibble of byte j, j + 16 in the
+    high one) as floats"""
+    b = raw.reshape(-1, 18)
+    d = b[:, :2].copy().view(np.float16).astype(np.float32)
+    q = b[:, 2:]
+    v = np.concatenate([IQ4NL[q & 15], IQ4NL[q >> 4]], axis=1)
+    return (d * v).reshape(rows, cols)
+
+
+def iq4nl_encode(x, chunk=1 << 16):
+    """floats [rows, cols] as IQ4_NL blocks: per 32, the scale of the 15 tried (around amax / 127) with the least
+    x^2-weighted squared error, each value at its nearest code"""
+    g = x.astype(np.float32).reshape(-1, 32)
+    out = np.empty((len(g), 18), dtype=np.uint8)
+    for a in range(0, len(g), chunk):
+        xb = g[a : a + chunk]
+        w = xb * xb
+        imax = np.argmax(np.abs(xb), axis=1)
+        mx = xb[np.arange(len(xb)), imax]
+        best_d = np.zeros(len(xb), dtype=np.float32)
+        best_q = np.zeros(xb.shape, dtype=np.int64)
+        best_s = np.full(len(xb), -1.0, dtype=np.float64)
+        for t in range(-7, 8):
+            with np.errstate(divide="ignore", invalid="ignore"):
+                inv = np.where(mx != 0, (t + IQ4NL[0]) / mx, 0.0)
+            q = np.searchsorted(MIDS, xb * inv[:, None])
+            v = IQ4NL[q]
+            sqx, sq2 = (w * xb * v).sum(1), (w * v * v).sum(1)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                score = np.where(sq2 > 0, sqx * sqx / sq2, 0.0)
+                d = np.where(sq2 > 0, sqx / sq2, 0.0)
+            take = score > best_s
+            best_s = np.where(take, score, best_s)
+            best_d = np.where(take, d, best_d).astype(np.float32)
+            best_q = np.where(take[:, None], q, best_q)
+        out[a : a + chunk, :2] = best_d.astype(np.float16).view(np.uint8).reshape(-1, 2)
+        out[a : a + chunk, 2:] = (best_q[:, :16] | (best_q[:, 16:] << 4)).astype(np.uint8)
+    return out.tobytes()
+
+
 class Pack:
     """A DF2P v1 pack: "DF2P", version, index length, a text index ("cfg KEY VALUE", "t NAME DTYPE ROWS COLS OFFSET
-    BYTES"), then the tensors (q8_0 in GGUF blocks of 34 bytes, f32 or bf16)."""
+    BYTES"), then the tensors (q8_0 in GGUF blocks of 34 bytes, iq4_nl in blocks of 18, f32 or bf16)."""
 
     def __init__(self, path):
         with open(path, "rb") as f:
@@ -40,10 +86,40 @@ class Pack:
             return torch.from_numpy(raw.view(np.float32).reshape(rows, cols).copy()).squeeze(-1)
         if dtype == "bf16":
             return torch.from_numpy(raw.view(np.uint16).reshape(rows, cols).copy().view(np.int16)).view(torch.bfloat16)
+        if dtype == "iq4_nl":
+            return torch.from_numpy(iq4nl_decode(np.asarray(raw), rows, cols))
         blocks = raw.reshape(-1, 34)
         d = blocks[:, :2].copy().view(np.float16).astype(np.float32)
         q = blocks[:, 2:].copy().view(np.int8).astype(np.float32)
         return torch.from_numpy((d * q).reshape(rows, cols))
+
+    def to_iq4nl(self, path, only=None):
+        """A copy of this pack with its q8_0 matrices (those whose name matches the regex `only`, if given) as iq4_nl
+        (the drafter's weights in 4.5 bits instead of 8.5; its drafts are checked by the target, so the output does
+        not change)"""
+        out, meta = bytearray(), {}
+        for name, (dtype, rows, cols, off, nbytes) in self.tensors.items():
+            raw = np.asarray(self.data[self.start + off : self.start + off + nbytes])
+            if dtype == "q8_0" and (only is None or re.search(only, name)):
+                b = raw.reshape(-1, 34)
+                x = b[:, :2].copy().view(np.float16).astype(np.float32) * b[:, 2:].copy().view(np.int8)
+                blob, dtype = iq4nl_encode(x.reshape(rows, cols)), "iq4_nl"
+            else:
+                blob = raw.tobytes()
+            meta[name] = (dtype, len(out), len(blob))
+            out += blob
+        index = []
+        for line in self.index.splitlines(keepends=True):
+            p = line.split()
+            if p and p[0] == "t":
+                p[2], p[5], p[6] = meta[p[1]][0], str(meta[p[1]][1]), str(meta[p[1]][2])
+                line = " ".join(p) + line[len(line.rstrip("\n")) :]
+            index.append(line)
+        idx = "".join(index).encode()
+        with open(path, "wb") as f:
+            f.write(struct.pack("<4sII", b"DF2P", 1, len(idx)))
+            f.write(idx)
+            f.write(out)
 
     def write(self, path, values):
         """A copy of this pack with the tensors in `values` (name -> float tensor) replaced, q8_0 ones requantized

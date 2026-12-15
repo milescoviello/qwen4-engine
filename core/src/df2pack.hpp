@@ -9,7 +9,7 @@
 namespace q4 {
 
 struct Df2Tensor {
-    std::string name, dtype;  // dtype: q8_0 (GGUF blocks of 34 bytes), f32 or bf16
+    std::string name, dtype;  // dtype: q8_0 (GGUF blocks of 34 bytes), iq4_nl (of 18), f32 or bf16
     int64_t rows = 0, cols = 0;
     uint64_t offset = 0, bytes = 0;
 };

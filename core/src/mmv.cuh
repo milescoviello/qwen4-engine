@@ -56,5 +56,8 @@ void mmv_q8(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cud
 /// calls, the weights read from memory once
 void mmv_q8_pair(const uint8_t* W, int64_t n_out, int K, const QAct& a, const QAct& b, float* ya, float* yb,
                  cudaStream_t st);
+/// The same over IQ4_NL tiles (tile_iq4nl).
+void mmv_iq4nl_pair(const uint8_t* W, int64_t n_out, int K, const QAct& a, const QAct& b, float* ya, float* yb,
+                    cudaStream_t st);
 
 }  // namespace q4

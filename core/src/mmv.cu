@@ -337,19 +337,29 @@ void mmv_q8(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cud
     mmv_int8<Q8Fmt>(W, n_out, K, a, y, MmvBatch{}, 1, st);
 }
 
-void mmv_q8_pair(const uint8_t* W, int64_t n_out, int K, const QAct& a, const QAct& b, float* ya, float* yb,
-                 cudaStream_t st) {
+template <class F>
+void mmv_pair(const uint8_t* W, int64_t n_out, int K, const QAct& a, const QAct& b, float* ya, float* yb,
+              cudaStream_t st) {
     constexpr int NT = 2;
     if (n_out % (8 * NT) != 0 || K % 256 != 0 || a.K != K || b.K != K || a.T != 16 || b.T < 1 || b.T > 16)
-        throw std::runtime_error("mmv_q8_pair: rows a multiple of 16, K of 256, 16 tokens in a and 1 to 16 in b");
+        throw std::runtime_error("mmv pair: rows a multiple of 16, K of 256, 16 tokens in a and 1 to 16 in b");
     const unsigned grid = (unsigned)(n_out / 8 / NT);
     if (K < 1024)
-        k_mmv_int8_pair<Q8Fmt, NT, 1>
-            <<<grid, 32, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, b.frag, b.scale, b.T, ya, yb);
+        k_mmv_int8_pair<F, NT, 1><<<grid, 32, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, b.frag, b.scale, b.T, ya, yb);
     else
-        k_mmv_int8_pair<Q8Fmt, NT, 4>
+        k_mmv_int8_pair<F, NT, 4>
             <<<grid, 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, b.frag, b.scale, b.T, ya, yb);
     check("int8 pair");
+}
+
+void mmv_q8_pair(const uint8_t* W, int64_t n_out, int K, const QAct& a, const QAct& b, float* ya, float* yb,
+                 cudaStream_t st) {
+    mmv_pair<Q8Fmt>(W, n_out, K, a, b, ya, yb, st);
+}
+
+void mmv_iq4nl_pair(const uint8_t* W, int64_t n_out, int K, const QAct& a, const QAct& b, float* ya, float* yb,
+                    cudaStream_t st) {
+    mmv_pair<Iq4NlFmt>(W, n_out, K, a, b, ya, yb, st);
 }
 
 }  // namespace q4
