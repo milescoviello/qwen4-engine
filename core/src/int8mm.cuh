@@ -10,6 +10,10 @@ namespace q4::i8 {
 
 // bytes per (8-row tile, super-block of 256) of the tiled formats
 constexpr int kIq4Tile = 1088, kIq4NlTile = 1152, kQ8Tile = 2176;
+#ifndef Q4_I8_AHEAD
+#define Q4_I8_AHEAD 3
+#endif
+constexpr int kAhead = Q4_I8_AHEAD;  // super-blocks a warp's L2 prefetch runs ahead of its loads
 
 // A tiled word holds the 4-bit codes of k = 4c..4c+3 in its low half and of k = 4c+16..4c+19 in its high half, one
 // per nibble, so each half is a byte_perm selector into the 16-entry IQ4_NL codebook (bit 3 picks the upper 8).
@@ -142,8 +146,20 @@ __device__ __forceinline__ void tile_sums(const uint8_t* __restrict__ W, int64_t
     const uint4* f1p = frag + (uint64_t)nkb * 32 + lane;
     const float4* scp = scale + n;
     typename F::template Slab<NT> cur, nxt;
+    // the tiles' slabs kAhead super-blocks on brought into L2 (no registers held): more bytes in flight than the one
+    // slab loaded ahead, which alone leaves the memory system waiting on latency
+    const auto ahead = [&](int sb) {
+        if (sb < s1 && lane * 128 < F::kTile)
+#pragma unroll
+            for (int j = 0; j < NT; ++j)
+                asm volatile(
+                    "prefetch.global.L2 [%0];" ::"l"(W + ((uint64_t)(tile0 + j) * nsb + sb) * F::kTile + lane * 128));
+    };
+#pragma unroll
+    for (int k = 2; k < kAhead; ++k) ahead(s0 + k);
     if (s0 < s1) F::load(cur, W, tile0, nsb, s0, lane);
     for (int sb = s0; sb < s1; ++sb) {
+        ahead(sb + kAhead);
         if (sb + 1 < s1) F::load(nxt, W, tile0, nsb, sb + 1, lane);
 #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
