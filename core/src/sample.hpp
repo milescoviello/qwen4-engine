@@ -95,21 +95,33 @@ inline std::vector<int32_t> loop_text(const std::vector<int32_t>& h, size_t from
 
 // A reasoning stuck in a loop that keeps rephrasing a few words ("Let me do it. OK. Calling.", which the penalties
 // above cannot break: no long stretch repeats exactly): the reply's last kStuckWindow tokens hold fewer than
-// kStuckDistinct distinct tokens, and so did the window kStuckHold tokens before. On real agent reasoning a healthy
-// window holds 70 to 190 distinct tokens of 256, code and lists included; the loops, mostly an agent narrating a tool
-// call it never makes, under 40.
-constexpr int kStuckWindow = 256, kStuckDistinct = 40, kStuckHold = 64;
+// kStuckDistinct distinct tokens and at least half of them end a kStuckGram-token phrase said earlier in the window,
+// and so did the window kStuckHold tokens before. On real agent reasoning a healthy window holds 70 to 190 distinct
+// tokens of 256, code and lists included; the loops, mostly an agent narrating a tool call it never makes, under 40.
+// Working with numbers (digits, signs, a table of values) also uses few distinct tokens, but it does not say its
+// phrases again: few distinct tokens alone closed sound reasoning on hard math and long-context questions.
+constexpr int kStuckWindow = 256, kStuckDistinct = 40, kStuckHold = 64, kStuckGram = 4;
 inline bool loop_stuck(const std::vector<int32_t>& text) {
     const int n = (int)text.size();
     int start = n;  // the reply's own reasoning: after the last seal of an earlier reply's
     while (start > 0 && text[start - 1] != -1) --start;
     if (n - start < kStuckWindow + kStuckHold) return false;
-    const auto distinct = [&](int end) {
-        std::vector<int32_t> w(text.begin() + end - kStuckWindow, text.begin() + end);
+    const auto stuck = [&](int end) {
+        const int b = end - kStuckWindow;
+        std::vector<int32_t> w(text.begin() + b, text.begin() + end);
         std::sort(w.begin(), w.end());
-        return (int)(std::unique(w.begin(), w.end()) - w.begin());
+        if (std::unique(w.begin(), w.end()) - w.begin() >= kStuckDistinct) return false;
+        std::vector<uint64_t> seen;
+        int again = 0;
+        for (int i = b + kStuckGram - 1; i < end; ++i) {
+            uint64_t h = 1469598103934665603ull;
+            for (int k = i - kStuckGram + 1; k <= i; ++k) h = (h ^ (uint32_t)text[k]) * 1099511628211ull;
+            again += std::find(seen.begin(), seen.end(), h) != seen.end();
+            seen.push_back(h);
+        }
+        return 2 * again >= kStuckWindow;
     };
-    return distinct(n) < kStuckDistinct && distinct(n - kStuckHold) < kStuckDistinct;
+    return stuck(n) && stuck(n - kStuckHold);
 }
 
 // Filler spirals ("Hmm — hmm, hmm. Hmm — hmm."): a filler word between thoughts that grows as the reasoning kept in
