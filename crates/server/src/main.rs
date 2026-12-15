@@ -45,12 +45,30 @@ struct App {
     marks: out::Marks,
     think_begin: u32,
     loop_guard: bool,
+    filler: ([i32; 8], i32), // the filler tokens the loop guard caps in reasoning, and how many
     max_ctx: usize,
     sessions: usize,
     vram_cells: usize,
     model: String,
     log: panel::Log,
     t0: Instant,
+}
+
+// the vocabulary's filler tokens ("Hmm", " hmm": an h and two or more m's) for the loop guard's cap on filler spirals
+fn filler_tokens(tok: &Tokenizer) -> ([i32; 8], i32) {
+    let mut f = ([-1; 8], 0);
+    for id in 0..tok.n_vocab() as u32 {
+        let b = tok.token_bytes(id);
+        let t = String::from_utf8_lossy(&b);
+        let t = t.trim();
+        let mut c = t.chars();
+        if t.len() >= 3 && matches!(c.next(), Some('h' | 'H')) && c.all(|x| x == 'm') {
+            assert!(f.1 < 8, "the vocabulary has more than 8 filler tokens");
+            f.0[f.1 as usize] = id as i32;
+            f.1 += 1;
+        }
+    }
+    f
 }
 
 // Q4_LOOP_GUARD=1: sampled reasoning is kept out of loops, and an earlier reply's looped reasoning is cut from the prompt
@@ -160,6 +178,8 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                 -1
             },
             think_begin: a.think_begin as i32,
+            filler: a.filler.0,
+            n_filler: a.filler.1,
             ..req.sampling
         },
         max_tokens: req.max_tokens,
@@ -357,6 +377,7 @@ async fn main() {
     });
     let id = |t: &str| tok.id(t).unwrap_or_else(|| panic!("the vocabulary has no {t}"));
     let think_begin = id("<think>");
+    let filler = filler_tokens(&tok);
     let marks = out::Marks {
         think_end: id("</think>"),
         call: id("<tool_call>"),
@@ -414,6 +435,7 @@ async fn main() {
         marks,
         think_begin,
         loop_guard,
+        filler,
         max_ctx,
         sessions,
         vram_cells,

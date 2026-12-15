@@ -1,8 +1,8 @@
 // q4sample: drafted tokens must follow the target's distribution p exactly. For pairs of a target p and a drafter q
 // (near, far, partly outside p, p a single token), draws a draft from q (or fixes it), verifies it, and compares the
 // tokens out with p by a chi-square test; Q4_PERTURB verifies with a q other than the one drawn from, which must fail.
-// The loop guard must cut a candidate that goes on round a cycle or a run and leave one that says a phrase again;
-// Q4_PERTURB skips it, which must fail.
+// The loop guard must cut a candidate that goes on round a cycle or a run and leave one that says a phrase again, and
+// drop a filler word past two in the reply's last 64 reasoning tokens; Q4_PERTURB skips both, which must fail.
 //   q4sample
 #include <cmath>
 #include <cstdio>
@@ -97,6 +97,31 @@ bool loop_close(bool perturb) {
     return ok;
 }
 
+// a filler spiral is capped: with two filler tokens in the reply's last 64, a third is no candidate; one there, or an
+// earlier reply's (before its seal), leaves it be; with only filler candidates, they stay
+bool filler_cap(bool perturb) {
+    const int32_t F[2] = {700, 701};
+    const auto dist = [&](const std::vector<int32_t>& text, const int32_t* ids) {
+        const float v[2] = {10.0f, 1.0f};
+        const bool full = !perturb && q4::filler_full(text, F, 2);
+        return q4::top_dist(v, ids, 2, 1.0f, 20, 0.95f, &text, -1, full ? F : nullptr, full ? 2 : 0);
+    };
+    std::vector<int32_t> spiral, once;
+    for (int k = 0; k < 100; ++k) spiral.push_back(1000 + k), once.push_back(1000 + k);
+    spiral[90] = 700, spiral[70] = 701;
+    once[90] = 700, once[20] = 701;
+    std::vector<int32_t> earlier = spiral;
+    earlier.push_back(-1);
+    for (int k = 0; k < 30; ++k) earlier.push_back(2000 + k);
+    const int32_t mixed[2] = {700, 500}, only[2] = {700, 701};
+    const double ps = dist(spiral, mixed).of(700), po = dist(once, mixed).of(700), pe = dist(earlier, mixed).of(700);
+    const double pf = dist(spiral, only).of(700) + dist(spiral, only).of(701);
+    const bool ok = ps == 0.0 && po > 0.9 && pe > 0.9 && pf > 0.99;
+    std::printf("%-28s spiral %.3f, one %.3f, earlier reply %.3f, only filler %.3f  %s\n", "filler cap", ps, po, pe, pf,
+                ok ? "ok" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -155,6 +180,7 @@ int main() {
     }
     failures += !loop_guard(perturb);
     failures += !loop_close(perturb);
+    failures += !filler_cap(perturb);
     std::printf("%s\n", failures ? "FAIL" : "pass");
     return failures != 0;
 }

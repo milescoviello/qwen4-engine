@@ -38,8 +38,8 @@ rules for working here.
   prompt past its fair share while the others hold
   theirs gets the API's prompt-too-long error, so the client compacts), `Q4_VRAM_CELLS` and `Q4_VRAM_FREE_MIB` (VRAM
   left free once loaded, 500: fewer VRAM cells if needed) and `Q4_LOOP_GUARD` (1: sampled reasoning is kept from
-  repeating itself or an earlier reply's reasoning, a stuck one ended, and earlier replies' looped reasoning cut from the
-  prompt: a sampling change off by default; DESIGN.md) set it up. Its control panel is at `/`: a live console (decode and prompt
+  repeating itself or an earlier reply's reasoning, a stuck one ended, its filler words capped, and earlier replies'
+  looped reasoning cut from the prompt: a sampling change off by default; DESIGN.md) set it up. Its control panel is at `/`: a live console (decode and prompt
   reading speed, how busy each expert is, VRAM, sessions, recent requests with counts only, totals, the log) and a chat
   whose conversations are saved in `Q4_CHATS` (default `$XDG_DATA_HOME/q4serve/chats`); other clients' requests stay
   in memory. `crates/q4sys` binds the C interface.

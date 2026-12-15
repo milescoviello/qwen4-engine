@@ -29,6 +29,10 @@ pub struct Sampling {
     pub think_end: i32,
     /// the token that opens a reasoning, to find the earlier replies'
     pub think_begin: i32,
+    /// filler tokens ("Hmm"): with the guard, a reply's reasoning holds at most two of them in its last 64 tokens
+    pub filler: [i32; 8],
+    /// how many of filler (0: no cap)
+    pub n_filler: i32,
 }
 
 #[repr(C)]

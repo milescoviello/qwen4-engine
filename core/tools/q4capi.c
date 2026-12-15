@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
     q4_options o = {argv[1], argv[2], argv[3], 2, ((np + 3 * n + 64) / 64 + 1) * 64, 0, 0, short_ctx, 544, 0};
     q4_engine* e = q4_open(&o, err, sizeof err);
     need(e != NULL, "open");
-    const q4_sampling greedy = {0.0f, 1, 1.0f, 1, -1, -1}, warm = {1.0f, 20, 0.95f, 42, -1, -1};
+    const q4_sampling greedy = {0.0f, 1, 1.0f, 1, -1, -1, {0}, 0}, warm = {1.0f, 20, 0.95f, 42, -1, -1, {0}, 0};
     int failures = 0;
     /* greedy a token at a time */
     need(q4_reset(e, 0, err, sizeof err) == 0, "reset");
