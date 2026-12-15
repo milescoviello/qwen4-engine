@@ -431,8 +431,37 @@ __global__ void __launch_bounds__(256) k_stage(QsaSessions qs, const StepRows* R
         if (IGROUP * g >= from) continue;
         const int64_t src = (int64_t)IGROUP * g * AKV * qsa::KVROW;
         uint4* dst = reinterpret_cast<uint4*>(qs.stage + (int64_t)(R->r0[sl] * TOP + sl + e) * SPOOL);
+        const int slot = g & (qs.cpools - 1);
+        if (qs.cpools > 0 && qs.ctag[sl][slot] == g) {
+            const uint4* c = reinterpret_cast<const uint4*>(qs.cache[sl] + (int64_t)slot * SPOOL);
+            for (int j = lane; j < 2 * W; j += 32) dst[j] = c[j];
+            continue;
+        }
         for (int j = lane; j < 2 * W; j += 32)
             dst[j] = reinterpret_cast<const uint4*>((j < W ? kv.hk : kv.hv) + src)[j % W];
+        if (qs.cpools > 0 && lane == 0) atomicMax(qs.cwin[sl] + slot, g);
+    }
+}
+
+// after k_stage: each cache slot claimed this step takes its winner (the largest pool id that came from the host for
+// it) from the stage, so two pools of one slot never mix; the claims go back to -1
+__global__ void __launch_bounds__(256) k_stage_keep(QsaSessions qs, const StepRows* R) {
+    const int sl = blockIdx.y, T = R->T[sl];
+    const KvCache kv = qs.kv[sl];
+    if (T == 0 || kv.hk == nullptr || qs.cpools == 0) return;
+    const int pos = R->pos[sl], n_all = pos + T, nu = union_size(qs.sc[sl].u, pos, T);
+    const bool dense = n_all / IGROUP <= TOP;
+    const int from = ring_from(kv, R, sl, n_all), lane = threadIdx.x & 31;
+    constexpr int W = IGROUP * AKV * qsa::KVROW / 16;
+    for (int e = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; e < nu; e += (gridDim.x * blockDim.x) >> 5) {
+        const int g = dense ? e : qs.sc[sl].u.pools[e];
+        const int slot = g & (qs.cpools - 1);
+        if (IGROUP * g >= from || qs.cwin[sl][slot] != g) continue;
+        const uint4* src = reinterpret_cast<const uint4*>(qs.stage + (int64_t)(R->r0[sl] * TOP + sl + e) * SPOOL);
+        uint4* c = reinterpret_cast<uint4*>(qs.cache[sl] + (int64_t)slot * SPOOL);
+        for (int j = lane; j < 2 * W; j += 32) c[j] = src[j];
+        __syncwarp();
+        if (lane == 0) qs.ctag[sl][slot] = g, qs.cwin[sl][slot] = -1;
     }
 }
 
@@ -1038,11 +1067,22 @@ void attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int
 uint64_t stage_bytes() {
     return (uint64_t)SENTRIES * SPOOL;
 }
+uint64_t stage_cache_bytes(int pools) {
+    const auto up = [](uint64_t b) { return (b + 255) / 256 * 256; };
+    return up((uint64_t)pools * SPOOL) + 2 * up((uint64_t)pools * 4);
+}
+void stage_cache_clear(const QsaSessions& qs, int sl, cudaStream_t st) {
+    if (qs.cpools == 0 || qs.ctag[sl] == nullptr) return;
+    if (cudaMemsetAsync(qs.ctag[sl], 0xFF, (size_t)qs.cpools * 4, st) != cudaSuccess ||
+        cudaMemsetAsync(qs.cwin[sl], 0xFF, (size_t)qs.cpools * 4, st) != cudaSuccess)
+        throw std::runtime_error("stage_cache_clear: memset");
+}
 void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, int tile_rows,
                   float* part, float* out, cudaStream_t st, bool exact) {
     if (T < 1 || T > MAXQT || slots < 1 || slots > MAXS) throw std::runtime_error("op_attention: 1 to 16 rows");
     if (qs.stage == nullptr) throw std::runtime_error("op_attention: no stage");
     k_stage<<<dim3(SENTRIES / 8 / MAXS + 1, slots), 256, 0, st>>>(qs, rows);
+    if (qs.cpools > 0) k_stage_keep<<<dim3(SENTRIES / 8 / MAXS + 1, slots), 256, 0, st>>>(qs, rows);
     if (!exact) {
         static const bool attr =
             cudaFuncSetAttribute(k_attn_tok, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)AT_SMEM) == cudaSuccess;
