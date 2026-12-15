@@ -61,7 +61,17 @@ struct QsaSessions {
     float* ring[geo::MAXS] = {};
     KvCache kv[geo::MAXS];
     uint8_t* stage = nullptr;
+    // each session's cache of host pools, cpools slots (a power of 2; 0: none) by pool id: the pools' bytes as the
+    // stage holds them, the pool each slot holds (-1: none) and a step's claim on each slot (-1 between steps)
+    uint8_t* cache[geo::MAXS] = {};
+    int32_t* ctag[geo::MAXS] = {};
+    int32_t* cwin[geo::MAXS] = {};
+    int cpools = 0;
 };
+/// Bytes of a session's cache of `pools` host pools in one layer (its pools, tags and claims, each 256-aligned).
+uint64_t stage_cache_bytes(int pools);
+/// Session sl's cached pools forgotten (its cells may change: a reset, a restore, a copy, an unpark).
+void stage_cache_clear(const QsaSessions& qs, int sl, cudaStream_t st);
 /// The stage's bytes: every pool a step's rows can pick (the K and V of both kv heads, a pool's cells).
 uint64_t stage_bytes();
 

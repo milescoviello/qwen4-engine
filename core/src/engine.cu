@@ -121,7 +121,10 @@ struct Engine::Impl {
     }
     // VRAM a session of `cells` takes besides its K/V: its selection scratch and every QSA layer's pooled keys
     size_t fixed_bytes(int cells) const {
-        return cells == 0 ? 0 : qsa_scratch_bytes(cells) + qsa_layers() * up256((size_t)(cells / IGROUP + 1) * ID);
+        return cells == 0
+                   ? 0
+                   : qsa_scratch_bytes(cells) + qsa_layers() * (up256((size_t)(cells / IGROUP + 1) * ID) +
+                                                                (cache_pools > 0 ? stage_cache_bytes(cache_pools) : 0));
     }
     size_t ring_bytes(int ring) const { return qsa_layers() * 2 * up256((size_t)ring * AKV * qsa::KVROW); }
     // each session's VRAM K/V cells for sizes `cells` within the budget: the sessions with hot set as evenly as their
@@ -192,6 +195,17 @@ struct Engine::Impl {
                 at += 2 * half;
                 if (host) map_host(c);
                 if (open && !host) unmap_host(c);
+                q.cpools = cache_pools;
+                q.cache[sl] = nullptr;
+                q.ctag[sl] = q.cwin[sl] = nullptr;
+                if (open && cache_pools > 0) {
+                    const size_t all = stage_cache_bytes(cache_pools), tags = up256((size_t)cache_pools * 4);
+                    q.cache[sl] = at;
+                    q.ctag[sl] = reinterpret_cast<int32_t*>(at + all - 2 * tags);
+                    q.cwin[sl] = reinterpret_cast<int32_t*>(at + all - tags);
+                    at += all;
+                    stage_cache_clear(q, sl, st);
+                }
             }
         }
     }
@@ -318,7 +332,9 @@ struct Engine::Impl {
         }
         ple_hist.p[sl] = mem;
     }
-    uint64_t session_extra = 0;  // VRAM an open session takes elsewhere (the drafter's ring), resizable engines
+    uint64_t session_extra = 0;
+    int cache_pools = 0;  // Q4_STAGE_CACHE: host pools each session caches in VRAM per QSA layer (a power of 2; 0:
+                          // none)  // VRAM an open session takes elsewhere (the drafter's ring), resizable engines
     // the floats of a checkpoint of session sl: every piece of its state, the QSA layers' raw-key rings included
     size_t ckpt_floats(int sl) {
         size_t n = 0;
@@ -892,6 +908,11 @@ struct Engine::Impl {
 
 Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     Impl& I = *p_;
+    if (const char* c = std::getenv("Q4_STAGE_CACHE")) {
+        I.cache_pools = std::atoi(c);
+        if (I.cache_pools < 0 || I.cache_pools > (1 << 16) || (I.cache_pools & (I.cache_pools - 1)) != 0)
+            throw std::runtime_error("engine: Q4_STAGE_CACHE is a power of 2 up to 65536, or 0");
+    }
     ck(cudaStreamCreate(&I.st), "stream");
     for (auto& e : I.ev) ck(cudaEventCreate(&e), "event");
     for (auto& s : I.side) ck(cudaStreamCreate(&s), "stream");
@@ -1310,6 +1331,7 @@ void Engine::restore(int slot, int id) {
     if (I.mode == Recur::Verify) throw std::runtime_error("engine: accept() before a restore");
     const Impl::Checkpoint& c = it->second;
     I.copy_state(slot, c.buf, false);
+    for (const auto& q : I.qs) stage_cache_clear(q, slot, I.st);
     Impl::Session& se = I.ses[slot];
     // a VRAM ring slot of a cell the session reads again may hold a later cell (any written up to `reached`, the
     // furthest ever): those cells come back from the host copy, in at most two runs of slots
@@ -1453,6 +1475,7 @@ std::vector<int32_t> Engine::unpark(int slot, const std::vector<int>& ids, const
         throw std::runtime_error("engine: " + path + " is not a session parked by this model");
     if (!ids.empty() && (int)ids.size() != h.checkpoints)
         throw std::runtime_error("engine: " + path + " holds " + std::to_string(h.checkpoints) + " checkpoints");
+    for (const auto& q : I.qs) stage_cache_clear(q, slot, I.st);
     int pos[kParkMax];
     f.get(pos, (size_t)h.checkpoints * sizeof(int));
     // the furthest checkpoint to `upto`
@@ -1581,6 +1604,8 @@ void Engine::reset(int slot) {
         } else {
             ++it;
         }
+    for (const auto& q : I.qs) stage_cache_clear(q, slot, I.st);
+    ck(cudaStreamSynchronize(I.st), "reset");
     I.ses[slot] = Impl::Session{};
     I.mode = Recur::Step;
 }
