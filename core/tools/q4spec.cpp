@@ -131,6 +131,12 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
         for (int s = 0; s < ns; ++s)
             if ((int)out[s].size() < n) sl[live] = s, an[live] = out[s].back(), at[live] = pos[s], ++live;
         if (live == 0) break;
+        // as the server does: each session's anchor and copy rows of the PLE table requested before the drafter runs
+        for (int i = 0; i < live; ++i) {
+            int32_t pw[16] = {an[i]};
+            const int kc = lookup_min > 0 ? look[sl[i]].drafts(lookup_min, 15, pw + 1) : 0;
+            e.prefetch_rows(sl[i], pw, kc + 1);
+        }
         d.draft_batch(sl, an, at, live);
         // as the server does (q4_decode): each session's drafts within conf and row_min, or a copy from its context;
         // past the step's 16 rows, the likeliest kept first
