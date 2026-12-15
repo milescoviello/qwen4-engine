@@ -32,6 +32,8 @@ pub enum Gen {
         session: usize,
         /// tokens a cache or a parked file held past `cached` that are read again (no checkpoint there)
         again: usize,
+        /// other conversations whose cache the job took (each parked to a file first when it can be)
+        evicted: usize,
     },
     Tokens(Vec<u32>),
     /// the prompt does not fit beside the other sessions (before Start): the API's prompt-too-long error
@@ -489,7 +491,11 @@ impl Sched {
         let copy = copy.filter(|_| parked.is_none());
         // another conversation's cache the job writes over goes to a file first (not an older branch of the one it
         // goes on with)
+        let mut evicted = plan
+            .as_ref()
+            .map_or(0, |p| p.1.iter().filter(|&&j| !self.s[j].history.is_empty()).count());
         if (copy.is_some() || parked.is_some() || own <= self.s[i].body) && !self.over(i, &job, body_of, &keeps) {
+            evicted += !self.s[i].history.is_empty() as usize;
             self.park_session(i);
         }
         let r = match (copy, &parked, from) {
@@ -537,6 +543,7 @@ impl Sched {
                     cached: pos,
                     session: i,
                     again,
+                    evicted,
                 });
                 let marks = marks(&job.prompt, self.t.open);
                 let opens = (1..n).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(n - 1);

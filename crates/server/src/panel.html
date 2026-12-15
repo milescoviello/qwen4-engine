@@ -359,7 +359,8 @@ async function poll() {
     ["Average read", sep((tot.input - tot.cached) / Math.max(tot.prefill_s, 1e-3)) + " tok/s"], ["Uptime", dur(st.uptime_s)],
     ["Read again (cached before)", sep(tot.read_again || 0) + " tok, " + dur(tot.read_again_s || 0)],
     ["Reasoning loops ended", sep(tot.loops_closed || 0)], ["Replies cut at max_tokens", sep(tot.max_tokens || 0)],
-    ["Prompts refused as too long", sep(tot.refused || 0)]]);
+    ["Prompts refused as too long", sep(tot.refused || 0)],
+    ["Conversations parked for room", sep(tot.evicted || 0)]]);
   $("sessions").replaceChildren(...st.sessions.map((s, i) => sessionCard(i, s, st.max_context)));
   kv("hw", (gp ? [["GPU", gp.name], ["VRAM used", sep(gp.mem_used_mib) + " of " + sep(gp.mem_total_mib) + " MiB"],
     ["Load", gp.load_pct + "% (memory " + gp.mem_load_pct + "%)"], ["Power", gp.power_w.toFixed(1) + " W"],
