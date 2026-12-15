@@ -374,6 +374,12 @@ fn run_resizable(srv: &Server) {
         warm == 1,
         || s["sessions"].to_string(),
     );
+    // the VRAM margin (Q4_VRAM_FREE_MIB, 500 by default) still free once the steps have allocated what they use
+    check(
+        "the VRAM margin holds after the steps",
+        s["vram_mib"]["free"].as_u64().is_some_and(|f| f >= 500),
+        || s["vram_mib"].to_string(),
+    );
 }
 
 // four clients' conversations fill the four sessions; the summary and the new conversation of one of them leave the
