@@ -76,6 +76,14 @@ __global__ void __launch_bounds__(256, 1) k_hc_mix(Args a) {
     __shared__ float gate[2][HC][16][NT * 8];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     const int rtiles = (a.rows + RT - 1) / RT, aunits = rtiles * BC;
+    // with a phase before the mix, the mix's own weights (down, then up) go to L2 while that phase reads its own, so
+    // DRAM streams all of them at once and the mix's phases read L2
+    const int64_t dlines = (int64_t)a.rows * HCD * 2 / 128, ulines = (int64_t)HCD * LR * 2 / 128;
+    if (PRE != 0)
+        for (int64_t i = (int64_t)blockIdx.x * 256 + threadIdx.x; i < dlines + ulines; i += (int64_t)gridDim.x * 256)
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(i < dlines ? reinterpret_cast<const char*>(a.down) + i * 128
+                                                                     : reinterpret_cast<const char*>(a.up) +
+                                                                           (i - dlines) * 128));
     if (PRE == 2) {
         const int nslot = *a.moe.count - 1;
         for (int i = blockIdx.x * 256 + threadIdx.x; i < a.T * NE; i += gridDim.x * 256) {
@@ -138,10 +146,10 @@ __global__ void __launch_bounds__(256, 1) k_hc_mix(Args a) {
     for (int bu = blockIdx.x; bu < aunits; bu += gridDim.x) {
         const int tile = bu % rtiles, bc = bu / rtiles, k0 = bc * (HCD / BC) + w * (HCD / BC / 8);
         if (PRE == 0 || bu != (int)blockIdx.x) load_down(bu);
-        {
-            const int64_t lines = (int64_t)HCD * LR * 2 / 128, per = (lines + aunits * 256 - 1) / (aunits * 256);
+        if (PRE == 0) {
+            const int64_t per = (ulines + aunits * 256 - 1) / (aunits * 256);
             const char* up = reinterpret_cast<const char*>(a.up);
-            for (int64_t i = ((int64_t)bu * 256 + threadIdx.x) * per, e = i + per; i < e && i < lines; ++i)
+            for (int64_t i = ((int64_t)bu * 256 + threadIdx.x) * per, e = i + per; i < e && i < ulines; ++i)
                 asm volatile("prefetch.global.L2 [%0];" ::"l"(up + i * 128));
         }
         float acc[NT][2][4] = {};
