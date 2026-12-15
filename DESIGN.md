@@ -86,15 +86,17 @@ verbatim). A stretch said once more passes: sound reasoning restates the lines, 
 real agent reasoning blocks repeat a 12-token stretch; on the hard benchmark the guard that held every such repeat back
 solved 28 of 52 against 36 without the guard, and no reply there goes round a stretch a third time; in real agent
 sessions that marks about 1% of reasoning blocks, the filler spirals among them). A reasoning stuck rephrasing a few
-words (its last 256 tokens fewer than 40 distinct, and at least half of them ending a 4-token phrase said earlier in
-those 256, 64 tokens before too: an agent narrating a tool call it never makes; working with numbers also uses few
-distinct tokens but does not say its phrases again) ends there (p is `</think>` alone; the server's log marks such a
-request), and an earlier reply's reasoning goes into the prompt only up to where it went round such a loop (a loop left
-in the context primes more: in real agent sessions 0.3% of reasoning blocks loop with no loop earlier in the
-conversation, 14% after one, 40% or more after two); a filler word is capped too: once the reply's last 64 reasoning
-tokens hold two of the vocabulary's "hmm" tokens, they are no candidates (filler spirals, "Hmm — hmm, hmm.", grow the
-same way: about 0.5% of reasoning words at a conversation's start, 15 to 30% late in the ones that spiral); drafts are
-checked against that p, so the output still follows it exactly. Drafter weights never
+words (its last 256 tokens fewer than 40 distinct, at least half of them ending a 4-token phrase said earlier in those
+256, and at least a quarter of them in sentences or lines said whole earlier in those 256, 64 tokens before too: an
+agent narrating a tool call it never makes, saying the same short sentences again and again; working with numbers and
+writing code also use few distinct tokens and repeat short phrases, but their lines change, a table's counter or a
+carry's limb) ends there (p is `</think>` alone; the server's log marks such a request), and an earlier reply's
+reasoning goes into the prompt only up to where it went round such a loop (a loop left in the context primes more: in
+real agent sessions 0.3% of reasoning blocks loop with no loop earlier in the conversation, 14% after one, 40% or more
+after two); a filler word is capped too: once the reply's last 64 reasoning tokens hold two of the vocabulary's "hmm"
+tokens, they are no candidates (filler spirals, "Hmm — hmm, hmm.", grow the same way: about 0.5% of reasoning words at a
+conversation's start, 15 to 30% late in the ones that spiral); drafts are checked against that p, so the output still
+follows it exactly. Drafter weights never
 change the output (every token is checked by the target), so the drafter may be stored in any precision: a pack's
 matrices are each Q8_0 or IQ4_NL (`train/pack_iq4nl.py`; the MLP's alone in IQ4_NL keeps the drafts kept as often and
 reads a third fewer bytes). It was trained against the base model; `train/` fine-tunes it on this target's own

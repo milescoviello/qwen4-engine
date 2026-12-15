@@ -6,6 +6,7 @@
 // filler word past two in the reply's last 64 reasoning tokens; Q4_PERTURB skips both, which must fail.
 //   q4sample
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -78,22 +79,25 @@ bool loop_guard(bool perturb) {
     return ok;
 }
 
-// a stuck reasoning ends: 400 tokens cycling through a few short phrases in a varying order close the reasoning at
+// a stuck reasoning ends: 400 tokens cycling through a few short sentences in a varying order close the reasoning at
 // once; a healthy one (300 different tokens), code-like text (60 different tokens over and over), working with numbers
-// (14 different tokens, few phrases again) and a stuck earlier reply's reasoning followed by a short healthy reply do
-// not
+// (14 different tokens, few phrases again), a table (few tokens, its phrases again, each line new) and a stuck earlier
+// reply's reasoning followed by a short healthy reply do not
 bool loop_close(bool perturb) {
-    constexpr int32_t E = 901;
+    constexpr int32_t E = 901, NL = 1;  // NL ends a line or a sentence
+    std::vector<uint8_t> brk(4000, 0);
+    brk[NL] = 1;
     const auto closes = [&](const std::vector<int32_t>& text) {
         const float v[2] = {10.0f, 1.0f};
         const int32_t id[2] = {500, 501};
-        const bool stuck = !perturb && q4::loop_stuck(text);
+        const bool stuck = !perturb && q4::loop_stuck(text, brk);
         return q4::top_dist(v, id, 2, 1.0f, 20, 0.95f, &text, stuck ? E : -1).of(E) == 1.0;
     };
     q4::Rng r;
     r.seed(7);
-    std::vector<int32_t> stuck, healthy, code, numbers, earlier;
-    const std::vector<std::vector<int32_t>> phrases = {{10, 11, 12, 13}, {14, 11, 12, 15, 16}, {17, 18, 12, 13, 19}};
+    std::vector<int32_t> stuck, healthy, code, numbers, table, earlier;
+    const std::vector<std::vector<int32_t>> phrases = {
+        {10, 11, 12, 13, NL}, {14, 11, 12, 15, 16, NL}, {17, 18, 12, 13, 19, NL}};
     while (stuck.size() < 400) {
         const auto& p = phrases[(size_t)(r.uniform() * 3)];
         stuck.insert(stuck.end(), p.begin(), p.end());
@@ -103,13 +107,20 @@ bool loop_close(bool perturb) {
         code.push_back(2000 + (int32_t)(r.uniform() * 60));
         numbers.push_back(3000 + (int32_t)(r.uniform() * 14));
     }
+    // a table: "k=<counter>: <value> sq <value>, mu=<sign> -> <value>" a line, the counter going up, few values
+    for (int k = 10; table.size() < 400; ++k) {
+        const int32_t v = 3000 + (int32_t)(r.uniform() * 3);
+        const std::vector<int32_t> line = {20, 3000 + k / 10, 3000 + k % 10, 21, v, 22, v, 23, 24, 25, v, NL};
+        table.insert(table.end(), line.begin(), line.end());
+    }
     earlier = stuck;
     earlier.push_back(-1);
     earlier.insert(earlier.end(), healthy.begin(), healthy.begin() + 200);
-    const bool s = closes(stuck), h = closes(healthy), c = closes(code), m = closes(numbers), e = closes(earlier);
-    const bool ok = s && !h && !c && !m && !e;
-    std::printf("%-28s stuck %d, healthy %d, code %d, numbers %d, after an earlier stuck reply %d  %s\n", "loop close",
-                s, h, c, m, e, ok ? "ok" : "FAIL");
+    const bool s = closes(stuck), h = closes(healthy), c = closes(code), m = closes(numbers), t = closes(table),
+               e = closes(earlier);
+    const bool ok = s && !h && !c && !m && !t && !e;
+    std::printf("%-28s stuck %d, healthy %d, code %d, numbers %d, table %d, after an earlier stuck reply %d  %s\n",
+                "loop close", s, h, c, m, t, e, ok ? "ok" : "FAIL");
     return ok;
 }
 
