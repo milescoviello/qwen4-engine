@@ -765,15 +765,7 @@ struct Engine::Impl {
         ck(cudaMemcpyAsync(tok, h_tok[sg], T * sizeof(int32_t), cudaMemcpyHostToDevice, st), "tokens");
         ck(cudaMemcpyAsync(rows, h_rows[sg], sizeof(StepRows), cudaMemcpyHostToDevice, st), "rows");
         const int mi = m == Recur::Verify ? 1 : 0;
-        for (int part = 0; part < 2; ++part)
-            if (graphs[mi][part][T] == nullptr) {
-                cudaGraph_t g;
-                ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
-                body(T, part);
-                ck(cudaStreamEndCapture(st, &g), "end capture");
-                ck(cudaGraphInstantiate(&graphs[mi][part][T], g, 0), "instantiate");
-                cudaGraphDestroy(g);
-            }
+        build(mi, T);
         ck(cudaEventRecord(ev[0], st), "event");
         ck(cudaGraphLaunch(graphs[mi][0][T], st), "launch");
         ck(cudaEventRecord(ev[1], st), "event");
@@ -786,6 +778,21 @@ struct Engine::Impl {
             ses[sl].position += Ts[sl];
             ses[sl].reached = std::max(ses[sl].reached, ses[sl].position);
         }
+    }
+    // the two graphs of a step of T rows in mode mi (0 step, 1 verify), captured from body() under that mode
+    void build(int mi, int T) {
+        const Recur keep = mode;
+        mode = mi == 1 ? Recur::Verify : Recur::Step;
+        for (int part = 0; part < 2; ++part)
+            if (graphs[mi][part][T] == nullptr) {
+                cudaGraph_t g;
+                ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
+                body(T, part);
+                ck(cudaStreamEndCapture(st, &g), "end capture");
+                ck(cudaGraphInstantiate(&graphs[mi][part][T], g, 0), "instantiate");
+                cudaGraphDestroy(g);
+            }
+        mode = keep;
     }
     void run1(const int32_t* tokens, int T, Recur m) {
         const int32_t* tk[MAXS] = {tokens};
@@ -806,6 +813,16 @@ struct Engine::Impl {
         }
     }
 
+    void build_commit() {
+        if (commit_graph != nullptr) return;
+        cudaGraph_t g;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
+        commit_body();
+        ck(cudaStreamEndCapture(st, &g), "end capture");
+        ck(cudaGraphInstantiate(&commit_graph, g, 0), "instantiate");
+        cudaGraphDestroy(g);
+    }
+
     // after a verified step: session s keeps the first n[s] tokens of its window (those it ran)
     void accept(const int* n) {
         if (mode != Recur::Verify) throw std::runtime_error("engine: accept follows verify()");
@@ -818,14 +835,7 @@ struct Engine::Impl {
         ck(cudaMemcpyAsync(reinterpret_cast<char*>(rows) + offsetof(StepRows, n), h_n, MAXS * sizeof(int32_t),
                            cudaMemcpyHostToDevice, st),
            "commit counts");
-        if (commit_graph == nullptr) {
-            cudaGraph_t g;
-            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
-            commit_body();
-            ck(cudaStreamEndCapture(st, &g), "end capture");
-            ck(cudaGraphInstantiate(&commit_graph, g, 0), "instantiate");
-            cudaGraphDestroy(g);
-        }
+        build_commit();
         ck(cudaGraphLaunch(commit_graph, st), "commit");
         for (int sl = 0; sl < slots; ++sl)
             if (n[sl] > 0) {
@@ -1237,6 +1247,13 @@ void Engine::forward_device(const int32_t* tokens, int T) {
 }
 void Engine::verify(const int32_t* tokens, int T) {
     p_->run1(tokens, T, Recur::Verify);
+}
+void Engine::warm() {
+    Impl& I = *p_;
+    if (I.mode == Recur::Verify) throw std::runtime_error("engine: accept() before warm()");
+    for (int mi = 0; mi < 2; ++mi)
+        for (int T = 1; T <= MAXT; ++T) I.build(mi, T);
+    I.build_commit();
 }
 void Engine::prefetch_rows(int session, const int32_t* tokens, int n) {
     if (session < 0 || session >= p_->slots) throw std::runtime_error("engine: no such session");

@@ -119,6 +119,8 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
     }
     int rounds = 0, rows = 0, gen = 0;
     double vgpu = 0;
+    e.warm();  // the graphs built before the clock starts, as in a server that has run a while
+    d.warm();
     cudaProfilerStart();
     const auto t0 = Clock::now();
     for (;;) {
@@ -266,6 +268,8 @@ int main(int argc, char** argv) {
         for (int32_t t : prompt) look.push(t);
         look.push(out[0]);
     }
+    e.warm();  // the graphs built before the clock starts, as in a server that has run a while
+    d.warm();
     cudaProfilerStart();  // the drafted rounds only, for nsys --capture-range=cudaProfilerApi
     const double ple0 = e.ple_host_ms();
     double draft_s = 0.0, verify_s = 0.0;
