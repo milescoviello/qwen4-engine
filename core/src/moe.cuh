@@ -40,6 +40,8 @@ struct MoeScratch {
     float* shw;     // [16] sigmoid of the shared gate
     int* ids;       // [129] union in id order, then 256
     int* count;
+    int* ntok;    // [129] tokens routed to each slot
+    int* tok;     // [129][16] their indices in the window, in order
     float* gu;    // [129][16][1024]
     float* down;  // [129][16][2048]
     QAct x, h;

@@ -219,6 +219,47 @@ __global__ void __launch_bounds__(32 * KS)
             }
 }
 
+// k_mmv_int8 over the experts of a window, each slot on its own tokens only (ntok[slot] of them, their indices in the
+// window tok[slot][...]) in groups of up to 8 on the one-plane path; outputs at each token's row of the slot
+template <class F, int NT, int KS>
+__global__ void __launch_bounds__(32 * KS)
+    k_mmv_int8_routed(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ frag,
+                      const float4* __restrict__ scale, float* __restrict__ y, MmvBatch b, const int* __restrict__ ntok,
+                      const int* __restrict__ tok) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, n = lane >> 2, c = lane & 3;
+    const int nsb = K / 256, nkb = K / 32;
+    const int64_t ctas_per_mat = (n_out / 8) / NT;
+    const int slot = (int)(blockIdx.x / ctas_per_mat);
+    if (slot >= *b.count) return;
+    const int64_t tile_local = (blockIdx.x % ctas_per_mat) * NT,
+                  tile0 = (int64_t)b.ids[slot] * (n_out / 8) + tile_local;
+    frag += slot * b.frag_stride;
+    scale += slot * b.scale_stride;
+    y += slot * b.y_stride;
+    const int nt = ntok[slot], s0 = (nsb * warp) / KS, s1 = (nsb * (warp + 1)) / KS;
+    __shared__ float red[KS][NT * 2][32];
+    for (int g0 = 0; g0 < nt; g0 += 8) {
+        const int tk = tok[slot * 16 + min(g0 + n, nt - 1)];
+        float acc[NT][4] = {};
+        i8::tile_sums_routed<F, NT>(W, tile0, nsb, s0, s1, frag, scale, nkb, lane, tk, acc);
+        if (g0 > 0) __syncthreads();
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int u = 0; u < 2; ++u) red[warp][j * 2 + u][lane] = acc[j][u];
+        __syncthreads();
+        if (warp == 0 && g0 + n < nt)
+#pragma unroll
+            for (int j = 0; j < NT; ++j)
+#pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    float v = red[0][j * 2 + u][lane];
+                    for (int w = 1; w < KS; ++w) v += red[w][j * 2 + u][lane];
+                    y[(int64_t)tk * n_out + (tile_local + j) * 8 + 2 * c + u] = v;
+                }
+    }
+}
+
 void check(const char* w) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("mmv ") + w + ": " + cudaGetErrorString(e));
@@ -293,6 +334,30 @@ void mmv_int8(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, co
     } else {
         launch_int8<F, 2, 4>(W, rows, K, a, y, b, n_slots, st);
     }
+}
+
+// a tile a warp (more blocks for the few tokens each slot has); the warps split K as mmv_int8 does
+template <class F>
+void mmv_int8_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                     const int* ntok, const int* tok, cudaStream_t st) {
+    if (rows % 8 != 0 || K % 256 != 0 || a.K != K || b.ids == nullptr || b.count == nullptr)
+        throw std::runtime_error("mmv routed: rows a multiple of 8, K of 256, slot ids and a count");
+    const unsigned grid = (unsigned)(rows / 8 * n_slots);
+    if (K < 1024)
+        k_mmv_int8_routed<F, 1, 1><<<grid, 32, 0, st>>>(W, rows, K, a.frag, a.scale, y, b, ntok, tok);
+    else
+        k_mmv_int8_routed<F, 1, 4><<<grid, 128, 0, st>>>(W, rows, K, a.frag, a.scale, y, b, ntok, tok);
+    check("int8 routed");
+}
+
+void mmv_iq4nl_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                      const int* ntok, const int* tok, cudaStream_t st) {
+    mmv_int8_routed<Iq4NlFmt>(W, rows, K, a, y, b, n_slots, ntok, tok, st);
+}
+
+void mmv_iq4xs_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                      const int* ntok, const int* tok, cudaStream_t st) {
+    mmv_int8_routed<Iq4Fmt>(W, rows, K, a, y, b, n_slots, ntok, tok, st);
 }
 
 uint64_t tiled_iq4nl_bytes(int64_t n_out, int K) {

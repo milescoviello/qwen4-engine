@@ -122,10 +122,10 @@ __device__ __forceinline__ void route_token(const float* __restrict__ partial, i
     shw = 1.0f / (1.0f + expf(-logit(kExperts)));
 }
 
-// warp t: route_token; then the union of the window's experts in id order with the shared expert last, and each
-// (token, k)'s slot in it
+// warp t: route_token; then the union of the window's experts in id order with the shared expert last, each
+// (token, k)'s slot in it, and each slot's tokens in order (the shared expert's: all of them)
 __global__ void k_route(const float* __restrict__ partial, int T, int* topk, float* topw, float* shw, int* ids,
-                        int* count, int* slot_of, uint32_t* hits) {
+                        int* count, int* slot_of, int* ntok, int* tok, uint32_t* hits) {
     __shared__ int used[kExperts], pos[kExperts], tk[16 * kTopK], wsum[kExperts / 32];
     const int t = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (threadIdx.x < kExperts) used[threadIdx.x] = 0;
@@ -164,6 +164,18 @@ __global__ void k_route(const float* __restrict__ partial, int T, int* topk, flo
     }
     __syncthreads();
     for (int i = threadIdx.x; i < T * kTopK; i += blockDim.x) slot_of[i] = pos[tk[i]];
+    if (e < kExperts && used[e]) {
+        int m = 0;
+        for (int u = 0; u < T; ++u)
+            for (int k = 0; k < kTopK; ++k)
+                if (tk[u * kTopK + k] == e) tok[pos[e] * 16 + m++] = u;
+        ntok[pos[e]] = m;
+    }
+    if (e == kExperts) {
+        const int sh = pos[kExperts - 1] + used[kExperts - 1];
+        for (int u = 0; u < T; ++u) tok[sh * 16 + u] = u;
+        ntok[sh] = T;
+    }
 }
 
 // a warp per token of a prompt chunk: its experts, their weights and the shared gate (route_token)
@@ -293,6 +305,8 @@ MoeScratch moe_alloc() {
     s.shw = alloc<float>(16);
     s.ids = alloc<int>(kMaxSlots);
     s.count = alloc<int>(1);
+    s.ntok = alloc<int>(kMaxSlots);
+    s.tok = alloc<int>(kMaxSlots * 16);
     s.gu = alloc<float>((size_t)kMaxSlots * 16 * 2 * kExpertFF);
     s.down = alloc<float>((size_t)kMaxSlots * 16 * kHidden);
     s.x.frag = alloc<uint4>(qact_frag_bytes(kHidden) / 16);
@@ -303,9 +317,9 @@ MoeScratch moe_alloc() {
 }
 
 void moe_free(MoeScratch& s) {
-    for (void* p :
-         {(void*)s.logits, (void*)s.topk, (void*)s.topw, (void*)s.slot_of, (void*)s.shw, (void*)s.ids, (void*)s.count,
-          (void*)s.gu, (void*)s.down, (void*)s.x.frag, (void*)s.x.scale, (void*)s.h.frag, (void*)s.h.scale})
+    for (void* p : {(void*)s.logits, (void*)s.topk, (void*)s.topw, (void*)s.slot_of, (void*)s.shw, (void*)s.ids,
+                    (void*)s.count, (void*)s.ntok, (void*)s.tok, (void*)s.gu, (void*)s.down, (void*)s.x.frag,
+                    (void*)s.x.scale, (void*)s.h.frag, (void*)s.h.scale})
         cudaFree(p);
     s = MoeScratch{};
 }
@@ -314,21 +328,21 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     if (T < 1 || T > 16) throw std::runtime_error("moe_forward: 1 to 16 tokens");
     const int slots = T * kTopK + 1;
     k_router<<<dim3((kMats + 7) / 8, kRouterChunks), 256, 0, st>>>(w.router, x, T, s.logits);
-    k_route<<<1, 512, 0, st>>>(s.logits, T, s.topk, s.topw, s.shw, s.ids, s.count, s.slot_of, w.hits);
+    k_route<<<1, 512, 0, st>>>(s.logits, T, s.topk, s.topw, s.shw, s.ids, s.count, s.slot_of, s.ntok, s.tok, w.hits);
     check("route");
     quantize_act(x, T, kHidden, s.x, st);
     MmvBatch b{};
     b.ids = s.ids;
     b.count = s.count;
     b.y_stride = 16 * 2 * kExpertFF;
-    const auto mm = w.nl ? mmv_iq4nl_batch : mmv_iq4xs_batch;
-    mm(w.gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, b, slots, st);
+    const auto mm = w.nl ? mmv_iq4nl_routed : mmv_iq4xs_routed;
+    mm(w.gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, b, slots, s.ntok, s.tok, st);
     quantize_act_batch(s.gu, T, kExpertFF, s.h, s.count, slots, 16 * 2 * kExpertFF, true, st);
     MmvBatch bd = b;
     bd.frag_stride = qact_frag_bytes(kExpertFF) / 16;
     bd.scale_stride = qact_scale_bytes(kExpertFF) / 16;
     bd.y_stride = 16 * kHidden;
-    mm(w.down, kHidden, kExpertFF, s.h, s.down, bd, slots, st);
+    mm(w.down, kHidden, kExpertFF, s.h, s.down, bd, slots, s.ntok, s.tok, st);
     if (y != nullptr) moe_combine(s, T, y, st);
 }
 

@@ -46,6 +46,13 @@ void mmv_iq4xs_batch(const uint8_t* W, int64_t rows, int K, const QAct& a, float
 void mmv_iq4nl(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st);
 void mmv_iq4nl_batch(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
                      cudaStream_t st);
+/// The _batch matmuls with each slot on its own tokens only: ntok[slot] of the window's tokens, their indices
+/// tok[slot][0..ntok) (16 a slot); outputs at each token's row of the slot, the other rows untouched. Each token's
+/// sums are those of the _batch path.
+void mmv_iq4xs_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                      const int* ntok, const int* tok, cudaStream_t st);
+void mmv_iq4nl_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                      const int* ntok, const int* tok, cudaStream_t st);
 
 uint64_t tiled_q8_bytes(int64_t n_out, int K);
 /// Reorders Q8_0 blocks (fp16 d, 32 int8) of a row-major matrix into the tile layout mmv_q8 reads (same bytes).

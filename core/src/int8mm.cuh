@@ -191,4 +191,40 @@ __device__ __forceinline__ void tile_sums(const uint8_t* __restrict__ W, int64_t
     }
 }
 
+// tile_sums on the one-plane path (up to 8 tokens) with the lane's token tk taken from anywhere in the window's 16
+// (its fragment and scale by index): each token's sums are those of the window path
+template <class F, int NT>
+__device__ __forceinline__ void tile_sums_routed(const uint8_t* __restrict__ W, int64_t tile0, int nsb, int s0, int s1,
+                                                 const uint4* __restrict__ frag, const float4* __restrict__ scale,
+                                                 int nkb, int lane, int tk, float (&acc)[NT][4]) {
+    const uint4* fp = frag + (uint64_t)(tk >> 3) * nkb * 32 + 4 * (tk & 7) + (lane & 3);
+    const float4* scp = scale + (tk & 7);
+    const bool hi = tk >= 8;
+    typename F::template Slab<NT> cur, nxt;
+    if (s0 < s1) F::load(cur, W, tile0, nsb, s0, lane);
+    for (int sb = s0; sb < s1; ++sb) {
+        if (sb + 1 < s1) F::load(nxt, W, tile0, nsb, sb + 1, lane);
+#pragma unroll
+        for (int ib = 0; ib < 8; ++ib) {
+            const int kb = sb * 8 + ib;
+            const uint4 f0 = __ldg(fp + kb * 32);
+            const float4 s4 = __ldg(scp + kb * 8);
+            const float2 sc = hi ? make_float2(s4.z, s4.w) : make_float2(s4.x, s4.y);
+            const int ap[4] = {(int)f0.x, (int)f0.z, (int)f0.y, (int)f0.w};
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                const int2 bv = F::codes(cur, j, ib);
+                const float2 sw = F::scales(cur, j, ib);
+                int c[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
+                mma_s8(c, ap, bv.x, bv.y);
+                const float v0 = __int_as_float(c[0]) - kMagic, v1 = __int_as_float(c[1]) - kMagic,
+                            r0 = __int_as_float(c[2]) - kMagic, r1 = __int_as_float(c[3]) - kMagic;
+                acc[j][0] = fmaf(sw.x, fmaf(v0, sc.x, r0 * sc.y), acc[j][0]);
+                acc[j][1] = fmaf(sw.y, fmaf(v1, sc.x, r1 * sc.y), acc[j][1]);
+            }
+        }
+        if (sb + 1 < s1) cur = nxt;
+    }
+}
+
 }  // namespace q4::i8
