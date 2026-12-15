@@ -83,7 +83,7 @@ __global__ void __launch_bounds__(256, 1) k_hc_mix(Args a) {
             float y = 0.0f;
 #pragma unroll
             for (int k = 0; k < 8; ++k)
-                y += a.moe.topw[t * 8 + k] * a.moe.down[((int64_t)a.moe.slot_of[t * 8 + k] * 16 + t) * NE + e];
+                y += a.moe.topw[t * 8 + k] * a.moe.down[(int64_t)a.moe.slot_of[t * 8 + k] * NE + e];
             y += a.moe.shw[t] * a.moe.down[((int64_t)nslot * 16 + t) * NE + e];
 #pragma unroll
             for (int s = 0; s < HC; ++s)

@@ -25,9 +25,10 @@ __device__ __forceinline__ float wmax(float v) {
 
 // one warp per (token, 32-block); lane k writes its two int8 terms into the A-fragment slots
 // SWIGLU: x holds per token [gate(K) | up(K)] and the value quantized is silu(gate) * up
+// with rows, slot s's token t is x's row rows[16 s + t] (t < ntok[s]); with ntok alone its rows past ntok[s] are zero
 template <bool SWIGLU>
 __global__ void k_quant_act(const float* __restrict__ x, int T, int K, int nt, uint8_t* frag, float* scale,
-                            const int* count, int64_t x_stride) {
+                            const int* count, int64_t x_stride, const int* rows, const int* ntok) {
     const int nkb = K / 32;
     const int w = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (w >= nt * nkb || (count != nullptr && (int)blockIdx.y >= *count)) return;
@@ -35,13 +36,15 @@ __global__ void k_quant_act(const float* __restrict__ x, int T, int K, int nt, u
     frag += (uint64_t)blockIdx.y * 2 * nkb * 32 * 16;
     scale += (uint64_t)blockIdx.y * nkb * 8 * 4;
     const int t = w / nkb, kb = w % nkb, k = threadIdx.x & 31;
+    const int tn = ntok != nullptr ? min(T, ntok[blockIdx.y]) : T;
+    const int src = rows != nullptr && t < tn ? rows[16 * blockIdx.y + t] : t;
     float v = 0.0f;
-    if (t < T) {
+    if (t < tn) {
         if (SWIGLU) {
-            const float g = x[(int64_t)t * 2 * K + kb * 32 + k], u = x[(int64_t)t * 2 * K + K + kb * 32 + k];
+            const float g = x[(int64_t)src * 2 * K + kb * 32 + k], u = x[(int64_t)src * 2 * K + K + kb * 32 + k];
             v = g / (1.0f + expf(-g)) * u;
         } else {
-            v = x[(int64_t)t * K + kb * 32 + k];
+            v = x[(int64_t)src * K + kb * 32 + k];
         }
     }
     const float amax = wmax(fabsf(v));
@@ -152,6 +155,11 @@ __global__ void __launch_bounds__(32 * KS)
     const int64_t ctas_per_mat = (n_out / 8) / NT;
     const int slot = (int)(blockIdx.x / ctas_per_mat);
     if (b.count != nullptr && slot >= *b.count) return;
+    if (b.ntok != nullptr) {
+        // each slot on one of the two kernels: up to 8 rows on the one-plane one
+        T = b.ntok[slot];
+        if ((T > 8) != HI) return;
+    }
     const int64_t mat = b.ids != nullptr ? b.ids[slot] : slot;
     const int64_t tile_local = (blockIdx.x % ctas_per_mat) * NT;
     const int64_t tile0 = mat * (n_out / 8) + tile_local;
@@ -238,19 +246,31 @@ void quantize_act(const float* x, int T, int K, QAct& a, cudaStream_t st) {
 }
 
 void quantize_act_batch(const float* x, int T, int K, QAct& a, const int* count, int n_slots, int64_t x_stride,
-                        bool swiglu, cudaStream_t st) {
+                        bool swiglu, cudaStream_t st, const int* ntok) {
     if (K % 32 != 0 || T < 1 || T > 16) throw std::runtime_error("quantize_act: K a multiple of 32, 1 to 16 tokens");
     constexpr int nt = 16;  // both planes always: an unconditional plane-1 load schedules better than a branch
     const dim3 grid((nt * (K / 32) + 7) / 8, n_slots);
     uint8_t* f = reinterpret_cast<uint8_t*>(a.frag);
     float* sc = reinterpret_cast<float*>(a.scale);
     if (swiglu)
-        k_quant_act<true><<<grid, 256, 0, st>>>(x, T, K, nt, f, sc, count, x_stride);
+        k_quant_act<true><<<grid, 256, 0, st>>>(x, T, K, nt, f, sc, count, x_stride, nullptr, ntok);
     else
-        k_quant_act<false><<<grid, 256, 0, st>>>(x, T, K, nt, f, sc, count, x_stride);
+        k_quant_act<false><<<grid, 256, 0, st>>>(x, T, K, nt, f, sc, count, x_stride, nullptr, ntok);
     a.T = T;
     a.K = K;
     check("quantize");
+}
+
+void quantize_act_gather(const float* x, int K, QAct& a, const int* rows, const int* ntok, const int* count,
+                         int n_slots, cudaStream_t st) {
+    if (K % 32 != 0) throw std::runtime_error("quantize_act_gather: K a multiple of 32");
+    constexpr int nt = 16;
+    const dim3 grid((nt * (K / 32) + 7) / 8, n_slots);
+    k_quant_act<false><<<grid, 256, 0, st>>>(x, 16, K, nt, reinterpret_cast<uint8_t*>(a.frag),
+                                             reinterpret_cast<float*>(a.scale), count, 0, rows, ntok);
+    a.T = 16;
+    a.K = K;
+    check("quantize gather");
 }
 
 uint64_t tiled_iq4xs_bytes(int64_t n_out, int K) {
@@ -281,6 +301,22 @@ void launch_int8(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y,
 template <class F>
 void mmv_int8(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
               cudaStream_t st) {
+    // slots of their own rows (b.ntok): those of up to 8 on the one-plane kernel a tile a warp, the rest on the
+    // two-plane one; both grids cover every slot and each block leaves the slots of the other
+    if (b.ntok != nullptr) {
+        if (rows % 16 != 0 || K % 256 != 0 || a.K != K) throw std::runtime_error("mmv int8: rows of slots");
+        const unsigned g1 = (unsigned)(rows / 8 * n_slots), g2 = (unsigned)(rows / 16 * n_slots);
+        const int ks = K < 1024 ? 1 : 4;
+        if (ks == 1) {
+            k_mmv_int8<F, 1, 1, false><<<g1, 32, 0, st>>>(W, rows, K, a.frag, a.scale, 8, y, b);
+            k_mmv_int8<F, 2, 1, true><<<g2, 32, 0, st>>>(W, rows, K, a.frag, a.scale, 16, y, b);
+        } else {
+            k_mmv_int8<F, 1, 4, false><<<g1, 128, 0, st>>>(W, rows, K, a.frag, a.scale, 8, y, b);
+            k_mmv_int8<F, 2, 4, true><<<g2, 128, 0, st>>>(W, rows, K, a.frag, a.scale, 16, y, b);
+        }
+        check("int8 rows");
+        return;
+    }
     // the experts of a window of up to 8 tokens: a tile a warp (more blocks for the few rows each expert has);
     // otherwise two
     if (n_slots > 1 && a.T <= 8) {

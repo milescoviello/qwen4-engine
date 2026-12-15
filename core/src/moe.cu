@@ -122,10 +122,11 @@ __device__ __forceinline__ void route_token(const float* __restrict__ partial, i
     shw = 1.0f / (1.0f + expf(-logit(kExperts)));
 }
 
-// warp t: route_token; then the union of the window's experts in id order with the shared expert last, and each
-// (token, k)'s slot in it
+// warp t: route_token; then the union of the window's experts in id order with the shared expert last, each slot's
+// tokens in order (ntok, rows: the shared expert's every token), and each (token, k)'s slot and row in it as
+// slot * 16 + row
 __global__ void k_route(const float* __restrict__ partial, int T, int* topk, float* topw, float* shw, int* ids,
-                        int* count, int* slot_of, uint32_t* hits) {
+                        int* count, int* slot_of, int* ntok, int* rows, uint32_t* hits) {
     __shared__ int used[kExperts], pos[kExperts], tk[16 * kTopK], wsum[kExperts / 32];
     const int t = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (threadIdx.x < kExperts) used[threadIdx.x] = 0;
@@ -160,10 +161,21 @@ __global__ void k_route(const float* __restrict__ partial, int T, int* topk, flo
             const int n = p + used[e];
             ids[n] = kExperts;
             *count = n + 1;
+            ntok[n] = T;
+            for (int r = 0; r < T; ++r) rows[16 * n + r] = r;
         }
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < T * kTopK; i += blockDim.x) slot_of[i] = pos[tk[i]];
+    // an expert's slot takes its tokens in order: thread e walks the window's picks
+    if (e < kExperts && used[e]) {
+        int r = 0;
+        for (int i = 0; i < T * kTopK; ++i)
+            if (tk[i] == e) {
+                rows[16 * pos[e] + r] = i / kTopK;
+                slot_of[i] = 16 * pos[e] + r++;
+            }
+        ntok[pos[e]] = r;
+    }
 }
 
 // a warp per token of a prompt chunk: its experts, their weights and the shared gate (route_token)
@@ -182,15 +194,15 @@ __global__ void k_route_chunk(const float* __restrict__ partial, int n, int* top
     if (lane == 0) shw[t] = sg;
 }
 
-// y[t][i] = sum_k w[t][k] down[slot_of[t][k]][t][i] + shw[t] down[shared][t][i], k in top-k order
+// y[t][i] = sum_k w[t][k] down[slot_of[t][k]][i] + shw[t] down[shared][t][i], k in top-k order (slot_of: slot * 16
+// + row)
 __global__ void k_combine(const float* __restrict__ down, const float* __restrict__ topw,
                           const int* __restrict__ slot_of, const float* __restrict__ shw, const int* __restrict__ count,
                           float* __restrict__ y) {
     const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
     float a = 0.0f;
 #pragma unroll
-    for (int k = 0; k < kTopK; ++k)
-        a += topw[t * kTopK + k] * down[((int64_t)slot_of[t * kTopK + k] * 16 + t) * kHidden + i];
+    for (int k = 0; k < kTopK; ++k) a += topw[t * kTopK + k] * down[(int64_t)slot_of[t * kTopK + k] * kHidden + i];
     y[(int64_t)t * kHidden + i] = a + shw[t] * down[((int64_t)(*count - 1) * 16 + t) * kHidden + i];
 }
 
@@ -290,22 +302,24 @@ MoeScratch moe_alloc() {
     s.topk = alloc<int>(16 * kTopK);
     s.topw = alloc<float>(16 * kTopK);
     s.slot_of = alloc<int>(16 * kTopK);
+    s.ntok = alloc<int>(kMaxSlots);
+    s.rows = alloc<int>(kMaxSlots * 16);
     s.shw = alloc<float>(16);
     s.ids = alloc<int>(kMaxSlots);
     s.count = alloc<int>(1);
     s.gu = alloc<float>((size_t)kMaxSlots * 16 * 2 * kExpertFF);
     s.down = alloc<float>((size_t)kMaxSlots * 16 * kHidden);
-    s.x.frag = alloc<uint4>(qact_frag_bytes(kHidden) / 16);
-    s.x.scale = alloc<float4>(qact_scale_bytes(kHidden) / 16);
+    s.x.frag = alloc<uint4>(kMaxSlots * qact_frag_bytes(kHidden) / 16);
+    s.x.scale = alloc<float4>(kMaxSlots * qact_scale_bytes(kHidden) / 16);
     s.h.frag = alloc<uint4>(kMaxSlots * qact_frag_bytes(kExpertFF) / 16);
     s.h.scale = alloc<float4>(kMaxSlots * qact_scale_bytes(kExpertFF) / 16);
     return s;
 }
 
 void moe_free(MoeScratch& s) {
-    for (void* p :
-         {(void*)s.logits, (void*)s.topk, (void*)s.topw, (void*)s.slot_of, (void*)s.shw, (void*)s.ids, (void*)s.count,
-          (void*)s.gu, (void*)s.down, (void*)s.x.frag, (void*)s.x.scale, (void*)s.h.frag, (void*)s.h.scale})
+    for (void* p : {(void*)s.logits, (void*)s.topk, (void*)s.topw, (void*)s.slot_of, (void*)s.ntok, (void*)s.rows,
+                    (void*)s.shw, (void*)s.ids, (void*)s.count, (void*)s.gu, (void*)s.down, (void*)s.x.frag,
+                    (void*)s.x.scale, (void*)s.h.frag, (void*)s.h.scale})
         cudaFree(p);
     s = MoeScratch{};
 }
@@ -314,16 +328,20 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     if (T < 1 || T > 16) throw std::runtime_error("moe_forward: 1 to 16 tokens");
     const int slots = T * kTopK + 1;
     k_router<<<dim3((kMats + 7) / 8, kRouterChunks), 256, 0, st>>>(w.router, x, T, s.logits);
-    k_route<<<1, 512, 0, st>>>(s.logits, T, s.topk, s.topw, s.shw, s.ids, s.count, s.slot_of, w.hits);
+    k_route<<<1, 512, 0, st>>>(s.logits, T, s.topk, s.topw, s.shw, s.ids, s.count, s.slot_of, s.ntok, s.rows, w.hits);
     check("route");
-    quantize_act(x, T, kHidden, s.x, st);
+    // each slot multiplies only its own tokens' rows (most experts hold a few: the one-plane kernel)
+    quantize_act_gather(x, kHidden, s.x, s.rows, s.ntok, s.count, slots, st);
     MmvBatch b{};
     b.ids = s.ids;
     b.count = s.count;
+    b.ntok = s.ntok;
+    b.frag_stride = qact_frag_bytes(kHidden) / 16;
+    b.scale_stride = qact_scale_bytes(kHidden) / 16;
     b.y_stride = 16 * 2 * kExpertFF;
     const auto mm = w.nl ? mmv_iq4nl_batch : mmv_iq4xs_batch;
     mm(w.gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, b, slots, st);
-    quantize_act_batch(s.gu, T, kExpertFF, s.h, s.count, slots, 16 * 2 * kExpertFF, true, st);
+    quantize_act_batch(s.gu, 16, kExpertFF, s.h, s.count, slots, 16 * 2 * kExpertFF, true, st, s.ntok);
     MmvBatch bd = b;
     bd.frag_stride = qact_frag_bytes(kExpertFF) / 16;
     bd.scale_stride = qact_scale_bytes(kExpertFF) / 16;

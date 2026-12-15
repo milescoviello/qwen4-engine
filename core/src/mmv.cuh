@@ -22,6 +22,9 @@ struct MmvBatch {
     const int* count = nullptr;
     uint64_t frag_stride = 0, scale_stride = 0;
     int64_t y_stride = 0;
+    /// with ntok: slot s has ntok[s] token rows (the rest of its activation zero), and the batched matmuls run a slot
+    /// of at most 8 rows on the one-plane kernel, a fuller one on the two-plane kernel
+    const int* ntok = nullptr;
 };
 
 /// Per slot: 2 planes x K/32 x 32 lanes x 16 B of fragments, K/32 x 8 float4 of scales.
@@ -30,7 +33,10 @@ uint64_t qact_scale_bytes(int K);
 void quantize_act(const float* x, int T, int K, QAct& a, cudaStream_t st);
 /// Slot s reads x + s * x_stride; with swiglu each token row is [gate(K) | up(K)] and silu(gate) * up is quantized.
 void quantize_act_batch(const float* x, int T, int K, QAct& a, const int* count, int n_slots, int64_t x_stride,
-                        bool swiglu, cudaStream_t st);
+                        bool swiglu, cudaStream_t st, const int* ntok = nullptr);
+/// Slot s's rows j < ntok[s] are x's rows rows[16 s + j] (the rest zeros), quantized as quantize_act's.
+void quantize_act_gather(const float* x, int K, QAct& a, const int* rows, const int* ntok, const int* count,
+                         int n_slots, cudaStream_t st);
 
 uint64_t tiled_iq4xs_bytes(int64_t n_out, int K);
 /// IQ4_NL: the codes as tiled IQ4_XS, then each row's fp16 block scales; mmv_iq4nl(_batch) as mmv_iq4xs(_batch).

@@ -36,13 +36,15 @@ struct MoeScratch {
     float* logits;  // router partials [4][16][257]
     int* topk;      // [16][8]
     float* topw;    // [16][8]
-    int* slot_of;   // [16][8]
+    int* slot_of;   // [16][8]: the (token, k)'s slot * 16 + its row there
+    int* ntok;      // [129] each slot's tokens
+    int* rows;      // [129][16] each slot's tokens in order
     float* shw;     // [16] sigmoid of the shared gate
     int* ids;       // [129] union in id order, then 256
     int* count;
-    float* gu;    // [129][16][1024]
+    float* gu;    // [129][16][1024]: a slot's rows in its token order
     float* down;  // [129][16][2048]
-    QAct x, h;
+    QAct x, h;    // per slot
 };
 
 /// The MoE phase of a prompt chunk of up to kMaxChunk tokens: each expert reads its weights once for the tokens routed

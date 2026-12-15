@@ -27,7 +27,7 @@ struct HcProj {
     bool nl = false;
 };
 
-/// The MoE phase's last sum the mix runs first instead: y[t] = sum_k topw[t][k] down[slot_of[t][k]][t] + shw[t]
+/// The MoE phase's last sum the mix runs first instead: y[t] = sum_k topw[t][k] down[slot_of[t][k]] + shw[t]
 /// down[*count - 1][t] (down: per slot 16 token rows of 2048), added into the streams like HcProj's y.
 struct HcMoeSum {
     const float* down = nullptr;
