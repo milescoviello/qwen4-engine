@@ -77,18 +77,24 @@ top-p) and each is kept with min(1, p / q), a rejection drawn from max(0, p - q)
 with 1 - TV(p, q) rather than p of the drafter's best, and the output follows p exactly. The copy is checked against the
 drafter's greedy walk, which the draws do not touch, so the drafts left are still draws from q. With the server's loop
 guard on (`Q4_LOOP_GUARD=1`; off by default, since it changes the sampling), while a sampled reply reasons (until
-`</think>`), p is under it: the logit of a token that would make the reasoning's end repeat an
-earlier stretch of it, or of an earlier reply's reasoning in the context (an agent that copies its last turn's reasoning
-runs the same command over and over), 12 tokens or longer drops by 0.8 1.75^(len - 12) before the top-k and top-p cut (DRY-style; a
-loop the model is sure of would leave no other token after the cut; the answer and tool calls are not guarded, since
-they must repeat text verbatim), so a reasoning cycle breaks by its third turn; and a reasoning stuck rephrasing a few
-words (its last 256 tokens fewer than 40 distinct, 64 tokens before too: an agent narrating a tool call it never makes)
-ends there (p is `</think>` alone; the server's log marks such a request), and an earlier reply's reasoning goes into
-the prompt only up to where it went round such a loop (a loop left in the context primes more: in real agent sessions
-0.3% of reasoning blocks loop with no loop earlier in the conversation, 14% after one, 40% or more after two); a
-filler word is capped too: once the reply's last 64 reasoning tokens hold two of the vocabulary's "hmm" tokens, they
-are no candidates (filler spirals, "Hmm — hmm, hmm.", grow the same way: about 0.5% of reasoning words at a
-conversation's start, 15 to 30% late in the ones that spiral); drafts are checked against that p, so the output still follows it exactly. Drafter weights never
+`</think>`), p is under it: the logit of a token that would make the reasoning's end repeat a stretch of an earlier
+reply's reasoning in the context (an agent that copies its last turn's reasoning runs the same command over and over),
+or go on round a stretch the reply has said twice in a row and 12 tokens of a third time (a cycle, or a run of one
+token), 12 tokens or longer, drops by 0.8 1.75^(len - 12) before the top-k and top-p cut (DRY-style; a loop the model is
+sure of would leave no other token after the cut; the answer and tool calls are not guarded, since they must repeat text
+verbatim). A stretch said once more passes: sound reasoning restates the lines, numbers and code it checks (a third of
+real agent reasoning blocks repeat a 12-token stretch; on the hard benchmark the guard that held every such repeat back
+solved 28 of 52 against 36 without the guard, and no reply there goes round a stretch a third time; in real agent
+sessions that marks about 1% of reasoning blocks, the filler spirals among them). A reasoning stuck rephrasing a few
+words (its last 256 tokens fewer than 40 distinct, and at least half of them ending a 4-token phrase said earlier in
+those 256, 64 tokens before too: an agent narrating a tool call it never makes; working with numbers also uses few
+distinct tokens but does not say its phrases again) ends there (p is `</think>` alone; the server's log marks such a
+request), and an earlier reply's reasoning goes into the prompt only up to where it went round such a loop (a loop left
+in the context primes more: in real agent sessions 0.3% of reasoning blocks loop with no loop earlier in the
+conversation, 14% after one, 40% or more after two); a filler word is capped too: once the reply's last 64 reasoning
+tokens hold two of the vocabulary's "hmm" tokens, they are no candidates (filler spirals, "Hmm — hmm, hmm.", grow the
+same way: about 0.5% of reasoning words at a conversation's start, 15 to 30% late in the ones that spiral); drafts are
+checked against that p, so the output still follows it exactly. Drafter weights never
 change the output (every token is checked by the target), so the drafter may be stored in any precision: a pack's
 matrices are each Q8_0 or IQ4_NL (`train/pack_iq4nl.py`; the MLP's alone in IQ4_NL keeps the drafts kept as often and
 reads a third fewer bytes). It was trained against the base model; `train/` fine-tunes it on this target's own

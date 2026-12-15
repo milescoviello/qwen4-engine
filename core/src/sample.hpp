@@ -55,17 +55,32 @@ inline int32_t draw(const Dist& d, Rng& r, int32_t without = -1) {
 
 // The loop guard on a reply's reasoning (DRY-style): the logit of a candidate that would make the text's end repeat an
 // earlier stretch of it, already kLoopFree tokens or more long, drops by 0.8 1.75^(len - kLoopFree), before the top-k
-// and top-p cut (a loop the model is sure of leaves no other candidate after the cut). A path or a name said again
-// passes; a cycle the reasoning keeps going round is broken by its third turn.
+// and top-p cut (a loop the model is sure of leaves no other candidate after the cut), when the stretch is in an
+// earlier reply's reasoning (an agent that copies its last turn's reasoning runs the same command over and over) or
+// when the reply has said it twice in a row and kLoopFree tokens of a third (a cycle, or a run of one token).
+// Said once more, a line, a number or a block of code passes: on hard math, code and long-context questions sound
+// reasoning restates what it checks, a third of real agent reasoning blocks hold such a repeat, and holding them back
+// cost answers.
 constexpr int kLoopFree = 12, kLoopMax = 64;
 constexpr size_t kLoopWindow = 8192;  // the reasoning's last tokens the guard looks back over
+// the reply's last 2 d + kLoopFree tokens (all after `start`) go round one stretch of d: twice, and kLoopFree tokens on
+// (a line said twice and the next starting the same way is no cycle yet)
+inline bool loop_cycle(const std::vector<int32_t>& text, int start, int d) {
+    const int n = (int)text.size();
+    if (n - 2 * d - kLoopFree < start) return false;
+    for (int j = 1; j <= d + kLoopFree; ++j)
+        if (text[n - j] != text[n - j - d]) return false;
+    return true;
+}
 inline void loop_penalties(const int32_t* ids, int k, const std::vector<int32_t>& text, float* pen) {
     const int n = (int)text.size();
     std::fill(pen, pen + k, 0.0f);
+    int start = n;  // the reply's own reasoning: after the last seal of an earlier reply's
+    while (start > 0 && text[start - 1] != -1) --start;
     for (int i = n - 1; i >= kLoopFree; --i) {
         int m = 0;
         while (m < kLoopMax && i - 1 - m >= 0 && text[i - 1 - m] == text[n - 1 - m]) ++m;
-        if (m < kLoopFree) continue;
+        if (m < kLoopFree || (i > start && (n - i < kLoopFree || !loop_cycle(text, start, n - i)))) continue;
         const float p = 0.8f * std::pow(1.75f, (float)(m - kLoopFree));
         for (int j = 0; j < k; ++j)
             if (ids[j] == text[i]) pen[j] = std::max(pen[j], p);
