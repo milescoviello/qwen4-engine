@@ -92,9 +92,9 @@ struct Engine::Impl {
     int stage = 0, ple_first = 0;
     // per mode (step, verify) and window size: the layers before the first PLE layer, then the rest (the host gathers
     // the PLE rows between); the commit of a verified window
-    cudaGraphExec_t graphs[2][2][MAXT + 1] = {}, commit_graph = nullptr;
+    cudaGraphExec_t graphs[2][2][MAXT + 1][MAXS + 1] = {}, commit_graph = nullptr;
     Recur mode = Recur::Step;
-    int slots = 1, window_T = 0;  // sessions; rows of the last step
+    int slots = 1, window_T = 0, window_active = 1;  // sessions; rows of the last step and the sessions they came from
     struct Session {
         int position = 0, window_start = 0, window_T = 0, reached = 0;  // reached: the furthest position written
         std::vector<int32_t> history;
@@ -260,11 +260,12 @@ struct Engine::Impl {
     void drop_graphs() {
         for (auto& by_mode : graphs)
             for (auto& by_part : by_mode)
-                for (auto& g : by_part)
-                    if (g != nullptr) {
-                        cudaGraphExecDestroy(g);
-                        g = nullptr;
-                    }
+                for (auto& by_rows : by_part)
+                    for (auto& g : by_rows)
+                        if (g != nullptr) {
+                            cudaGraphExecDestroy(g);
+                            g = nullptr;
+                        }
         for (auto& g : chunk_graph)
             if (g != nullptr) {
                 cudaGraphExecDestroy(g);
@@ -581,7 +582,8 @@ struct Engine::Impl {
             const size_t t0 = (size_t)w * MAXT;
             op_pool_keys(ikb_c + t0 * ID, f32(l.ikn), qs[il], R, MAXT, st);
             op_qsa_select(iqb_c + t0 * IH * ID, qs[il], R, MAXT, slots, st);
-            op_attention(qg_c + t0 * AH * 2 * AD, qs[il], R, MAXT, slots, apart, attn_c + t0 * AH * AD, st, false);
+            op_attention(qg_c + t0 * AH * 2 * AD, qs[il], R, MAXT, slots, MAXT, apart, attn_c + t0 * AH * AD, st,
+                         false);
         }
         chunk_fp16(attn_c, AH * AD, C);
         chunk_apply(l.wo, proj_c, C);
@@ -725,7 +727,7 @@ struct Engine::Impl {
         op_rms_heads(qg, AH * 2 * AD, 2 * AD, AD, AH, f32(l.qn), T, st);
         op_rope(qg, AH * 2 * AD, 2 * AD, AH, rows, T, st);
         join();
-        op_attention(qg, qs[il], rows, T, slots, apart, attn, st);
+        op_attention(qg, qs[il], rows, T, slots, (T + window_active - 1) / window_active, apart, attn, st);
         prep(l.wo, attn, T, st);  // the output projection runs inside the next mix
     }
 
@@ -765,31 +767,35 @@ struct Engine::Impl {
         ck(cudaMemcpyAsync(tok, h_tok[sg], T * sizeof(int32_t), cudaMemcpyHostToDevice, st), "tokens");
         ck(cudaMemcpyAsync(rows, h_rows[sg], sizeof(StepRows), cudaMemcpyHostToDevice, st), "rows");
         const int mi = m == Recur::Verify ? 1 : 0;
-        build(mi, T);
+        int active = 0;
+        for (int sl = 0; sl < MAXS; ++sl) active += Ts[sl] > 0;
+        build(mi, T, active);
         ck(cudaEventRecord(ev[0], st), "event");
-        ck(cudaGraphLaunch(graphs[mi][0][T], st), "launch");
+        ck(cudaGraphLaunch(graphs[mi][0][T][active], st), "launch");
         ck(cudaEventRecord(ev[1], st), "event");
         if (ple_table != nullptr) ple_gather(R, T, h_ple[sg]);
         ck(cudaEventRecord(staged[sg], st), "event");
         ck(cudaEventRecord(ev[2], st), "event");
-        ck(cudaGraphLaunch(graphs[mi][1][T], st), "launch");
+        ck(cudaGraphLaunch(graphs[mi][1][T][active], st), "launch");
         ck(cudaEventRecord(ev[3], st), "event");
         for (int sl = 0; sl < slots; ++sl) {
             ses[sl].position += Ts[sl];
             ses[sl].reached = std::max(ses[sl].reached, ses[sl].position);
         }
     }
-    // the two graphs of a step of T rows in mode mi (0 step, 1 verify), captured from body() under that mode
-    void build(int mi, int T) {
+    // the two graphs of a step of T rows from `active` sessions in mode mi (0 step, 1 verify), captured from body()
+    // under that mode (the attention's tiles are sized for the rows a session has)
+    void build(int mi, int T, int active) {
         const Recur keep = mode;
         mode = mi == 1 ? Recur::Verify : Recur::Step;
+        window_active = active;
         for (int part = 0; part < 2; ++part)
-            if (graphs[mi][part][T] == nullptr) {
+            if (graphs[mi][part][T][active] == nullptr) {
                 cudaGraph_t g;
                 ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
                 body(T, part);
                 ck(cudaStreamEndCapture(st, &g), "end capture");
-                ck(cudaGraphInstantiate(&graphs[mi][part][T], g, 0), "instantiate");
+                ck(cudaGraphInstantiate(&graphs[mi][part][T][active], g, 0), "instantiate");
                 cudaGraphDestroy(g);
             }
         mode = keep;
@@ -1252,7 +1258,8 @@ void Engine::warm() {
     Impl& I = *p_;
     if (I.mode == Recur::Verify) throw std::runtime_error("engine: accept() before warm()");
     for (int mi = 0; mi < 2; ++mi)
-        for (int T = 1; T <= MAXT; ++T) I.build(mi, T);
+        for (int a = 1; a <= I.slots; ++a)
+            for (int T = a; T <= MAXT; ++T) I.build(mi, T, a);
     I.build_commit();
 }
 void Engine::prefetch_rows(int session, const int32_t* tokens, int n) {

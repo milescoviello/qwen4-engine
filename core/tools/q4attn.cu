@@ -387,7 +387,7 @@ int main() {
             CK(cudaMemcpy(s.u.masks, wm.data(), wm.size() * 4, cudaMemcpyHostToDevice));
             const int wn = (int)wp.size();
             CK(cudaMemcpy(s.u.count, &wn, 4, cudaMemcpyHostToDevice));
-            q4::op_attention(d_qg, qs, d_rows, T, 1, d_P, d_O, nullptr);
+            q4::op_attention(d_qg, qs, d_rows, T, 1, T, d_P, d_O, nullptr);
             std::vector<float> O(16ull * AH * AD), O2(O.size());
             CK(cudaMemcpy(O.data(), d_O, O.size() * 4, cudaMemcpyDeviceToHost));
             // the ring holds the newest RING - MAXQT cells (others garbage), the rest come from the host copy
@@ -398,16 +398,16 @@ int main() {
                 CK(cudaMemcpy(kvr.k + (cl % RING) * rb, d_K + cl * rb, rb, cudaMemcpyDeviceToDevice));
                 CK(cudaMemcpy(kvr.v + (cl % RING) * rb, d_V + cl * rb, rb, cudaMemcpyDeviceToDevice));
             }
-            q4::op_attention(d_qg, qr, d_rows, T, 1, d_P, d_O2, nullptr);
+            q4::op_attention(d_qg, qr, d_rows, T, 1, T, d_P, d_O2, nullptr);
             CK(cudaMemcpy(O2.data(), d_O2, O2.size() * 4, cudaMemcpyDeviceToHost));
             ring_same = std::memcmp(O.data(), O2.data(), (size_t)T * AH * AD * 4) == 0;
             // a full window also through the prompt chunks' path (each row over its own pools, fp16), the same from
             // the ring and the host copy
             if (T == MAXQT) {
                 std::vector<float> O3(O.size());
-                q4::op_attention(d_qg, qr, d_rows, T, 1, d_P, d_O2, nullptr, false);
+                q4::op_attention(d_qg, qr, d_rows, T, 1, T, d_P, d_O2, nullptr, false);
                 CK(cudaMemcpy(O3.data(), d_O2, O3.size() * 4, cudaMemcpyDeviceToHost));
-                q4::op_attention(d_qg, qs, d_rows, T, 1, d_P, d_O2, nullptr, false);
+                q4::op_attention(d_qg, qs, d_rows, T, 1, T, d_P, d_O2, nullptr, false);
                 CK(cudaMemcpy(O2.data(), d_O2, O2.size() * 4, cudaMemcpyDeviceToHost));
                 ring_same = ring_same && std::memcmp(O2.data(), O3.data(), (size_t)T * AH * AD * 4) == 0;
             }
@@ -483,7 +483,7 @@ int main() {
             const q4::StepRows* d_rows = rows_for(pos2[i], T2[i]);
             q4::op_qsa_select(d_iq + (size_t)r02[i] * IH * ID, one[i], d_rows, T2[i], 1, nullptr);
             get(i ? s1 : s, ua[i]);
-            q4::op_attention(d_qg + (size_t)r02[i] * AH * 2 * AD, one[i], d_rows, T2[i], 1, d_P, d_O, nullptr);
+            q4::op_attention(d_qg + (size_t)r02[i] * AH * 2 * AD, one[i], d_rows, T2[i], 1, T2[i], d_P, d_O, nullptr);
             CK(cudaMemcpy(Oa.data() + (size_t)r02[i] * AH * AD, d_O, (size_t)T2[i] * AH * AD * 4,
                           cudaMemcpyDeviceToHost));
         }
@@ -499,7 +499,7 @@ int main() {
         q4::op_qsa_select(d_iq, two, d_r2, T, 2, nullptr);
         get(s, ub[0]);
         get(s1, ub[1]);
-        q4::op_attention(d_qg, two, d_r2, T, 2, d_P, d_O, nullptr);
+        q4::op_attention(d_qg, two, d_r2, T, 2, (T + 1) / 2, d_P, d_O, nullptr);
         CK(cudaMemcpy(Ob.data(), d_O, (size_t)T * AH * AD * 4, cudaMemcpyDeviceToHost));
         if (perturb) Ob[7] += 1.0f;
         const bool su = ua[0] == ub[0] && ua[1] == ub[1],
@@ -532,12 +532,12 @@ int main() {
             double at_us = 0, host_us = 0, half_us = 0;
             if (cells <= KVC) {
                 at_us = q4bench::kernel_us(
-                    [&](cudaStream_t st) { q4::op_attention(d_qg, qs, d_rows, T, 1, d_P, d_O, st); });
+                    [&](cudaStream_t st) { q4::op_attention(d_qg, qs, d_rows, T, 1, T, d_P, d_O, st); });
                 host_us = q4bench::kernel_us(
-                    [&](cudaStream_t st) { q4::op_attention(d_qg, qr, d_rows, T, 1, d_P, d_O, st); });
+                    [&](cudaStream_t st) { q4::op_attention(d_qg, qr, d_rows, T, 1, T, d_P, d_O, st); });
                 if (T == 16)
                     half_us = q4bench::kernel_us(
-                        [&](cudaStream_t st) { q4::op_attention(d_qg, qs, d_rows, T, 1, d_P, d_O, st, false); });
+                        [&](cudaStream_t st) { q4::op_attention(d_qg, qs, d_rows, T, 1, T, d_P, d_O, st, false); });
             }
             const double sel_gbs = cells / IGROUP > TOP ? (double)cells / IGROUP * ID / (sel_us * 1e3) : 0.0;
             const double at_gbs = at_us > 0 ? (double)nu * IGROUP * AKV * KR * 2 / (at_us * 1e3) : 0.0;
