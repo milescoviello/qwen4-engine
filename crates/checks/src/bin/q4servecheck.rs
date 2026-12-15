@@ -225,6 +225,25 @@ fn run(srv: &Server) {
         hc + OPENING >= fin,
         || h["usage"].to_string(),
     );
+    // a reply that ended (its end token the session's pending token, nothing after it read): the next turn goes on
+    // from the reply's end, with no token of it read again
+    let one = greedy("Answer with one word: is water wet?", 64);
+    let (_, oa) = srv.post("/v1/messages", &one);
+    let mut next = one.clone();
+    next["messages"] = json!([one["messages"][0], {"role": "assistant", "content": text_of(&oa["content"])},
+                              {"role": "user", "content": "Why?"}]);
+    let (_, ob) = srv.post("/v1/messages", &next);
+    let st = srv.get("/v1/status");
+    let last = st["requests"]
+        .as_array()
+        .and_then(|r| r.last())
+        .cloned()
+        .unwrap_or(Value::Null);
+    check(
+        "after a reply that ended, the next turn reads none of it again",
+        oa["stop_reason"] == "end_turn" && ob["stop_reason"].is_string() && last["again"].as_u64() == Some(0),
+        || format!("{} {} {}", oa["stop_reason"], ob["usage"], last),
+    );
     let prompts = [
         "Name the planets of the solar system in order.",
         "Write a Python function that reverses a string.",

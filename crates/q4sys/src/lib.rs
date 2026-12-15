@@ -33,6 +33,11 @@ pub struct Sampling {
     pub filler: [i32; 8],
     /// how many of filler (0: no cap)
     pub n_filler: i32,
+    /// tokens that end a reply: one drawn or kept is the session's pending token and nothing after it is read, so a
+    /// checkpoint after the reply is where the next prompt goes on
+    pub stop: [i32; 2],
+    /// how many of stop (0: none)
+    pub n_stop: i32,
 }
 
 #[repr(C)]

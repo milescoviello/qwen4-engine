@@ -62,6 +62,7 @@ struct Session {
     bool closed = false;                              // the guard ended this reply's reasoning, stuck in a loop
     void seed_once(const q4_sampling& s) {
         if (s.n_filler < 0 || s.n_filler > 8) throw std::runtime_error("q4_sampling: 0 to 8 filler tokens");
+        if (s.n_stop < 0 || s.n_stop > 2) throw std::runtime_error("q4_sampling: 0 to 2 stop tokens");
         if (!seeded) rng.seed(s.seed), seeded = true;
     }
 };
@@ -338,6 +339,9 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
                 const Dist pd = row(m);
                 nt = sampled ? q4::verify_drawn(pd, dq[i].tok[m], dq[i].q[m], TOPK_DRAFT, dr[i][m], dq[i].of[m], se.rng)
                              : q4::verify_fixed(pd, dr[i][m], se.rng);
+                // a kept draft that ends the reply is its pending token, as if drawn there: nothing after it is read
+                if (nt < 0 && std::find(s[i].stop, s[i].stop + s[i].n_stop, dr[i][m]) != s[i].stop + s[i].n_stop)
+                    nt = dr[i][m];
                 if (nt < 0 && se.reasoning) tx.push_back(dr[i][m]);
             }
             if (nt >= 0) --m;

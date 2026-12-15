@@ -180,6 +180,8 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
             think_begin: a.think_begin as i32,
             filler: a.filler.0,
             n_filler: a.filler.1,
+            stop: [a.marks.eos as i32, -1],
+            n_stop: 1,
             ..req.sampling
         },
         max_tokens: req.max_tokens,
