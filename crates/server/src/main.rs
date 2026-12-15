@@ -228,6 +228,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         let mut rounds = 0usize;
         let mut looped = false;
         let mut again = 0usize;
+        let mut evicted = 0usize;
         let send = |etx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>, name: String, v: Value| {
             let ev = Event::default().event(name).data(v.to_string());
             let etx = etx.clone();
@@ -245,8 +246,9 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                     cached: c,
                     session: sl,
                     again: g,
+                    evicted: ev,
                 } => {
-                    (input, cached, session, again) = (i, c, sl, g);
+                    (input, cached, session, again, evicted) = (i, c, sl, g, ev);
                     if stream {
                         let m = json!({"type": "message_start", "message": {"id": mid, "type": "message",
                             "role": "assistant", "model": model, "content": [], "stop_reason": null,
@@ -302,10 +304,15 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         let stop = reason.clone().unwrap_or_else(|e| format!("error: {e}"));
         let line = format!(
             "q4serve: request: {input} prompt tokens ({cached} cached) in {prefill_s:.2} s, \
-             {output} out in {decode_s:.2} s ({rounds} rounds), {stop}, session {session}{}{}",
+             {output} out in {decode_s:.2} s ({rounds} rounds), {stop}, session {session}{}{}{}",
             if looped { ", reasoning loop closed" } else { "" },
             if again > 0 {
                 format!(", {again} read again")
+            } else {
+                String::new()
+            },
+            if evicted > 0 {
+                format!(", {evicted} other conversation(s) parked for room")
             } else {
                 String::new()
             }
@@ -326,6 +333,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
             stop,
             looped,
             again,
+            evicted,
         });
         (blocks, input, cached, output, reason)
     });

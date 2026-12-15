@@ -521,6 +521,12 @@ fn run_park(binary: &str, env: &[(&str, &str)]) {
         logged(&srv, "parked ("),
         || srv.log.lock().unwrap().join("\n"),
     );
+    let tot = srv.get("/v1/status")["totals"].clone();
+    check(
+        "the conversation parked for room is counted",
+        tot["evicted"].as_u64() == Some(1),
+        || tot.to_string(),
+    );
     for (r, a) in &first[..2] {
         let (st, t) = srv.post("/v1/messages", &turn(r, a, "Again."));
         let cached = t["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);

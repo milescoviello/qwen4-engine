@@ -43,7 +43,8 @@ rules for working here.
   looped reasoning cut from the prompt: a sampling change off by default; DESIGN.md) set it up. Its control panel is at
   `/` (and `/v1/status`): a live console (decode and prompt reading speed, how busy each expert is, VRAM, sessions,
   recent requests with counts only, totals with what counts against speed: reasoning loops ended, replies cut at
-  max_tokens, prompts refused, tokens read again that a cache held; the log) and a chat
+  max_tokens, prompts refused, tokens read again that a cache held, conversations parked to make room for another; the
+  log) and a chat
   whose conversations are saved in `Q4_CHATS` (default `$XDG_DATA_HOME/q4serve/chats`); other clients' requests stay
   in memory. `crates/q4sys` binds the C interface.
 - `crates/checks`: `q4quality PORT CONTEXT...` (recall of three facts deep in long contexts, and refusal checks,
