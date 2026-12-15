@@ -118,7 +118,7 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
         look[s].push(out[s][0]);
     }
     int rounds = 0, rows = 0, gen = 0;
-    double vgpu = 0;
+    double vgpu = 0, draft_s = 0.0, verify_s = 0.0;
     e.warm();  // the graphs built before the clock starts, as in a server that has run a while
     d.warm();
     cudaProfilerStart();
@@ -137,6 +137,7 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
             const int kc = lookup_min > 0 ? look[sl[i]].drafts(lookup_min, 15, pw + 1) : 0;
             e.prefetch_rows(sl[i], pw, kc + 1);
         }
+        const auto h0 = Clock::now();
         d.draft_batch(sl, an, at, live);
         // as the server does (q4_decode): each session's drafts within conf and row_min, or a copy from its context;
         // past the step's 16 rows, the likeliest kept first
@@ -160,6 +161,7 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
             }
             kept[s] = 1.0;
         }
+        draft_s += std::chrono::duration<double>(Clock::now() - h0).count();
         for (int budget = 16 - live; budget > 0; --budget) {
             int best = -1;
             for (int s = 0; s < ns; ++s)
@@ -174,8 +176,10 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
             std::copy(dr[s], dr[s] + kk[s], w[s] + 1);
             tk[s] = w[s], Ts[s] = kk[s] + 1;
         }
+        const auto h1 = Clock::now();
         e.step_batch(tk, Ts, true);
         e.argmax(a);
+        verify_s += std::chrono::duration<double>(Clock::now() - h1).count();
         vgpu += e.last_gpu_ms();
         int ns_[MAXS] = {}, r0 = 0;
         for (int s = 0; s < ns; ++s) {
@@ -211,6 +215,9 @@ int multi(int ns, q4::Engine& e, q4::Drafter& d, const std::vector<int32_t>& pro
     }
     std::printf("%d sessions batched: %d steps, %.2f rows a step, %.2f ms a step (GPU %.2f), %.1f tok/s in all\n", ns,
                 rounds, (double)rows / rounds, 1e3 * sec / rounds, vgpu / rounds, gen / sec);
+    std::printf("step wall: draft %.2f ms (drafts read, lookups), verify %.2f ms (GPU %.2f), the rest %.2f\n",
+                1e3 * draft_s / rounds, 1e3 * verify_s / rounds, vgpu / rounds,
+                1e3 * (sec - draft_s - verify_s) / rounds);
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
