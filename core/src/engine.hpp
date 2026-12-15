@@ -45,6 +45,9 @@ public:
     void forward_device(const int32_t* tokens, int T);
     /// Like forward_device, but the window is a guess: the recurrent states stay as they were before it until accept().
     void verify(const int32_t* tokens, int T);
+    /// Every step graph built now (step and verify, 1 to 16 rows), so that later steps do not build theirs: before a
+    /// timed run. A layout drops them again.
+    void warm();
     /// After verify: keeps the window's first n tokens (1 <= n <= T) and drops the rest.
     void accept(int n);
     /// Starts reading the PLE rows a window of these n tokens next in the session will need (a hint: the step reads

@@ -887,6 +887,14 @@ void capture(cudaStream_t ds, cudaGraphExec_t* g, F record) {
     cudaGraphDestroy(gr);
 }
 
+void Drafter::warm() {
+    Impl& I = *p_;
+    for (int sl = 0; sl < I.sessions; ++sl)
+        if (I.Ls[0].rk[sl] != nullptr)
+            for (int n = 1; n <= MAXR; ++n) capture(I.ds, &I.ctx_graph[sl][n], [&] { I.record_context(n, sl); });
+    for (int G = 1; G <= I.sessions; ++G) capture(I.ds, &I.draft_graph[G], [&] { I.record_draft(G); });
+}
+
 void Drafter::context(const float* taps, int n, int pos0, cudaStream_t st, int slot) {
     Impl& I = *p_;
     if (n < 1 || n > MAXR) throw std::runtime_error("drafter: 1 to 16 context rows a call");

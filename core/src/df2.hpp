@@ -50,6 +50,9 @@ public:
     /// Rows [0, n) of taps ([row][tap][2048] floats, device) at positions pos0.. into each layer's K/V ring of
     /// session `slot`; n <= 16. Runs after the work queued on st so far, and st's later work waits for it.
     void context(const float* taps, int n, int pos0, cudaStream_t st, int slot = 0);
+    /// Every graph of the open sessions built now (context steps of 1 to 16 rows, drafts of 1 to the sessions), so
+    /// that later calls do not build theirs: before a timed run.
+    void warm();
     /// The block after `anchor` (the session's newest target token, at position s), after the drafter's earlier work
     /// only: kDrafts tokens and the selector's probability of each.
     void draft(int anchor, int s, int slot = 0);
