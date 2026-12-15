@@ -118,9 +118,10 @@ struct q4_engine {
             for (int s = 0; s < o.sessions; ++s) d->close(s);
             e.set_session_extra(d->session_bytes());
         }
-        // plus what the first steps still allocate (their graphs, about 150 MiB measured)
+        // plus what the first steps still allocate (their graphs and buffers: up to 330 MiB measured with four
+        // sessions busy)
         if (o.vram_free_mib > 0)
-            e.fit_vram((uint64_t)(o.vram_free_mib + 256) << 20,
+            e.fit_vram((uint64_t)(o.vram_free_mib + 512) << 20,
                        o.vram_cells > 0 && o.vram_cells < o.max_ctx ? o.vram_cells : o.max_ctx);
         ntap = (int)opts(o).taps.size();
     }
