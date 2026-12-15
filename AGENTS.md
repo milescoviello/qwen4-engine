@@ -38,6 +38,8 @@ These come from the owner and override any other rule or measurement here. A cha
   `core/build/q4rows`); `train/check.py` holds it to the engine's drafter. Its prompts come from `crates/prompts`:
   `q4prompts` (tasks and files), `q4agentprompts` (agent sessions shaped like a captured request) and
   `q4sessionprompts` (real agent transcripts cut where the model speaks), the last two rendered by `q4serve render`.
+- `bench/`: the hard benchmark ([bench/BENCH.md](bench/BENCH.md)): results, time and speed of the served model on
+  generated math, code, long-context and agent tasks it cannot ace, with gates against a baseline run.
 - `crates/`: Rust. `tokenizer` (byte-level BPE from the GGUF and the chat template, tested against llama.cpp ids
   in `oracle/tok`), `q4sys` (the C interface; its `unsafe`), `server` (`q4serve`, tested end to end by
   `q4servecheck`), `checks` (`q4servecheck`, `q4quality`, `q4kl`).
