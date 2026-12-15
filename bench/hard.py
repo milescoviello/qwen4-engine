@@ -123,7 +123,8 @@ def run_items(url, model, items, workers, grade):
             words, filler = behavior(r["thinking"])
             out.append(dict(id=it["id"], part=it["part"], ok=ok, detail=detail, wall=round(r["wall"], 1),
                             output_tokens=r["usage"].get("output_tokens", 0), stop=r["stop"],
-                            reasoning_words=words, filler_words=filler, error=r.get("error")))
+                            reasoning_words=words, filler_words=filler, error=r.get("error"),
+                            reasoning=r["thinking"], answer_text=r["text"]))
         return out
 
     with cf.ThreadPoolExecutor(workers) as ex:
