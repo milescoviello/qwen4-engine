@@ -1038,8 +1038,8 @@ void attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int
 uint64_t stage_bytes() {
     return (uint64_t)SENTRIES * SPOOL;
 }
-void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, float* part,
-                  float* out, cudaStream_t st, bool exact) {
+void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, int tile_rows,
+                  float* part, float* out, cudaStream_t st, bool exact) {
     if (T < 1 || T > MAXQT || slots < 1 || slots > MAXS) throw std::runtime_error("op_attention: 1 to 16 rows");
     if (qs.stage == nullptr) throw std::runtime_error("op_attention: no stage");
     k_stage<<<dim3(SENTRIES / 8 / MAXS + 1, slots), 256, 0, st>>>(qs, rows);
@@ -1052,11 +1052,15 @@ void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, 
         check("attention");
         return;
     }
-    if (T <= 2)
+    // the tiles sized for tile_rows, about the rows a session has: a group holds one session's tokens and nz groups
+    // cover any split, so four sessions of a few rows each fill small blocks (two a multiprocessor) instead of a
+    // quarter of big ones
+    const int per = tile_rows;
+    if (per <= 2)
         attention<1>(qg, qs, rows, T, slots, part, st);
-    else if (T <= 4)
+    else if (per <= 4)
         attention<2>(qg, qs, rows, T, slots, part, st);
-    else if (T <= 6)
+    else if (per <= 6)
         attention<3>(qg, qs, rows, T, slots, part, st);
     else
         attention<4>(qg, qs, rows, T, slots, part, st);

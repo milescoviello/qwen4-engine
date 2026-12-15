@@ -89,7 +89,7 @@ uint64_t attn_part_floats();
 /// picked g or g is its own partial pool (p + 1) / 4. Not `exact` (a prompt chunk's full window): each token over its
 /// own pools only (deep in a context a window's union is many times a token's), with fp16 queries and probabilities,
 /// rounding-level against the exact path.
-void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, float* part,
-                  float* out, cudaStream_t st, bool exact = true);
+void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, int tile_rows,
+                  float* part, float* out, cudaStream_t st, bool exact = true);
 
 }  // namespace q4
