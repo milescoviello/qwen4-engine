@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::printf("%3s %8s %8s %10s %10s %8s %8s\n", "T", "experts", "routing", "rel err", "us", "GB/s", "%862");
-    for (int T : {1, 4, 8, 9, 16}) {
+    for (int T : {1, 4, 8, 9, 12, 16}) {
         std::vector<float> hx(16 * 2048);
         for (auto& v : hx) v = nd(rng);
         CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
