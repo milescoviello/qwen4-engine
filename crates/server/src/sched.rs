@@ -30,6 +30,8 @@ pub enum Gen {
         input: usize,
         cached: usize,
         session: usize,
+        /// tokens a cache or a parked file held past `cached` that are read again (no checkpoint there)
+        again: usize,
     },
     Tokens(Vec<u32>),
     /// the prompt does not fit beside the other sessions (before Start): the API's prompt-too-long error
@@ -523,9 +525,7 @@ impl Sched {
             },
             (None, None) => r,
         };
-        if let Ok(pos) = r {
-            self.why_read(i, &job.prompt, pos);
-        }
+        let again = r.as_ref().map_or(0, |&pos| self.why_read(i, &job.prompt, pos));
         let s = &mut self.s[i];
         match r {
             Ok(pos) => {
@@ -536,6 +536,7 @@ impl Sched {
                     input: n,
                     cached: pos,
                     session: i,
+                    again,
                 });
                 let marks = marks(&job.prompt, self.t.open);
                 let opens = (1..n).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(n - 1);
@@ -604,9 +605,9 @@ impl Sched {
         stop
     }
 
-    // a prompt that reads much more than a cache or a parked file shares with it: where it diverges and the
-    // checkpoints there were, in the log (what a missing checkpoint costs)
-    fn why_read(&self, i: usize, prompt: &[i32], pos: usize) {
+    // the tokens a cache or a parked file shares with a prompt past where it starts reading (read again, for want of
+    // a checkpoint); when that is much, where they part and the checkpoints there were, in the log
+    fn why_read(&self, i: usize, prompt: &[i32], pos: usize) -> usize {
         const MUCH: usize = 16384;
         let shared = |h: &[i32]| h.iter().zip(prompt).take_while(|(a, b)| a == b).count();
         // the tokens about where the two part, on each side
@@ -620,6 +621,7 @@ impl Sched {
         let best = live
             .chain(parked.map(|(n, stops, there)| (n, "a parked file".to_string(), stops, there)))
             .max_by_key(|x| x.0);
+        let shared = best.as_ref().map_or(0, |b| b.0.min(prompt.len().saturating_sub(1)));
         if let Some((n, from, stops, there)) = best.filter(|b| b.0 > pos + MUCH) {
             eprintln!(
                 "q4serve: session {i} reads from {pos}: the prompt shares {n} tokens with {from}, its checkpoints at \
@@ -627,6 +629,7 @@ impl Sched {
                 around(prompt, n)
             );
         }
+        shared.saturating_sub(pos)
     }
 
     // one prompt chunk for session i; the chunks stop where the reply opens, for a checkpoint

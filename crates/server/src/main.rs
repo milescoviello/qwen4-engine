@@ -195,7 +195,10 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
     }
     // the scheduler's first word (the job started, or it does not fit beside the other sessions) before replying
     let first = match rx.recv().await {
-        Some(sched::Gen::Refused(m)) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &m),
+        Some(sched::Gen::Refused(m)) => {
+            a.log.refused(&m);
+            return error(StatusCode::BAD_REQUEST, "invalid_request_error", &m);
+        }
         Some(g) => g,
         None => {
             return error(
@@ -224,6 +227,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         let mut t_first = None;
         let mut rounds = 0usize;
         let mut looped = false;
+        let mut again = 0usize;
         let send = |etx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>, name: String, v: Value| {
             let ev = Event::default().event(name).data(v.to_string());
             let etx = etx.clone();
@@ -240,8 +244,9 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                     input: i,
                     cached: c,
                     session: sl,
+                    again: g,
                 } => {
-                    (input, cached, session) = (i, c, sl);
+                    (input, cached, session, again) = (i, c, sl, g);
                     if stream {
                         let m = json!({"type": "message_start", "message": {"id": mid, "type": "message",
                             "role": "assistant", "model": model, "content": [], "stop_reason": null,
@@ -297,8 +302,13 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         let stop = reason.clone().unwrap_or_else(|e| format!("error: {e}"));
         let line = format!(
             "q4serve: request: {input} prompt tokens ({cached} cached) in {prefill_s:.2} s, \
-             {output} out in {decode_s:.2} s ({rounds} rounds), {stop}, session {session}{}",
-            if looped { ", reasoning loop closed" } else { "" }
+             {output} out in {decode_s:.2} s ({rounds} rounds), {stop}, session {session}{}{}",
+            if looped { ", reasoning loop closed" } else { "" },
+            if again > 0 {
+                format!(", {again} read again")
+            } else {
+                String::new()
+            }
         );
         eprintln!("{line}");
         let at_ms = now_ns() / 1_000_000;
@@ -314,6 +324,8 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
             prefill_s,
             decode_s,
             stop,
+            looped,
+            again,
         });
         (blocks, input, cached, output, reason)
     });

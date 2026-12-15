@@ -356,7 +356,10 @@ async function poll() {
   kv("totals", [["Requests served", sep(tot.requests)], ["Tokens written", sep(tot.output)],
     ["Prompt tokens", sep(tot.input)], ["Reused from cache", sep(tot.cached)], ["Time reading", dur(tot.prefill_s)],
     ["Time generating", dur(tot.decode_s)], ["Average decode", (tot.output / Math.max(tot.decode_s, 1e-3)).toFixed(1) + " tok/s"],
-    ["Average read", sep((tot.input - tot.cached) / Math.max(tot.prefill_s, 1e-3)) + " tok/s"], ["Uptime", dur(st.uptime_s)]]);
+    ["Average read", sep((tot.input - tot.cached) / Math.max(tot.prefill_s, 1e-3)) + " tok/s"], ["Uptime", dur(st.uptime_s)],
+    ["Read again (cached before)", sep(tot.read_again || 0) + " tok, " + dur(tot.read_again_s || 0)],
+    ["Reasoning loops ended", sep(tot.loops_closed || 0)], ["Replies cut at max_tokens", sep(tot.max_tokens || 0)],
+    ["Prompts refused as too long", sep(tot.refused || 0)]]);
   $("sessions").replaceChildren(...st.sessions.map((s, i) => sessionCard(i, s, st.max_context)));
   kv("hw", (gp ? [["GPU", gp.name], ["VRAM used", sep(gp.mem_used_mib) + " of " + sep(gp.mem_total_mib) + " MiB"],
     ["Load", gp.load_pct + "% (memory " + gp.mem_load_pct + "%)"], ["Power", gp.power_w.toFixed(1) + " W"],

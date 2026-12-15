@@ -575,6 +575,13 @@ fn run_park(binary: &str, env: &[(&str, &str)]) {
         st == 200 && cached + 32 >= read(&ra),
         || tc["usage"].to_string(),
     );
+    // the tokens between that mark and where the prompt parts, which the session held, count as read again
+    let tot = srv.get("/v1/status")["totals"].clone();
+    check(
+        "the tokens read again are counted",
+        tot["read_again"].as_u64().is_some_and(|n| n > 0) && tot["loops_closed"].is_u64(),
+        || tot.to_string(),
+    );
     // after a stop, client e shares only d's system prompt: it starts from d's file at the mark, and the file stays,
     // so d's conversation still goes on from it whole
     srv.term();
