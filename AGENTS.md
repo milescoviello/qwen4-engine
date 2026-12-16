@@ -29,6 +29,25 @@ These come from the owner and override any other rule or measurement here. A cha
   the ones already running.
 - Reasoning does not loop: no repeated stretches, no filler spirals, no running the same command over and over.
 
+## From a change to service
+
+The owner's process. Every report leads with the hard benchmark, the main benchmark.
+
+- **Pull request:** CI passes.
+- **Merge into main:** `tools/check.sh` passes, and the speed replays (one session, four sessions, four sessions at
+  250k, cold prompt reading) show no loss against main in the same run.
+- **Release** (a main commit into service): against the installed build, served as it is used (four sessions sharing
+  the context budget, the loop guard on). Each of these blocks it:
+  - the hard benchmark, one seed: its gates ([bench/BENCH.md](bench/BENCH.md)) against the installed build's run;
+  - real Claude Code: four agents at once on tasks long enough that they compact, and one agent with a 1M window.
+    Every agent finishes, the client's own compaction and `/compact` both work, and the agent answers from the
+    compacted session;
+  - tokens read again: none, or fewer than the installed build's (what is left has an open issue);
+  - sessions parked by the installed build resume in the new one without being read again;
+  - engine RAM with the shared budget full: under 16 GB. The budget shipped is the largest that stays under it.
+- **Install:** a release that passes is installed at once, whatever is running. The server parks its sessions when it
+  is stopped, and the restart waits until it has exited. The earlier build is kept for rollback.
+
 ## Layout
 
 - `core/`: CUDA C++ kernels, GGUF reader, the fp32 reference path; `core/include/q4.h` the C interface (`libq4`).
