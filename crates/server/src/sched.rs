@@ -66,11 +66,64 @@ pub enum Work {
     Stop,
 }
 
-/// The tokens the scheduler watches for: the end of a reply, the start of a message, a tool call.
+/// The tokens the scheduler watches for: the end of a reply, the start of a message, a tool call; and every token's
+/// bytes, to see a prompt spell out a session's tokens in other ones.
 pub struct Tokens {
     pub eos: i32,
     pub open: i32,
     pub call: i32,
+    pub bytes: Vec<Vec<u8>>,
+}
+
+// the shortest spans from p[i] and h[j] (up to SPELL tokens each) that spell the same bytes: their lengths
+fn same_bytes(p: &[i32], i: usize, h: &[i32], j: usize, bytes: &[Vec<u8>]) -> Option<(usize, usize)> {
+    const SPELL: usize = 32;
+    let of = |t: i32| bytes.get(t as usize).map_or(&[][..], |b| &b[..]);
+    let (mut a, mut b, mut pa, mut pb) = (0, 0, Vec::new(), Vec::new());
+    while a < SPELL && b < SPELL {
+        if pa.len() <= pb.len() {
+            pa.extend_from_slice(of(*p.get(i + a)?));
+            a += 1;
+        } else {
+            pb.extend_from_slice(of(*h.get(j + b)?));
+            b += 1;
+        }
+        let n = pa.len().min(pb.len());
+        if pa[..n] != pb[..n] {
+            return None;
+        }
+        if b > 0 && pa.len() == pb.len() {
+            return Some((a, b));
+        }
+    }
+    None
+}
+
+/// The prompt with each span that spells the same bytes as `h` in other tokens taken in h's tokens, as far as they go
+/// on together: a reply a session wrote comes back as the client's text, tokenized again, and may split a word other
+/// than the model did; the prompt then goes on from the session's cache past it rather than reading the reply again.
+pub fn align(prompt: &[i32], h: &[i32], bytes: &[Vec<u8>]) -> Vec<i32> {
+    let (mut out, mut i, mut j) = (Vec::with_capacity(prompt.len()), 0, 0);
+    loop {
+        while i < prompt.len() && j < h.len() && prompt[i] == h[j] {
+            out.push(prompt[i]);
+            i += 1;
+            j += 1;
+        }
+        match (i < prompt.len() && j < h.len())
+            .then(|| same_bytes(prompt, i, h, j, bytes))
+            .flatten()
+        {
+            Some((a, b)) => {
+                out.extend_from_slice(&h[j..j + b]);
+                i += a;
+                j += b;
+            }
+            None => break,
+        }
+    }
+    out.extend_from_slice(&prompt[i..]);
+    out
 }
 
 /// Per session, for the status endpoint and the panel.
@@ -103,7 +156,7 @@ const FEED: usize = 512; // prompt tokens a session reads between two rounds
                          // checkpoint ids from MARK on: the starts of a prompt's second and third messages (ids below it near its ends); a
                          // prompt starts from another session's mark or a parked file when that saves SHARE_MIN tokens or more (fewer read
                          // faster than a copy)
-const MARK: i32 = 4;
+const MARK: i32 = 5;
 const SHARE_MIN: usize = 2048;
 // a conversation of this many tokens or more is parked to a file rather than lost (reading it back takes a second or
 // two, reading it again from the prompt minutes); one parked costs a sixteenth of its tokens when a job writes over it
@@ -118,7 +171,8 @@ struct Active {
     marks: Vec<usize>, // the starts of the prompt's second and third messages (after the tools, the system prompt)
     opens: usize,      // where the reply opens: the start of the prompt's last message
     lasts: usize,      // where the message before it starts
-    prevs: usize,      // and the one before that
+    ends: usize,       // where that message's text ends (before its end token): what a client appends to it goes on
+    prevs: usize,      // where the message before that starts
     fed: usize,
     pending: Option<i32>,
     called: bool, // the reply calls a tool
@@ -383,7 +437,23 @@ impl Sched {
             .is_ok()
     }
 
-    // a checkpoint at session i's position: ids 0 to 3 in turn near the ends of what it read, or `mark` (MARK + k: the
+    // the job with its prompt aligned to the session whose cache it then shares the most of (align)
+    fn aligned(&self, mut job: Job) -> Job {
+        let best = self
+            .s
+            .iter()
+            .map(|s| {
+                let p = align(&job.prompt, &s.history, &self.t.bytes);
+                (common(&s.history, &p), p)
+            })
+            .max_by_key(|x| x.0);
+        if let Some((_, p)) = best {
+            job.prompt = p;
+        }
+        job
+    }
+
+    // a checkpoint at session i's position: ids 0 to 4 in turn near the ends of what it read, or `mark` (MARK + k: the
     // start of a prompt's message k + 2)
     fn save_as(&mut self, i: usize, mark: Option<i32>) -> Result<(), String> {
         let pos = self.e.position(i);
@@ -549,12 +619,17 @@ impl Sched {
                 let opens = (1..n).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(n - 1);
                 let lasts = (1..opens).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(0);
                 let prevs = (1..lasts).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(0);
+                let ends = (lasts..opens)
+                    .rev()
+                    .find(|&k| job.prompt[k] == self.t.eos)
+                    .unwrap_or(lasts);
                 (s.client, s.body, s.back) = (job.client.clone(), body(&job.prompt, &marks), false);
                 s.job = Some(Active {
                     job,
                     marks,
                     opens,
                     lasts,
+                    ends,
                     prevs,
                     fed: pos,
                     pending: None,
@@ -613,9 +688,8 @@ impl Sched {
     }
 
     // the tokens a cache or a parked file shares with a prompt past where it starts reading (read again, for want of
-    // a checkpoint); when that is much, where they part and the checkpoints there were, in the log
+    // a checkpoint); for any, where they part and the checkpoints there were, in the log (each is a case to fix)
     fn why_read(&self, i: usize, prompt: &[i32], pos: usize) -> usize {
-        const MUCH: usize = 16384;
         let shared = |h: &[i32]| h.iter().zip(prompt).take_while(|(a, b)| a == b).count();
         // the tokens about where the two part, on each side
         let around = |h: &[i32], n: usize| h[n.saturating_sub(6)..(n + 6).min(h.len())].to_vec();
@@ -629,7 +703,11 @@ impl Sched {
             .chain(parked.map(|(n, stops, there)| (n, "a parked file".to_string(), stops, there)))
             .max_by_key(|x| x.0);
         let shared = best.as_ref().map_or(0, |b| b.0.min(prompt.len().saturating_sub(1)));
-        if let Some((n, from, stops, there)) = best.filter(|b| b.0 > pos + MUCH) {
+        // shared only as far as the tools and system prompt: another conversation's, not this one read again
+        if shared <= body(prompt, &marks(prompt, self.t.open)) {
+            return 0;
+        }
+        if let Some((n, from, stops, there)) = best.filter(|b| b.0 > pos) {
             eprintln!(
                 "q4serve: session {i} reads from {pos}: the prompt shares {n} tokens with {from}, its checkpoints at \
                  {stops:?}; tokens about the parting: there {there:?}, here {:?}",
@@ -642,11 +720,13 @@ impl Sched {
     // one prompt chunk for session i; the chunks stop where the reply opens, for a checkpoint
     fn read(&mut self, i: usize) {
         let a = self.s[i].job.as_ref().unwrap();
-        let (n, opens, lasts, prevs) = (a.job.prompt.len(), a.opens, a.lasts, a.prevs);
+        let (n, opens, lasts, ends, prevs) = (a.job.prompt.len(), a.opens, a.lasts, a.ends, a.prevs);
         let mut end = if a.fed < prevs {
             (a.fed + FEED).min(prevs)
         } else if a.fed < lasts {
             (a.fed + FEED).min(lasts)
+        } else if a.fed < ends {
+            (a.fed + FEED).min(ends)
         } else if a.fed < opens {
             (a.fed + FEED).min(opens)
         } else {
@@ -677,7 +757,7 @@ impl Sched {
                     if let Some(stop) = self.emit(i, &[next]) {
                         self.finish(i, Ok(stop));
                     }
-                } else if end == opens || end == lasts || end == prevs {
+                } else if end == opens || end == ends || end == lasts || end == prevs {
                     if let Err(e) = self.save(i) {
                         self.finish(i, Err(e));
                     }
@@ -821,14 +901,14 @@ pub fn run(
         let mut stop = false;
         if queue.is_empty() && s.s.iter().all(|x| x.job.is_none()) {
             match rx.recv() {
-                Ok(Work::Job(j)) => queue.push_back(j),
+                Ok(Work::Job(j)) => queue.push_back(s.aligned(j)),
                 Ok(Work::Stop) => stop = true,
                 Err(_) => return,
             }
         }
         while let Ok(w) = rx.try_recv() {
             match w {
-                Work::Job(j) => queue.push_back(j),
+                Work::Job(j) => queue.push_back(s.aligned(j)),
                 Work::Stop => stop = true,
             }
         }
@@ -882,5 +962,24 @@ pub fn run(
             s.round(&gen);
         }
         s.publish(queue.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::align;
+
+    // a reply the model wrote as "ab" + "c" and the client's text tokenized as "abc": the prompt takes the reply's
+    // tokens and goes on with the history past them; bytes that differ stay the prompt's own
+    #[test]
+    fn align_takes_the_history_tokens_of_the_same_bytes() {
+        let bytes: Vec<Vec<u8>> = ["x", "ab", "c", "abc", "d", "e"]
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        let h = [0, 1, 2, 4];
+        assert_eq!(align(&[0, 3, 4, 5], &h, &bytes), vec![0, 1, 2, 4, 5]);
+        assert_eq!(align(&[0, 3, 5], &h, &bytes), vec![0, 1, 2, 5]);
+        assert_eq!(align(&[0, 4, 5], &h, &bytes), vec![0, 4, 5]);
     }
 }

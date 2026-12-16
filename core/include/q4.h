@@ -37,6 +37,9 @@ typedef struct {
     int32_t filler[8];   /* filler tokens ("Hmm"): with the guard, a reply's reasoning holds at most four of them in its
                             last 64 tokens, past that they are no candidates */
     int32_t n_filler;    /* how many of filler (0 to 8; 0: no cap) */
+    int32_t stop[2];     /* tokens that end a reply: one drawn or kept becomes the session's pending token and nothing
+                            after it is read, so a checkpoint after the reply is where the next prompt goes on */
+    int32_t n_stop;      /* how many of stop (0 to 2; 0: none) */
 } q4_sampling;
 
 q4_engine* q4_open(const q4_options* o, char* err, size_t err_len);

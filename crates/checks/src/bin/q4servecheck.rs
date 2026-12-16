@@ -225,6 +225,43 @@ fn run(srv: &Server) {
         hc + OPENING >= fin,
         || h["usage"].to_string(),
     );
+    // a reply that ended (its end token the session's pending token, nothing after it read): the next turn goes on
+    // from the reply's end, with no token of it read again
+    let one = greedy("Answer with one word: is water wet?", 64);
+    let (_, oa) = srv.post("/v1/messages", &one);
+    let mut next = one.clone();
+    next["messages"] = json!([one["messages"][0], {"role": "assistant", "content": text_of(&oa["content"])},
+                              {"role": "user", "content": "Why?"}]);
+    let (_, ob) = srv.post("/v1/messages", &next);
+    let st = srv.get("/v1/status");
+    let last = st["requests"]
+        .as_array()
+        .and_then(|r| r.last())
+        .cloned()
+        .unwrap_or(Value::Null);
+    check(
+        "after a reply that ended, the next turn reads none of it again",
+        oa["stop_reason"] == "end_turn" && ob["stop_reason"].is_string() && last["again"].as_u64() == Some(0),
+        || format!("{} {} {}", oa["stop_reason"], ob["usage"], last),
+    );
+    // the client sends the same prompt again with a note appended to its last message (as Claude Code adds a
+    // reminder): it goes on from where that message's text ended, with none of it read again
+    let long = greedy(&format!("{}Say ok.", "pine ".repeat(1500)), 16);
+    let (_, la) = srv.post("/v1/messages", &long);
+    let mut noted = long.clone();
+    noted["messages"][0]["content"] = json!(format!("{}Say ok.\n\n<note>again</note>", "pine ".repeat(1500)));
+    let (_, lb) = srv.post("/v1/messages", &noted);
+    let st = srv.get("/v1/status");
+    let last = st["requests"]
+        .as_array()
+        .and_then(|r| r.last())
+        .cloned()
+        .unwrap_or(Value::Null);
+    check(
+        "a note appended to the last message reads none of it again",
+        la["stop_reason"].is_string() && lb["stop_reason"].is_string() && last["again"].as_u64() == Some(0),
+        || format!("{} {}", lb["usage"], last),
+    );
     let prompts = [
         "Name the planets of the solar system in order.",
         "Write a Python function that reverses a string.",

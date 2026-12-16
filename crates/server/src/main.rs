@@ -180,6 +180,8 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
             think_begin: a.think_begin as i32,
             filler: a.filler.0,
             n_filler: a.filler.1,
+            stop: [a.marks.eos as i32, -1],
+            n_stop: 1,
             ..req.sampling
         },
         max_tokens: req.max_tokens,
@@ -442,11 +444,21 @@ async fn main() {
     let open = id("<|im_start|>") as i32;
     let hot = std::time::Duration::from_secs(hot_s);
     let call = marks.call as i32;
+    let bytes: Vec<Vec<u8>> = (0..tok.n_vocab() as u32).map(|t| tok.token_bytes(t)).collect();
     let park_free: u64 = env("Q4_PARK_FREE_GB", "20").parse().expect("Q4_PARK_FREE_GB: GB");
     let park = (park_gb > 0).then(|| park_store(&model, park_gb, park_free));
     let parked = park.as_ref().map_or(0, |p| p.len());
-    let engine =
-        std::thread::spawn(move || sched::run(engine, jrx, sched::Tokens { eos, open, call }, total, hot, park, st));
+    let engine = std::thread::spawn(move || {
+        sched::run(
+            engine,
+            jrx,
+            sched::Tokens { eos, open, call, bytes },
+            total,
+            hot,
+            park,
+            st,
+        )
+    });
     let stop_tx = jtx.clone();
     let app = Arc::new(App {
         jobs: Mutex::new(jtx),
