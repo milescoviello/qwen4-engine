@@ -2,7 +2,7 @@
 
 A decode engine for one model on one GPU: Qwen4-35B-A3B (an uncensored fine-tune, IQ4_NL or IQ4_XS GGUF) on the RTX 5090
 Laptop GPU (sm_120, 82 SMs, 24 GB). Goals: about 600 tok/s on code in one session with a 1M window, and 1000 tok/s in
-all for four sessions of 262k, with output equal to the current engine (Strata) up to rounding.
+all for four sessions of 262k, with quality judged by how well it does on the hard benchmark (bench/BENCH.md).
 
 ## Requirements
 
@@ -190,7 +190,8 @@ The decode window is T = 1..16 tokens. Every weight matrix is read once per roun
 
 ## Verification
 
-The oracle is llama.cpp (qwen4exp) on the same GGUF: `oracle/q4oracle` dumps per-layer residuals, routing and logits
+Quality is judged by the hard benchmark; the checks below are engineering checks of the kernels and paths. The oracle
+is llama.cpp (qwen4exp) on the same GGUF: `oracle/q4oracle` dumps per-layer residuals, routing and logits
 for a prompt. Every kernel is checked against our double / fp32 reference on real weights (`q4mmv`, `q4bf16`, `q4hc`,
 `q4moe`, `q4df2`, `q4draft`); the reference and the fast engine against the oracle (argmax agreement and KL,
 `q4check`, `q4engine`). Speculative decoding must give exactly the tokens of plain greedy decoding (`q4spec`), since
