@@ -34,19 +34,20 @@ These come from the owner and override any other rule or measurement here. A cha
 The owner's process. Every report leads with the hard benchmark, the main benchmark.
 
 - **Pull request:** CI passes.
-- **Merge into main:** `tools/check.sh` passes, and the speed replays (one session, four sessions, four sessions at
-  250k, cold prompt reading) show no loss against main in the same run.
-- **Release** (a main commit into service): against the installed build, served as it is used (four sessions sharing
-  the context budget, the loop guard on). Each of these blocks it:
+- **Merge into main:** `tools/check.sh` passes, and `tools/speed.sh MAIN_TREE CHANGE_TREE` shows no replay (one
+  session, four sessions, four sessions at 250k, cold prompt reading) more than 1% below main in the same run.
+- **Release** (a main commit into service): `tools/release.sh INSTALLED_DIR TOTAL` against the installed build, both
+  served as they are used (four sessions sharing TOTAL cells, the loop guard on). Each of these blocks it:
   - the hard benchmark, one seed: its gates ([bench/BENCH.md](bench/BENCH.md)) against the installed build's run;
-  - real Claude Code: four agents at once on tasks long enough that they compact, and one agent with a 1M window.
-    Every agent finishes, the client's own compaction and `/compact` both work, and the agent answers from the
-    compacted session;
+  - real Claude Code (`bench/gate.py`): four agents at once on tasks long enough that they compact, and one agent
+    with a 1M window. Every agent finishes, the client's own compaction and `/compact` both work, and the agent
+    answers from the compacted session;
   - tokens read again: none, or fewer than the installed build's (what is left has an open issue);
   - sessions parked by the installed build resume in the new one without being read again;
   - engine RAM with the shared budget full: under 16 GB. The budget shipped is the largest that stays under it.
-- **Install:** a release that passes is installed at once, whatever is running. The server parks its sessions when it
-  is stopped, and the restart waits until it has exited. The earlier build is kept for rollback.
+- **Install:** a release that passes is installed at once, whatever is running: `tools/install.sh DEST RESULTS`, then
+  the server restarted. The server parks its sessions when it is stopped, and the restart waits until it has exited.
+  The earlier build is kept beside it for rollback.
 
 ## Layout
 
@@ -58,7 +59,8 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   `q4prompts` (tasks and files), `q4agentprompts` (agent sessions shaped like a captured request) and
   `q4sessionprompts` (real agent transcripts cut where the model speaks), the last two rendered by `q4serve render`.
 - `bench/`: the hard benchmark ([bench/BENCH.md](bench/BENCH.md)): results, time and speed of the served model on
-  generated math, code, long-context and agent tasks it cannot ace, with gates against a baseline run.
+  generated math, code, long-context and agent tasks it cannot ace, with gates against a baseline run; `gate.py`, the
+  release gate's real Claude Code runs.
 - `crates/`: Rust. `tokenizer` (byte-level BPE from the GGUF and the chat template, tested against llama.cpp ids
   in `oracle/tok`), `q4sys` (the C interface; its `unsafe`), `server` (`q4serve`, tested end to end by
   `q4servecheck`), `checks` (`q4servecheck`, `q4quality`, `q4kl`).

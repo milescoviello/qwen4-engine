@@ -45,3 +45,20 @@ run), and fails (exit 1) if:
 - it lost items beyond chance: a one-sided exact test on the items one run solved and the other did not, at 5%;
 - a part's decode or reading speed is below 97% of the baseline's;
 - its wall time is above 105% of the baseline's.
+
+## Real Claude Code runs
+
+`gate.py` runs Claude Code against a q4serve it starts with the served settings (four sessions of up to 1M sharing the
+budget, VRAM fitted, the loop guard on, a park folder), its window the server's less 48k:
+
+    python3 bench/gate.py four Q4SERVE TOTAL four.json    # four agents at once, sharing TOTAL cells
+    python3 bench/gate.py one Q4SERVE TOTAL one.json      # one agent, the 1M window
+    python3 bench/gate.py upgrade OLD NEW upgrade.json    # a conversation OLD parked when stopped goes on in NEW
+
+Each agent reads every listed source file of a llama.cpp checkout (`LLAMA_CPP_DIR`) in full (about 250k tokens each
+for `four`, 500k for `one`) and writes notes; then `/compact`, and a question it can answer only from the compacted
+session. A run fails unless every agent finishes and both steps after it work. It reports tokens read again,
+compactions, conversations refused or parked for room, loops closed, replies cut at max_tokens, decode speed, and the
+engine's RAM: its peak, and with the budget full (every cell's 5,760 bytes of host K/V, file and shared pages at their
+peak, other memory as after loading). `upgrade` passes when NEW serves the next turn from OLD's file. A run's folder,
+with the park files, is made under `TMPDIR`: it must be on disk with room (below the free-disk floor nothing parks).
