@@ -23,7 +23,7 @@ code it ships. `tools/check.sh` runs it.
 
 ## Running
 
-Serve the model as it is used (four sessions of 262k, the loop guard on), then:
+Serve the model as it is used (four sessions sharing the context budget, the loop guard on), then:
 
     python3 bench/hard.py run --url http://127.0.0.1:PORT --out run.json
     python3 bench/hard.py report run.json --base base.json
@@ -39,7 +39,8 @@ Per part: items solved with a 95% interval, minutes, solved per hour, output tok
 and tokens a round (from the server's totals over the part), replies cut at max_tokens (or agent timeouts), and the
 share of filler words in the reasoning. The headline is items solved per hour of wall time.
 
-With `--base`, the run is compared with a saved baseline run of the same seed, and fails (exit 1) if:
+With `--base`, the run is compared with a saved baseline run of the same seed (for a release, the installed build's
+run), and fails (exit 1) if:
 
 - it lost items beyond chance: a one-sided exact test on the items one run solved and the other did not, at 5%;
 - a part's decode or reading speed is below 97% of the baseline's;
