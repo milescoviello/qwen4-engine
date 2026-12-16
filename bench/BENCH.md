@@ -43,8 +43,13 @@ With `--base`, the run is compared with a saved baseline run of the same seed (f
 run), and fails (exit 1) if:
 
 - it lost items beyond chance: a one-sided exact test on the items one run solved and the other did not, at 5%;
-- a part's decode or reading speed is below 97% of the baseline's;
-- its wall time is above 105% of the baseline's.
+- it did less useful work: when it solved more items beyond chance (the same test the other way), its solved per hour
+  is under 97% of the baseline's (fuller answers may take longer); otherwise, doing the same work, its wall time is
+  over 105% of the baseline's (a runaway or a loop costs time for nothing);
+- a part's decode speed is below 97% of the baseline's.
+
+A part's prompt-reading rate is reported but not gated: it moves with the decode work beside its prompts in the same
+steps. `tools/speed.sh` gates prompt reading on fixed replays.
 
 ## Real Claude Code runs
 
