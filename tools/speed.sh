@@ -5,7 +5,7 @@
 # back, the one going first taking turns (the card's clocks drift as it heats); the median of the pairs' ratios counts
 # (every run is printed), and a replay more than 1% below main fails. Three pairs, two at 250k. Q4_SPEED_REPLAYS picks
 # some (default: all four). Needs both trees built (core/build), Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB and Q4_LONG_IDS
-# (a prompt of 250k tokens or more, int32 ids), GNU awk and a free GPU.
+# (a prompt of 250k tokens or more: comma-separated token ids, as the tools read them), GNU awk and a free GPU.
 #   tools/speed.sh MAIN_TREE CHANGE_TREE
 set -euo pipefail
 [ $# = 2 ] || { echo "usage: tools/speed.sh MAIN_TREE CHANGE_TREE"; exit 2; }
@@ -15,7 +15,7 @@ CODE=$(cd "$(dirname "$0")/.." && pwd)/oracle/code.ids
 CELLS=${Q4_SPEED_CELLS:-28000}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-head -c $((20480 * 4)) "$Q4_LONG_IDS" > "$TMP/pre20k.ids"
+tr ',' '\n' < "$Q4_LONG_IDS" | awk 'NR <= 20480' | paste -sd, > "$TMP/pre20k.ids"
 # a replay's output whatever its exit status: the replays skip the greedy reference, so their equality verdicts mean
 # nothing here (tools/check.sh holds the outputs to it); only the speed line counts
 run() { "$@" 2>&1 || true; }
@@ -50,7 +50,7 @@ for r in ${Q4_SPEED_REPLAYS:-one four four250k read20k}; do
     done
     read -r m c ratio < <(echo "$runs" | tr ' /' '\n ' | awk -v q="$ratios" 'NF == 2 { a += $1; b += $2; n++ }
         END { k = split(q, v, " "); asort(v); r = k % 2 ? v[(k + 1) / 2] : (v[k / 2] + v[k / 2 + 1]) / 2
-              printf "%.1f %.1f %.3f", a / n, b / n, r }')
+              printf "%.1f %.1f %.3f\n", a / n, b / n, r }')
     printf '%-9s %11.1f %10.1f %7s %s\n' $r "$m" "$c" "$ratio" "$runs"
     awk -v q="$ratio" 'BEGIN { exit !(q < 0.99) }' && { echo "speed: $r is slower than main"; fail=1; }
 done
