@@ -688,9 +688,8 @@ impl Sched {
     }
 
     // the tokens a cache or a parked file shares with a prompt past where it starts reading (read again, for want of
-    // a checkpoint); when that is much, where they part and the checkpoints there were, in the log
+    // a checkpoint); for any, where they part and the checkpoints there were, in the log (each is a case to fix)
     fn why_read(&self, i: usize, prompt: &[i32], pos: usize) -> usize {
-        const MUCH: usize = 16384;
         let shared = |h: &[i32]| h.iter().zip(prompt).take_while(|(a, b)| a == b).count();
         // the tokens about where the two part, on each side
         let around = |h: &[i32], n: usize| h[n.saturating_sub(6)..(n + 6).min(h.len())].to_vec();
@@ -708,7 +707,7 @@ impl Sched {
         if shared <= body(prompt, &marks(prompt, self.t.open)) {
             return 0;
         }
-        if let Some((n, from, stops, there)) = best.filter(|b| b.0 > pos + MUCH) {
+        if let Some((n, from, stops, there)) = best.filter(|b| b.0 > pos) {
             eprintln!(
                 "q4serve: session {i} reads from {pos}: the prompt shares {n} tokens with {from}, its checkpoints at \
                  {stops:?}; tokens about the parting: there {there:?}, here {:?}",
