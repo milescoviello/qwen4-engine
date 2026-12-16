@@ -1259,6 +1259,9 @@ int Engine::session_ctx(int slot) const {
     if (slot < 0 || slot >= p_->slots) throw std::runtime_error("engine: no such session");
     return p_->cap(slot);
 }
+uint64_t Engine::cell_host_bytes() const {
+    return (uint64_t)p_->qs.size() * 2 * AKV * qsa::KVROW;
+}
 
 Engine::~Engine() = default;
 

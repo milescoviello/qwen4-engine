@@ -65,5 +65,5 @@ for `four`, 500k for `one`) and writes notes; then `/compact`, and a question it
 session. A run fails unless every agent finishes and both steps after it work. It reports tokens read again,
 compactions, conversations refused or parked for room, loops closed, replies cut at max_tokens, decode speed, and the
 engine's RAM: its peak, and with the budget full (every cell's 5,760 bytes of host K/V, file and shared pages at their
-peak, other memory as after loading). `upgrade` passes when NEW serves the next turn from OLD's file. A run's folder,
+peak, other memory as after loading), and the least RAM the system had available during the run. `upgrade` passes when NEW serves the next turn from OLD's file. A run's folder,
 with the park files, is made under `TMPDIR`: it must be on disk with room (below the free-disk floor nothing parks).

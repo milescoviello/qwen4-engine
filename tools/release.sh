@@ -3,15 +3,15 @@
 # cells shared. Each of these blocks a release: the hard benchmark's gates against the installed build's run
 # (bench/BENCH.md); real Claude Code, four agents sharing the budget and one with the 1M window (bench/gate.py), every
 # agent done and both compactions working; tokens read again none or fewer than the installed build's; a conversation
-# the installed build parked going on in this one from its file; engine RAM with the budget full under Q4_RAM_CAP_MIB
-# (16 GB). Results go to core/build/release; the installed build's come from INSTALLED_DIR/results, or are measured
-# first into core/build/release/base. Needs what bench/hard.py and bench/gate.py need, and a free GPU.
+# the installed build parked going on in this one from its file; the system's available RAM never under Q4_RAM_FREE_GB
+# (4 GiB) in the runs. Results go to core/build/release; the installed build's come from INSTALLED_DIR/results, or are
+# measured first into core/build/release/base. Needs what bench/hard.py and bench/gate.py need, and a free GPU.
 #   tools/release.sh INSTALLED_DIR TOTAL
 set -uo pipefail
 cd "$(dirname "$0")/.."
 [ $# = 2 ] || { echo "usage: tools/release.sh INSTALLED_DIR TOTAL"; exit 2; }
 INST=$(cd "$1" && pwd) TOTAL=$2
-CAP=${Q4_RAM_CAP_MIB:-15258}
+FLOOR=$(awk -v g="${Q4_RAM_FREE_GB:-4}" 'BEGIN { printf "%d", g * 1024 }')
 OUT=core/build/release
 # the runs' folders hold the servers' park files: on disk, beside the results
 export TMPDIR=$PWD/$OUT/tmp
@@ -51,9 +51,9 @@ python3 bench/hard.py report "$OUT/hard.json" --base "$BH" || no "the hard bench
 python3 bench/gate.py four "$NEW" "$TOTAL" "$OUT/four.json" || no "four agents"
 python3 bench/gate.py one "$NEW" "$TOTAL" "$OUT/one.json" || no "one agent"
 python3 bench/gate.py upgrade "$INST/q4serve" "$NEW" "$OUT/upgrade.json" || no "the upgrade from the installed build"
-python3 - "$OUT" "$B4" "$B1" "$TOTAL" "$CAP" << 'EOF' || fail=1
+python3 - "$OUT" "$B4" "$B1" "$TOTAL" "$FLOOR" << 'EOF' || fail=1
 import json, sys
-out, b4, b1, total, cap = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+out, b4, b1, total, floor = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
 ok = True
 for mode, base in (("four", b4), ("one", b1)):
     new = json.load(open(f"{out}/{mode}.json"))["totals"].get("read_again")
@@ -61,12 +61,12 @@ for mode, base in (("four", b4), ("one", b1)):
     good = new == 0 or (new is not None and old is not None and new < old)
     print(f"release: {mode}: read again {new} tokens, the installed build {old}: {'ok' if good else 'FAIL'}")
     ok &= good
-full = max(json.load(open(f"{out}/{m}.json"))["ram"]["full_mib"] for m in ("four", "one"))
-rest = full - (total * 5760 >> 20)
-most = ((cap - rest) << 20) // 5760 // 65536 * 65536
-print(f"release: engine RAM with {total} cells full {full} MiB of {cap}: {'ok' if full < cap else 'FAIL'}; "
-      f"the largest budget under it: {most} cells")
-sys.exit(0 if ok and full < cap else 1)
+ram = [json.load(open(f"{out}/{m}.json"))["ram"] for m in ("four", "one")]
+low = min(r["avail_min_mib"] for r in ram)
+print(f"release: the system's least available RAM in the runs {low} MiB, floor {floor} MiB: "
+      f"{'ok' if low >= floor else 'FAIL'}; engine RAM peak {max(r['peak_mib'] for r in ram)} MiB, "
+      f"with {total} cells full {max(r['full_mib'] for r in ram)} MiB")
+sys.exit(0 if ok and low >= floor else 1)
 EOF
 [ $fail = 0 ] && echo "release: ok" || echo "release: FAILED"
 exit $fail

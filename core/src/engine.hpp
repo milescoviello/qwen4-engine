@@ -118,6 +118,9 @@ public:
     int vram_cells(int slot = 0) const;
     /// The cells session `slot` holds.
     int session_ctx(int slot) const;
+    /// The pinned host bytes one K/V cell takes over the attention layers (the copy a cell past the VRAM ring lives
+    /// in).
+    uint64_t cell_host_bytes() const;
     /// Tokens routed to each expert since load, [layer][256] (decode windows and prompt chunks; waits for the step).
     std::vector<uint32_t> expert_hits() const;
     int n_vocab() const;

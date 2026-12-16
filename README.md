@@ -32,7 +32,8 @@ rules for working here.
   `Q4_DF2_VOCAB` name the files; `Q4_PORT` (8092), `Q4_HOST` (127.0.0.1; 0.0.0.0
   listens on every interface), `Q4_SESSIONS` (4), `Q4_CTX` (cells a session, 262144), `Q4_AUX_CTX` and
   `Q4_AUX_VRAM_CELLS` (short sessions after the first, for side requests: their cells and the most of them in VRAM),
-  `Q4_TOTAL_CTX` (above 0: sessions sized as they are used, sharing that many cells, each up to `Q4_CTX`; the VRAM
+  `Q4_TOTAL_CTX` (above 0: sessions sized as they are used, sharing that many cells, each up to `Q4_CTX`, and no more
+  than leaves `Q4_RAM_FREE_GB` GiB of the system's RAM available, 4; the VRAM
   goes to the sessions used in the last `Q4_HOT_S` seconds, 60; a conversation of 8192 tokens or more is parked to a
   file in `Q4_PARK` (default `$XDG_CACHE_HOME/q4serve/park`, up to `Q4_PARK_GB`, 16, 0 turns it off, leaving
   `Q4_PARK_FREE_GB`, 20, of its disk free) when its session goes to another or the server stops, and read back, not read again, when a prompt goes on from it (the file stays until a later one of the same

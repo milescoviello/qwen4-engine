@@ -161,6 +161,9 @@ int q4_session_ctx(const q4_engine* e, int session, int* vram) {
     *vram = e->e.vram_cells(session);
     return e->e.session_ctx(session);
 }
+int64_t q4_cell_host_bytes(const q4_engine* e) {
+    return (int64_t)e->e.cell_host_bytes();
+}
 int q4_expert_hits(const q4_engine* e, uint32_t* out, int cap) {
     try {
         const std::vector<uint32_t> h = e->e.expert_hits();

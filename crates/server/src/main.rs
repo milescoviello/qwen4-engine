@@ -3,7 +3,8 @@
 //! Q4_CTX (cells a session, 262144), Q4_AUX_CTX (above 0: the cells of each session after the first instead, short
 //! sessions that side requests take), Q4_AUX_VRAM_CELLS (the most K/V cells each of those keeps in VRAM; 0: no limit),
 //! Q4_TOTAL_CTX (above 0: sessions sized as they are used, sharing that many cells, each up to Q4_CTX; a session past
-//! its fair share when the others need theirs gets the prompt-too-long error, so the client compacts), Q4_HOT_S (how long
+//! its fair share when the others need theirs gets the prompt-too-long error, so the client compacts), Q4_RAM_FREE_GB (the
+//! system RAM, GiB, the shared sessions leave available: they hold no more cells than that allows; 4), Q4_HOT_S (how long
 //! after its last request a resizable session keeps VRAM, 60), Q4_PARK and Q4_PARK_GB (where conversations of 8192
 //! tokens or more are parked when their session goes to another or the server stops, read back when a prompt goes on
 //! from them; default the user's cache folder, a folder a model file; up to 16 GB, 0: none), Q4_PARK_FREE_GB (the disk
@@ -131,7 +132,7 @@ async fn status(State(a): State<Arc<App>>) -> Json<Value> {
         "max_context": a.max_ctx, "vram_cells": a.vram_cells, "model": a.model,
         "uptime_s": a.t0.elapsed().as_secs_f64(), "generated": st.generated, "read": st.read,
         "sessions": ses, "requests": a.log.json(), "totals": a.log.totals(), "lines": a.log.lines(),
-        "experts": st.experts, "vram_mib": {"free": st.vram_mib.0, "total": st.vram_mib.1},
+        "experts": st.experts, "vram_mib": {"free": st.vram_mib.0, "total": st.vram_mib.1}, "budget": st.budget,
     }))
 }
 
@@ -389,6 +390,12 @@ async fn main() {
     let aux_ctx: usize = env("Q4_AUX_CTX", "0").parse().expect("Q4_AUX_CTX: cells");
     let aux_vram: usize = env("Q4_AUX_VRAM_CELLS", "0").parse().expect("Q4_AUX_VRAM_CELLS: cells");
     let total: usize = env("Q4_TOTAL_CTX", "0").parse().expect("Q4_TOTAL_CTX: cells");
+    let ram_free_gb: f64 = env("Q4_RAM_FREE_GB", "4").parse().expect("Q4_RAM_FREE_GB: GiB");
+    let ram_free = (ram_free_gb * (1u64 << 30) as f64) as u64;
+    if total > 0 && sched::mem_available().is_none() {
+        eprintln!("q4serve: cannot read the available RAM (/proc/meminfo) that Q4_RAM_FREE_GB keeps");
+        std::process::exit(1);
+    }
     let hot_s: u64 = env("Q4_HOT_S", "60").parse().expect("Q4_HOT_S: seconds");
     let park_gb: u64 = env("Q4_PARK_GB", "16").parse().expect("Q4_PARK_GB: GB");
     let vram_free: usize = env("Q4_VRAM_FREE_MIB", "500").parse().expect("Q4_VRAM_FREE_MIB: MiB");
@@ -453,7 +460,7 @@ async fn main() {
             engine,
             jrx,
             sched::Tokens { eos, open, call, bytes },
-            total,
+            sched::Budget { total, ram_free },
             hot,
             park,
             st,

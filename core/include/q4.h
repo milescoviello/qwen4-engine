@@ -49,6 +49,8 @@ int q4_max_ctx(const q4_engine* e);
 int q4_vram_cells(const q4_engine* e); /* the K/V cells the first session keeps in VRAM, after vram_free_mib */
 /* session s: the cells it holds, and in *vram how many of them it keeps in VRAM; -1 for no such session */
 int q4_session_ctx(const q4_engine* e, int session, int* vram);
+/* the pinned host bytes one K/V cell takes over the attention layers (the copy a cell past the VRAM ring lives in) */
+int64_t q4_cell_host_bytes(const q4_engine* e);
 /* Tokens routed to each expert since load, [layer][256]: up to cap counters into out; returns how many there are
    (-1 on a CUDA error). Call between steps, from the thread that runs them. */
 int q4_expert_hits(const q4_engine* e, uint32_t* out, int cap);
