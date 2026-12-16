@@ -150,6 +150,8 @@ pub struct Stats {
     pub experts: Vec<u64>,
     /// free and total VRAM, MiB
     pub vram_mib: (usize, usize),
+    /// the cells the sessions may hold together now (Sched::budget; 0: fixed sizes)
+    pub budget: usize,
 }
 
 const FEED: usize = 512; // prompt tokens a session reads between two rounds
@@ -258,6 +260,9 @@ struct Sched {
     hot: Vec<bool>,
     hot_for: Duration,
     park: Option<Store>,
+    // the system RAM the sessions leave available, and a cell's pinned host bytes (Sched::budget)
+    ram_free: u64,
+    cell: u64,
 }
 
 impl Sched {
@@ -402,7 +407,14 @@ impl Sched {
                 cap: self.caps[j],
             })
             .collect();
-        sizes::size_for(&seats, i, n, max_tokens, self.total, self.most)
+        sizes::size_for(&seats, i, n, max_tokens, self.budget(), self.most)
+    }
+
+    // the cells the sessions may hold together: Q4_TOTAL_CTX, and no more than leaves Q4_RAM_FREE_GB of the system's
+    // RAM available (a cell past a session's VRAM ring has a pinned host copy); 0 for fixed sizes
+    fn budget(&self) -> usize {
+        let held: usize = self.s.iter().map(|s| s.history.len()).sum();
+        ram_budget(self.total, held, mem_available().unwrap_or(0), self.ram_free, self.cell)
     }
 
     // the engine laid out with these sizes, VRAM for the hot sessions and session i
@@ -427,7 +439,8 @@ impl Sched {
     fn grow(&mut self, i: usize) -> bool {
         let c = (self.caps[i] + STEP).min(self.most);
         let others: usize = (0..self.s.len()).filter(|&j| j != i).map(|j| self.caps[j]).sum();
-        if self.total == 0 || c <= self.caps[i] || others + c > self.total {
+        let total = self.budget();
+        if total == 0 || c <= self.caps[i] || others + c > total {
             return false;
         }
         let mut caps = self.caps.clone();
@@ -838,6 +851,7 @@ impl Sched {
         }
         if let Some(v) = vram {
             st.vram_mib = v;
+            st.budget = self.budget();
         }
         (st.queued, st.generated, st.read) = (queued, self.generated, self.read);
         st.sessions = (0..self.s.len())
@@ -858,7 +872,8 @@ impl Sched {
 }
 
 /// Runs the engine until every sender of `rx` is gone.
-/// `total`: above 0, the engine is resizable and its sessions share that many cells (each up to its max_ctx).
+/// `budget`: with a total above 0, the engine is resizable and its sessions share that many cells (each up to its
+/// max_ctx), no more than leaves `ram_free` bytes of the system's RAM available.
 /// `t.open`: the token that opens a chat message (a prompt's marks are where its second and third messages start);
 /// `hot_for`: how long after its last request a resizable session keeps VRAM.
 /// `park`: where sessions given up are parked (None: nowhere). Returns once told to stop (its sessions parked) or every
@@ -867,13 +882,15 @@ pub fn run(
     e: Engine,
     rx: Receiver<Work>,
     t: Tokens,
-    total: usize,
+    budget: Budget,
     hot_for: Duration,
     park: Option<Store>,
     stats: Arc<Mutex<Stats>>,
 ) {
+    let Budget { total, ram_free } = budget;
     let n = e.sessions();
     let most = e.max_ctx();
+    let cell = e.cell_host_bytes();
     let mut s = Sched {
         e,
         t,
@@ -889,6 +906,8 @@ pub fn run(
         hot: vec![false; n],
         hot_for,
         park,
+        ram_free,
+        cell,
     };
     s.caps = (0..n).map(|i| s.e.session_ctx(i).0).collect();
     let mut queue: VecDeque<Job> = VecDeque::new();
@@ -965,9 +984,50 @@ pub fn run(
     }
 }
 
+/// Resizable sessions' budget: the cells they share (0: fixed sizes) and the system RAM, bytes, they leave available.
+pub struct Budget {
+    pub total: usize,
+    pub ram_free: u64,
+}
+
+/// The cells sessions may hold together under `total` (0: fixed sizes, no budget) when they hold `held` now and the
+/// system has `avail` bytes of RAM available, of which `floor` must stay: each cell more takes `cell` bytes.
+pub fn ram_budget(total: usize, held: usize, avail: u64, floor: u64, cell: u64) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    total.min(held + (avail.saturating_sub(floor) / cell.max(1)) as usize)
+}
+
+/// The system's available RAM (MemAvailable), bytes; None when it cannot be read (q4serve refuses to start then).
+pub fn mem_available() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
+        m.lines()
+            .find(|l| l.starts_with("MemAvailable:"))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|k| k.parse::<u64>().ok())
+            .map(|k| k * 1024)
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::align;
+    use super::{align, ram_budget};
+
+    // the budget follows the RAM left above the floor, never past the configured total; fixed sizes have none
+    #[test]
+    fn the_budget_keeps_the_ram_floor() {
+        const GIB: u64 = 1 << 30;
+        let cell = 5760;
+        assert_eq!(ram_budget(0, 1000, 20 * GIB, 4 * GIB, cell), 0);
+        assert_eq!(
+            ram_budget(4 << 20, 0, 20 * GIB, 4 * GIB, cell),
+            (16 * GIB / cell) as usize
+        );
+        assert_eq!(ram_budget(1 << 20, 0, 20 * GIB, 4 * GIB, cell), 1 << 20);
+        assert_eq!(ram_budget(4 << 20, 300_000, 4 * GIB, 4 * GIB, cell), 300_000);
+        assert_eq!(ram_budget(4 << 20, 300_000, 3 * GIB, 4 * GIB, cell), 300_000);
+    }
 
     // a reply the model wrote as "ab" + "c" and the client's text tokenized as "abc": the prompt takes the reply's
     // tokens and goes on with the history past them; bytes that differ stay the prompt's own

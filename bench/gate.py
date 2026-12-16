@@ -81,7 +81,7 @@ class Server:
         time.sleep(3)
         m = self.mem()
         self.idle_anon, self.hidden = m["anon"], max(0, before - avail() - m["anon"] - m["shmem"])
-        self.peak, self.rest, self.stop = 0, 0, threading.Event()
+        self.peak, self.rest, self.low, self.stop = 0, 0, avail(), threading.Event()
         threading.Thread(target=self.sample, daemon=True).start()
 
     def get(self, path):
@@ -103,13 +103,15 @@ class Server:
                 return
             self.peak = max(self.peak, m["rss"] + self.hidden)
             self.rest = max(self.rest, m["rss"] - m["anon"])
+            self.low = min(self.low, avail())
             time.sleep(0.5)
 
     def ram(self, total):
-        """the most it held, and what it holds with the shared budget full: every cell's host K/V, its file and shared
-        pages at their peak, its other anonymous memory as after loading, and memory it took outside its RSS"""
+        """the most it held; what it would hold with the shared budget full (every cell's host K/V, its file and shared
+        pages at their peak, its other anonymous memory as after loading, memory it took outside its RSS); and the
+        least RAM the system had available meanwhile"""
         return dict(peak_mib=self.peak >> 20, full_mib=(total * CELL + self.rest + self.idle_anon + self.hidden) >> 20,
-                    hidden_mib=self.hidden >> 20)
+                    hidden_mib=self.hidden >> 20, avail_min_mib=self.low >> 20)
 
     def end(self):
         self.stop.set()
@@ -281,7 +283,7 @@ def main():
               f"again {t.get('read_again')} tokens, loops closed {t.get('loops_closed')}, cut at max_tokens "
               f"{t.get('max_tokens')}, server errors {out['errors']}, all busy {out['all_busy']['secs']:.0f} s at "
               f"{out['all_busy']['tok_s']} tok/s; RAM peak {r['peak_mib']} MiB, with the budget full "
-              f"{r['full_mib']} MiB")
+              f"{r['full_mib']} MiB, the system's least available {r['avail_min_mib']} MiB")
         print(f"gate {mode}: agents {'PASS' if out['ok'] else 'FAIL'}")
     if "kept" in out:
         print(f"gate {mode}: the run's folder kept: {out['kept']}")

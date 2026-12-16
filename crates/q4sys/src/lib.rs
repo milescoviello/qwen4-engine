@@ -52,6 +52,7 @@ extern "C" {
     fn q4_max_ctx(e: *const RawEngine) -> c_int;
     fn q4_vram_cells(e: *const RawEngine) -> c_int;
     fn q4_session_ctx(e: *const RawEngine, session: c_int, vram: *mut c_int) -> c_int;
+    fn q4_cell_host_bytes(e: *const RawEngine) -> i64;
     fn q4_expert_hits(e: *const RawEngine, out: *mut u32, cap: c_int) -> c_int;
     fn q4_vram_info(free_mib: *mut c_int, total_mib: *mut c_int) -> c_int;
     fn q4_disk_free(path: *const c_char) -> i64;
@@ -201,6 +202,11 @@ impl Engine {
         let cells = unsafe { q4_session_ctx(self.p, i as c_int, &mut vram) };
         assert!(cells >= 0, "q4_session_ctx: no session {i}");
         (cells as usize, vram as usize)
+    }
+    /// The pinned host bytes one K/V cell takes over the attention layers.
+    pub fn cell_host_bytes(&self) -> u64 {
+        // SAFETY: p is a live engine.
+        unsafe { q4_cell_host_bytes(self.p) as u64 }
     }
     pub fn sessions(&self) -> usize {
         // SAFETY: p is a live engine.

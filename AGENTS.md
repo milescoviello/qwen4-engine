@@ -29,6 +29,8 @@ These come from the owner and override any other rule or measurement here. A cha
   must not make the engine read it again; a reply after an interrupt starts at once.
 - Sessions share the context budget so that each gets as much as it can; a new session must not cut the context of
   the ones already running.
+- RAM: the system always keeps at least 4 GB available; the engine uses the rest to be faster or smarter (the shared
+  budget grows only while that holds: `Q4_RAM_FREE_GB`).
 - Reasoning does not loop: no repeated stretches, no filler spirals, no running the same command over and over.
 
 ## From a change to service
@@ -46,7 +48,7 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
     answers from the compacted session;
   - tokens read again: none, or fewer than the installed build's (what is left has an open issue);
   - sessions parked by the installed build resume in the new one without being read again;
-  - engine RAM with the shared budget full: under 16 GB. The budget shipped is the largest that stays under it.
+  - the system's available RAM never under 4 GB during the runs.
 - **Install:** a release that passes is installed at once, whatever is running: `tools/install.sh DEST RESULTS`, then
   the server restarted. The server parks its sessions when it is stopped, and the restart waits until it has exited.
   The earlier build is kept beside it for rollback.
