@@ -93,10 +93,10 @@ writing code also use few distinct tokens and repeat short phrases, but their li
 carry's limb) ends there (p is `</think>` alone; the server's log marks such a request), and an earlier reply's
 reasoning goes into the prompt only up to where it went round such a loop (a loop left in the context primes more: in
 real agent sessions 0.3% of reasoning blocks loop with no loop earlier in the conversation, 14% after one, 40% or more
-after two); a filler word is capped too: once the reply's last 64 reasoning tokens hold two of the vocabulary's "hmm"
+after two); a filler word is capped too: once the reply's last 64 reasoning tokens hold four of the vocabulary's "hmm"
 tokens, they are no candidates (filler spirals, "Hmm — hmm, hmm.", grow the same way: about 0.5% of reasoning words at a
-conversation's start, 15 to 30% late in the ones that spiral); drafts are checked against that p, so the output still
-follows it exactly. Drafter weights never
+conversation's start, 15 to 30% late in the ones that spiral; sound reasoning holds at most three in 64 tokens, and a
+cap at two cost answers); drafts are checked against that p, so the output still follows it exactly. Drafter weights never
 change the output (every token is checked by the target), so the drafter may be stored in any precision: a pack's
 matrices are each Q8_0 or IQ4_NL (`train/pack_iq4nl.py`; the MLP's alone in IQ4_NL keeps the drafts kept as often and
 reads a third fewer bytes). It was trained against the base model; `train/` fine-tunes it on this target's own

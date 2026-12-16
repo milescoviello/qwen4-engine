@@ -34,7 +34,7 @@ typedef struct {
     int32_t think_end;   /* the token that ends a reply's reasoning: until it, the reasoning is kept from going round a
                             loop of its own text or an earlier reply's reasoning (the loop guard); -1: no guard */
     int32_t think_begin; /* the token that opens a reasoning, to find the earlier replies' */
-    int32_t filler[8];   /* filler tokens ("Hmm"): with the guard, a reply's reasoning holds at most two of them in its
+    int32_t filler[8];   /* filler tokens ("Hmm"): with the guard, a reply's reasoning holds at most four of them in its
                             last 64 tokens, past that they are no candidates */
     int32_t n_filler;    /* how many of filler (0 to 8; 0: no cap) */
 } q4_sampling;
