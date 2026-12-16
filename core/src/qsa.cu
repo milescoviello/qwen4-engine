@@ -125,24 +125,31 @@ __global__ void __launch_bounds__(SC_THREADS)
     uint32_t* __restrict__ hist = qs.sc[sl].hist;
     iq += (int64_t)R->r0[sl] * IH * ID;
     __shared__ uint32_t h[MT * 4 * BINS];
+    // the window's query rows (token, head) in e4m3, 4 to a word: read once by the block, coalesced, each value
+    // converted once (rows padded to 36 words so a fragment's 16-byte reads of 8 rows fall in different banks)
+    __shared__ __align__(16) uint32_t qw[MT * 16][36];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, c = lane & 3;
     for (int i = threadIdx.x; i < MT * 4 * BINS; i += SC_THREADS) h[i] = 0;
+    for (int i = threadIdx.x; i < MT * 16 * (ID / 4); i += SC_THREADS) {
+        const int r = i / (ID / 4), w = i % (ID / 4);
+        uint32_t wd = 0;
+        if (r / IH < T) {
+            const float4 v = *reinterpret_cast<const float4*>(iq + (int64_t)r * ID + 4 * w);
+            wd = (uint32_t)e4m3(v.x) | (uint32_t)e4m3(v.y) << 8 | (uint32_t)e4m3(v.z) << 16 | (uint32_t)e4m3(v.w) << 24;
+        }
+        qw[r][w] = wd;
+    }
+    __syncthreads();
     uint32_t qa[MT][2][8];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
         for (int hf = 0; hf < 2; ++hf) {
-            const int R = 16 * mt + gid + 8 * hf, t = R / IH, hh = R % IH;
-            const float* q = iq + ((int64_t)t * IH + hh) * ID + 32 * c;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                uint32_t wd = 0;
-#pragma unroll
-                for (int b = 0; b < 4; ++b) wd |= (uint32_t)(t < T ? e4m3(q[4 * i + b]) : 0) << (8 * b);
-                qa[mt][hf][i] = wd;
-            }
+            const uint32_t* row = qw[16 * mt + gid + 8 * hf] + 8 * c;
+            const uint4 a = *reinterpret_cast<const uint4*>(row), b = *reinterpret_cast<const uint4*>(row + 4);
+            qa[mt][hf][0] = a.x, qa[mt][hf][1] = a.y, qa[mt][hf][2] = a.z, qa[mt][hf][3] = a.w;
+            qa[mt][hf][4] = b.x, qa[mt][hf][5] = b.y, qa[mt][hf][6] = b.z, qa[mt][hf][7] = b.w;
         }
-    __syncthreads();
     const float scale = rsqrtf((float)ID);
     const int nw = nb * (SC_THREADS / 32);
     for (int gr0 = blockIdx.x * (SC_THREADS / 32) + warp; gr0 < ngr; gr0 += SC_UN * nw) {
