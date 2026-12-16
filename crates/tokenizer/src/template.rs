@@ -160,19 +160,24 @@ impl Out<'_> {
     }
 }
 
-/// Where a reasoning's loop starts (its length when there is none): the first point from which its next STUCK_WINDOW
-/// tokens hold fewer than STUCK_DISTINCT distinct tokens, and so do those STUCK_HOLD later (the engine's loop guard
-/// ends a reasoning there). An earlier reply's loop left in the prompt primes more: in real agent sessions 0.3% of
+/// Where a reasoning's loop starts (its length when there is none), by the engine's loop guard's rule (`loop_stuck` in
+/// core/src/sample.hpp, which ends a reasoning there): the first point where the last STUCK_WINDOW tokens hold fewer than
+/// STUCK_DISTINCT distinct tokens, at least half of them end a STUCK_GRAM-token phrase said earlier in the window, and at
+/// least STUCK_SAID of them are in sentences or lines (ending at a token `brk` marks) said whole earlier in it; and so
+/// did the window STUCK_HOLD tokens before. Counting, tables and code use few tokens and repeat phrases too, but their
+/// lines change: they are kept. An earlier reply's loop left in the prompt primes more: in real agent sessions 0.3% of
 /// reasoning blocks loop with no loop earlier in the conversation, 14% after one, 40% or more after two.
-pub fn loop_start(ids: &[u32]) -> usize {
+pub fn loop_start(ids: &[u32], brk: impl Fn(u32) -> bool) -> usize {
     const STUCK_WINDOW: usize = 256;
     const STUCK_DISTINCT: usize = 40;
     const STUCK_HOLD: usize = 64;
+    const STUCK_GRAM: usize = 4;
+    const STUCK_SAID: usize = 64;
     let n = ids.len();
     if n < STUCK_WINDOW + STUCK_HOLD {
         return n;
     }
-    // under[e]: the window of STUCK_WINDOW tokens ending at e holds fewer than STUCK_DISTINCT distinct tokens
+    // under[e]: the window ending at e holds fewer than STUCK_DISTINCT distinct tokens (the cheap test, kept running)
     let mut count = std::collections::HashMap::<u32, u32>::new();
     let mut under = vec![false; n + 1];
     for e in 0..n {
@@ -186,8 +191,29 @@ pub fn loop_start(ids: &[u32]) -> usize {
         }
         under[e + 1] = e + 1 >= STUCK_WINDOW && count.len() < STUCK_DISTINCT;
     }
+    let said_again = |end: usize| {
+        let w = &ids[end - STUCK_WINDOW..end];
+        let mut seen = std::collections::HashSet::new();
+        let again = (STUCK_GRAM - 1..w.len())
+            .filter(|&i| !seen.insert(&w[i + 1 - STUCK_GRAM..=i]))
+            .count();
+        if 2 * again < STUCK_WINDOW {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let (mut said, mut s0) = (0, 0);
+        for i in 0..w.len() {
+            if brk(w[i]) {
+                if !seen.insert(&w[s0..=i]) {
+                    said += i + 1 - s0;
+                }
+                s0 = i + 1;
+            }
+        }
+        said >= STUCK_SAID
+    };
     (STUCK_WINDOW + STUCK_HOLD..=n)
-        .find(|&e| under[e] && under[e - STUCK_HOLD])
+        .find(|&e| under[e] && under[e - STUCK_HOLD] && said_again(e) && said_again(e - STUCK_HOLD))
         .map_or(n, |e| e - STUCK_WINDOW - STUCK_HOLD)
 }
 
@@ -298,8 +324,7 @@ pub fn render(
                 o.tx("assistant\n");
                 o.sp("<think>");
                 if trim_loops {
-                    let ids = tok.encode_cached(reasoning);
-                    o.ids(ids[..loop_start(&ids)].to_vec());
+                    o.ids(tok.encode_loop_trimmed(reasoning));
                 } else if !(effort == Effort::Off && reasoning.is_empty()) {
                     o.tx(reasoning);
                 }

@@ -13,6 +13,14 @@ use std::sync::Mutex;
 // tokens in all
 const CACHE_FROM: usize = 1024;
 const CACHED: usize = 1 << 24;
+// the loop cuts kept (encode_loop_trimmed), each a reasoning's
+const CUTS: usize = 1 << 16;
+
+fn text_key(text: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
 
 /// GPT-2's byte -> char map (printable bytes as themselves, the rest from U+0100 up).
 fn byte_chars() -> [char; 256] {
@@ -37,8 +45,10 @@ pub struct Tokenizer {
     specials: Vec<(String, u32)>, // longest first
     bytes: [char; 256],
     unbytes: HashMap<char, u8>,
+    breaks: Vec<bool>,
     pub eos: u32,
     cache: Mutex<(HashMap<u64, Vec<u32>>, usize)>,
+    cuts: Mutex<HashMap<u64, usize>>,
 }
 
 #[derive(Debug)]
@@ -98,6 +108,16 @@ impl Tokenizer {
             .get("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.as_int())
             .ok_or_else(|| err("no eos"))? as u32;
+        // as the engine's loop guard reads them (line_breaks in core/src/sample.hpp): the text holds a newline ('\u{10A}'
+        // in byte-level BPE), or ends with '.', '!' or '?' and has no ASCII letter or digit
+        let breaks = tokens
+            .iter()
+            .map(|t: &String| {
+                t.contains('\u{10A}')
+                    || (!t.bytes().any(|b| b.is_ascii_alphanumeric())
+                        && matches!(t.bytes().last(), Some(b'.' | b'!' | b'?')))
+            })
+            .collect();
         Ok(Tokenizer {
             tokens,
             ids,
@@ -105,13 +125,20 @@ impl Tokenizer {
             specials,
             bytes,
             unbytes,
+            breaks,
             eos,
             cache: Mutex::new((HashMap::new(), 0)),
+            cuts: Mutex::new(HashMap::new()),
         })
     }
 
     pub fn n_vocab(&self) -> usize {
         self.tokens.len()
+    }
+
+    /// Whether a token ends a line or a sentence, for the loop guard's rule (template::loop_start).
+    pub fn is_break(&self, id: u32) -> bool {
+        self.breaks.get(id as usize).copied().unwrap_or(false)
     }
 
     /// The id of a token's exact text (a special token, say).
@@ -155,9 +182,7 @@ impl Tokenizer {
         if text.len() < CACHE_FROM {
             return self.encode(text);
         }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut h);
-        let key = h.finish();
+        let key = text_key(text);
         if let Some(t) = self.cache.lock().unwrap().0.get(&key) {
             return t.clone();
         }
@@ -169,6 +194,25 @@ impl Tokenizer {
         c.1 += t.len();
         c.0.insert(key, t.clone());
         t
+    }
+
+    /// A reasoning's tokens up to where it went round a loop (template::loop_start), the cut kept for long texts (an
+    /// earlier reply comes again in every request, and its rule's phrase and sentence tests cost up to ~8 ms per
+    /// 1k tokens of a table or a count)
+    pub fn encode_loop_trimmed(&self, text: &str) -> Vec<u32> {
+        let mut ids = self.encode_cached(text);
+        let key = (text.len() >= CACHE_FROM).then(|| text_key(text));
+        let known = key.and_then(|k| self.cuts.lock().unwrap().get(&k).copied());
+        let cut = known.unwrap_or_else(|| template::loop_start(&ids, |t| self.is_break(t)));
+        if let (Some(k), None) = (key, known) {
+            let mut c = self.cuts.lock().unwrap();
+            if c.len() >= CUTS {
+                c.clear();
+            }
+            c.insert(k, cut);
+        }
+        ids.truncate(cut);
+        ids
     }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
