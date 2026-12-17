@@ -27,10 +27,11 @@ constexpr int kNsC = kNsF / kC;                            // the down activatio
 
 struct Args {
     const uint8_t *gate_up, *down;
-    const uint2* xh;   // the chunk's fp16 windows back to back (prep_h)
-    const int* mat;    // per slot its expert (less mat_base: its matrix in gate_up, down),
-    const int* count;  // (slots to here)
-    const int* first;  // (from here; null: 0)
+    const uint8_t *const *gu_tab, *const *dn_tab;  // per matrix its tiles (null: at mat in gate_up, down)
+    const uint2* xh;                               // the chunk's fp16 windows back to back (prep_h)
+    const int* mat;                                // per slot its expert (less mat_base: its matrix in gate_up, down),
+    const int* count;                              // (slots to here)
+    const int* first;                              // (from here; null: 0)
     int mat_base;
     const int* ntok;  // its tokens (1..kSlot),
     const int* tok;   // their indices in the chunk (kSlot a slot)
@@ -78,9 +79,11 @@ __device__ __forceinline__ void gate_up(const Args& a, int slot, int T, int c, i
     const Gather g = gather(a, slot, T, lane);
     for (int pass = 0; pass < 2; ++pass) {
         const int t0 = warp * 4 + pass * NT;  // of the block's 32 tiles: 0..15 gate, 16..31 up
-        const int64_t tile0 = mat * (2 * kExpertFF / 8) + (t0 < 16 ? c * 16 + t0 : kExpertFF / 8 + c * 16 + t0 - 16);
+        const int64_t tile0 = (a.gu_tab != nullptr ? 0 : mat * (2 * kExpertFF / 8)) +
+                              (t0 < 16 ? c * 16 + t0 : kExpertFF / 8 + c * 16 + t0 - 16);
         float acc[MT][NT][4] = {};
-        hgemm::tile_sums_h<F, NT, MT>(a.gate_up, tile0, kHidden / 256, g, lane, acc);
+        hgemm::tile_sums_h<F, NT, MT>(a.gu_tab != nullptr ? a.gu_tab[mat] : a.gate_up, tile0, kHidden / 256, g, lane,
+                                      acc);
 #pragma unroll
         for (int m = 0; m < MT; ++m)
 #pragma unroll
@@ -99,9 +102,10 @@ __device__ __forceinline__ void down(const Args& a, int slot, int T, int c, int6
     const Shared sh{act + lane};
     for (int pass = 0; pass < 4; ++pass) {
         const int t0 = warp * 8 + pass * NT;
-        const int64_t tile0 = mat * (kHidden / 8) + c * (kDnRows / 8) + t0;
+        const int64_t tile0 = (a.dn_tab != nullptr ? 0 : mat * (kHidden / 8)) + c * (kDnRows / 8) + t0;
         float acc[MT][NT][4] = {};
-        hgemm::tile_sums_h<F, NT, MT>(a.down, tile0, kExpertFF / 256, sh, lane, acc);
+        hgemm::tile_sums_h<F, NT, MT>(a.dn_tab != nullptr ? a.dn_tab[mat] : a.down, tile0, kExpertFF / 256, sh, lane,
+                                      acc);
 #pragma unroll
         for (int m = 0; m < MT; ++m)
 #pragma unroll
@@ -201,10 +205,10 @@ void launch(const Args& a, XFmt gu, XFmt dn, int blocks, cudaStream_t st) {
 void experts_chunk(const MoeWeights& w, const uint2* xh, const int* mat, const int* count, const int* ntok,
                    const int* tok, const int* pair, int max_slots, float* out, cudaStream_t st) {
     // the routed slots (to count[1]), then the shared expert's (count[1] .. count[0]) from its own weights
-    launch(Args{w.gate_up, w.down, xh, mat, count + 1, nullptr, 0, ntok, tok, pair, out}, w.gu, w.dn, max_slots * kC,
-           st);
-    launch(Args{w.sh_gate_up, w.sh_down, xh, mat, count, count + 1, kExperts, ntok, tok, pair, out}, w.sh, w.sh,
-           (kMaxChunk / kSlot) * kC, st);
+    launch(Args{w.gate_up, w.down, w.gu_tab, w.dn_tab, xh, mat, count + 1, nullptr, 0, ntok, tok, pair, out}, w.gu,
+           w.dn, max_slots * kC, st);
+    launch(Args{w.sh_gate_up, w.sh_down, nullptr, nullptr, xh, mat, count, count + 1, kExperts, ntok, tok, pair, out},
+           w.sh, w.sh, (kMaxChunk / kSlot) * kC, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("experts_chunk: ") + cudaGetErrorString(e));
 }

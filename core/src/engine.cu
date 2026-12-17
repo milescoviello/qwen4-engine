@@ -5,10 +5,13 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "engine.hpp"
 #include "gguf.hpp"
@@ -922,6 +925,44 @@ struct Engine::Impl {
     double ple_ms = 0.0;  // host time in ple_rows, all steps
 };
 
+namespace {
+
+// the routed experts kept in host RAM: Q4_EXPERT_HOST_GB of them across the layers, the least used by
+// Q4_EXPERT_HITS (uint32 [layer][expert] tokens routed, as q4engine's Q4_HITS_OUT writes); none when unset
+std::vector<std::vector<char>> cold_experts(const GgufFile& f, int nl) {
+    const char* gb = std::getenv("Q4_EXPERT_HOST_GB");
+    if (gb == nullptr || std::atof(gb) <= 0) return {};
+    const char* hp = std::getenv("Q4_EXPERT_HITS");
+    if (hp == nullptr) throw std::runtime_error("engine: Q4_EXPERT_HOST_GB needs Q4_EXPERT_HITS (the experts' use)");
+    std::ifstream in(hp, std::ios::binary);
+    std::vector<uint32_t> h((size_t)nl * kExperts);
+    if (!in.read(reinterpret_cast<char*>(h.data()), (std::streamsize)(h.size() * 4)))
+        throw std::runtime_error("engine: Q4_EXPERT_HITS is not uint32 [layers][256]");
+    std::vector<uint64_t> eb(nl);
+    for (int il = 0; il < nl; ++il) {
+        const std::string b = "blk." + std::to_string(il) + ".";
+        eb[il] = expert_bytes(xfmt_of((int)f.need(b + "ffn_gate_exps.weight").type),
+                              xfmt_of((int)f.need(b + "ffn_down_exps.weight").type));
+    }
+    std::vector<int> order(h.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return h[a] < h[b]; });
+    const double want = std::atof(gb) * 1e9;
+    double got = 0;
+    int n = 0;
+    std::vector<std::vector<char>> cold(nl, std::vector<char>(kExperts, 0));
+    for (int i : order) {
+        if (got >= want) break;
+        cold[i / kExperts][i % kExperts] = 1;
+        got += (double)eb[i / kExperts];
+        ++n;
+    }
+    std::fprintf(stderr, "engine: %d routed experts (%.2f GB) in host RAM\n", n, got / 1e9);
+    return cold;
+}
+
+}  // namespace
+
 Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     Impl& I = *p_;
     if (const char* c = std::getenv("Q4_STAGE_CACHE")) {
@@ -936,6 +977,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
     for (auto& e : I.joined) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
     const auto recr = I.f.get_ints("qwen4exp.attention.recurrent_layers");
     I.L.resize(40);
+    const auto cold = cold_experts(I.f, 40);
     for (int il = 0; il < 40; ++il) {
         auto& l = I.L[il];
         const std::string b = "blk." + std::to_string(il) + ".";
@@ -1004,6 +1046,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             mr.gu = kind({"ffn_gate_exps.weight", "ffn_up_exps.weight"});
             mr.dn = kind({"ffn_down_exps.weight"});
             mr.sh = kind({"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"});
+            if (!cold.empty()) mr.cold = cold[il].data();
         }
         uint8_t* g = raw("ffn_gate_exps.weight");
         uint8_t* u = raw("ffn_up_exps.weight");

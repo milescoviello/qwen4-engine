@@ -20,8 +20,9 @@ struct QAct {
 struct MmvBatch {
     const int* ids = nullptr;
     const int* count = nullptr;
-    const int* first = nullptr;  // routed: the slots from *first only (null: from 0)
-    int id_base = 0;             // routed: slot s takes matrix ids[s] - id_base of W
+    const int* first = nullptr;           // routed: the slots from *first only (null: from 0)
+    int id_base = 0;                      // routed: slot s takes matrix ids[s] - id_base of W
+    const uint8_t* const* tab = nullptr;  // routed: matrix m's tiles at tab[m] (null: at m in W)
     uint64_t frag_stride = 0, scale_stride = 0;
     int64_t y_stride = 0;
 };

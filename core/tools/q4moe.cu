@@ -67,6 +67,12 @@ int main(int argc, char** argv) {
     raw.dn = q4::xfmt_of(dtype);
     const int stype = (int)f.need(b + "ffn_gate_shexp.weight").type;
     raw.sh = q4::xfmt_of(stype);
+    // Q4_MOE_COLD=1: every other routed expert in pinned host memory, read over PCIe (the host tier's tables)
+    std::vector<char> cold(256, 0);
+    if (std::getenv("Q4_MOE_COLD") != nullptr) {
+        for (int e = 1; e < 256; e += 2) cold[e] = 1;
+        raw.cold = cold.data();
+    }
     const uint64_t ssb = q4::xfmt_block_bytes(raw.sh);
     const uint64_t sb = q4::xfmt_block_bytes(raw.gu);  // bytes of 256 values
     const uint64_t dsb = q4::xfmt_block_bytes(raw.dn);

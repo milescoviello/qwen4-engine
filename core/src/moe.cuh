@@ -17,6 +17,8 @@ enum class XFmt : uint8_t { Iq4Xs, Iq4Nl, Q8, Q5K, Q6K };
 /// The format of a GGUF type (IQ4_XS, IQ4_NL, Q8_0, Q5_K or Q6_K; others throw) and its bytes per 256 values.
 XFmt xfmt_of(int gguf_type);
 uint64_t xfmt_block_bytes(XFmt f);
+/// The tiled bytes of one routed expert (gate and up in gu, down in dn).
+uint64_t expert_bytes(XFmt gu, XFmt dn);
 
 /// router: F32 [257][2048] (row 256 = the shared expert's gate). gate_up: tiled in format gu, 256 x [gate 512 | up
 /// 512] rows of 2048. down: in its own format (dn), 256 x [2048] rows of 512. sh_gate_up, sh_down: the shared
@@ -30,6 +32,11 @@ struct MoeWeights {
     uint8_t* sh_gate_up = nullptr;
     uint8_t* sh_down = nullptr;
     XFmt sh = XFmt::Iq4Xs;
+    // with experts in host RAM: per expert its gate_up and down tiles (device memory, or pinned host memory the GPU
+    // reads over PCIe), in place of the contiguous gate_up and down
+    const uint8_t** gu_tab = nullptr;
+    const uint8_t** dn_tab = nullptr;
+    uint8_t* host = nullptr;   // the pinned host tiles
     uint32_t* hits = nullptr;  // the tokens routed to each expert so far (kExperts counters), when set
 };
 
@@ -38,6 +45,7 @@ struct MoeRaw {
     const uint8_t *gate, *up, *down, *sh_gate, *sh_up, *sh_down;  // gate and up in gu, down in dn, the shared three
     const float *router, *sh_router;                              // in sh
     XFmt gu = XFmt::Iq4Xs, dn = XFmt::Iq4Xs, sh = XFmt::Iq4Xs;
+    const char* cold = nullptr;  // null, or per routed expert 1 to keep it in host RAM (formats Q8_0, Q5_K, Q6_K)
 };
 
 MoeWeights moe_prepare(const MoeRaw& raw, cudaStream_t st);

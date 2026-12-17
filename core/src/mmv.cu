@@ -233,8 +233,10 @@ __global__ void __launch_bounds__(32 * KS)
     const int64_t ctas_per_mat = (n_out / 8) / NT;
     const int slot = (int)(blockIdx.x / ctas_per_mat);
     if (slot >= *b.count || (b.first != nullptr && slot < *b.first)) return;
+    const int mat = b.ids[slot] - b.id_base;
     const int64_t tile_local = (blockIdx.x % ctas_per_mat) * NT,
-                  tile0 = (int64_t)(b.ids[slot] - b.id_base) * (n_out / 8) + tile_local;
+                  tile0 = (b.tab != nullptr ? 0 : (int64_t)mat * (n_out / 8)) + tile_local;
+    if (b.tab != nullptr) W = b.tab[mat];
     frag += slot * b.frag_stride;
     scale += slot * b.scale_stride;
     y += slot * b.y_stride;
