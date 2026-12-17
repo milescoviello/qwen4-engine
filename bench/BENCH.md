@@ -43,10 +43,11 @@ With `--base`, the run is compared with a saved baseline run of the same seed (f
 run), and fails (exit 1) if:
 
 - it lost items beyond chance: a one-sided exact test on the items one run solved and the other did not, at 5%;
-- it did less useful work: when it solved more items beyond chance (the same test the other way), its solved per hour
-  is under 97% of the baseline's (fuller answers may take longer); otherwise, doing the same work, its wall time is
-  over 105% of the baseline's (a runaway or a loop costs time for nothing);
-- a part's decode speed is below 97% of the baseline's.
+- it gained no items beyond chance (the same test the other way) and still did the same work slower: wall time over
+  105% of the baseline's (a runaway or a loop costs time for nothing), or a part's decode speed below 97% of it.
+
+A run that gains items beyond chance passes whatever its speed: the owner's rule is that a better benchmark is worth
+the time.
 
 A part's prompt-reading rate is reported but not gated: it moves with the decode work beside its prompts in the same
 steps. `tools/speed.sh` gates prompt reading on fixed replays.
@@ -60,10 +61,11 @@ budget, VRAM fitted, the loop guard on, a park folder), its window the server's 
     python3 bench/gate.py one Q4SERVE TOTAL one.json      # one agent, the 1M window
     python3 bench/gate.py upgrade OLD NEW upgrade.json    # a conversation OLD parked when stopped goes on in NEW
 
-Each agent reads every listed source file of a llama.cpp checkout (`LLAMA_CPP_DIR`) in full (about 250k tokens each
-for `four`, 500k for `one`) and writes notes; then `/compact`, and a question it can answer only from the compacted
-session. A run fails unless every agent finishes and both steps after it work. It reports tokens read again,
-compactions, conversations refused or parked for room, loops closed, replies cut at max_tokens, decode speed, and the
-engine's RAM: its peak, and with the budget full (every cell's 5,760 bytes of host K/V, file and shared pages at their
-peak, other memory as after loading), and the least RAM the system had available during the run. `upgrade` passes when NEW serves the next turn from OLD's file. A run's folder,
-with the park files, is made under `TMPDIR`: it must be on disk with room (below the free-disk floor nothing parks).
+Each agent reads every listed source file of a llama.cpp checkout (`LLAMA_CPP_DIR`) in full (about 250k tokens each for
+`four`, 500k for `one`) and writes notes; then `/compact`, and a question it can answer only from the compacted session.
+A run fails unless every agent finishes and both steps after it work. It reports tokens read again, compactions,
+conversations refused or parked for room, loops closed, replies cut at max_tokens, decode speed, and the engine's RAM:
+its peak, and with the budget full (every cell's 5,760 bytes of host K/V, file and shared pages at their peak, other
+memory as after loading), and the least RAM the system had available during the run. `upgrade` passes when NEW serves
+the next turn from OLD's file. A run's folder, with the park files, is made under `TMPDIR`: it must be on disk with room
+(below the free-disk floor nothing parks).

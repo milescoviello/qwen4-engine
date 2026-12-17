@@ -269,10 +269,11 @@ def report(run_, base):
 
 
 def gates(run_, base, lines):
-    """useful work and engine speed against a baseline run of the same seed: accuracy (paired items, one-sided exact
-    test at 5%); solved per hour (97%) when the run solves more beyond chance, else wall time (105%) for the same work;
-    decode speed per part (3%). Prompt reading is gated by tools/speed.sh: a part's reading rate here moves with the
-    decode work beside its prompts."""
+    """better answers or the same work no slower, against a baseline run of the same seed: accuracy (paired items,
+    one-sided exact tests at 5%) decides first; a run that gains items beyond chance passes whatever its speed (the
+    owner: if the benchmark gets better, speed does not matter); a run level within chance does the same work, so its
+    wall time stays at 105% and each part's decode speed at 97% of the baseline's. Prompt reading is gated by
+    tools/speed.sh: a part's reading rate here moves with the decode work beside its prompts."""
     fails = []
     b = {r["id"]: r["ok"] for r in base["items"]}
     pairs = [(b[r["id"]], r["ok"]) for r in run_["items"] if r["id"] in b]
@@ -284,7 +285,9 @@ def gates(run_, base, lines):
     lines.append(f"accuracy against the baseline: {won} gained, {lost} lost of {len(pairs)} paired items "
                  f"(p = {p:.3f} that the losses are chance, {q:.3f} that the gains are)")
     if p < 0.05:
-        fails.append(f"accuracy dropped ({lost} lost, {won} gained, p = {p:.3f})")
+        return [f"accuracy dropped ({lost} lost, {won} gained, p = {p:.3f})"]
+    if q < 0.05:
+        return fails
     for part, info in run_["parts"].items():
         if part not in base["parts"]:
             continue
@@ -294,12 +297,7 @@ def gates(run_, base, lines):
             fails.append(f"{part} decode {d1:.1f} < 97% of {d0:.1f} tok/s")
     w0 = sum(p["wall"] for k, p in base["parts"].items() if k in run_["parts"])
     w1 = sum(p["wall"] for p in run_["parts"].values())
-    s0 = sum(r["ok"] for r in base["items"]) / max(w0, 1e-9) * 3600
-    s1 = sum(r["ok"] for r in run_["items"]) / max(w1, 1e-9) * 3600
-    if q < 0.05:
-        if s1 < 0.97 * s0:
-            fails.append(f"solved per hour {s1:.1f} < 97% of {s0:.1f}")
-    elif w0 and w1 > 1.05 * w0:
+    if w0 and w1 > 1.05 * w0:
         fails.append(f"wall time {w1 / 60:.1f} > 105% of {w0 / 60:.1f} min for the same work")
     return fails
 
@@ -315,8 +313,8 @@ def selftest():
 
 
 def gate_selftest():
-    """the gates on made-up runs: a baseline that cut its answers short loses to one that solves more; the same work
-    taking longer, fewer answers and slower decode fail"""
+    """the gates on made-up runs: more answers pass however slow; the same work taking longer, fewer answers and slower
+    decode for the same answers fail"""
     def run(ok, wall, dec):
         items = [dict(id=f"i{k}", part="math", ok=v) for k, v in enumerate(ok)]
         return dict(items=items, parts={"math": dict(wall=wall, server=dict(output=dec, decode_s=1.0))})
@@ -325,7 +323,8 @@ def gate_selftest():
     same = run([True] * 14 + [False] * 38, 22.0 * 60, 182)
     worse = run([False] * 10 + [True] * 4 + [False] * 38, 17.2 * 60, 182)
     slower = run([True] * 14 + [False] * 38, 17.2 * 60, 170)
-    want = [(fuller, short, []), (same, short, ["wall time"]), (worse, short, ["accuracy"]),
+    fuller_slow = run([True] * 29 + [False] * 23, 60.0 * 60, 120)
+    want = [(fuller, short, []), (fuller_slow, short, []), (same, short, ["wall time"]), (worse, short, ["accuracy"]),
             (slower, short, ["decode"])]
     bad = []
     for r, b, w in want:

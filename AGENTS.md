@@ -19,7 +19,8 @@ These come from the owner and override any other rule or measurement here. A cha
 - Performance is useful work per second. A reply that loops, runs on to max_tokens, or makes the engine read a
   conversation again counts against speed; a change that is faster but loops more or answers worse is not faster.
   Speed reports include the loop rate, the replies cut at max_tokens and the time spent reading context again.
-- Quality is never traded for speed, and nothing slower is merged.
+- Quality is never traded for speed, and nothing slower is merged, unless it does better on the hard benchmark: a
+  change that gains items beyond chance is wanted even if it is slower.
 - Quality is judged by how well the engine does on the benchmark (the hard benchmark, [bench/BENCH.md](bench/BENCH.md)),
   not by matching another implementation's numbers: the engine is our own design, not a clone.
 - The PLE table is served at full precision (BF16, as the base model ships it).
@@ -39,7 +40,8 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
 
 - **Pull request:** CI passes.
 - **Merge into main:** `tools/check.sh` passes, and `tools/speed.sh MAIN_TREE CHANGE_TREE` shows no replay (one
-  session, four sessions, four sessions at 250k, cold prompt reading) more than 1% below main in the same run.
+  session, four sessions, four sessions at 250k, cold prompt reading) more than 1% below main in the same run, unless
+  the change gains hard-benchmark items beyond chance against main.
 - **Release** (a main commit into service): `tools/release.sh INSTALLED_DIR TOTAL` against the installed build, both
   served as they are used (four sessions sharing TOTAL cells, the loop guard on). Each of these blocks it:
   - the hard benchmark, one seed: its gates ([bench/BENCH.md](bench/BENCH.md)) against the installed build's run;
@@ -89,10 +91,11 @@ benchmarks. It must pass.
 ## Tests and speed
 
 - Every fast kernel has a test against the reference path; every fixed bug gets a regression test.
-- Every kernel has a benchmark reporting GB/s and % of 862 GB/s. A slower change is not merged.
-- Quality is fixed: no sampling or weight changes beyond the owner's requirements above (the opt-in loop guard, the
-  full-precision PLE table). A change that moves the numbers (rounding-level or more) loses no items beyond chance on
-  the hard benchmark against main, then passes the recall and refusal checks, before it serves. The kernel tests
+- Every kernel has a benchmark reporting GB/s and % of 862 GB/s. A slower change is not merged unless it gains
+  hard-benchmark items beyond chance.
+- Quality only goes up: a change that moves the numbers (rounding-level or more, a sampling, reasoning or weight change
+  beyond the owner's requirements above) loses no items beyond chance on the hard benchmark against main, then passes
+  the recall and refusal checks, before it serves; one that gains items beyond chance may cost speed. The kernel tests
   against the reference path and the oracle dumps are engineering checks, not the judge of quality.
 - Speed claims show main and the change, measured on the target GPU in the same run.
 
