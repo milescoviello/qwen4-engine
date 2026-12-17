@@ -114,7 +114,7 @@ __device__ __forceinline__ void down(const Args& a, int slot, int T, int c, int6
     }
 }
 
-template <class F>
+template <class F, class FD>
 __global__ void __cluster_dims__(kC, 1, 1) __launch_bounds__(32 * kWarps, 2) k_expert(Args a) {
     // the gate and up sums [token][gate 128 | up 128], then, once read, the down activations [plane][16-step][lane]
     __shared__ __align__(16) float buf[kSlot * kGuRows];
@@ -157,22 +157,33 @@ __global__ void __cluster_dims__(kC, 1, 1) __launch_bounds__(32 * kWarps, 2) k_e
     }
     cl.sync();  // no block's shared memory is read by another after this
     if (mt == 1)
-        down<F, 1>(a, slot, T, c, mat, act);
+        down<FD, 1>(a, slot, T, c, mat, act);
     else
-        down<F, kMT>(a, slot, T, c, mat, act);
+        down<FD, kMT>(a, slot, T, c, mat, act);
 }
 
 }  // namespace
 
 namespace {
 
-void launch(const Args& a, bool q8, bool nl, int blocks, cudaStream_t st) {
-    if (q8)
-        k_expert<hgemm::HQ8><<<blocks, 32 * kWarps, 0, st>>>(a);
-    else if (nl)
-        k_expert<hgemm::HIq4Nl><<<blocks, 32 * kWarps, 0, st>>>(a);
+// gate and up in format F, down in its own (the same, or Q8_0)
+template <class F>
+void launch_f(const Args& a, bool dn_same, bool dn_q8, int blocks, cudaStream_t st) {
+    if (dn_same)
+        k_expert<F, F><<<blocks, 32 * kWarps, 0, st>>>(a);
+    else if (dn_q8)
+        k_expert<F, hgemm::HQ8><<<blocks, 32 * kWarps, 0, st>>>(a);
     else
-        k_expert<hgemm::HIq4><<<blocks, 32 * kWarps, 0, st>>>(a);
+        throw std::runtime_error("experts_chunk: down in another 4-bit format than gate and up");
+}
+void launch(const Args& a, bool q8, bool nl, bool dn_q8, bool dn_nl, int blocks, cudaStream_t st) {
+    const bool same = q8 == dn_q8 && nl == dn_nl;
+    if (q8)
+        launch_f<hgemm::HQ8>(a, same, dn_q8, blocks, st);
+    else if (nl)
+        launch_f<hgemm::HIq4Nl>(a, same, dn_q8, blocks, st);
+    else
+        launch_f<hgemm::HIq4>(a, same, dn_q8, blocks, st);
 }
 
 }  // namespace
@@ -180,10 +191,10 @@ void launch(const Args& a, bool q8, bool nl, int blocks, cudaStream_t st) {
 void experts_chunk(const MoeWeights& w, const uint2* xh, const int* mat, const int* count, const int* ntok,
                    const int* tok, const int* pair, int max_slots, float* out, cudaStream_t st) {
     // the routed slots (to count[1]), then the shared expert's (count[1] .. count[0]) from its own weights
-    launch(Args{w.gate_up, w.down, xh, mat, count + 1, nullptr, 0, ntok, tok, pair, out}, w.q8, w.nl, max_slots * kC,
-           st);
+    launch(Args{w.gate_up, w.down, xh, mat, count + 1, nullptr, 0, ntok, tok, pair, out}, w.q8, w.nl, w.dn_q8, w.dn_nl,
+           max_slots * kC, st);
     launch(Args{w.sh_gate_up, w.sh_down, xh, mat, count, count + 1, kExperts, ntok, tok, pair, out}, w.sh_q8, w.sh_nl,
-           (kMaxChunk / kSlot) * kC, st);
+           w.sh_q8, w.sh_nl, (kMaxChunk / kSlot) * kC, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("experts_chunk: ") + cudaGetErrorString(e));
 }

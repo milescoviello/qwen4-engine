@@ -993,7 +993,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         };
         MoeRaw mr{};
         {
-            // the routed experts' three in one format, the shared expert's three in one (maybe another)
+            // the routed experts' gate and up in one format, their down in one, the shared expert's three in one
             const auto kind = [&](std::initializer_list<const char*> names) {
                 const TensorType et = I.f.need(b + *names.begin()).type;
                 for (const char* n : names)
@@ -1002,10 +1002,13 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
                         throw std::runtime_error("engine: " + b + n + " is not IQ4_XS, IQ4_NL or Q8_0 as its group");
                 return et;
             };
-            const TensorType et = kind({"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"});
+            const TensorType et = kind({"ffn_gate_exps.weight", "ffn_up_exps.weight"});
+            const TensorType dt = kind({"ffn_down_exps.weight"});
             const TensorType st = kind({"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"});
             mr.nl = et == TensorType::IQ4_NL;
             mr.q8 = et == TensorType::Q8_0;
+            mr.dn_nl = dt == TensorType::IQ4_NL;
+            mr.dn_q8 = dt == TensorType::Q8_0;
             mr.sh_nl = st == TensorType::IQ4_NL;
             mr.sh_q8 = st == TensorType::Q8_0;
         }

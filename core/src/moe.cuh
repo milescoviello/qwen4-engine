@@ -13,13 +13,14 @@ constexpr int kMats = kExperts + 1;  // the shared expert is matrix 256
 constexpr int kMaxSlots = 16 * kTopK + 1;
 
 /// router: F32 [257][2048] (row 256 = the shared expert's gate). gate_up: tiled IQ4_XS, IQ4_NL (nl) or Q8_0 (q8), 256 x
-/// [gate 512 | up 512] rows of 2048. down: the same, 256 x [2048] rows of 512. sh_gate_up, sh_down: the shared
-/// expert's, in its own format (sh_nl, sh_q8); its slot is the last of a window's (or a chunk's last ones).
+/// [gate 512 | up 512] rows of 2048. down: in its own format (dn_nl, dn_q8), 256 x [2048] rows of 512. sh_gate_up,
+/// sh_down: the shared expert's, in its own format (sh_nl, sh_q8); its slot is the last of a window's (or a chunk's
+/// last ones).
 struct MoeWeights {
     float* router = nullptr;
     uint8_t* gate_up = nullptr;
     uint8_t* down = nullptr;
-    bool nl = false, q8 = false;
+    bool nl = false, q8 = false, dn_nl = false, dn_q8 = false;
     uint8_t* sh_gate_up = nullptr;
     uint8_t* sh_down = nullptr;
     bool sh_nl = false, sh_q8 = false;
@@ -28,9 +29,9 @@ struct MoeWeights {
 
 /// Raw GGUF tensors on the device: gate/up/down_exps (256 stacked), the shared expert's three, both router vectors.
 struct MoeRaw {
-    const uint8_t *gate, *up, *down, *sh_gate, *sh_up, *sh_down;  // IQ4_XS, IQ4_NL (nl) or Q8_0 (q8); the shared three
-    const float *router, *sh_router;                              // by sh_nl, sh_q8
-    bool nl = false, q8 = false, sh_nl = false, sh_q8 = false;
+    const uint8_t *gate, *up, *down, *sh_gate, *sh_up, *sh_down;  // IQ4_XS, IQ4_NL (nl) or Q8_0 (q8); down by dn_nl,
+    const float *router, *sh_router;                              // dn_q8; the shared three by sh_nl, sh_q8
+    bool nl = false, q8 = false, dn_nl = false, dn_q8 = false, sh_nl = false, sh_q8 = false;
 };
 
 MoeWeights moe_prepare(const MoeRaw& raw, cudaStream_t st);

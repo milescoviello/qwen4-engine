@@ -273,9 +273,10 @@ P* alloc(size_t n) {
 
 namespace {
 
-// n experts' gate, up and down (raw GGUF blocks, expert e at e times a matrix) tiled into [gate | up] and down
-void tile_experts(const uint8_t* gate, const uint8_t* up, const uint8_t* down, int n, bool nl, bool q8,
-                  uint8_t*& gate_up, uint8_t*& dn, cudaStream_t st) {
+// n experts' gate, up (format nl, q8) and down (dn_nl, dn_q8) (raw GGUF blocks, expert e at e times a matrix) tiled
+// into [gate | up] and down
+void tile_experts(const uint8_t* gate, const uint8_t* up, const uint8_t* down, int n, bool nl, bool q8, bool dn_nl,
+                  bool dn_q8, uint8_t*& gate_up, uint8_t*& dn, cudaStream_t st) {
     const uint64_t sb = q8 ? 8 * 34 : nl ? 8 * 18 : 136;  // bytes of 256 values
     const uint64_t mat_h = (uint64_t)kExpertFF * (kHidden / 256 * sb);
     uint8_t* gu_raw = alloc<uint8_t>(n * 2 * mat_h);
@@ -283,12 +284,12 @@ void tile_experts(const uint8_t* gate, const uint8_t* up, const uint8_t* down, i
         cudaMemcpyAsync(gu_raw + 2 * e * mat_h, gate + e * mat_h, mat_h, cudaMemcpyDeviceToDevice, st);
         cudaMemcpyAsync(gu_raw + (2 * e + 1) * mat_h, up + e * mat_h, mat_h, cudaMemcpyDeviceToDevice, st);
     }
-    const auto bytes = q8 ? tiled_q8_bytes : nl ? tiled_iq4nl_bytes : tiled_iq4xs_bytes;
-    const auto tile = q8 ? tile_q8 : nl ? tile_iq4nl : tile_iq4xs;
-    gate_up = alloc<uint8_t>(bytes((int64_t)n * 2 * kExpertFF, kHidden));
-    dn = alloc<uint8_t>(bytes((int64_t)n * kHidden, kExpertFF));
-    tile(gu_raw, (int64_t)n * 2 * kExpertFF, kHidden, gate_up, st);
-    tile(down, (int64_t)n * kHidden, kExpertFF, dn, st);
+    const auto bytes = [](bool q, bool l) { return q ? tiled_q8_bytes : l ? tiled_iq4nl_bytes : tiled_iq4xs_bytes; };
+    const auto tile = [](bool q, bool l) { return q ? tile_q8 : l ? tile_iq4nl : tile_iq4xs; };
+    gate_up = alloc<uint8_t>(bytes(q8, nl)((int64_t)n * 2 * kExpertFF, kHidden));
+    dn = alloc<uint8_t>(bytes(dn_q8, dn_nl)((int64_t)n * kHidden, kExpertFF));
+    tile(q8, nl)(gu_raw, (int64_t)n * 2 * kExpertFF, kHidden, gate_up, st);
+    tile(dn_q8, dn_nl)(down, (int64_t)n * kHidden, kExpertFF, dn, st);
     cudaStreamSynchronize(st);
     cudaFree(gu_raw);
 }
@@ -297,9 +298,9 @@ void tile_experts(const uint8_t* gate, const uint8_t* up, const uint8_t* down, i
 
 MoeWeights moe_prepare(const MoeRaw& r, cudaStream_t st) {
     MoeWeights w;
-    w.nl = r.nl, w.q8 = r.q8, w.sh_nl = r.sh_nl, w.sh_q8 = r.sh_q8;
-    tile_experts(r.gate, r.up, r.down, kExperts, r.nl, r.q8, w.gate_up, w.down, st);
-    tile_experts(r.sh_gate, r.sh_up, r.sh_down, 1, r.sh_nl, r.sh_q8, w.sh_gate_up, w.sh_down, st);
+    w.nl = r.nl, w.q8 = r.q8, w.dn_nl = r.dn_nl, w.dn_q8 = r.dn_q8, w.sh_nl = r.sh_nl, w.sh_q8 = r.sh_q8;
+    tile_experts(r.gate, r.up, r.down, kExperts, r.nl, r.q8, r.dn_nl, r.dn_q8, w.gate_up, w.down, st);
+    tile_experts(r.sh_gate, r.sh_up, r.sh_down, 1, r.sh_nl, r.sh_q8, r.sh_nl, r.sh_q8, w.sh_gate_up, w.sh_down, st);
     w.router = alloc<float>((size_t)kMats * kHidden);
     cudaMemcpyAsync(w.router, r.router, (size_t)kExperts * kHidden * 4, cudaMemcpyDeviceToDevice, st);
     cudaMemcpyAsync(w.router + (size_t)kExperts * kHidden, r.sh_router, kHidden * 4, cudaMemcpyDeviceToDevice, st);
@@ -357,7 +358,7 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     b.count = s.count;
     b.y_stride = 16 * 2 * kExpertFF;
     const auto fmt = [](bool q8, bool nl) { return q8 ? mmv_q8_routed : nl ? mmv_iq4nl_routed : mmv_iq4xs_routed; };
-    const auto mm = fmt(w.q8, w.nl), mm_sh = fmt(w.sh_q8, w.sh_nl);
+    const auto mm = fmt(w.q8, w.nl), mm_dn = fmt(w.dn_q8, w.dn_nl), mm_sh = fmt(w.sh_q8, w.sh_nl);
     // the routed slots, then the shared expert's (the last) from its own weights
     MmvBatch br = b, bs = b;
     br.count = s.count + 1;
@@ -372,7 +373,7 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     MmvBatch bdr = bd, bds = bd;
     bdr.count = s.count + 1;
     bds.first = s.count + 1, bds.id_base = kExperts;
-    mm(w.down, kHidden, kExpertFF, s.h, s.down, bdr, slots, s.ntok, s.tok, st);
+    mm_dn(w.down, kHidden, kExpertFF, s.h, s.down, bdr, slots, s.ntok, s.tok, st);
     mm_sh(w.sh_down, kHidden, kExpertFF, s.h, s.down, bds, slots, s.ntok, s.tok, st);
     if (y != nullptr) moe_combine(s, T, y, st);
 }
