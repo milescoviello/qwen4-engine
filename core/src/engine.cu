@@ -569,7 +569,7 @@ struct Engine::Impl {
         prep_bf16_chunk(mixed_c, C / MAXT, NE, xb_f, st);
         chunk_apply(l.qkvz, qkvz_c, C);
         chunk_apply(l.ba, bab_c, C);
-        op_gdn_conv(qkvz_c, conv_state[il], f32(l.conv), convout_c, Recur::Step, rows_all, slots, st);
+        op_gdn_conv_chunk(qkvz_c, conv_state[il], f32(l.conv), convout_c, rows_all, C, slots, st);
         op_gdn_step(convout_c, bab_c, f32(l.dt), f32(l.a), S[il], gdo_c, Recur::Step, rows_all, slots, st);
         op_gdn_norm(gdo_c, qkvz_c, f32(l.snorm), C, st);
         chunk_fp16(gdo_c, VH * HD, C);
