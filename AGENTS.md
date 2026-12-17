@@ -24,6 +24,8 @@ These come from the owner and override any other rule or measurement here. A cha
 - Quality is judged by how well the engine does on the benchmark (the hard benchmark, [bench/BENCH.md](bench/BENCH.md)),
   not by matching another implementation's numbers: the engine is our own design, not a clone.
 - The PLE table is served at full precision (BF16, as the base model ships it).
+- The weights are served at the highest precision that fits beside the context: the dense projections, the lm head
+  and the shared experts at Q8_0 (overlay files over the 4-bit model), whether or not the hard benchmark shows a gain.
 - What the owner asks to be installed, kept or used stays in service. A measurement that disagrees goes to the owner;
   it does not remove it.
 - A conversation is read once. Interrupts, restarts (parking), compactions and a client's edits to earlier messages
