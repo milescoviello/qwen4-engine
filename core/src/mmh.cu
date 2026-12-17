@@ -26,6 +26,36 @@ __global__ void k_prep_h(const float* __restrict__ x, int T, int nwin, int K, ui
 
 }  // namespace
 
+namespace hgemm {
+namespace {
+
+__global__ void __launch_bounds__(256)
+    k_act_sums(const uint2* __restrict__ frag, int nwin, int K, float* __restrict__ sums) {
+    const int ns = K / 16, nkb = K / 32, wi = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (wi >= nwin * nkb) return;
+    const int win = wi / nkb, kb = wi % nkb;
+    float sx[4] = {};
+#pragma unroll
+    for (int st = 0; st < 2; ++st) {
+        const uint2 p0 = frag[((int64_t)win * 2 * ns + 2 * kb + st) * 32 + lane];
+        const uint2 p1 = frag[((int64_t)(win * 2 + 1) * ns + 2 * kb + st) * 32 + lane];
+        const uint32_t a[4] = {p0.x, p1.x, p0.y, p1.y};
+        mma_f16(sx, a, kOnesH2, kOnesH2);
+    }
+    if ((lane & 3) == 0) {
+        sums[(int64_t)wi * 16 + (lane >> 2)] = sx[0];
+        sums[(int64_t)wi * 16 + (lane >> 2) + 8] = sx[2];
+    }
+}
+
+}  // namespace
+
+void act_sums_h(const uint2* frag, int nwin, int K, float* sums, cudaStream_t st) {
+    k_act_sums<<<(unsigned)((nwin * (K / 32) + 7) / 8), 256, 0, st>>>(frag, nwin, K, sums);
+}
+
+}  // namespace hgemm
+
 void prep_h(const float* x, int T, int K, uint2* frag, cudaStream_t st) {
     if (K % 16 != 0) throw std::runtime_error("prep_h: K a multiple of 16");
     const int nwin = (T + 15) / 16;

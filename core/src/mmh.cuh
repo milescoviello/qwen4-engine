@@ -109,17 +109,16 @@ struct HIq4Nl {
 };
 
 // one 32-block of NT tiles against one window: its two 16-steps' activations (a[st]) times the codes, scaled per
-// row into acc (less the minimums times the activation sums when the format has them)
+// row into acc (less the minimums times the activation sums sx, act_sums_h's, when the format has them)
 template <class F, int NT>
 __device__ __forceinline__ void block_sums(const uint32_t (&a)[2][4], const uint32_t (&b)[NT][4],
-                                           const float2 (&sc)[NT], const float2 (&mn)[NT], float (&acc)[NT][4]) {
-    float p[NT][4] = {}, sx[4] = {};
+                                           const float2 (&sc)[NT], const float2 (&mn)[NT], const float (&sx)[4],
+                                           float (&acc)[NT][4]) {
+    float p[NT][4] = {};
 #pragma unroll
-    for (int st = 0; st < 2; ++st) {
+    for (int st = 0; st < 2; ++st)
 #pragma unroll
         for (int j = 0; j < NT; ++j) mma_f16(p[j], a[st], b[j][2 * st], b[j][2 * st + 1]);
-        if (F::kMin) mma_f16(sx, a[st], kOnesH2, kOnesH2);
-    }
 #pragma unroll
     for (int j = 0; j < NT; ++j)
 #pragma unroll
@@ -130,11 +129,17 @@ __device__ __forceinline__ void block_sums(const uint32_t (&a)[2][4], const uint
         }
 }
 
+// a window's activation sums for the formats with minimums: per 32-block kb the sums of each token's 32 fp16
+// activations as the tensor cores form them (two 16-steps against ones), 16 floats (token order) at sums[kb * 16]
+void act_sums_h(const uint2* frag, int nwin, int K, float* sums, cudaStream_t st);
+
 // one warp's NT weight tiles over all of K against MT 16-token tiles of activations, act.load(m, s, p0, p1) giving the
 // lane's fp16 pair of tile m's 16-step s, token planes 0 and 1: each weight fragment decoded once for the MT tiles
 template <class F, int NT, int MT, class A>
 __device__ __forceinline__ void tile_sums_h(const uint8_t* __restrict__ W, int64_t tile0, int nsb, const A& act,
                                             int lane, float (&acc)[MT][NT][4]) {
+    static_assert(!F::kMin, "tile_sums_h: formats without minimums");
+    const float no_sums[4] = {};
     typename F::template Slab<NT> cur, nxt;
     F::load(cur, W, tile0, nsb, 0, lane);
     for (int sb = 0; sb < nsb; ++sb) {
@@ -158,7 +163,7 @@ __device__ __forceinline__ void tile_sums_h(const uint8_t* __restrict__ W, int64
                     act.load(m, sb * 16 + ib * 2 + st, p0, p1);
                     a[st][0] = p0.x, a[st][1] = p1.x, a[st][2] = p0.y, a[st][3] = p1.y;
                 }
-                block_sums<F, NT>(a, b, sc, mn, acc[m]);
+                block_sums<F, NT>(a, b, sc, mn, no_sums, acc[m]);
             }
         }
         if (sb + 1 < nsb) cur = nxt;
@@ -174,8 +179,9 @@ constexpr int kSmem = 2 * kStage<G> * 8;
 
 // F: as HIq4 (Slab<NT>, load, codes, scale, min, kMin)
 template <class F, int NT, int G>
-__global__ void __launch_bounds__(256) k_mmh(const uint8_t* __restrict__ W, int64_t n_out, int K,
-                                             const uint2* __restrict__ frag, int nwin, float* __restrict__ y) {
+__global__ void __launch_bounds__(256)
+    k_mmh(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint2* __restrict__ frag, int nwin,
+          const float* __restrict__ sums, float* __restrict__ y) {
     extern __shared__ uint2 sm[];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int nsb = K / 256, ns = K / 16, nh = 2 * nsb;
@@ -238,7 +244,13 @@ __global__ void __launch_bounds__(256) k_mmh(const uint8_t* __restrict__ W, int6
                             const uint2 p1 = d[((g * 2 + 1) * 2 * kHalf + 2 * i + st) * 32 + lane];
                             a[st][0] = p0.x, a[st][1] = p1.x, a[st][2] = p0.y, a[st][3] = p1.y;
                         }
-                        block_sums<F, NT>(a, b, sc, mn, acc[g]);
+                        float sx[4] = {};
+                        if constexpr (F::kMin) {
+                            const float* sg = sums + ((int64_t)(w0 + g) * (K / 32) + sb * 8 + ib) * 16 + (lane >> 2);
+                            sx[0] = sx[1] = __ldg(sg);
+                            sx[2] = sx[3] = __ldg(sg + 8);
+                        }
+                        block_sums<F, NT>(a, b, sc, mn, sx, acc[g]);
                     }
                 }
             __syncthreads();
@@ -258,11 +270,14 @@ __global__ void __launch_bounds__(256) k_mmh(const uint8_t* __restrict__ W, int6
             }
 }
 
+// sums: act_sums_h's for the formats with minimums (filled here, nwin * K / 2 floats), else null
 template <class F, int G>
 void launch(const uint8_t* W, int64_t rows, int K, const uint2* frag, int nwin, float* y, cudaStream_t st,
-            const char* what) {
+            const char* what, float* sums = nullptr) {
     constexpr int NT = 2;
     if (rows % 16 != 0 || K % 256 != 0 || nwin < 1) throw std::runtime_error(std::string(what) + ": bad shape");
+    if (F::kMin != (sums != nullptr)) throw std::runtime_error(std::string(what) + ": activation sums mismatch");
+    if (F::kMin) act_sums_h(frag, nwin, K, sums, st);
     static bool sized = false;
     if (!sized) {
         cudaFuncSetAttribute(k_mmh<F, NT, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem<G>);
@@ -270,7 +285,7 @@ void launch(const uint8_t* W, int64_t rows, int K, const uint2* frag, int nwin, 
     }
     const int64_t tiles = rows / 8, per = (int64_t)kWarps * NT;
     const dim3 grid((unsigned)((tiles + per - 1) / per), (unsigned)((nwin + G - 1) / G));
-    k_mmh<F, NT, G><<<grid, 256, kSmem<G>, st>>>(W, rows, K, frag, nwin, y);
+    k_mmh<F, NT, G><<<grid, 256, kSmem<G>, st>>>(W, rows, K, frag, nwin, sums, y);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }

@@ -210,8 +210,9 @@ struct HQ5 {
 
 }  // namespace
 
-void mmh_q5k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, int nwin, float* y, cudaStream_t st) {
-    hgemm::launch<HQ5, 8>(W, n_out, K, frag, nwin, y, st, "mmh q5k");
+void mmh_q5k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, int nwin, float* sums, float* y,
+             cudaStream_t st) {
+    hgemm::launch<HQ5, 8>(W, n_out, K, frag, nwin, y, st, "mmh q5k", sums);
 }
 
 uint64_t tiled_q5k_bytes(int64_t n_out, int K) {
