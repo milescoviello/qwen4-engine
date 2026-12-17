@@ -130,11 +130,11 @@ __device__ __forceinline__ void block_sums(const uint32_t (&a)[2][4], const uint
         }
 }
 
-// one warp's NT weight tiles over all of K against the activations act.load(s, p0, p1) gives (the lane's fp16 pair
-// of 16-step s, token planes 0 and 1)
-template <class F, int NT, class A>
+// one warp's NT weight tiles over all of K against MT 16-token tiles of activations, act.load(m, s, p0, p1) giving the
+// lane's fp16 pair of tile m's 16-step s, token planes 0 and 1: each weight fragment decoded once for the MT tiles
+template <class F, int NT, int MT, class A>
 __device__ __forceinline__ void tile_sums_h(const uint8_t* __restrict__ W, int64_t tile0, int nsb, const A& act,
-                                            int lane, float (&acc)[NT][4]) {
+                                            int lane, float (&acc)[MT][NT][4]) {
     typename F::template Slab<NT> cur, nxt;
     F::load(cur, W, tile0, nsb, 0, lane);
     for (int sb = 0; sb < nsb; ++sb) {
@@ -149,14 +149,17 @@ __device__ __forceinline__ void tile_sums_h(const uint8_t* __restrict__ W, int64
                 sc[j] = F::scale(cur, j, ib);
                 mn[j] = F::min(cur, j, ib);
             }
-            uint32_t a[2][4];
 #pragma unroll
-            for (int st = 0; st < 2; ++st) {
-                uint2 p0, p1;
-                act.load(sb * 16 + ib * 2 + st, p0, p1);
-                a[st][0] = p0.x, a[st][1] = p1.x, a[st][2] = p0.y, a[st][3] = p1.y;
+            for (int m = 0; m < MT; ++m) {
+                uint32_t a[2][4];
+#pragma unroll
+                for (int st = 0; st < 2; ++st) {
+                    uint2 p0, p1;
+                    act.load(m, sb * 16 + ib * 2 + st, p0, p1);
+                    a[st][0] = p0.x, a[st][1] = p1.x, a[st][2] = p0.y, a[st][3] = p1.y;
+                }
+                block_sums<F, NT>(a, b, sc, mn, acc[m]);
             }
-            block_sums<F, NT>(a, b, sc, mn, acc);
         }
         if (sb + 1 < nsb) cur = nxt;
     }

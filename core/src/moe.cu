@@ -206,7 +206,7 @@ __global__ void k_combine(const float* __restrict__ down, const float* __restric
     y[(int64_t)t * kHidden + i] = a + shw[t] * down[((int64_t)(*count - 1) * 16 + t) * kHidden + i];
 }
 
-// the chunk's (token, expert) pairs into slots of up to 16 tokens per expert, the shared expert's slots for every
+// the chunk's (token, expert) pairs into slots of up to kSlot tokens per expert, the shared expert's slots for every
 // token last; a pair's place within its expert's slots follows the order of arrival (every token's sums are its own)
 __global__ void k_group(const int* __restrict__ topk, int n, int* mat, int* ntok, int* tok, int* pair, int* count) {
     __shared__ int cnt[kMats], base[kMats + 1], fill[kMats];
@@ -217,22 +217,22 @@ __global__ void k_group(const int* __restrict__ topk, int n, int* mat, int* ntok
     __syncthreads();
     if (threadIdx.x == 0) {
         base[0] = 0;
-        for (int e = 0; e < kMats; ++e) base[e + 1] = base[e] + (cnt[e] + 15) / 16;
+        for (int e = 0; e < kMats; ++e) base[e + 1] = base[e] + (cnt[e] + kSlot - 1) / kSlot;
         *count = base[kMats];
     }
     __syncthreads();
     for (int e = threadIdx.x; e < kMats; e += blockDim.x)
-        for (int j = 0; j < (cnt[e] + 15) / 16; ++j) {
+        for (int j = 0; j < (cnt[e] + kSlot - 1) / kSlot; ++j) {
             mat[base[e] + j] = e;
-            ntok[base[e] + j] = min(16, cnt[e] - 16 * j);
+            ntok[base[e] + j] = min(kSlot, cnt[e] - kSlot * j);
         }
     for (int i = threadIdx.x; i < n * (kTopK + 1); i += blockDim.x) {
         const int g = i / (kTopK + 1), k = i % (kTopK + 1);
         const int e = k < kTopK ? topk[g * kTopK + k] : kExperts;
         const int p = k < kTopK ? atomicAdd(&fill[e], 1) : g;
-        const int slot = base[e] + p / 16;
-        tok[slot * 16 + p % 16] = g;
-        pair[slot * 16 + p % 16] = i;
+        const int slot = base[e] + p / kSlot;
+        tok[slot * kSlot + p % kSlot] = g;
+        pair[slot * kSlot + p % kSlot] = i;
     }
 }
 
@@ -355,8 +355,8 @@ MoeChunk moe_chunk_alloc() {
     s.shw = alloc<float>(kMaxChunk);
     s.mat = alloc<int>(kMaxChunkSlots);
     s.ntok = alloc<int>(kMaxChunkSlots);
-    s.tok = alloc<int>(kMaxChunkSlots * 16);
-    s.pair = alloc<int>(kMaxChunkSlots * 16);
+    s.tok = alloc<int>(kMaxChunkSlots * kSlot);
+    s.pair = alloc<int>(kMaxChunkSlots * kSlot);
     s.count = alloc<int>(1);
     s.out = alloc<float>((size_t)kMaxChunk * (kTopK + 1) * kHidden);
     return s;
