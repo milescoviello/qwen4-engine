@@ -125,24 +125,31 @@ __global__ void __launch_bounds__(SC_THREADS)
     uint32_t* __restrict__ hist = qs.sc[sl].hist;
     iq += (int64_t)R->r0[sl] * IH * ID;
     __shared__ uint32_t h[MT * 4 * BINS];
+    // the window's query rows (token, head) in e4m3, 4 to a word: read once by the block, coalesced, each value
+    // converted once (rows padded to 36 words so a fragment's 16-byte reads of 8 rows fall in different banks)
+    __shared__ __align__(16) uint32_t qw[MT * 16][36];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, c = lane & 3;
     for (int i = threadIdx.x; i < MT * 4 * BINS; i += SC_THREADS) h[i] = 0;
+    for (int i = threadIdx.x; i < MT * 16 * (ID / 4); i += SC_THREADS) {
+        const int r = i / (ID / 4), w = i % (ID / 4);
+        uint32_t wd = 0;
+        if (r / IH < T) {
+            const float4 v = *reinterpret_cast<const float4*>(iq + (int64_t)r * ID + 4 * w);
+            wd = (uint32_t)e4m3(v.x) | (uint32_t)e4m3(v.y) << 8 | (uint32_t)e4m3(v.z) << 16 | (uint32_t)e4m3(v.w) << 24;
+        }
+        qw[r][w] = wd;
+    }
+    __syncthreads();
     uint32_t qa[MT][2][8];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
         for (int hf = 0; hf < 2; ++hf) {
-            const int R = 16 * mt + gid + 8 * hf, t = R / IH, hh = R % IH;
-            const float* q = iq + ((int64_t)t * IH + hh) * ID + 32 * c;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                uint32_t wd = 0;
-#pragma unroll
-                for (int b = 0; b < 4; ++b) wd |= (uint32_t)(t < T ? e4m3(q[4 * i + b]) : 0) << (8 * b);
-                qa[mt][hf][i] = wd;
-            }
+            const uint32_t* row = qw[16 * mt + gid + 8 * hf] + 8 * c;
+            const uint4 a = *reinterpret_cast<const uint4*>(row), b = *reinterpret_cast<const uint4*>(row + 4);
+            qa[mt][hf][0] = a.x, qa[mt][hf][1] = a.y, qa[mt][hf][2] = a.z, qa[mt][hf][3] = a.w;
+            qa[mt][hf][4] = b.x, qa[mt][hf][5] = b.y, qa[mt][hf][6] = b.z, qa[mt][hf][7] = b.w;
         }
-    __syncthreads();
     const float scale = rsqrtf((float)ID);
     const int nw = nb * (SC_THREADS / 32);
     for (int gr0 = blockIdx.x * (SC_THREADS / 32) + warp; gr0 < ngr; gr0 += SC_UN * nw) {
@@ -702,6 +709,35 @@ __global__ void __launch_bounds__(MT * AQ * 32)
     }
 }
 
+// each window row's picks among its session's union in union order, its own partial pool last (k_attn_tok's lists):
+// block (row) of LW warps, warp w over a contiguous share of the entries, 32 at a time
+constexpr int LW = 8;
+__global__ void __launch_bounds__(LW * 32) k_qsa_lists(QsaSessions qs, const StepRows* R) {
+    const int row = blockIdx.y, sl = R->rslot[row], t = row - R->r0[sl], p = R->rpos[row];
+    const int T = R->T[sl], pos = R->pos[sl], own = (p + 1) / IGROUP;
+    if ((pos + T) / IGROUP <= TOP) return;  // dense: k_attn_tok takes pool r directly
+    const QsaUnion u = qs.sc[sl].u;
+    const int gA = (pos + 1) / IGROUP, gB = (pos + T) / IGROUP, ne = *u.count - (gB - gA) + own - gA;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, per = (ne + LW - 1) / LW;
+    const int e0 = min(warp * per, ne), e1 = min(e0 + per, ne);
+    auto picked = [&](int e) { return e < e1 && (e == ne - 1 || (__ldg(u.masks + e) >> t & 1u)); };
+    __shared__ int wc[LW];
+    int c = 0;
+    for (int e = e0; e < e1; e += 32) c += __popc(__ballot_sync(0xffffffffu, picked(e + lane)));
+    if (lane == 0) wc[warp] = c;
+    __syncthreads();
+    int at = 0, n = 0;
+    for (int w = 0; w < LW; ++w) at += w < warp ? wc[w] : 0, n += wc[w];
+    int32_t* out = u.lists + (int64_t)t * (TOP + 1);
+    for (int e = e0; e < e1; e += 32) {
+        const bool pk = picked(e + lane);
+        const uint32_t b = __ballot_sync(0xffffffffu, pk);
+        if (pk) out[at + __popc(b & ((1u << lane) - 1))] = e + lane;
+        at += __popc(b);
+    }
+    if (threadIdx.x == 0) u.lcount[t] = n;
+}
+
 // A prompt chunk's attention, each window row over its own pools, on the fp16 tensor cores. A row's pools are the union
 // entries it picked, and its own partial pool (p + 1) / 4 (in a short context every pool to there); block (slice, row)
 // takes the row's pools of rank [SP slice, SP (slice + 1)), so what a row computes depends on its own pools alone,
@@ -739,27 +775,18 @@ __global__ void __launch_bounds__(AT_THREADS)
         };
         lut[i] = __floats2half2_rn(level(i & 15u), level(i >> 4));
     }
-    // the slice's pools: rank r of the row's list. Dense, pool r; else the union entries to the own pool's (the
-    // window's pools follow the picked ones, from gA on) that the row picked, and the own pool
+    // the slice's pools: rank r of the row's list. Dense, pool r; else k_qsa_lists' entries of the row: the union
+    // entries to the own pool's (the window's pools follow the picked ones, from gA on) that it picked, and the own
+    // pool
     {
         const int r0 = SP * slice;
         if (dense) {
             if (threadIdx.x < SP) list[threadIdx.x] = r0 + (int)threadIdx.x;
             if (threadIdx.x == 0) s_cnt = own + 1;
         } else {
-            const int gA = (pos + 1) / IGROUP, gB = (pos + T) / IGROUP, ne = *u.count - (gB - gA) + own - gA;
-            const int per = (ne + AT_THREADS - 1) / AT_THREADS, e0 = min((int)threadIdx.x * per, ne),
-                      e1 = min(e0 + per, ne);
-            auto picked = [&](int e) { return e == ne - 1 || (__ldg(u.masks + e) >> t & 1u); };
-            uint32_t c = 0, total;
-            for (int e = e0; e < e1; ++e) c += picked(e);
-            int at = (int)(scan_incl(c, total) - c);
-            for (int e = e0; e < e1 && at < r0 + SP; ++e)
-                if (picked(e)) {
-                    if (at >= r0) list[at - r0] = e;
-                    ++at;
-                }
-            if (threadIdx.x == 0) s_cnt = (int)total;
+            if (threadIdx.x < SP && r0 + (int)threadIdx.x <= TOP)
+                list[threadIdx.x] = __ldg(u.lists + (int64_t)t * (TOP + 1) + r0 + threadIdx.x);
+            if (threadIdx.x == 0) s_cnt = __ldg(u.lcount + t);
         }
     }
     __syncthreads();
@@ -1009,6 +1036,8 @@ size_t qsa_lay(int max_cells, uint8_t* at, QsaScratch* s) {
     take(x.u.pools, ld);
     take(x.u.masks, ld);
     take(x.u.count, 1);
+    take(x.u.lists, (size_t)MAXQT * (TOP + 1));
+    take(x.u.lcount, MAXQT);
     return off;
 }
 }  // namespace
@@ -1087,6 +1116,7 @@ void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, 
         static const bool attr =
             cudaFuncSetAttribute(k_attn_tok, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)AT_SMEM) == cudaSuccess;
         if (!attr) throw std::runtime_error("op_attention: cannot set the shared memory size");
+        k_qsa_lists<<<dim3(1, T), LW * 32, 0, st>>>(qs, rows);
         k_attn_tok<<<dim3(NSL, T), AT_THREADS, AT_SMEM, st>>>(qg, qs, rows, part);
         k_attn_merge<true><<<dim3(AH, T), 256, 0, st>>>(qg, part, qs, rows, out);
         check("attention");

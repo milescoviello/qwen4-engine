@@ -15,7 +15,9 @@ void tile_q5k(const uint8_t* src, int64_t n_out, int K, uint8_t* dst, cudaStream
 void mmv_q5k(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cudaStream_t st);
 
 /// mmv_q5k over nwin 16-token windows on the fp16 tensor cores (activations from prep_h, see mmg.cuh): equal up to
-/// rounding, the weights read once a block of 8 windows.
-void mmh_q5k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, int nwin, float* y, cudaStream_t st);
+/// rounding, the weights read once a block of 8 windows; sums: scratch of nwin * K / 2 floats for the windows'
+/// activation sums, made once for all the rows.
+void mmh_q5k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, int nwin, float* sums, float* y,
+             cudaStream_t st);
 
 }  // namespace q4

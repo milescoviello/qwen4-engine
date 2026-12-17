@@ -49,6 +49,9 @@ struct SlotPtrs {
 /// depthwise causal conv (kernel 4) + silu over the window; state holds the previous 3 inputs per channel
 void op_gdn_conv(const float* qkvz, SlotPtrs state, const float* w, float* out, Recur m, const StepRows* rows,
                  int slots, cudaStream_t st);
+/// op_gdn_conv in Step mode over a prompt chunk (each session at most T rows), token-parallel: the same outputs
+void op_gdn_conv_chunk(const float* qkvz, SlotPtrs state, const float* w, float* out, const StepRows* rows, int T,
+                       int slots, cudaStream_t st);
 /// the delta rule, token by token, for every value head; o[t][h][j]
 void op_gdn_step(const float* conv, const float* ba, const float* dt, const float* a_neg, SlotPtrs S, float* o, Recur m,
                  const StepRows* rows, int slots, cudaStream_t st);

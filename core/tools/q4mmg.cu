@@ -64,10 +64,11 @@ int main(int argc, char** argv) {
         CK(cudaDeviceSynchronize());
         cudaFree(raw);
         const int T = nwin * 16;
-        float *x, *yw, *yc;
+        float *x, *yw, *yc, *sums;
         CK(cudaMalloc(&x, (size_t)T * K * 4));
         CK(cudaMalloc(&yw, (size_t)T * rows * 4));
         CK(cudaMalloc(&yc, (size_t)T * rows * 4));
+        CK(cudaMalloc(&sums, (size_t)nwin * K / 2 * 4));
         std::vector<float> hx((size_t)T * K);
         for (auto& v : hx) v = nd(rng);
         CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
@@ -97,7 +98,7 @@ int main(int argc, char** argv) {
         };
         auto chunk = [&](cudaStream_t s) {
             if (q5)
-                q4::mmh_q5k(W, rows, K, half, nwin, yc, s);
+                q4::mmh_q5k(W, rows, K, half, nwin, sums, yc, s);
             else if (nl)
                 q4::mmh_iq4nl(W, rows, K, half, nwin, yc, s);
             else
@@ -126,7 +127,8 @@ int main(int argc, char** argv) {
         failures += !ok;
         std::printf("%-26s %6ld %5d %6d %6.1e/%6.1e %9.1f %10.1f %8.1f %5.0f%%%s\n", name, (long)rows, K, T, rel, worst,
                     wus, cus, bytes / (cus * 1e3), 100.0 * bytes / (cus * 1e3) / 862.0, ok ? "" : "  FAIL");
-        for (void* p : {(void*)W, (void*)x, (void*)yw, (void*)yc, (void*)frag, (void*)scale, (void*)half}) cudaFree(p);
+        for (void* p : {(void*)W, (void*)x, (void*)yw, (void*)yc, (void*)sums, (void*)frag, (void*)scale, (void*)half})
+            cudaFree(p);
     }
     // BF16: the mixes' projections and beta/alpha
     for (const char* name :

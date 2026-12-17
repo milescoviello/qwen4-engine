@@ -110,6 +110,42 @@ __global__ void k_gdn_conv(const float* qkvz, SlotPtrs states, const float* w, f
     }
 }
 
+// a prompt chunk's conv, token-parallel: thread (channel, run of CT tokens) of session blockIdx.z from the inputs
+// before its run (the state's before the first), the same sums as k_gdn_conv's; k_gdn_conv_keep writes the state after
+constexpr int CT = 16;
+__global__ void k_gdn_conv_tok(const float* qkvz, SlotPtrs states, const float* w, float* out, const StepRows* R) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, sl = blockIdx.z, T = R->T[sl], t0 = blockIdx.y * CT;
+    if (c >= QKV || t0 >= T) return;
+    const float* state = states.p[sl];
+    qkvz += (int64_t)R->r0[sl] * QKVZ;
+    out += (int64_t)R->r0[sl] * QKV;
+    auto in = [&](int t) { return t >= 0 ? qkvz[(int64_t)t * QKVZ + c] : state[(3 + t) * QKV + c]; };
+    float x0 = in(t0 - 3), x1 = in(t0 - 2), x2 = in(t0 - 1);
+    const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+    for (int t = t0; t < min(t0 + CT, T); ++t) {
+        const float x3 = qkvz[(int64_t)t * QKVZ + c];
+        out[(int64_t)t * QKV + c] = siluf(w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3);
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
+    }
+}
+// the state after k_gdn_conv_tok: the last 3 of the session's previous state followed by its T inputs
+__global__ void k_gdn_conv_keep(const float* qkvz, SlotPtrs states, const StepRows* R) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, sl = blockIdx.y, T = R->T[sl];
+    if (c >= QKV || T == 0) return;
+    float* state = states.p[sl];
+    qkvz += (int64_t)R->r0[sl] * QKVZ;
+    float x[3];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int i = T + k;  // of the state's 3 then the inputs
+        x[k] = i < 3 ? state[i * QKV + c] : qkvz[(int64_t)(i - 3) * QKVZ + c];
+    }
+#pragma unroll
+    for (int k = 0; k < 3; ++k) state[k * QKV + c] = x[k];
+}
+
 // eight blocks of one warp per value head and session (blockIdx.y); two lanes hold a column of S[i][j] (i: key dim),
 // split by rows, in registers for the whole window, and write it back once
 template <Recur M>
@@ -351,6 +387,12 @@ void op_gdn_conv(const float* qkvz, SlotPtrs state, const float* w, float* out, 
     else
         k_gdn_conv<Recur::Commit><<<g, 256, 0, st>>>(qkvz, state, w, out, rows);
     check("gdn_conv");
+}
+void op_gdn_conv_chunk(const float* qkvz, SlotPtrs state, const float* w, float* out, const StepRows* rows, int T,
+                       int slots, cudaStream_t st) {
+    k_gdn_conv_tok<<<dim3(blocks(QKV, 256), blocks(T, CT), slots), 256, 0, st>>>(qkvz, state, w, out, rows);
+    k_gdn_conv_keep<<<dim3(blocks(QKV, 256), slots), 256, 0, st>>>(qkvz, state, rows);
+    check("gdn_conv_chunk");
 }
 void op_gdn_step(const float* conv, const float* ba, const float* dt, const float* a_neg, SlotPtrs S, float* o, Recur m,
                  const StepRows* rows, int slots, cudaStream_t st) {

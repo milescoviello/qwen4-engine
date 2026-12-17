@@ -375,7 +375,8 @@ struct Engine::Impl {
     float *res_c, *mixed_c, *loinj_c, *moey_c, *ple_c, *tap_c;
     // the chunk's layer buffers: GDN rows, projections, QSA rows; its int8 and BF16 activations; the whole-chunk rows
     float *qkvz_c, *convout_c, *bab_c, *gdo_c, *proj_c, *qg_c, *kk_c, *vv_c, *iqb_c, *ikb_c, *attn_c, *bscr_c;
-    uint2* xh;  // the chunk's activations as fp16 (prep_h) for the IQ4_XS and Q5_K matmuls
+    uint2* xh;      // the chunk's activations as fp16 (prep_h) for the IQ4_XS and Q5_K matmuls
+    float* q5sums;  // their activation sums for the Q5_K matmuls
     uint4* xb_f;
     StepRows* rows_all = nullptr;
     HcChunkScratch hcc;
@@ -558,7 +559,7 @@ struct Engine::Impl {
         else if (w.type == (int)TensorType::IQ4_NL)
             mmh_iq4nl(w.d, w.rows, w.K, xh, C / MAXT, y, st);
         else if (w.type == (int)TensorType::Q5_K)
-            mmh_q5k(w.d, w.rows, w.K, xh, C / MAXT, y, st);
+            mmh_q5k(w.d, w.rows, w.K, xh, C / MAXT, q5sums, y, st);
         else if (w.type == (int)TensorType::BF16)
             mmg_bf16(reinterpret_cast<const uint16_t*>(w.d), w.rows, w.K, xb_f, C / MAXT, y, bscr_c, st);
         else
@@ -569,7 +570,7 @@ struct Engine::Impl {
         prep_bf16_chunk(mixed_c, C / MAXT, NE, xb_f, st);
         chunk_apply(l.qkvz, qkvz_c, C);
         chunk_apply(l.ba, bab_c, C);
-        op_gdn_conv(qkvz_c, conv_state[il], f32(l.conv), convout_c, Recur::Step, rows_all, slots, st);
+        op_gdn_conv_chunk(qkvz_c, conv_state[il], f32(l.conv), convout_c, rows_all, C, slots, st);
         op_gdn_step(convout_c, bab_c, f32(l.dt), f32(l.a), S[il], gdo_c, Recur::Step, rows_all, slots, st);
         op_gdn_norm(gdo_c, qkvz_c, f32(l.snorm), C, st);
         chunk_fp16(gdo_c, VH * HD, C);
@@ -1131,6 +1132,7 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         I.bscr_c = dalloc<float>(std::max<uint64_t>(scr, 1));
     }
     I.xh = dalloc<uint2>((size_t)Impl::CW * 2 * (4096 / 16) * 32);
+    I.q5sums = dalloc<float>((size_t)Impl::CW * 4096 / 2);
     I.xb_f = dalloc<uint4>(Impl::CW * bact_bytes(NE) / 16);
     I.rows_all = dalloc<StepRows>(1);
     I.hcc = hc_chunk_alloc(kChunk);
