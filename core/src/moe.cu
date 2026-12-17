@@ -450,6 +450,7 @@ void moe_release(MoeWeights& w) {
 
 MoeScratch moe_alloc() {
     MoeScratch s{};
+    s.side = side_create();
     s.logits = alloc<float>(4 * 16 * kMats);
     s.topk = alloc<int>(16 * kTopK);
     s.topw = alloc<float>(16 * kTopK);
@@ -473,6 +474,7 @@ void moe_free(MoeScratch& s) {
                     (void*)s.count, (void*)s.ntok, (void*)s.tok, (void*)s.gu, (void*)s.down, (void*)s.x.frag,
                     (void*)s.x.scale, (void*)s.h.frag, (void*)s.h.scale})
         cudaFree(p);
+    side_free(s.side);
     s = MoeScratch{};
 }
 
@@ -493,8 +495,13 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     br.count = s.count + 1;
     br.tab = w.gu_tab;
     bs.first = s.count + 1, bs.id_base = kExperts;
+    // the shared expert's matmuls (its own format) beside the routed experts'
+    cudaEventRecord(s.side.fork, st);
+    cudaStreamWaitEvent(s.side.s, s.side.fork);
+    mm_sh(w.sh_gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, bs, slots, s.ntok, s.tok, s.side.s);
+    cudaEventRecord(s.side.join, s.side.s);
     mm(w.gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, br, slots, s.ntok, s.tok, st);
-    mm_sh(w.sh_gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, bs, slots, s.ntok, s.tok, st);
+    cudaStreamWaitEvent(st, s.side.join);
     quantize_act_batch(s.gu, T, kExpertFF, s.h, s.count, slots, 16 * 2 * kExpertFF, true, st);
     MmvBatch bd = b;
     bd.frag_stride = qact_frag_bytes(kExpertFF) / 16;
@@ -504,13 +511,33 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     bdr.count = s.count + 1;
     bdr.tab = w.dn_tab;
     bds.first = s.count + 1, bds.id_base = kExperts;
+    cudaEventRecord(s.side.fork, st);
+    cudaStreamWaitEvent(s.side.s, s.side.fork);
+    mm_sh(w.sh_down, kHidden, kExpertFF, s.h, s.down, bds, slots, s.ntok, s.tok, s.side.s);
+    cudaEventRecord(s.side.join, s.side.s);
     mm_dn(w.down, kHidden, kExpertFF, s.h, s.down, bdr, slots, s.ntok, s.tok, st);
-    mm_sh(w.sh_down, kHidden, kExpertFF, s.h, s.down, bds, slots, s.ntok, s.tok, st);
+    cudaStreamWaitEvent(st, s.side.join);
     if (y != nullptr) moe_combine(s, T, y, st);
+}
+
+Side side_create() {
+    Side d;
+    if (cudaStreamCreateWithFlags(&d.s, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&d.fork, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&d.join, cudaEventDisableTiming) != cudaSuccess)
+        throw std::runtime_error("moe: no side stream");
+    return d;
+}
+void side_free(Side& d) {
+    if (d.s != nullptr) cudaStreamDestroy(d.s);
+    if (d.fork != nullptr) cudaEventDestroy(d.fork);
+    if (d.join != nullptr) cudaEventDestroy(d.join);
+    d = Side{};
 }
 
 MoeChunk moe_chunk_alloc() {
     MoeChunk s{};
+    s.side = side_create();
     s.xh = alloc<uint2>((size_t)kMaxChunk / 16 * 2 * (kHidden / 16) * 32);
     s.logits = alloc<float>((size_t)kRouterChunks * kMaxChunk * kMats);
     s.topk = alloc<int>(kMaxChunk * kTopK);
@@ -529,6 +556,7 @@ void moe_chunk_free(MoeChunk& s) {
     for (void* p : {(void*)s.xh, (void*)s.logits, (void*)s.topk, (void*)s.pair, (void*)s.topw, (void*)s.shw,
                     (void*)s.mat, (void*)s.ntok, (void*)s.tok, (void*)s.count, (void*)s.out})
         cudaFree(p);
+    side_free(s.side);
     s = MoeChunk{};
 }
 
@@ -539,7 +567,7 @@ void moe_forward_chunk(const MoeWeights& w, const float* x, int n, MoeChunk& s, 
     check("chunk route");
     prep_h(x, n, kHidden, s.xh, st);
     k_group<<<1, 1024, 0, st>>>(s.topk, n, s.mat, s.ntok, s.tok, s.pair, s.count);
-    experts_chunk(w, s.xh, s.mat, s.count, s.ntok, s.tok, s.pair, kMaxChunkSlots, s.out, st);
+    experts_chunk(w, s.xh, s.mat, s.count, s.ntok, s.tok, s.pair, kMaxChunkSlots, s.out, s.side, st);
     k_combine_chunk<<<dim3(kHidden / 256, n), 256, 0, st>>>(s.out, s.topw, s.shw, y);
     check("chunk combine");
 }
