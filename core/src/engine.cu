@@ -42,7 +42,7 @@ P* dalloc(size_t n) {
     return p;
 }
 
-/// A matrix ready for its kernel: tiled for IQ4_XS / IQ4_NL / Q5_K / Q6_K, as stored for BF16 and F32.
+/// A matrix ready for its kernel: tiled for IQ4_XS / IQ4_NL / Q5_K / Q6_K / Q8_0, as stored for BF16 and F32.
 struct Weight {
     int type = -1;
     uint8_t* d = nullptr;
@@ -399,6 +399,7 @@ struct Engine::Impl {
             const uint64_t bytes = t.type == TensorType::IQ4_XS   ? tiled_iq4xs_bytes(w.rows, w.K)
                                    : t.type == TensorType::IQ4_NL ? tiled_iq4nl_bytes(w.rows, w.K)
                                    : t.type == TensorType::Q5_K   ? tiled_q5k_bytes(w.rows, w.K)
+                                   : t.type == TensorType::Q8_0   ? tiled_q8_bytes(w.rows, w.K)
                                                                   : tiled_q6k_bytes(w.rows, w.K);
             w.d = dalloc<uint8_t>(bytes);
             if (t.type == TensorType::IQ4_XS)
@@ -407,6 +408,8 @@ struct Engine::Impl {
                 tile_iq4nl(raw, w.rows, w.K, w.d, st);
             else if (t.type == TensorType::Q5_K)
                 tile_q5k(raw, w.rows, w.K, w.d, st);
+            else if (t.type == TensorType::Q8_0)
+                tile_q8(raw, w.rows, w.K, w.d, st);
             else
                 tile_q6k(raw, w.rows, w.K, w.d, st);
             ck(cudaStreamSynchronize(st), "tile");
@@ -424,7 +427,7 @@ struct Engine::Impl {
 
     static bool int8_input(const Weight& w) {
         return w.type == (int)TensorType::IQ4_XS || w.type == (int)TensorType::IQ4_NL ||
-               w.type == (int)TensorType::Q5_K || w.type == (int)TensorType::Q6_K;
+               w.type == (int)TensorType::Q5_K || w.type == (int)TensorType::Q6_K || w.type == (int)TensorType::Q8_0;
     }
     static bool four_bit(const Weight& w) {
         return w.type == (int)TensorType::IQ4_XS || w.type == (int)TensorType::IQ4_NL;
@@ -448,6 +451,8 @@ struct Engine::Impl {
             mmv_q5k(w.d, w.rows, w.K, qa, y, s);
         else if (w.type == (int)TensorType::Q6_K)
             mmv_q6k(w.d, w.rows, w.K, qa, y, s);
+        else if (w.type == (int)TensorType::Q8_0)
+            mmv_q8(w.d, w.rows, w.K, qa, y, s);
         else
             mmv_bf16(reinterpret_cast<const uint16_t*>(w.d), w.rows, w.K, ba, y, bscratch, s);
     }
@@ -560,6 +565,8 @@ struct Engine::Impl {
             mmh_iq4nl(w.d, w.rows, w.K, xh, C / MAXT, y, st);
         else if (w.type == (int)TensorType::Q5_K)
             mmh_q5k(w.d, w.rows, w.K, xh, C / MAXT, q5sums, y, st);
+        else if (w.type == (int)TensorType::Q8_0)
+            mmh_q8(w.d, w.rows, w.K, xh, C / MAXT, y, st);
         else if (w.type == (int)TensorType::BF16)
             mmg_bf16(reinterpret_cast<const uint16_t*>(w.d), w.rows, w.K, xb_f, C / MAXT, y, bscr_c, st);
         else
@@ -896,8 +903,16 @@ struct Engine::Impl {
                 gdn(l, il, T);
             else
                 qsa(l, il, T);
-            hc(l.hcfn, l.hcfdi, l.hcfup, T, l.recr ? &l.sout : &l.wo, (int)l.hcadi.rows, 0, l.moe.router,
-               (size_t)kMats * kHidden * sizeof(float));
+            const Weight& po = l.recr ? l.sout : l.wo;
+            if (four_bit(po)) {
+                hc(l.hcfn, l.hcfdi, l.hcfup, T, &po, (int)l.hcadi.rows, 0, l.moe.router,
+                   (size_t)kMats * kHidden * sizeof(float));
+            } else {
+                // the mix fuses only 4-bit output projections: this one first, added into the streams the same way
+                apply(po, out, st);
+                op_hc_combine(res, out, loinj + LR, (int)l.hcadi.rows, T, st);
+                hc(l.hcfn, l.hcfdi, l.hcfup, T, nullptr, 0, 0, l.moe.router, (size_t)kMats * kHidden * sizeof(float));
+            }
             moe_forward(l.moe, mixed, T, ms, nullptr, st);
         }
         if (part == 0) return;
@@ -939,15 +954,15 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             l.a = I.load(b + "ssm_a");
             l.snorm = I.load(b + "ssm_norm.weight");
             l.sout = I.load(b + "ssm_out.weight");
-            if (!Impl::four_bit(l.sout) || l.sout.rows != NE)
-                throw std::runtime_error("engine: the mix runs ssm_out as IQ4_XS or IQ4_NL with 2048 rows: " + b);
+            if (!Impl::int8_input(l.sout) || l.sout.rows != NE)
+                throw std::runtime_error("engine: ssm_out must be a quantized matrix of 2048 rows: " + b);
         } else {
             l.wq = I.load(b + "attn_q.weight");
             l.wk = I.load(b + "attn_k.weight");
             l.wv = I.load(b + "attn_v.weight");
             l.wo = I.load(b + "attn_output.weight");
-            if (!Impl::four_bit(l.wo) || l.wo.rows != NE)
-                throw std::runtime_error("engine: the mix runs attn_output as IQ4_XS or IQ4_NL with 2048 rows: " + b);
+            if (!Impl::int8_input(l.wo) || l.wo.rows != NE)
+                throw std::runtime_error("engine: attn_output must be a quantized matrix of 2048 rows: " + b);
             l.qn = I.load(b + "attn_q_norm.weight");
             l.kn = I.load(b + "attn_k_norm.weight");
             l.iq = I.load(b + "indexer.q_proj.weight");
@@ -981,9 +996,11 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             const TensorType et = I.f.need(b + "ffn_gate_exps.weight").type;
             for (const char* n : {"ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_shexp.weight",
                                   "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
-                if (I.f.need(b + n).type != et || (et != TensorType::IQ4_XS && et != TensorType::IQ4_NL))
-                    throw std::runtime_error("engine: the experts of " + b + " are not all IQ4_XS or all IQ4_NL");
+                if (I.f.need(b + n).type != et ||
+                    (et != TensorType::IQ4_XS && et != TensorType::IQ4_NL && et != TensorType::Q8_0))
+                    throw std::runtime_error("engine: the experts of " + b + " are not all IQ4_XS, IQ4_NL or Q8_0");
             mr.nl = et == TensorType::IQ4_NL;
+            mr.q8 = et == TensorType::Q8_0;
         }
         uint8_t* g = raw("ffn_gate_exps.weight");
         uint8_t* u = raw("ffn_up_exps.weight");
@@ -1034,7 +1051,8 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         const BlockGeom g = block_geom(t);
         I.ple_rb = (uint64_t)(I.ple_table->shape[0] / g.elems * g.bytes);
         I.ple_type = (int)t;
-        I.ple_reader = std::make_unique<RowReader>(I.f.path(), I.f.file_offset(*I.ple_table), (uint32_t)I.ple_rb);
+        I.ple_reader =
+            std::make_unique<RowReader>(I.f.path(*I.ple_table), I.f.file_offset(*I.ple_table), (uint32_t)I.ple_rb);
     }
     I.ple_mult = I.f.get_ints("qwen4exp.ple.layer_multipliers");
     I.ple_off = I.f.get_ints("qwen4exp.ple.head_offsets");

@@ -165,7 +165,9 @@ __global__ void __cluster_dims__(kC, 1, 1) __launch_bounds__(32 * kWarps, 2) k_e
 void experts_chunk(const MoeWeights& w, const uint2* xh, const int* mat, const int* count, const int* ntok,
                    const int* tok, const int* pair, int max_slots, float* out, cudaStream_t st) {
     const Args a{w.gate_up, w.down, xh, mat, count, ntok, tok, pair, out};
-    if (w.nl)
+    if (w.q8)
+        k_expert<hgemm::HQ8><<<max_slots * kC, 32 * kWarps, 0, st>>>(a);
+    else if (w.nl)
         k_expert<hgemm::HIq4Nl><<<max_slots * kC, 32 * kWarps, 0, st>>>(a);
     else
         k_expert<hgemm::HIq4><<<max_slots * kC, 32 * kWarps, 0, st>>>(a);

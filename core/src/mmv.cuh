@@ -53,6 +53,8 @@ void mmv_iq4xs_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, floa
                       const int* ntok, const int* tok, cudaStream_t st);
 void mmv_iq4nl_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
                       const int* ntok, const int* tok, cudaStream_t st);
+void mmv_q8_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                   const int* ntok, const int* tok, cudaStream_t st);
 
 uint64_t tiled_q8_bytes(int64_t n_out, int K);
 /// Reorders Q8_0 blocks (fp16 d, 32 int8) of a row-major matrix into the tile layout mmv_q8 reads (same bytes).

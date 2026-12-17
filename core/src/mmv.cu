@@ -360,6 +360,11 @@ void mmv_iq4xs_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, floa
     mmv_int8_routed<Iq4Fmt>(W, rows, K, a, y, b, n_slots, ntok, tok, st);
 }
 
+void mmv_q8_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                   const int* ntok, const int* tok, cudaStream_t st) {
+    mmv_int8_routed<Q8Fmt>(W, rows, K, a, y, b, n_slots, ntok, tok, st);
+}
+
 uint64_t tiled_iq4nl_bytes(int64_t n_out, int K) {
     return (uint64_t)((n_out + 7) / 8) * (K / 256) * Iq4NlFmt::kTile;
 }

@@ -272,7 +272,7 @@ P* alloc(size_t n) {
 }  // namespace
 
 MoeWeights moe_prepare(const MoeRaw& r, cudaStream_t st) {
-    const uint64_t sb = r.nl ? 8 * 18 : 136;  // bytes of 256 values
+    const uint64_t sb = r.q8 ? 8 * 34 : r.nl ? 8 * 18 : 136;  // bytes of 256 values
     const uint64_t rb_h = kHidden / 256 * sb, rb_f = kExpertFF / 256 * sb;
     const uint64_t mat_h = (uint64_t)kExpertFF * rb_h, mat_f = (uint64_t)kHidden * rb_f;
     uint8_t* gu_raw = alloc<uint8_t>(kMats * 2 * mat_h);
@@ -287,8 +287,9 @@ MoeWeights moe_prepare(const MoeRaw& r, cudaStream_t st) {
     }
     MoeWeights w;
     w.nl = r.nl;
-    const auto bytes = r.nl ? tiled_iq4nl_bytes : tiled_iq4xs_bytes;
-    const auto tile = r.nl ? tile_iq4nl : tile_iq4xs;
+    w.q8 = r.q8;
+    const auto bytes = r.q8 ? tiled_q8_bytes : r.nl ? tiled_iq4nl_bytes : tiled_iq4xs_bytes;
+    const auto tile = r.q8 ? tile_q8 : r.nl ? tile_iq4nl : tile_iq4xs;
     w.gate_up = alloc<uint8_t>(bytes((int64_t)kMats * 2 * kExpertFF, kHidden));
     w.down = alloc<uint8_t>(bytes((int64_t)kMats * kHidden, kExpertFF));
     tile(gu_raw, (int64_t)kMats * 2 * kExpertFF, kHidden, w.gate_up, st);
@@ -349,7 +350,7 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     b.ids = s.ids;
     b.count = s.count;
     b.y_stride = 16 * 2 * kExpertFF;
-    const auto mm = w.nl ? mmv_iq4nl_routed : mmv_iq4xs_routed;
+    const auto mm = w.q8 ? mmv_q8_routed : w.nl ? mmv_iq4nl_routed : mmv_iq4xs_routed;
     mm(w.gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, b, slots, s.ntok, s.tok, st);
     quantize_act_batch(s.gu, T, kExpertFF, s.h, s.count, slots, 16 * 2 * kExpertFF, true, st);
     MmvBatch bd = b;

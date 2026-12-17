@@ -108,6 +108,32 @@ struct HIq4Nl {
     }
 };
 
+// Q8_0: as HIq4Nl with the codes stored as they are
+struct HQ8 {
+    static constexpr bool kMin = false;
+    template <int NT>
+    using Slab = i8::Q8Fmt::Slab<NT>;
+    template <int NT>
+    __device__ __forceinline__ static void load(Slab<NT>& s, const uint8_t* W, int64_t tile0, int nsb, int sb,
+                                                int lane) {
+        i8::Q8Fmt::load(s, W, tile0, nsb, sb, lane);
+    }
+    template <int NT>
+    __device__ __forceinline__ static void codes(const Slab<NT>& s, int j, int ib, uint32_t (&b)[4]) {
+        const int2 q = i8::Q8Fmt::codes(s, j, ib);
+        s8_h2((uint32_t)q.x, b[0], b[1]);
+        s8_h2((uint32_t)q.y, b[2], b[3]);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 scale(const Slab<NT>& s, int j, int ib) {
+        return i8::Q8Fmt::scales(s, j, ib);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 min(const Slab<NT>&, int, int) {
+        return make_float2(0.0f, 0.0f);
+    }
+};
+
 // one 32-block of NT tiles against one window: its two 16-steps' activations (a[st]) times the codes, scaled per
 // row into acc (less the minimums times the activation sums sx, act_sums_h's, when the format has them)
 template <class F, int NT>

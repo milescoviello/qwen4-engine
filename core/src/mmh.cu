@@ -73,4 +73,8 @@ void mmh_iq4nl(const uint8_t* W, int64_t rows, int K, const uint2* frag, int nwi
     hgemm::launch<hgemm::HIq4Nl, 8>(W, rows, K, frag, nwin, y, st, "mmh iq4nl");
 }
 
+void mmh_q8(const uint8_t* W, int64_t rows, int K, const uint2* frag, int nwin, float* y, cudaStream_t st) {
+    hgemm::launch<hgemm::HQ8, 8>(W, rows, K, frag, nwin, y, st, "mmh q8");
+}
+
 }  // namespace q4
