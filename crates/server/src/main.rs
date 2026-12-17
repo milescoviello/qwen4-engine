@@ -358,8 +358,13 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
     }
 }
 
+/// The model file of Q4_MODEL, before any overlays (comma-separated after it): the tokenizer's metadata are there.
+fn base_model(model: &str) -> &str {
+    model.split(',').next().unwrap_or(model)
+}
+
 fn render_stdin() {
-    let tok = Tokenizer::from_gguf(&need("Q4_MODEL")).unwrap_or_else(|e| {
+    let tok = Tokenizer::from_gguf(base_model(&need("Q4_MODEL"))).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
         std::process::exit(1)
     });
@@ -408,7 +413,7 @@ async fn main() {
     let park_gb: u64 = env("Q4_PARK_GB", "16").parse().expect("Q4_PARK_GB: GB");
     let vram_free: usize = env("Q4_VRAM_FREE_MIB", "500").parse().expect("Q4_VRAM_FREE_MIB: MiB");
     let loop_guard = loop_guard();
-    let tok = Tokenizer::from_gguf(&model).unwrap_or_else(|e| {
+    let tok = Tokenizer::from_gguf(base_model(&model)).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
         std::process::exit(1)
     });
