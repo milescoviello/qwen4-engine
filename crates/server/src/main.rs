@@ -4,7 +4,8 @@
 //! sessions that side requests take), Q4_AUX_VRAM_CELLS (the most K/V cells each of those keeps in VRAM; 0: no limit),
 //! Q4_TOTAL_CTX (above 0: sessions sized as they are used, sharing that many cells, each up to Q4_CTX; a session past
 //! its fair share when the others need theirs gets the prompt-too-long error, so the client compacts), Q4_RAM_FREE_GB (the
-//! system RAM, GiB, the shared sessions leave available: they hold no more cells than that allows; 4), Q4_HOT_S (how long
+//! system RAM, GiB, the shared sessions leave available: they hold no more cells than that allows; 4), Q4_DECODE_SHARE
+//! (the GPU time sessions writing a reply get while another reads a prompt, 0.5; 0: a round a chunk), Q4_HOT_S (how long
 //! after its last request a resizable session keeps VRAM, 60), Q4_PARK and Q4_PARK_GB (where conversations of 8192
 //! tokens or more are parked when their session goes to another or the server stops, read back when a prompt goes on
 //! from them; default the user's cache folder, a folder a model file; up to 16 GB, 0: none), Q4_PARK_FREE_GB (the disk
@@ -392,6 +393,13 @@ async fn main() {
     let total: usize = env("Q4_TOTAL_CTX", "0").parse().expect("Q4_TOTAL_CTX: cells");
     let ram_free_gb: f64 = env("Q4_RAM_FREE_GB", "4").parse().expect("Q4_RAM_FREE_GB: GiB");
     let ram_free = (ram_free_gb * (1u64 << 30) as f64) as u64;
+    let decode_share: f64 = env("Q4_DECODE_SHARE", "0.5")
+        .parse()
+        .expect("Q4_DECODE_SHARE: 0 to 0.9");
+    if !(0.0..=0.9).contains(&decode_share) {
+        eprintln!("q4serve: Q4_DECODE_SHARE is 0 to 0.9");
+        std::process::exit(1);
+    }
     if total > 0 && sched::mem_available().is_none() {
         eprintln!("q4serve: cannot read the available RAM (/proc/meminfo) that Q4_RAM_FREE_GB keeps");
         std::process::exit(1);
@@ -460,7 +468,11 @@ async fn main() {
             engine,
             jrx,
             sched::Tokens { eos, open, call, bytes },
-            sched::Budget { total, ram_free },
+            sched::Budget {
+                total,
+                ram_free,
+                decode_share,
+            },
             hot,
             park,
             st,

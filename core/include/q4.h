@@ -97,6 +97,8 @@ int q4_unpark(q4_engine* e, int session, const char* path, int upto, const int* 
               size_t err_len);
 /* A session back to position 0, its checkpoints dropped. */
 int q4_reset(q4_engine* e, int session, char* err, size_t err_len);
+/* Waits until the engine's queued GPU work (a prompt chunk q4_feed left running) is done. */
+int q4_wait(q4_engine* e, char* err, size_t err_len);
 
 #ifdef __cplusplus
 }
