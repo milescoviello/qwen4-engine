@@ -3,7 +3,8 @@
 //   q4engine MODEL.gguf IDS ORACLE_DIR [W]
 // With Q4_ORACLE_FROM=N the oracle's logits start at position N (q4oracle's option of the same name) and only
 // positions from N are compared. With Q4_LOGITS_OUT=FILE and ORACLE_DIR "-" the engine's own logits of those positions
-// go to FILE (float32 rows, as the oracle's), a reference for another model file or overlay.
+// go to FILE (float32 rows, as the oracle's), a reference for another model file or overlay. Q4_HITS_OUT=FILE: the
+// tokens routed to each (layer, expert) over the run, uint32 [layer][expert].
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -111,6 +112,15 @@ int main(int argc, char** argv) {
             kl_sum += kl;
             agree += ia == ib;
         }
+    }
+    if (const char* hp = std::getenv("Q4_HITS_OUT")) {  // tokens routed to each (layer, expert), uint32
+        const std::vector<uint32_t> h = e.expert_hits();
+        std::FILE* hf = std::fopen(hp, "wb");
+        if (hf == nullptr || std::fwrite(h.data(), 4, h.size(), hf) != h.size()) {
+            std::fprintf(stderr, "FAIL: write to %s\n", hp);
+            return 1;
+        }
+        std::fclose(hf);
     }
     if (write) {
         std::fclose(out);
