@@ -158,6 +158,7 @@ Engine::Engine(const Options& o) : o_(o) {
 
 Engine::~Engine() {
     if (st_) cudaStreamSynchronize(st_);
+    while (!snaps_.empty()) drop_snap(snaps_.begin());
     for (auto e : stage_ev_) cudaEventDestroy(e);
     if (stage_) cudaFreeHost(stage_);
     if (emb_h_) cudaFreeHost(emb_h_);
@@ -329,11 +330,46 @@ void Engine::alloc_state() {
     reset();
 }
 
+void Engine::drop_snap(std::map<int, Snap>::iterator it) {
+    cudaFreeHost(it->second.S);
+    cudaFreeHost(it->second.hist);
+    snaps_.erase(it);
+}
+
+void Engine::save(int id) {
+    const uint64_t sb = gdp_.size() * GH * GK * GV * 4, hb = gdp_.size() * 3 * GCONV * 4;
+    auto it = snaps_.find(id);
+    if (it == snaps_.end()) {
+        Snap n{0, nullptr, nullptr};
+        ck_cuda(cudaMallocHost(&n.S, sb), "pinned");
+        if (cudaMallocHost(&n.hist, hb) != cudaSuccess) {
+            cudaFreeHost(n.S);
+            throw std::runtime_error("save: no pinned memory for a checkpoint");
+        }
+        it = snaps_.emplace(id, n).first;
+    }
+    it->second.pos = pos_;
+    ck_cuda(cudaMemcpyAsync(it->second.S, gdp_S_, sb, cudaMemcpyDeviceToHost, st_), "save");
+    ck_cuda(cudaMemcpyAsync(it->second.hist, gdp_hist_, hb, cudaMemcpyDeviceToHost, st_), "save");
+    ck_cuda(cudaStreamSynchronize(st_), "save");
+}
+
+void Engine::restore(int id) {
+    auto it = snaps_.find(id);
+    if (it == snaps_.end()) throw std::runtime_error("restore: no such checkpoint");
+    const uint64_t sb = gdp_.size() * GH * GK * GV * 4, hb = gdp_.size() * 3 * GCONV * 4;
+    ck_cuda(cudaMemcpyAsync(gdp_S_, it->second.S, sb, cudaMemcpyHostToDevice, st_), "restore");
+    ck_cuda(cudaMemcpyAsync(gdp_hist_, it->second.hist, hb, cudaMemcpyHostToDevice, st_), "restore");
+    ck_cuda(cudaStreamSynchronize(st_), "restore");
+    pos_ = it->second.pos;
+}
+
 void Engine::reset() {
     ck_cuda(cudaMemsetAsync(gdp_S_, 0, gdp_.size() * GH * GK * GV * 4, st_), "memset");
     ck_cuda(cudaMemsetAsync(gdp_hist_, 0, gdp_.size() * 3 * GCONV * 4, st_), "memset");
     ck_cuda(cudaStreamSynchronize(st_), "reset");
     pos_ = 0;
+    while (!snaps_.empty()) drop_snap(snaps_.begin());
 }
 
 void Engine::ensure_experts(int moe_i, int P) {
@@ -460,6 +496,11 @@ void Engine::forward(const int32_t* tokens, int T) {
 int Engine::feed(const int32_t* tokens, int n, float* logits) {
     if (n <= 0) throw std::runtime_error("feed: no tokens");
     if (pos_ + n > o_.ctx) throw std::runtime_error("feed: context full");
+    for (auto it = snaps_.begin(); it != snaps_.end();) {
+        auto next = std::next(it);
+        if (it->second.pos > pos_) drop_snap(it);
+        it = next;
+    }
     for (int i = 0; i < n; i += o_.chunk) {
         int T = n - i < o_.chunk ? n - i : o_.chunk;
         forward(tokens + i, T);

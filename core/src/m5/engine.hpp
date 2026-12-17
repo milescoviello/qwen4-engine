@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <list>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -38,6 +39,10 @@ public:
     /// if `logits` is given, copies its V logits there
     int feed(const int32_t* tokens, int n, float* logits = nullptr);
     void reset();
+    /// checkpoint `id` at the current position (the recurrent state, copied to pinned host memory); restore puts the
+    /// session back there. Reading on drops the checkpoints past the position it writes from.
+    void save(int id);
+    void restore(int id);
     int position() const { return pos_; }
     int expert_slots() const { return nslots_; }
     const Stats& stats() const { return stats_; }
@@ -95,6 +100,12 @@ private:
 
     // per-session state
     float *gdp_S_ = nullptr, *gdp_hist_ = nullptr;
+    struct Snap {
+        int pos;
+        float *S, *hist;
+    };
+    std::map<int, Snap> snaps_;
+    void drop_snap(std::map<int, Snap>::iterator it);
     std::vector<AttnCache> cache_;
     int pos_ = 0;
 

@@ -62,7 +62,8 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
 - `oracle/`: llama.cpp reference dumps (`q4oracle`, built against a llama.cpp with qwen4exp support: `LLAMA_CPP_DIR`);
   `m5ref.py`, the exact NumPy reference of Mistral 5 Nano.
 - `core/src/m5/`: Mistral 5 Nano (#245) from its safetensors checkpoint: `m5run` runs it, `m5test` holds its kernels to
-  a CPU reference (`M5_MODEL` in `tools/check.sh`).
+  a CPU reference (`M5_MODEL` in `tools/check.sh`); `capi.cpp` its `q4.h` as `core/build/m5/libq4.so`, which `q4serve`
+  serves when built with `Q4_LIB_DIR` there and `Q4_MODEL` set to the checkpoint directory (one session, no parking).
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
   `core/build/q4rows`); `train/check.py` holds it to the engine's drafter. Its prompts come from `crates/prompts`:
   `q4prompts` (tasks and files), `q4agentprompts` (agent sessions shaped like a captured request) and
@@ -71,7 +72,7 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   generated math, code, long-context and agent tasks it cannot ace, with gates against a baseline run; `gate.py`, the
   release gate's real Claude Code runs.
 - `crates/`: Rust. `tokenizer` (byte-level BPE from the GGUF and the chat template, tested against llama.cpp ids
-  in `oracle/tok`), `q4sys` (the C interface; its `unsafe`), `server` (`q4serve`, tested end to end by
+  in `oracle/tok`; Mistral 5's Tekken and request layout, tested against mistral-common's ids in `oracle/tok-m5`), `q4sys` (the C interface; its `unsafe`), `server` (`q4serve`, tested end to end by
   `q4servecheck`), `checks` (`q4servecheck`, `q4quality`, `q4kl`).
 
 ## Check before every push

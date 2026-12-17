@@ -1,5 +1,6 @@
-//! The model's output as Anthropic content blocks: thinking up to </think>, then text, with each
-//! <tool_call>...</tool_call> a tool_use block (parameters typed by the tool's input schema).
+//! The model's output as Anthropic content blocks: thinking up to the reasoning's end token, then text, with each tool
+//! call a tool_use block: Qwen4's <tool_call>...</tool_call> (parameters typed by the tool's input schema), or Mistral
+//! 5's [TOOL_CALLS] name [ARGS] JSON, which runs to the next call or the end token.
 
 use serde_json::{Map, Value};
 
@@ -18,9 +19,14 @@ pub enum Ev {
 /// The structural tokens the parser reacts to.
 #[derive(Clone, Copy)]
 pub struct Marks {
+    /// the token that opens a reasoning the model starts itself (Mistral 5); None: the prompt opens it
+    pub think_begin: Option<u32>,
     pub think_end: u32,
     pub call: u32,
-    pub call_end: u32,
+    /// None: a call ends at the next call or the end token
+    pub call_end: Option<u32>,
+    /// the token between a call's name and its JSON arguments (Mistral 5); None: Qwen4's XML-like call
+    pub args: Option<u32>,
     pub eos: u32,
 }
 
@@ -98,10 +104,20 @@ impl Parser {
         if tok == m.eos {
             if self.mode != Mode::Call {
                 self.close(out);
+            } else if m.call_end.is_none() {
+                self.end_call(out);
             }
             return true;
         }
         match self.mode {
+            Mode::Text if Some(tok) == m.think_begin && !self.started_text && !self.open => {
+                self.mode = Mode::Thinking;
+            }
+            Mode::Call if tok == m.call && m.call_end.is_none() => {
+                self.end_call(out);
+                self.mode = Mode::Call;
+                self.call.clear();
+            }
             Mode::Thinking if tok == m.think_end => {
                 self.close(out);
                 self.mode = Mode::Text;
@@ -111,25 +127,7 @@ impl Parser {
                 self.mode = Mode::Call;
                 self.call.clear();
             }
-            Mode::Call if tok == m.call_end => {
-                let text = String::from_utf8_lossy(&self.call).into_owned();
-                self.mode = Mode::Text;
-                if let Some((name, input)) = self.parse_call(&text) {
-                    self.next_id = self
-                        .next_id
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(1442695040888963407);
-                    out.push(Ev::Tool(format!("toolu_{:016x}", self.next_id), name, input));
-                    self.tools += 1;
-                } else {
-                    // a call that does not parse stays visible as the text the model wrote
-                    self.open(out);
-                    out.push(Ev::Delta(format!("<tool_call>{text}</tool_call>")));
-                    self.close(out);
-                }
-                // whitespace between calls is not a text block of its own
-                self.started_text = false;
-            }
+            Mode::Call if Some(tok) == m.call_end => self.end_call(out),
             Mode::Call => self.call.extend_from_slice(bytes),
             _ => {
                 self.pending.extend_from_slice(bytes);
@@ -152,11 +150,49 @@ impl Parser {
         false
     }
 
-    /// Closes what is open (the turn ended without the end token).
+    // the call read so far as a tool_use block, or as the text the model wrote when it does not parse
+    fn end_call(&mut self, out: &mut Vec<Ev>) {
+        let text = String::from_utf8_lossy(&self.call).into_owned();
+        self.mode = Mode::Text;
+        let call = if self.marks.args.is_some() {
+            Self::parse_json_call(&text)
+        } else {
+            self.parse_call(&text)
+        };
+        if let Some((name, input)) = call {
+            self.next_id = self
+                .next_id
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            out.push(Ev::Tool(format!("toolu_{:016x}", self.next_id), name, input));
+            self.tools += 1;
+        } else {
+            self.open(out);
+            out.push(Ev::Delta(if self.marks.args.is_some() {
+                format!("[TOOL_CALLS]{text}")
+            } else {
+                format!("<tool_call>{text}</tool_call>")
+            }));
+            self.close(out);
+        }
+        // whitespace between calls is not a text block of its own
+        self.started_text = false;
+    }
+
+    /// Closes what is open (the turn ended without the end token); a call that runs to the end token ends here too.
     pub fn finish(&mut self, out: &mut Vec<Ev>) {
         if self.mode != Mode::Call {
             self.close(out);
+        } else if self.marks.call_end.is_none() {
+            self.end_call(out);
         }
+    }
+
+    // "NAME[ARGS]{...}": the name and its JSON object of arguments
+    fn parse_json_call(t: &str) -> Option<(String, Value)> {
+        let (name, args) = t.split_once("[ARGS]")?;
+        let input: Value = serde_json::from_str(args.trim()).ok()?;
+        input.is_object().then(|| (name.trim().to_string(), input))
     }
 
     // "\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n...</function>\n"
@@ -201,11 +237,65 @@ mod tests {
     use super::*;
 
     const M: Marks = Marks {
+        think_begin: None,
         think_end: 1,
         call: 2,
-        call_end: 3,
+        call_end: Some(3),
+        args: None,
         eos: 4,
     };
+    // Mistral 5: [THINK] 5 opens the reasoning, [TOOL_CALLS] 2 each call, [ARGS] 6 its arguments
+    const MISTRAL: Marks = Marks {
+        think_begin: Some(5),
+        think_end: 1,
+        call: 2,
+        call_end: None,
+        args: Some(6),
+        eos: 4,
+    };
+
+    #[test]
+    fn mistral_reasoning_text_and_two_calls() {
+        let mut p = Parser::new(MISTRAL, false, Map::new(), 3);
+        let out = run(
+            &mut p,
+            &[
+                (5, "[THINK]"),
+                (10, "need ls"),
+                (1, "[/THINK]"),
+                (11, "Sure."),
+                (2, "[TOOL_CALLS]"),
+                (12, "Bash"),
+                (6, "[ARGS]"),
+                (13, "{\"command\": \"ls\"}"),
+                (2, "[TOOL_CALLS]"),
+                (12, "Read"),
+                (6, "[ARGS]"),
+                (13, "{\"file_path\": \"/a\"}"),
+                (4, ""),
+            ],
+        );
+        assert_eq!(out[0], Ev::Thinking);
+        assert_eq!(out[1], Ev::Delta("need ls".into()));
+        assert_eq!(out[2], Ev::Stop);
+        assert_eq!(out[3], Ev::Text);
+        assert_eq!(out[4], Ev::Delta("Sure.".into()));
+        assert_eq!(out[5], Ev::Stop);
+        assert!(matches!(&out[6], Ev::Tool(_, n, v) if n == "Bash" && v["command"] == "ls"));
+        assert!(matches!(&out[7], Ev::Tool(_, n, v) if n == "Read" && v["file_path"] == "/a"));
+        assert_eq!(p.tools, 2);
+    }
+
+    #[test]
+    fn mistral_call_cut_short_stays_text() {
+        let mut p = Parser::new(MISTRAL, false, Map::new(), 3);
+        let mut out = run(
+            &mut p,
+            &[(2, "[TOOL_CALLS]"), (12, "Bash"), (6, "[ARGS]"), (13, "{\"comm")],
+        );
+        p.finish(&mut out);
+        assert_eq!(out[1], Ev::Delta("[TOOL_CALLS]Bash[ARGS]{\"comm".into()));
+    }
 
     fn run(p: &mut Parser, toks: &[(u32, &str)]) -> Vec<Ev> {
         let mut out = Vec::new();

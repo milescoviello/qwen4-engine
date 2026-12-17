@@ -117,8 +117,9 @@ unsafe impl Send for Engine {}
 /// What `Engine::open` needs.
 pub struct Config<'a> {
     pub model: &'a str,
-    pub drafter: &'a str,
-    pub draft_vocab: &'a str,
+    /// The drafter pack and its vocabulary (none for a model without one).
+    pub drafter: Option<&'a str>,
+    pub draft_vocab: Option<&'a str>,
     pub sessions: usize,
     pub max_ctx: usize,
     pub vram_cells: usize,
@@ -160,11 +161,13 @@ fn cpath(p: &std::path::Path) -> Result<CString, String> {
 impl Engine {
     pub fn open(c: &Config) -> Result<Engine, String> {
         let s = |x: &str| CString::new(x).map_err(|e| e.to_string());
-        let (m, d, v) = (s(c.model)?, s(c.drafter)?, s(c.draft_vocab)?);
+        let opt = |x: Option<&str>| x.map(s).transpose();
+        let (m, d, v) = (s(c.model)?, opt(c.drafter)?, opt(c.draft_vocab)?);
+        let ptr = |x: &Option<CString>| x.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
         let o = Options {
             model: m.as_ptr(),
-            drafter: d.as_ptr(),
-            draft_vocab: v.as_ptr(),
+            drafter: ptr(&d),
+            draft_vocab: ptr(&v),
             sessions: c.sessions as c_int,
             max_ctx: c.max_ctx as c_int,
             vram_cells: c.vram_cells as c_int,

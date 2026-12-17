@@ -1,9 +1,10 @@
-//! The Qwen4 chat template (the GGUF's tokenizer.chat_template), rendered to tokens: the structure as control tokens,
-//! each run of text between two of them tokenized whole, message text never read as control tokens.
+//! The chat templates (Qwen4's, the GGUF's tokenizer.chat_template; Mistral 5's, as mistral-common's tokenizer v15
+//! lays a request out), rendered to tokens: the structure as control tokens, each run of text between two of them
+//! tokenized whole, message text never read as control tokens.
 
 use serde_json::Value;
 
-use crate::{Error, Tokenizer};
+use crate::{Error, Family, Tokenizer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effort {
@@ -298,6 +299,12 @@ pub fn render(
     generate: bool,
     trim_loops: bool,
 ) -> Result<Vec<u32>, Error> {
+    if tok.family == Family::Mistral5 {
+        if trim_loops {
+            return Err(Error("the loop guard is not implemented for Mistral 5".into()));
+        }
+        return render_mistral5(tok, messages, tools, effort);
+    }
     let mut o = Out {
         tok,
         pieces: Vec::new(),
@@ -351,6 +358,76 @@ pub fn render(
         if effort == Effort::Off {
             o.sp("</think>");
         }
+    }
+    o.tokens()
+}
+
+/// Mistral 5's request (mistral-common, tokenizer v15): <s>, system prompts where they are, the tools and the model
+/// settings before the first user message, [INST] user [/INST], an assistant's [THINK] reasoning [/THINK], text and
+/// [TOOL_CALLS] name [ARGS] arguments closed by </s>, [TOOL_RESULTS] result [/TOOL_RESULTS]; the model's turn needs no
+/// opening token.
+fn render_mistral5(tok: &Tokenizer, messages: &[Message], tools: &[Value], effort: Effort) -> Result<Vec<u32>, Error> {
+    let level = match effort {
+        Effort::Off | Effort::Low => "low",
+        Effort::High => "high",
+        Effort::XHigh => "max",
+    };
+    let settings = |o: &mut Out| {
+        if !tools.is_empty() {
+            o.sp("[AVAILABLE_TOOLS]");
+            o.tx(&py_json(&Value::Array(tools.to_vec())));
+            o.sp("[/AVAILABLE_TOOLS]");
+        }
+        o.sp("[MODEL_SETTINGS]");
+        o.tx(&format!("{{\"reasoning_effort\": \"{level}\"}}"));
+        o.sp("[/MODEL_SETTINGS]");
+    };
+    let mut o = Out {
+        tok,
+        pieces: Vec::new(),
+    };
+    o.sp("<s>");
+    let mut set = false;
+    for m in ordered(messages) {
+        match m.role {
+            Role::System => {
+                o.sp("[SYSTEM_PROMPT]");
+                o.tx(&m.content);
+                o.sp("[/SYSTEM_PROMPT]");
+            }
+            Role::User => {
+                if !set {
+                    settings(&mut o);
+                    set = true;
+                }
+                o.sp("[INST]");
+                o.tx(&m.content);
+                o.sp("[/INST]");
+            }
+            Role::Assistant => {
+                if !m.reasoning.is_empty() {
+                    o.sp("[THINK]");
+                    o.tx(&m.reasoning);
+                    o.sp("[/THINK]");
+                }
+                o.tx(m.content.trim_end_matches(' '));
+                for c in &m.tool_calls {
+                    o.sp("[TOOL_CALLS]");
+                    o.tx(&c.name);
+                    o.sp("[ARGS]");
+                    o.tx(&py_json(&Value::Object(c.arguments.clone())));
+                }
+                o.sp("</s>");
+            }
+            Role::Tool => {
+                o.sp("[TOOL_RESULTS]");
+                o.tx(&m.content);
+                o.sp("[/TOOL_RESULTS]");
+            }
+        }
+    }
+    if !set {
+        settings(&mut o);
     }
     o.tokens()
 }

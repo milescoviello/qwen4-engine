@@ -36,7 +36,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use q4tok::template::{render, Effort};
-use q4tok::Tokenizer;
+use q4tok::{Family, Tokenizer};
 use serde_json::{json, Value};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -212,7 +212,9 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
             )
         }
     };
-    let mut parser = out::Parser::new(a.marks, req.effort != Effort::Off, req.schemas.clone(), s);
+    // the Qwen4 prompt opens the reasoning; Mistral 5 opens its own ([THINK])
+    let opened = a.marks.think_begin.is_none() && req.effort != Effort::Off;
+    let mut parser = out::Parser::new(a.marks, opened, req.schemas.clone(), s);
     let id = format!("msg_{s:016x}");
     let model = if req.model.is_empty() {
         a.model.clone()
@@ -359,7 +361,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
 }
 
 fn render_stdin() {
-    let tok = Tokenizer::from_gguf(&need("Q4_MODEL")).unwrap_or_else(|e| {
+    let tok = Tokenizer::open(&need("Q4_MODEL")).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
         std::process::exit(1)
     });
@@ -383,7 +385,7 @@ async fn main() {
     if std::env::args().nth(1).as_deref() == Some("render") {
         return render_stdin();
     }
-    let (model, drafter, vocab) = (need("Q4_MODEL"), need("Q4_DF2"), need("Q4_DF2_VOCAB"));
+    let model = need("Q4_MODEL");
     let port: u16 = env("Q4_PORT", "8092").parse().expect("Q4_PORT: a port");
     let sessions: usize = env("Q4_SESSIONS", "4").parse().expect("Q4_SESSIONS: 1 to 4");
     let max_ctx: usize = env("Q4_CTX", "262144").parse().expect("Q4_CTX: cells a session");
@@ -408,23 +410,44 @@ async fn main() {
     let park_gb: u64 = env("Q4_PARK_GB", "16").parse().expect("Q4_PARK_GB: GB");
     let vram_free: usize = env("Q4_VRAM_FREE_MIB", "500").parse().expect("Q4_VRAM_FREE_MIB: MiB");
     let loop_guard = loop_guard();
-    let tok = Tokenizer::from_gguf(&model).unwrap_or_else(|e| {
+    let tok = Tokenizer::open(&model).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
         std::process::exit(1)
     });
     let id = |t: &str| tok.id(t).unwrap_or_else(|| panic!("the vocabulary has no {t}"));
-    let think_begin = id("<think>");
-    let filler = filler_tokens(&tok);
-    let marks = out::Marks {
-        think_end: id("</think>"),
-        call: id("<tool_call>"),
-        call_end: id("</tool_call>"),
-        eos: tok.eos,
+    // Qwen4 reads with its drafter and the prompt opens the reasoning; Mistral 5 (a checkpoint directory) has no
+    // drafter, opens its own reasoning and writes [TOOL_CALLS] name [ARGS] JSON calls
+    let qwen = tok.family == Family::Qwen4;
+    let (drafter, vocab) = if qwen {
+        (Some(need("Q4_DF2")), Some(need("Q4_DF2_VOCAB")))
+    } else {
+        (None, None)
+    };
+    let (think_begin, filler, marks, open) = if qwen {
+        let marks = out::Marks {
+            think_begin: None,
+            think_end: id("</think>"),
+            call: id("<tool_call>"),
+            call_end: Some(id("</tool_call>")),
+            args: None,
+            eos: tok.eos,
+        };
+        (id("<think>"), filler_tokens(&tok), marks, id("<|im_start|>") as i32)
+    } else {
+        let marks = out::Marks {
+            think_begin: Some(id("[THINK]")),
+            think_end: id("[/THINK]"),
+            call: id("[TOOL_CALLS]"),
+            call_end: None,
+            args: Some(id("[ARGS]")),
+            eos: tok.eos,
+        };
+        (id("[THINK]"), ([-1; 8], 0), marks, id("[INST]") as i32)
     };
     let cfg = q4sys::Config {
         model: &model,
-        drafter: &drafter,
-        draft_vocab: &vocab,
+        drafter: drafter.as_deref(),
+        draft_vocab: vocab.as_deref(),
         sessions,
         max_ctx,
         vram_cells: vram,
@@ -456,7 +479,6 @@ async fn main() {
     let (jtx, jrx) = mpsc::channel();
     let eos = tok.eos as i32;
     let st = stats.clone();
-    let open = id("<|im_start|>") as i32;
     let hot = std::time::Duration::from_secs(hot_s);
     let call = marks.call as i32;
     let bytes: Vec<Vec<u8>> = (0..tok.n_vocab() as u32).map(|t| tok.token_bytes(t)).collect();
@@ -490,7 +512,7 @@ async fn main() {
         max_ctx,
         sessions,
         vram_cells,
-        model: env("Q4_MODEL_NAME", "qwen4-35b-a3b"),
+        model: env("Q4_MODEL_NAME", if qwen { "qwen4-35b-a3b" } else { "nemochonk-nano" }),
         log: panel::Log::default(),
         t0: Instant::now(),
     });
