@@ -1,0 +1,85 @@
+// kern.cuh - Mistral 5 decode kernels. Activations are fp32 [T][...] row-major.
+#pragma once
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace m5 {
+
+enum class Fmt : uint8_t { BF16, FP8 };
+
+/// A dense matrix [rows][cols] on the GPU: BF16, or FP8 E4M3 codes with a power-of-two scale (its exponent) per 32
+/// columns of a row.
+struct Mat {
+    Fmt fmt = Fmt::BF16;
+    int rows = 0, cols = 0;
+    const void* w = nullptr;
+    const int8_t* s = nullptr;
+};
+
+constexpr int MV_T = 8;  // tokens one matvec pass multiplies
+
+/// y[t][r] = sum_c W[r][c] x[t][c] for t < T; x rows of xs floats, y rows of ys floats.
+void mv(const Mat& m, const float* x, int xs, float* y, int ys, int T, cudaStream_t st);
+
+/// R[t][k][:] = row t of `emb` (BF16 [T][E]) for each of the 3 streams
+void embed(const uint16_t* emb, int T, float* R, cudaStream_t st);
+/// out[t] = rms(sum_k sigmoid(l[k]) R[t][k]) * w
+void read_rms(const float* R, const float* l, const float* w, float* out, int T, cudaStream_t st);
+/// R[t][k] = (1 - 0.1 sigmoid(-retain[k])) R[t][k] + 2 sigmoid(write[k]) u[t]
+void write(float* R, const float* u, const float* wl, const float* rl, int T, cudaStream_t st);
+/// y[t][g n + i] = x[t][g n + i] rsqrt(mean_i x^2 + eps) w[g n + i]; x rows of xs, y rows of ys
+void rms(const float* x, int xs, const float* w, float* y, int ys, int n, int groups, int T, float eps,
+         cudaStream_t st);
+/// y[t] = layernorm(x[t]) w + b over n values
+void layernorm(const float* x, int xs, const float* w, const float* b, float* y, int ys, int n, int T, float eps,
+               cudaStream_t st);
+/// x = 16 tanh(x / 16), then relu(x)^2, over rows of n values (stride xs)
+void sqrelu(float* x, int xs, int n, int T, cudaStream_t st);
+/// y[t][i] += a[t][i]
+void add(float* y, int ys, const float* a, int as, int n, int T, cudaStream_t st);
+
+/// causal conv (kernel 4) + silu over the q k v channels of each token's projection; hist holds the last 3 inputs
+void gdp_conv(const float* proj, float* hist, const float* w, float* out, int T, cudaStream_t st);
+/// gated delta product: per value head, decay, then 3 delta-rule updates, then read with q; o[t][1536]
+void gdp_step(const float* conv, const float* proj, const float* a_log, const float* dt_bias, float* S, float* o, int T,
+              cudaStream_t st);
+/// y = grouped rms(o silu(gate)) w, groups of 64
+void gdp_gate_norm(const float* o, const float* proj, const float* w, float* y, int T, cudaStream_t st);
+
+/// A sparse attention layer's cache: E4M3 codes with a power-of-two scale per 128 values.
+struct AttnCache {
+    uint8_t *k, *v, *ik;
+    float *ks, *vs, *iks;
+    int cap;
+};
+/// stores the keys, values and index keys of tokens pos .. pos+T-1 (index keys layer-normed first)
+void attn_store(const float* ax, const float* kn_w, const float* kn_b, AttnCache c, int pos, int T, cudaStream_t st);
+/// index scores of query t against keys 0 .. pos+t: sum_h w[h] relu(q8[h] . k8[j]) ks[j]; qi [T][4][128], wi [T][4]
+void index_scores(const float* qi, const float* wi, AttnCache c, int pos, int T, float* scores, int sstride,
+                  cudaStream_t st);
+/// sel[t][:TOPK] = the TOPK highest scores' key indices of query t (ascending index order), for queries with more
+/// than TOPK keys
+void topk(const float* scores, int sstride, int pos, int T, int* sel, cudaStream_t st);
+/// o[t][h] = softmax attention of query head h over the selected keys (all keys 0 .. pos+t while that is <= TOPK)
+void attn(const float* ax, AttnCache c, const int* sel, int pos, int T, float* o, cudaStream_t st);
+/// the index query's per-head E4M3 rounding: qi rounded in place, w[t][h] = proj w[t][h] scale_h / sqrt(512)
+void index_query(float* qi, const float* ax, float* wi, int T, cudaStream_t st);
+
+/// router: ids[t][k], weights[t][k] of the 10 experts with the highest sigmoid(logit) + bias, weighted
+/// 3.16 softmax(logsigmoid(logit)) over them
+void route(const float* logits, int ls, const float* bias, int* ids, float* wts, int T, cudaStream_t st);
+/// h[p] = sqrelu(W1 of slot[p] . lat[p / 10]); slots point at SLOT-byte expert records
+void expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h, int P, cudaStream_t st);
+/// y[p] = W2 of slot[p] . h[p]
+void expert_down(const uint8_t* const* slots, const float* h, float* y, int P, cudaStream_t st);
+/// acc[t] = sum_k wts[t][k] y[t * 10 + k]
+void moe_sum(const float* y, const float* wts, float* acc, int T, cudaStream_t st);
+
+/// FP8 E4M3 codes and per-32 exponents of a BF16 matrix with the checkpoint's power-of-two scales [rows][cols/32]
+void to_fp8(const uint16_t* w, const float* qs, uint8_t* out, int8_t* se, int64_t rows, int cols, cudaStream_t st);
+void bf16_to_f32(const uint16_t* x, float* y, int64_t n, cudaStream_t st);
+/// index of the largest of n values (the lowest index on ties)
+void argmax(const float* x, int n, int* out, cudaStream_t st);
+
+}  // namespace m5

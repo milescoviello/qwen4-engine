@@ -59,7 +59,10 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
 
 - `core/`: CUDA C++ kernels, GGUF reader, the fp32 reference path; `core/include/q4.h` the C interface (`libq4`).
   CMake + Ninja, sm_120.
-- `oracle/`: llama.cpp reference dumps (`q4oracle`, built against a llama.cpp with qwen4exp support: `LLAMA_CPP_DIR`).
+- `oracle/`: llama.cpp reference dumps (`q4oracle`, built against a llama.cpp with qwen4exp support: `LLAMA_CPP_DIR`);
+  `m5ref.py`, the exact NumPy reference of Mistral 5 Nano.
+- `core/src/m5/`: Mistral 5 Nano (#245) from its safetensors checkpoint: `m5run` runs it, `m5test` holds its kernels to
+  a CPU reference (`M5_MODEL` in `tools/check.sh`).
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
   `core/build/q4rows`); `train/check.py` holds it to the engine's drafter. Its prompts come from `crates/prompts`:
   `q4prompts` (tasks and files), `q4agentprompts` (agent sessions shaped like a captured request) and

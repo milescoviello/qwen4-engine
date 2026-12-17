@@ -64,6 +64,11 @@ must_pass core/build/q4ple "$Q4_MODEL"
 must_fail core/build/q4ple "$Q4_MODEL"
 must_pass core/build/q4sample
 must_fail core/build/q4sample
+# Mistral 5 Nano (when its checkpoint directory is given)
+if [ -n "${M5_MODEL:-}" ]; then
+    must_pass core/build/m5test "$M5_MODEL"
+    must_fail core/build/m5test "$M5_MODEL"
+fi
 must_pass core/build/q4capi "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128
 must_fail core/build/q4capi "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128
 must_pass core/build/q4layout "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 256
