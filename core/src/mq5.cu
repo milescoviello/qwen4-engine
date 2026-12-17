@@ -6,12 +6,13 @@
 
 #include "mma.cuh"
 #include "mmh.cuh"
+#include "kfmt.cuh"
 #include "mq5.cuh"
 
 namespace q4 {
 namespace {
 
-constexpr int kBlock = 176, kTile = 1408;
+using namespace q5k;
 
 void check(const char* w) {
     const cudaError_t e = cudaGetLastError();
@@ -52,50 +53,6 @@ __global__ void k_tile_q5k(const uint8_t* __restrict__ src, int64_t n_out, int n
     if (c == 0)
         *reinterpret_cast<uint4*>(t + 1280 + 16 * n) =
             row < n_out ? *reinterpret_cast<const uint4*>(s) : make_uint4(0, 0, 0, 0);
-}
-
-template <int NT>
-struct Q5Slab {
-    uint4 q[NT][2];
-    uint2 hb[NT];
-    uint4 h[NT][2];  // headers of rows 2c and 2c + 1
-};
-
-template <int NT>
-__device__ __forceinline__ void load_q5(Q5Slab<NT>& s, const uint8_t* __restrict__ W, int64_t tile0, int nsb, int sb,
-                                        int lane) {
-#pragma unroll
-    for (int j = 0; j < NT; ++j) {
-        const uint8_t* t = W + ((uint64_t)(tile0 + j) * nsb + sb) * kTile;
-        s.q[j][0] = __ldg(reinterpret_cast<const uint4*>(t + 32 * lane));
-        s.q[j][1] = __ldg(reinterpret_cast<const uint4*>(t + 32 * lane) + 1);
-        s.hb[j] = __ldg(reinterpret_cast<const uint2*>(t + 1024 + 8 * lane));
-        s.h[j][0] = __ldg(reinterpret_cast<const uint4*>(t + 1280 + 32 * (lane & 3)));
-        s.h[j][1] = __ldg(reinterpret_cast<const uint4*>(t + 1280 + 32 * (lane & 3)) + 1);
-    }
-}
-
-__device__ __forceinline__ uint32_t pick(const uint4& v, int i) {
-    return (i & 3) == 0 ? v.x : (i & 3) == 1 ? v.y : (i & 3) == 2 ? v.z : v.w;
-}
-
-// d * sc and dmin * m of 32-block ib from a row header (bytes 4-15: the 6-bit scale and min codes)
-__device__ __forceinline__ void q5_scale(const uint4& h, int ib, float& dsc, float& dm) {
-    auto sb = [&](int i) { return (pick(make_uint4(h.y, h.z, h.w, 0u), i >> 2) >> (8 * (i & 3))) & 0xFFu; };
-    uint32_t sc, m;
-    if (ib < 4) {
-        sc = sb(ib) & 63u;
-        m = sb(ib + 4) & 63u;
-    } else {
-        sc = (sb(ib + 4) & 0xFu) | ((sb(ib - 4) >> 6) << 4);
-        m = (sb(ib + 4) >> 4) | ((sb(ib) >> 6) << 4);
-    }
-    dsc = __half2float(__ushort_as_half((unsigned short)(h.x & 0xFFFFu))) * (float)sc;
-    dm = __half2float(__ushort_as_half((unsigned short)(h.x >> 16))) * (float)m;
-}
-
-__device__ __forceinline__ uint32_t spread4(uint32_t b) {
-    return ((b * 0x00204081u) & 0x01010101u) << 4;
 }
 
 // HI: tokens 8..15 present (T > 8); without them the second half of the activation fragment is zeros and not read
@@ -173,40 +130,6 @@ __global__ void __launch_bounds__(32 * KS)
             if (t < T && row < n_out) y[(int64_t)t * n_out + row] = v;
         }
 }
-
-// Q5_K for the fp16 chunk matmul (mmh.cuh): row lane >> 2's weights d q - m of 32-block ib, its (d, m) from the lane
-// holding that row's header
-struct HQ5 {
-    template <int NT>
-    using Slab = Q5Slab<NT>;
-    template <int NT>
-    __device__ __forceinline__ static void load(Slab<NT>& s, const uint8_t* W, int64_t tile0, int nsb, int sb,
-                                                int lane) {
-        load_q5<NT>(s, W, tile0, nsb, sb, lane);
-    }
-    static constexpr bool kMin = true;
-    template <int NT>
-    __device__ __forceinline__ static void codes(const Slab<NT>& s, int j, int ib, uint32_t (&b)[4]) {
-        const uint32_t w = pick(ib < 4 ? s.q[j][0] : s.q[j][1], ib);
-        const uint32_t hb = ((ib < 4 ? s.hb[j].x : s.hb[j].y) >> (8 * (ib & 3))) & 0xFFu;
-        hgemm::u8_h2((w & 0x0F0F0F0Fu) | spread4(hb & 0xFu), b[0], b[1]);
-        hgemm::u8_h2(((w >> 4) & 0x0F0F0F0Fu) | spread4(hb >> 4), b[2], b[3]);
-    }
-    template <int NT>
-    __device__ __forceinline__ static float2 scale(const Slab<NT>& s, int j, int ib) {
-        float dA, mA, dB, mB;
-        q5_scale(s.h[j][0], ib, dA, mA);
-        q5_scale(s.h[j][1], ib, dB, mB);
-        return make_float2(dA, dB);
-    }
-    template <int NT>
-    __device__ __forceinline__ static float2 min(const Slab<NT>& s, int j, int ib) {
-        float dA, mA, dB, mB;
-        q5_scale(s.h[j][0], ib, dA, mA);
-        q5_scale(s.h[j][1], ib, dB, mB);
-        return make_float2(mA, mB);
-    }
-};
 
 }  // namespace
 
