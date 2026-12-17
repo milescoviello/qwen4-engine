@@ -18,6 +18,7 @@
 #include "hcmix.cuh"
 #include "mmb.cuh"
 #include "mmg.cuh"
+#include "mmq.cuh"
 #include "mmv.cuh"
 #include "moe.cuh"
 #include "mq5.cuh"
@@ -378,7 +379,9 @@ struct Engine::Impl {
     float *res_c, *mixed_c, *loinj_c, *moey_c, *ple_c, *tap_c;
     // the chunk's layer buffers: GDN rows, projections, QSA rows; its int8 and BF16 activations; the whole-chunk rows
     float *qkvz_c, *convout_c, *bab_c, *gdo_c, *proj_c, *qg_c, *kk_c, *vv_c, *iqb_c, *ikb_c, *attn_c, *bscr_c;
-    uint2* xh;      // the chunk's activations as fp16 (prep_h) for the IQ4_XS and Q5_K matmuls
+    uint2* xh;  // the chunk's activations as fp16 (prep_h) for the IQ4_XS and Q5_K matmuls
+    QAct qc{};  // with Q4_CHUNK_INT8: the chunk's activations as int8 (one scale per 32) for the Q8_0 matmuls
+    bool chunk_int8 = std::getenv("Q4_CHUNK_INT8") != nullptr;
     float* q5sums;  // their activation sums for the Q5_K matmuls
     uint4* xb_f;
     StepRows* rows_all = nullptr;
@@ -558,7 +561,10 @@ struct Engine::Impl {
         rows = rows_c + w;
     }
     // x [chunk][K] quantized a window at a time (int8, the chunk matmuls' input)
-    void chunk_fp16(const float* x, int K, int C) { prep_h(x, C, K, xh, st); }
+    void chunk_fp16(const float* x, int K, int C) {
+        prep_h(x, C, K, xh, st);
+        if (chunk_int8) quantize_chunk(x, C, K, qc, st);
+    }
     // y = w . x over the chunk from the activations of the last chunk_quant (IQ4_XS, Q5_K: fp16 tensor cores, equal to
     // the window kernels up to rounding) or prep_bf16_chunk (BF16)
     void chunk_apply(const Weight& w, float* y, int C) {
@@ -568,6 +574,8 @@ struct Engine::Impl {
             mmh_iq4nl(w.d, w.rows, w.K, xh, C / MAXT, y, st);
         else if (w.type == (int)TensorType::Q5_K)
             mmh_q5k(w.d, w.rows, w.K, xh, C / MAXT, q5sums, y, st);
+        else if (w.type == (int)TensorType::Q8_0 && chunk_int8)
+            mmq_q8_int8(w.d, w.rows, w.K, qc, C / MAXT, y, st);  // int8 tensor cores, 8-bit activations
         else if (w.type == (int)TensorType::Q8_0)
             mmh_q8(w.d, w.rows, w.K, xh, C / MAXT, y, st);
         else if (w.type == (int)TensorType::BF16)
@@ -1196,6 +1204,10 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
         I.bscr_c = dalloc<float>(std::max<uint64_t>(scr, 1));
     }
     I.xh = dalloc<uint2>((size_t)Impl::CW * 2 * (4096 / 16) * 32);
+    if (I.chunk_int8) {
+        I.qc.frag = dalloc<uint4>((size_t)(Engine::kChunk / 16) * qact_frag_bytes(4096) / 16);
+        I.qc.scale = dalloc<float4>((size_t)(Engine::kChunk / 16) * qact_scale_bytes(4096) / 16);
+    }
     I.q5sums = dalloc<float>((size_t)Impl::CW * 4096 / 2);
     I.xb_f = dalloc<uint4>(Impl::CW * bact_bytes(NE) / 16);
     I.rows_all = dalloc<StepRows>(1);
