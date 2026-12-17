@@ -6,6 +6,7 @@
 #include <string>
 
 #include "int8mm.cuh"
+#include "kfmt.cuh"
 #include "mma.cuh"
 #include "mmv.cuh"
 
@@ -16,6 +17,7 @@ using i8::Iq4Fmt;
 using i8::Iq4NlFmt;
 using i8::kIq4Tile;
 using i8::kQ8Tile;
+using i8::Q5Fmt;
 using i8::Q8Fmt;
 
 __device__ __forceinline__ float wmax(float v) {
@@ -363,6 +365,16 @@ void mmv_iq4xs_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, floa
 void mmv_q8_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
                    const int* ntok, const int* tok, cudaStream_t st) {
     mmv_int8_routed<Q8Fmt>(W, rows, K, a, y, b, n_slots, ntok, tok, st);
+}
+
+void mmv_q5k_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                    const int* ntok, const int* tok, cudaStream_t st) {
+    mmv_int8_routed<Q5Fmt>(W, rows, K, a, y, b, n_slots, ntok, tok, st);
+}
+
+void mmv_q6k_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                    const int* ntok, const int* tok, cudaStream_t st) {
+    mmv_int8_routed<i8::Q6Fmt>(W, rows, K, a, y, b, n_slots, ntok, tok, st);
 }
 
 uint64_t tiled_iq4nl_bytes(int64_t n_out, int K) {

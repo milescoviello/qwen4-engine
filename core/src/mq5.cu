@@ -4,15 +4,18 @@
 #include <stdexcept>
 #include <string>
 
+#include "kfmt.cuh"
 #include "mma.cuh"
 #include "mmh.cuh"
-#include "kfmt.cuh"
 #include "mq5.cuh"
 
 namespace q4 {
 namespace {
 
-using namespace q5k;
+using q5k::kBlock;
+using q5k::kTile;
+using q5k::pick;
+using q5k::spread4;
 
 void check(const char* w) {
     const cudaError_t e = cudaGetLastError();
@@ -69,10 +72,10 @@ __global__ void __launch_bounds__(32 * KS)
     const uint4* f1p = frag + (uint64_t)nkb * 32 + lane;
     const float4* scp = scale + n;
     constexpr int kOnes = 0x01010101;
-    Q5Slab<NT> cur, nxt;
-    if (s0 < s1) load_q5<NT>(cur, W, tile0, nsb, s0, lane);
+    q5k::Slab<NT> cur, nxt;
+    if (s0 < s1) q5k::load<NT>(cur, W, tile0, nsb, s0, lane);
     for (int sb = s0; sb < s1; ++sb) {
-        if (sb + 1 < s1) load_q5<NT>(nxt, W, tile0, nsb, sb + 1, lane);
+        if (sb + 1 < s1) q5k::load<NT>(nxt, W, tile0, nsb, sb + 1, lane);
 #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
             const int kb = sb * 8 + ib;
@@ -95,8 +98,8 @@ __global__ void __launch_bounds__(32 * KS)
                 const int b0 = (int)((w & 0x0F0F0F0Fu) | spread4(hb & 0xFu));
                 const int b1 = (int)(((w >> 4) & 0x0F0F0F0Fu) | spread4(hb >> 4));
                 float dA, mA, dB, mB;
-                q5_scale(cur.h[j][0], ib, dA, mA);
-                q5_scale(cur.h[j][1], ib, dB, mB);
+                q5k::scale(cur.h[j][0], ib, dA, mA);
+                q5k::scale(cur.h[j][1], ib, dB, mB);
                 int ci[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
                 int cr[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
                 mma_s8(ci, a, b0, b1);
@@ -135,7 +138,7 @@ __global__ void __launch_bounds__(32 * KS)
 
 void mmh_q5k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, int nwin, float* sums, float* y,
              cudaStream_t st) {
-    hgemm::launch<HQ5, 8>(W, n_out, K, frag, nwin, y, st, "mmh q5k", sums);
+    hgemm::launch<hgemm::HQ5, 8>(W, n_out, K, frag, nwin, y, st, "mmh q5k", sums);
 }
 
 uint64_t tiled_q5k_bytes(int64_t n_out, int K) {

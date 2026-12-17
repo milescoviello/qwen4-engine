@@ -997,20 +997,13 @@ Engine::Engine(const EngineOptions& o) : p_(new Impl(o)) {
             const auto kind = [&](std::initializer_list<const char*> names) {
                 const TensorType et = I.f.need(b + *names.begin()).type;
                 for (const char* n : names)
-                    if (I.f.need(b + n).type != et ||
-                        (et != TensorType::IQ4_XS && et != TensorType::IQ4_NL && et != TensorType::Q8_0))
-                        throw std::runtime_error("engine: " + b + n + " is not IQ4_XS, IQ4_NL or Q8_0 as its group");
-                return et;
+                    if (I.f.need(b + n).type != et)
+                        throw std::runtime_error("engine: " + b + n + " is not in its group's format");
+                return xfmt_of((int)et);
             };
-            const TensorType et = kind({"ffn_gate_exps.weight", "ffn_up_exps.weight"});
-            const TensorType dt = kind({"ffn_down_exps.weight"});
-            const TensorType st = kind({"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"});
-            mr.nl = et == TensorType::IQ4_NL;
-            mr.q8 = et == TensorType::Q8_0;
-            mr.dn_nl = dt == TensorType::IQ4_NL;
-            mr.dn_q8 = dt == TensorType::Q8_0;
-            mr.sh_nl = st == TensorType::IQ4_NL;
-            mr.sh_q8 = st == TensorType::Q8_0;
+            mr.gu = kind({"ffn_gate_exps.weight", "ffn_up_exps.weight"});
+            mr.dn = kind({"ffn_down_exps.weight"});
+            mr.sh = kind({"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"});
         }
         uint8_t* g = raw("ffn_gate_exps.weight");
         uint8_t* u = raw("ffn_up_exps.weight");

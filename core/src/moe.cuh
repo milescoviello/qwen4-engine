@@ -12,26 +12,32 @@ constexpr int kExperts = 256, kTopK = 8, kExpertFF = 512, kHidden = 2048;
 constexpr int kMats = kExperts + 1;  // the shared expert is matrix 256
 constexpr int kMaxSlots = 16 * kTopK + 1;
 
-/// router: F32 [257][2048] (row 256 = the shared expert's gate). gate_up: tiled IQ4_XS, IQ4_NL (nl) or Q8_0 (q8), 256 x
-/// [gate 512 | up 512] rows of 2048. down: in its own format (dn_nl, dn_q8), 256 x [2048] rows of 512. sh_gate_up,
-/// sh_down: the shared expert's, in its own format (sh_nl, sh_q8); its slot is the last of a window's (or a chunk's
+/// An expert matrix's weight format: its GGUF type.
+enum class XFmt : uint8_t { Iq4Xs, Iq4Nl, Q8, Q5K, Q6K };
+/// The format of a GGUF type (IQ4_XS, IQ4_NL, Q8_0, Q5_K or Q6_K; others throw) and its bytes per 256 values.
+XFmt xfmt_of(int gguf_type);
+uint64_t xfmt_block_bytes(XFmt f);
+
+/// router: F32 [257][2048] (row 256 = the shared expert's gate). gate_up: tiled in format gu, 256 x [gate 512 | up
+/// 512] rows of 2048. down: in its own format (dn), 256 x [2048] rows of 512. sh_gate_up, sh_down: the shared
+/// expert's, in its own format (sh); its slot is the last of a window's (or a chunk's
 /// last ones).
 struct MoeWeights {
     float* router = nullptr;
     uint8_t* gate_up = nullptr;
     uint8_t* down = nullptr;
-    bool nl = false, q8 = false, dn_nl = false, dn_q8 = false;
+    XFmt gu = XFmt::Iq4Xs, dn = XFmt::Iq4Xs;
     uint8_t* sh_gate_up = nullptr;
     uint8_t* sh_down = nullptr;
-    bool sh_nl = false, sh_q8 = false;
+    XFmt sh = XFmt::Iq4Xs;
     uint32_t* hits = nullptr;  // the tokens routed to each expert so far (kExperts counters), when set
 };
 
 /// Raw GGUF tensors on the device: gate/up/down_exps (256 stacked), the shared expert's three, both router vectors.
 struct MoeRaw {
-    const uint8_t *gate, *up, *down, *sh_gate, *sh_up, *sh_down;  // IQ4_XS, IQ4_NL (nl) or Q8_0 (q8); down by dn_nl,
-    const float *router, *sh_router;                              // dn_q8; the shared three by sh_nl, sh_q8
-    bool nl = false, q8 = false, dn_nl = false, dn_q8 = false, sh_nl = false, sh_q8 = false;
+    const uint8_t *gate, *up, *down, *sh_gate, *sh_up, *sh_down;  // gate and up in gu, down in dn, the shared three
+    const float *router, *sh_router;                              // in sh
+    XFmt gu = XFmt::Iq4Xs, dn = XFmt::Iq4Xs, sh = XFmt::Iq4Xs;
 };
 
 MoeWeights moe_prepare(const MoeRaw& raw, cudaStream_t st);

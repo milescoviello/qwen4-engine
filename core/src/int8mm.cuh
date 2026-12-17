@@ -36,6 +36,7 @@ __device__ __forceinline__ float sub_scale(uint32_t dsh, uint32_t sl, int ib) {
 // the two B-fragment words of 32-block ib, and the scales of the lane's two output rows (2c, 2c + 1) for that block.
 struct Iq4Fmt {
     static constexpr int kTile = kIq4Tile;
+    static constexpr bool kMin = false, kGroup16 = false;
     template <int NT>
     struct Slab {
         uint4 q[NT][2];
@@ -65,6 +66,7 @@ struct Iq4Fmt {
 // of rows 2c and 2c + 1.
 struct Iq4NlFmt {
     static constexpr int kTile = kIq4NlTile;
+    static constexpr bool kMin = false, kGroup16 = false;
     template <int NT>
     struct Slab {
         uint4 q[NT][2];
@@ -99,6 +101,7 @@ struct Iq4NlFmt {
 // and 4c+16..4c+19 of row n), then the fp16 scales of the 8 rows, 16 B a row. Same bytes, MMA order.
 struct Q8Fmt {
     static constexpr int kTile = kQ8Tile;
+    static constexpr bool kMin = false, kGroup16 = false;
     template <int NT>
     struct Slab {
         uint4 q[NT][4];
@@ -137,6 +140,7 @@ template <class F, int NT, bool HI>
 __device__ __forceinline__ void tile_sums(const uint8_t* __restrict__ W, int64_t tile0, int nsb, int s0, int s1,
                                           const uint4* __restrict__ frag, const float4* __restrict__ scale, int nkb,
                                           int lane, float (&acc)[NT][4]) {
+    static_assert(!F::kMin && !F::kGroup16, "tile_sums: formats with a scale per 32-block, no minimums");
     const int n = lane >> 2;
     const uint4* f0p = frag + lane;
     const uint4* f1p = frag + (uint64_t)nkb * 32 + lane;
@@ -193,6 +197,12 @@ __device__ __forceinline__ void tile_sums(const uint8_t* __restrict__ W, int64_t
 
 // tile_sums on the one-plane path (up to 8 tokens) with the lane's token tk taken from anywhere in the window's 16
 // (its fragment and scale by index): each token's sums are those of the window path
+__device__ __forceinline__ void mma16_s8(int (&c)[4], int a0, int a1, int b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a0), "r"(a1), "r"(b));
+}
+
 template <class F, int NT>
 __device__ __forceinline__ void tile_sums_routed(const uint8_t* __restrict__ W, int64_t tile0, int nsb, int s0, int s1,
                                                  const uint4* __restrict__ frag, const float4* __restrict__ scale,
@@ -211,16 +221,42 @@ __device__ __forceinline__ void tile_sums_routed(const uint8_t* __restrict__ W, 
             const float4 s4 = __ldg(scp + kb * 8);
             const float2 sc = hi ? make_float2(s4.z, s4.w) : make_float2(s4.x, s4.y);
             const int ap[4] = {(int)f0.x, (int)f0.z, (int)f0.y, (int)f0.w};
+            // the token's activation sum over this 32-block, for the formats with minimums
+            float sx = 0.0f;
+            if constexpr (F::kMin) {
+                constexpr int kOnes = 0x01010101;
+                int so[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
+                mma_s8(so, ap, kOnes, kOnes);
+                sx = (__int_as_float(so[0]) - kMagic) * sc.x + (__int_as_float(so[2]) - kMagic) * sc.y;
+            }
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
                 const int2 bv = F::codes(cur, j, ib);
-                const float2 sw = F::scales(cur, j, ib);
-                int c[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
-                mma_s8(c, ap, bv.x, bv.y);
-                const float v0 = __int_as_float(c[0]) - kMagic, v1 = __int_as_float(c[1]) - kMagic,
-                            r0 = __int_as_float(c[2]) - kMagic, r1 = __int_as_float(c[3]) - kMagic;
-                acc[j][0] = fmaf(sw.x, fmaf(v0, sc.x, r0 * sc.y), acc[j][0]);
-                acc[j][1] = fmaf(sw.y, fmaf(v1, sc.x, r1 * sc.y), acc[j][1]);
+                if constexpr (F::kGroup16) {  // a scale per 16-group: each half on its own
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const float2 sw = F::scales16(cur, j, ib, h);
+                        int c[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
+                        mma16_s8(c, h ? ap[2] : ap[0], h ? ap[3] : ap[1], h ? bv.y : bv.x);
+                        const float v0 = __int_as_float(c[0]) - kMagic, v1 = __int_as_float(c[1]) - kMagic,
+                                    r0 = __int_as_float(c[2]) - kMagic, r1 = __int_as_float(c[3]) - kMagic;
+                        acc[j][0] = fmaf(sw.x, fmaf(v0, sc.x, r0 * sc.y), acc[j][0]);
+                        acc[j][1] = fmaf(sw.y, fmaf(v1, sc.x, r1 * sc.y), acc[j][1]);
+                    }
+                } else {
+                    const float2 sw = F::scales(cur, j, ib);
+                    int c[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
+                    mma_s8(c, ap, bv.x, bv.y);
+                    const float v0 = __int_as_float(c[0]) - kMagic, v1 = __int_as_float(c[1]) - kMagic,
+                                r0 = __int_as_float(c[2]) - kMagic, r1 = __int_as_float(c[3]) - kMagic;
+                    acc[j][0] = fmaf(sw.x, fmaf(v0, sc.x, r0 * sc.y), acc[j][0]);
+                    acc[j][1] = fmaf(sw.y, fmaf(v1, sc.x, r1 * sc.y), acc[j][1]);
+                    if constexpr (F::kMin) {
+                        const float2 mn = F::mins(cur, j, ib);
+                        acc[j][0] = fmaf(-mn.x, sx, acc[j][0]);
+                        acc[j][1] = fmaf(-mn.y, sx, acc[j][1]);
+                    }
+                }
             }
         }
         if (sb + 1 < s1) cur = nxt;

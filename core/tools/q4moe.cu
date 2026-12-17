@@ -62,17 +62,14 @@ int main(int argc, char** argv) {
     raw.router = reinterpret_cast<const float*>(up("ffn_gate_inp.weight"));
     raw.sh_router = reinterpret_cast<const float*>(up("ffn_gate_inp_shexp.weight"));
     const int wtype = (int)f.need(b + "ffn_gate_exps.weight").type;
-    raw.nl = wtype == q4::T_IQ4_NL;
-    raw.q8 = wtype == q4::T_Q8_0;
+    raw.gu = q4::xfmt_of(wtype);
     const int dtype = (int)f.need(b + "ffn_down_exps.weight").type;
-    raw.dn_nl = dtype == q4::T_IQ4_NL;
-    raw.dn_q8 = dtype == q4::T_Q8_0;
+    raw.dn = q4::xfmt_of(dtype);
     const int stype = (int)f.need(b + "ffn_gate_shexp.weight").type;
-    raw.sh_nl = stype == q4::T_IQ4_NL;
-    raw.sh_q8 = stype == q4::T_Q8_0;
-    const uint64_t ssb = raw.sh_q8 ? 8 * 34 : raw.sh_nl ? 8 * 18 : 136;
-    const uint64_t sb = raw.q8 ? 8 * 34 : raw.nl ? 8 * 18 : 136;  // bytes of 256 values
-    const uint64_t dsb = raw.dn_q8 ? 8 * 34 : raw.dn_nl ? 8 * 18 : 136;
+    raw.sh = q4::xfmt_of(stype);
+    const uint64_t ssb = q4::xfmt_block_bytes(raw.sh);
+    const uint64_t sb = q4::xfmt_block_bytes(raw.gu);  // bytes of 256 values
+    const uint64_t dsb = q4::xfmt_block_bytes(raw.dn);
     cudaStream_t st;
     CK(cudaStreamCreate(&st));
     q4::MoeWeights w = q4::moe_prepare(raw, st);

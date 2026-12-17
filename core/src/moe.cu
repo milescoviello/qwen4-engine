@@ -6,6 +6,8 @@
 
 #include "mmg.cuh"
 #include "moe.cuh"
+#include "mq5.cuh"
+#include "mq6.cuh"
 
 namespace q4 {
 namespace {
@@ -273,34 +275,113 @@ P* alloc(size_t n) {
 
 namespace {
 
-// n experts' gate, up (format nl, q8) and down (dn_nl, dn_q8) (raw GGUF blocks, expert e at e times a matrix) tiled
-// into [gate | up] and down
-void tile_experts(const uint8_t* gate, const uint8_t* up, const uint8_t* down, int n, bool nl, bool q8, bool dn_nl,
-                  bool dn_q8, uint8_t*& gate_up, uint8_t*& dn, cudaStream_t st) {
-    const uint64_t sb = q8 ? 8 * 34 : nl ? 8 * 18 : 136;  // bytes of 256 values
+using RoutedMmv = void (*)(const uint8_t*, int64_t, int, const QAct&, float*, const MmvBatch&, int, const int*,
+                           const int*, cudaStream_t);
+RoutedMmv routed_mmv(XFmt f) {
+    switch (f) {
+        case XFmt::Iq4Xs:
+            return mmv_iq4xs_routed;
+        case XFmt::Iq4Nl:
+            return mmv_iq4nl_routed;
+        case XFmt::Q8:
+            return mmv_q8_routed;
+        case XFmt::Q5K:
+            return mmv_q5k_routed;
+        case XFmt::Q6K:
+            return mmv_q6k_routed;
+    }
+    throw std::runtime_error("moe: unknown expert format");
+}
+
+uint64_t (*tiled_bytes(XFmt f))(int64_t, int) {
+    switch (f) {
+        case XFmt::Iq4Xs:
+            return tiled_iq4xs_bytes;
+        case XFmt::Iq4Nl:
+            return tiled_iq4nl_bytes;
+        case XFmt::Q8:
+            return tiled_q8_bytes;
+        case XFmt::Q5K:
+            return tiled_q5k_bytes;
+        case XFmt::Q6K:
+            return tiled_q6k_bytes;
+    }
+    throw std::runtime_error("moe: unknown expert format");
+}
+void (*tiler(XFmt f))(const uint8_t*, int64_t, int, uint8_t*, cudaStream_t) {
+    switch (f) {
+        case XFmt::Iq4Xs:
+            return tile_iq4xs;
+        case XFmt::Iq4Nl:
+            return tile_iq4nl;
+        case XFmt::Q8:
+            return tile_q8;
+        case XFmt::Q5K:
+            return tile_q5k;
+        case XFmt::Q6K:
+            return tile_q6k;
+    }
+    throw std::runtime_error("moe: unknown expert format");
+}
+
+// n experts' gate, up (format gu) and down (dn) (raw GGUF blocks, expert e at e times a matrix) tiled into [gate | up]
+// and down
+void tile_experts(const uint8_t* gate, const uint8_t* up, const uint8_t* down, int n, XFmt gu, XFmt dnf,
+                  uint8_t*& gate_up, uint8_t*& dn, cudaStream_t st) {
+    const uint64_t sb = xfmt_block_bytes(gu);
     const uint64_t mat_h = (uint64_t)kExpertFF * (kHidden / 256 * sb);
     uint8_t* gu_raw = alloc<uint8_t>(n * 2 * mat_h);
     for (int e = 0; e < n; ++e) {
         cudaMemcpyAsync(gu_raw + 2 * e * mat_h, gate + e * mat_h, mat_h, cudaMemcpyDeviceToDevice, st);
         cudaMemcpyAsync(gu_raw + (2 * e + 1) * mat_h, up + e * mat_h, mat_h, cudaMemcpyDeviceToDevice, st);
     }
-    const auto bytes = [](bool q, bool l) { return q ? tiled_q8_bytes : l ? tiled_iq4nl_bytes : tiled_iq4xs_bytes; };
-    const auto tile = [](bool q, bool l) { return q ? tile_q8 : l ? tile_iq4nl : tile_iq4xs; };
-    gate_up = alloc<uint8_t>(bytes(q8, nl)((int64_t)n * 2 * kExpertFF, kHidden));
-    dn = alloc<uint8_t>(bytes(dn_q8, dn_nl)((int64_t)n * kHidden, kExpertFF));
-    tile(q8, nl)(gu_raw, (int64_t)n * 2 * kExpertFF, kHidden, gate_up, st);
-    tile(dn_q8, dn_nl)(down, (int64_t)n * kHidden, kExpertFF, dn, st);
+    gate_up = alloc<uint8_t>(tiled_bytes(gu)((int64_t)n * 2 * kExpertFF, kHidden));
+    dn = alloc<uint8_t>(tiled_bytes(dnf)((int64_t)n * kHidden, kExpertFF));
+    tiler(gu)(gu_raw, (int64_t)n * 2 * kExpertFF, kHidden, gate_up, st);
+    tiler(dnf)(down, (int64_t)n * kHidden, kExpertFF, dn, st);
     cudaStreamSynchronize(st);
     cudaFree(gu_raw);
 }
 
 }  // namespace
 
+XFmt xfmt_of(int t) {
+    switch (t) {
+        case 23:
+            return XFmt::Iq4Xs;
+        case 20:
+            return XFmt::Iq4Nl;
+        case 8:
+            return XFmt::Q8;
+        case 13:
+            return XFmt::Q5K;
+        case 14:
+            return XFmt::Q6K;
+    }
+    throw std::runtime_error("moe: expert weights of GGUF type " + std::to_string(t) +
+                             " (IQ4_XS, IQ4_NL, Q8_0, Q5_K or Q6_K)");
+}
+uint64_t xfmt_block_bytes(XFmt f) {
+    switch (f) {
+        case XFmt::Iq4Xs:
+            return 136;
+        case XFmt::Iq4Nl:
+            return 144;
+        case XFmt::Q8:
+            return 272;
+        case XFmt::Q5K:
+            return 176;
+        case XFmt::Q6K:
+            return 210;
+    }
+    throw std::runtime_error("moe: unknown expert format");
+}
+
 MoeWeights moe_prepare(const MoeRaw& r, cudaStream_t st) {
     MoeWeights w;
-    w.nl = r.nl, w.q8 = r.q8, w.dn_nl = r.dn_nl, w.dn_q8 = r.dn_q8, w.sh_nl = r.sh_nl, w.sh_q8 = r.sh_q8;
-    tile_experts(r.gate, r.up, r.down, kExperts, r.nl, r.q8, r.dn_nl, r.dn_q8, w.gate_up, w.down, st);
-    tile_experts(r.sh_gate, r.sh_up, r.sh_down, 1, r.sh_nl, r.sh_q8, r.sh_nl, r.sh_q8, w.sh_gate_up, w.sh_down, st);
+    w.gu = r.gu, w.dn = r.dn, w.sh = r.sh;
+    tile_experts(r.gate, r.up, r.down, kExperts, r.gu, r.dn, w.gate_up, w.down, st);
+    tile_experts(r.sh_gate, r.sh_up, r.sh_down, 1, r.sh, r.sh, w.sh_gate_up, w.sh_down, st);
     w.router = alloc<float>((size_t)kMats * kHidden);
     cudaMemcpyAsync(w.router, r.router, (size_t)kExperts * kHidden * 4, cudaMemcpyDeviceToDevice, st);
     cudaMemcpyAsync(w.router + (size_t)kExperts * kHidden, r.sh_router, kHidden * 4, cudaMemcpyDeviceToDevice, st);
@@ -357,8 +438,7 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     b.ids = s.ids;
     b.count = s.count;
     b.y_stride = 16 * 2 * kExpertFF;
-    const auto fmt = [](bool q8, bool nl) { return q8 ? mmv_q8_routed : nl ? mmv_iq4nl_routed : mmv_iq4xs_routed; };
-    const auto mm = fmt(w.q8, w.nl), mm_dn = fmt(w.dn_q8, w.dn_nl), mm_sh = fmt(w.sh_q8, w.sh_nl);
+    const auto mm = routed_mmv(w.gu), mm_dn = routed_mmv(w.dn), mm_sh = routed_mmv(w.sh);
     // the routed slots, then the shared expert's (the last) from its own weights
     MmvBatch br = b, bs = b;
     br.count = s.count + 1;

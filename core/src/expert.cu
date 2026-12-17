@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "kfmt.cuh"
 #include "mmh.cuh"
 #include "moe.cuh"
 
@@ -166,24 +167,33 @@ __global__ void __cluster_dims__(kC, 1, 1) __launch_bounds__(32 * kWarps, 2) k_e
 
 namespace {
 
-// gate and up in format F, down in its own (the same, or Q8_0)
+// gate and up in format F (gu), down in its own (the same, Q8_0, Q5_K or Q6_K)
 template <class F>
-void launch_f(const Args& a, bool dn_same, bool dn_q8, int blocks, cudaStream_t st) {
-    if (dn_same)
+void launch_f(const Args& a, XFmt gu, XFmt dn, int blocks, cudaStream_t st) {
+    if (dn == gu)
         k_expert<F, F><<<blocks, 32 * kWarps, 0, st>>>(a);
-    else if (dn_q8)
+    else if (dn == XFmt::Q8)
         k_expert<F, hgemm::HQ8><<<blocks, 32 * kWarps, 0, st>>>(a);
+    else if (dn == XFmt::Q5K)
+        k_expert<F, hgemm::HQ5><<<blocks, 32 * kWarps, 0, st>>>(a);
+    else if (dn == XFmt::Q6K)
+        k_expert<F, hgemm::HQ6><<<blocks, 32 * kWarps, 0, st>>>(a);
     else
-        throw std::runtime_error("experts_chunk: down in another 4-bit format than gate and up");
+        throw std::runtime_error("experts_chunk: down in a format the chunk kernel does not pair with gate and up");
 }
-void launch(const Args& a, bool q8, bool nl, bool dn_q8, bool dn_nl, int blocks, cudaStream_t st) {
-    const bool same = q8 == dn_q8 && nl == dn_nl;
-    if (q8)
-        launch_f<hgemm::HQ8>(a, same, dn_q8, blocks, st);
-    else if (nl)
-        launch_f<hgemm::HIq4Nl>(a, same, dn_q8, blocks, st);
-    else
-        launch_f<hgemm::HIq4>(a, same, dn_q8, blocks, st);
+void launch(const Args& a, XFmt gu, XFmt dn, int blocks, cudaStream_t st) {
+    switch (gu) {
+        case XFmt::Iq4Xs:
+            return launch_f<hgemm::HIq4>(a, gu, dn, blocks, st);
+        case XFmt::Iq4Nl:
+            return launch_f<hgemm::HIq4Nl>(a, gu, dn, blocks, st);
+        case XFmt::Q8:
+            return launch_f<hgemm::HQ8>(a, gu, dn, blocks, st);
+        case XFmt::Q6K:
+            return launch_f<hgemm::HQ6>(a, gu, dn, blocks, st);
+        default:
+            throw std::runtime_error("experts_chunk: no chunk kernel for gate and up in this format");
+    }
 }
 
 }  // namespace
@@ -191,10 +201,10 @@ void launch(const Args& a, bool q8, bool nl, bool dn_q8, bool dn_nl, int blocks,
 void experts_chunk(const MoeWeights& w, const uint2* xh, const int* mat, const int* count, const int* ntok,
                    const int* tok, const int* pair, int max_slots, float* out, cudaStream_t st) {
     // the routed slots (to count[1]), then the shared expert's (count[1] .. count[0]) from its own weights
-    launch(Args{w.gate_up, w.down, xh, mat, count + 1, nullptr, 0, ntok, tok, pair, out}, w.q8, w.nl, w.dn_q8, w.dn_nl,
-           max_slots * kC, st);
-    launch(Args{w.sh_gate_up, w.sh_down, xh, mat, count, count + 1, kExperts, ntok, tok, pair, out}, w.sh_q8, w.sh_nl,
-           w.sh_q8, w.sh_nl, (kMaxChunk / kSlot) * kC, st);
+    launch(Args{w.gate_up, w.down, xh, mat, count + 1, nullptr, 0, ntok, tok, pair, out}, w.gu, w.dn, max_slots * kC,
+           st);
+    launch(Args{w.sh_gate_up, w.sh_down, xh, mat, count, count + 1, kExperts, ntok, tok, pair, out}, w.sh, w.sh,
+           (kMaxChunk / kSlot) * kC, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("experts_chunk: ") + cudaGetErrorString(e));
 }
