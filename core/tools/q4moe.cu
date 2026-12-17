@@ -63,7 +63,8 @@ int main(int argc, char** argv) {
     raw.sh_router = reinterpret_cast<const float*>(up("ffn_gate_inp_shexp.weight"));
     const int wtype = (int)f.need(b + "ffn_gate_exps.weight").type;
     raw.nl = wtype == q4::T_IQ4_NL;
-    const uint64_t sb = raw.nl ? 8 * 18 : 136;  // bytes of 256 values
+    raw.q8 = wtype == q4::T_Q8_0;
+    const uint64_t sb = raw.q8 ? 8 * 34 : raw.nl ? 8 * 18 : 136;  // bytes of 256 values
     cudaStream_t st;
     CK(cudaStreamCreate(&st));
     q4::MoeWeights w = q4::moe_prepare(raw, st);
