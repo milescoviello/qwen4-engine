@@ -51,8 +51,9 @@ struct MoeRaw {
 MoeWeights moe_prepare(const MoeRaw& raw, cudaStream_t st);
 void moe_release(MoeWeights& w);
 
-/// A stream beside the step's, for the shared expert's matmuls when it has its own format (they run beside the routed
-/// experts'), with the events that fork it from the step's stream and join it back.
+/// A stream beside the step's, for a decoding window's shared-expert matmuls (they run beside the routed experts'; a
+/// prompt chunk keeps them in order, faster there), with the events that fork it from the step's stream and join it
+/// back.
 struct Side {
     cudaStream_t s = nullptr;
     cudaEvent_t fork = nullptr, join = nullptr;
@@ -88,7 +89,6 @@ struct MoeChunk {
     int *mat, *ntok, *tok, *pair;  // per slot its expert, tokens, their chunk indices and output rows (kSlot)
     int* count;                    // [2]: the slots, and those before the shared expert's
     float* out;                    // [token][9][kHidden]: each (token, expert) pair's output, the shared expert last
-    Side side;
 };
 MoeChunk moe_chunk_alloc();
 void moe_chunk_free(MoeChunk& s);
@@ -103,7 +103,7 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
 /// The experts of a chunk's slots (mat, ntok, tok; count[0] of max_slots, the shared expert's from count[1]) on its
 /// fp16 windows, on the fp16 tensor cores: out[pair[slot][pos]].
 void experts_chunk(const MoeWeights& w, const uint2* xh, const int* mat, const int* count, const int* ntok,
-                   const int* tok, const int* pair, int max_slots, float* out, const Side& side, cudaStream_t st);
+                   const int* tok, const int* pair, int max_slots, float* out, cudaStream_t st);
 /// y[t] from the experts' outputs the last moe_forward left in s.
 void moe_combine(const MoeScratch& s, int T, float* y, cudaStream_t st);
 

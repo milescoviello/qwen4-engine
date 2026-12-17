@@ -203,17 +203,12 @@ void launch(const Args& a, XFmt gu, XFmt dn, int blocks, cudaStream_t st) {
 }  // namespace
 
 void experts_chunk(const MoeWeights& w, const uint2* xh, const int* mat, const int* count, const int* ntok,
-                   const int* tok, const int* pair, int max_slots, float* out, const Side& side, cudaStream_t st) {
-    // the routed slots (to count[1]) on st and, beside them on the side stream, the shared expert's (count[1] ..
-    // count[0]) from its own weights in its own format
-    cudaEventRecord(side.fork, st);
-    cudaStreamWaitEvent(side.s, side.fork);
-    launch(Args{w.sh_gate_up, w.sh_down, nullptr, nullptr, xh, mat, count, count + 1, kExperts, ntok, tok, pair, out},
-           w.sh, w.sh, (kMaxChunk / kSlot) * kC, side.s);
-    cudaEventRecord(side.join, side.s);
+                   const int* tok, const int* pair, int max_slots, float* out, cudaStream_t st) {
+    // the routed slots (to count[1]), then the shared expert's (count[1] .. count[0]) from its own weights
     launch(Args{w.gate_up, w.down, w.gu_tab, w.dn_tab, xh, mat, count + 1, nullptr, 0, ntok, tok, pair, out}, w.gu,
            w.dn, max_slots * kC, st);
-    cudaStreamWaitEvent(st, side.join);
+    launch(Args{w.sh_gate_up, w.sh_down, nullptr, nullptr, xh, mat, count, count + 1, kExperts, ntok, tok, pair, out},
+           w.sh, w.sh, (kMaxChunk / kSlot) * kC, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("experts_chunk: ") + cudaGetErrorString(e));
 }

@@ -537,7 +537,6 @@ void side_free(Side& d) {
 
 MoeChunk moe_chunk_alloc() {
     MoeChunk s{};
-    s.side = side_create();
     s.xh = alloc<uint2>((size_t)kMaxChunk / 16 * 2 * (kHidden / 16) * 32);
     s.logits = alloc<float>((size_t)kRouterChunks * kMaxChunk * kMats);
     s.topk = alloc<int>(kMaxChunk * kTopK);
@@ -556,7 +555,6 @@ void moe_chunk_free(MoeChunk& s) {
     for (void* p : {(void*)s.xh, (void*)s.logits, (void*)s.topk, (void*)s.pair, (void*)s.topw, (void*)s.shw,
                     (void*)s.mat, (void*)s.ntok, (void*)s.tok, (void*)s.count, (void*)s.out})
         cudaFree(p);
-    side_free(s.side);
     s = MoeChunk{};
 }
 
@@ -567,7 +565,7 @@ void moe_forward_chunk(const MoeWeights& w, const float* x, int n, MoeChunk& s, 
     check("chunk route");
     prep_h(x, n, kHidden, s.xh, st);
     k_group<<<1, 1024, 0, st>>>(s.topk, n, s.mat, s.ntok, s.tok, s.pair, s.count);
-    experts_chunk(w, s.xh, s.mat, s.count, s.ntok, s.tok, s.pair, kMaxChunkSlots, s.out, s.side, st);
+    experts_chunk(w, s.xh, s.mat, s.count, s.ntok, s.tok, s.pair, kMaxChunkSlots, s.out, st);
     k_combine_chunk<<<dim3(kHidden / 256, n), 256, 0, st>>>(s.out, s.topw, s.shw, y);
     check("chunk combine");
 }
