@@ -539,6 +539,20 @@ async fn main() {
     let _ = engine.join();
 }
 
+// the model files' parts joined by "+"; past the file system's 255 bytes for a name, the first file's part and an
+// FNV-1a hash of the others'
+fn park_folder_name(parts: &[String]) -> String {
+    let joined = parts.join("+");
+    if joined.len() <= 255 {
+        return joined;
+    }
+    let rest = parts[1..].join("+");
+    let h = rest
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    format!("{}+overlays-{h:016x}", parts[0])
+}
+
 // the parked conversations of this model (its files' names, sizes and change times, overlays included, name their
 // folder): Q4_PARK, else the user's cache folder; up to Q4_PARK_GB, leaving Q4_PARK_FREE_GB of the disk free
 fn park_store(model: &str, gb: u64, free_gb: u64) -> park::Store {
@@ -560,8 +574,8 @@ fn park_store(model: &str, gb: u64, free_gb: u64) -> park::Store {
                 since(meta.modified()).map_or(0, |d| d.as_secs())
             )
         })
-        .collect::<Vec<_>>()
-        .join("+");
+        .collect::<Vec<_>>();
+    let id = park_folder_name(&id);
     let base = std::env::var("Q4_PARK")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| {
@@ -574,4 +588,25 @@ fn park_store(model: &str, gb: u64, free_gb: u64) -> park::Store {
         eprintln!("q4serve: the parked conversations: {e}");
         std::process::exit(1)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::park_folder_name;
+
+    #[test]
+    fn park_folder_names_fit_the_file_system() {
+        let short = vec!["base.gguf-1-2".to_string(), "ov.gguf-3-4".to_string()];
+        assert_eq!(park_folder_name(&short), "base.gguf-1-2+ov.gguf-3-4");
+        let base = "Qwen4-35B-A3B-UNCENSORED-IQ4_NL-plebf16.gguf-61786643840-1797225768".to_string();
+        let ov = |n: &str| format!("overlay-{n}.gguf-1359222976-1797300000");
+        let long: Vec<String> = std::iter::once(base.clone())
+            .chain(["dense-q8", "head-q8", "shexp-q8", "down-q5k-L0-19"].map(ov))
+            .collect();
+        let name = park_folder_name(&long);
+        assert!(name.len() <= 255 && name.starts_with(&base), "{name}");
+        let mut other = long.clone();
+        other[4] = ov("down-q5k");
+        assert_ne!(park_folder_name(&other), name);
+    }
 }
