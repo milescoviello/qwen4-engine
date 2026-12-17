@@ -1,11 +1,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "mmg.cuh"
+#include "mmq.cuh"
 #include "moe.cuh"
 #include "mq5.cuh"
 #include "mq6.cuh"
@@ -548,12 +550,17 @@ MoeChunk moe_chunk_alloc() {
     s.pair = alloc<int>(kMaxChunkSlots * kSlot);
     s.count = alloc<int>(2);
     s.out = alloc<float>((size_t)kMaxChunk * (kTopK + 1) * kHidden);
+    if (std::getenv("Q4_CHUNK_INT8") != nullptr) {
+        s.q.frag = alloc<uint4>((size_t)(kMaxChunk / 16) * qact_frag_bytes(kHidden) / 16);
+        s.q.scale = alloc<float4>((size_t)(kMaxChunk / 16) * qact_scale_bytes(kHidden) / 16);
+    }
     return s;
 }
 
 void moe_chunk_free(MoeChunk& s) {
-    for (void* p : {(void*)s.xh, (void*)s.logits, (void*)s.topk, (void*)s.pair, (void*)s.topw, (void*)s.shw,
-                    (void*)s.mat, (void*)s.ntok, (void*)s.tok, (void*)s.count, (void*)s.out})
+    for (void* p :
+         {(void*)s.xh, (void*)s.logits, (void*)s.topk, (void*)s.pair, (void*)s.topw, (void*)s.shw, (void*)s.mat,
+          (void*)s.ntok, (void*)s.tok, (void*)s.count, (void*)s.out, (void*)s.q.frag, (void*)s.q.scale})
         cudaFree(p);
     s = MoeChunk{};
 }
@@ -565,7 +572,8 @@ void moe_forward_chunk(const MoeWeights& w, const float* x, int n, MoeChunk& s, 
     check("chunk route");
     prep_h(x, n, kHidden, s.xh, st);
     k_group<<<1, 1024, 0, st>>>(s.topk, n, s.mat, s.ntok, s.tok, s.pair, s.count);
-    experts_chunk(w, s.xh, s.mat, s.count, s.ntok, s.tok, s.pair, kMaxChunkSlots, s.out, st);
+    if (s.q.frag != nullptr) quantize_chunk(x, n, kHidden, s.q, st);
+    experts_chunk(w, s.xh, s.mat, s.count, s.ntok, s.tok, s.pair, kMaxChunkSlots, s.out, s.q.frag ? &s.q : nullptr, st);
     k_combine_chunk<<<dim3(kHidden / 256, n), 256, 0, st>>>(s.out, s.topw, s.shw, y);
     check("chunk combine");
 }
