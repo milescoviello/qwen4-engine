@@ -147,8 +147,7 @@ __global__ void k_gdn_conv_keep(const float* qkvz, SlotPtrs states, const StepRo
 }
 
 // eight blocks of one warp per value head and session (blockIdx.y); two lanes hold a column of S[i][j] (i: key dim),
-// split by rows, in registers for the whole window, and write it back once. The next token's normalized q and k (to
-// the other of two shared buffers), gates and value are made while the current one updates the state.
+// split by rows, in registers for the whole window, and write it back once
 template <Recur M>
 __global__ void __launch_bounds__(32) k_gdn_step(const float* conv, const float* ba, const float* dt,
                                                  const float* a_neg, SlotPtrs states, float* o_all, const StepRows* R) {
@@ -162,13 +161,13 @@ __global__ void __launch_bounds__(32) k_gdn_step(const float* conv, const float*
     constexpr int HR = HD / 2;
     const int h = blockIdx.x >> 3, lane = threadIdx.x, half = lane >> 4, j = 16 * (blockIdx.x & 7) + (lane & 15);
     const int kh = h % KH;
-    __shared__ float q[2][HD], k[2][HD];
+    __shared__ float q[HD], k[HD];
     float* S = S_all + (int64_t)h * HD * HD + (int64_t)half * HR * HD;
     float s[HR];
 #pragma unroll
     for (int i = 0; i < HR; ++i) s[i] = S[i * HD + j];
     const float dth = dt[h], ah = a_neg[h];
-    // a token's inputs, loaded one token ahead
+    // the token's inputs, loaded one token ahead
     float qv[4], kv[4], v, b0, b1;
     auto load = [&](int t) {
         const float* cv = conv + (int64_t)t * QKV;
@@ -181,8 +180,8 @@ __global__ void __launch_bounds__(32) k_gdn_step(const float* conv, const float*
         b0 = ba[(int64_t)t * 2 * VH + h];
         b1 = ba[(int64_t)t * 2 * VH + VH + h];
     };
-    // the loaded token's normalized q and k into buffer b, its value, beta and decay
-    auto prep = [&](int b, float& vt, float& beta, float& decay) {
+    load(0);
+    for (int t = 0; t < T; ++t) {
         float qs = 0.0f, ks = 0.0f;
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
@@ -192,21 +191,15 @@ __global__ void __launch_bounds__(32) k_gdn_step(const float* conv, const float*
         const float qr = rsqrtf(warp_sum(qs) + EPS) * rsqrtf((float)HD), kr = rsqrtf(warp_sum(ks) + EPS);
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
-            q[b][32 * u + lane] = qv[u] * qr;
-            k[b][32 * u + lane] = kv[u] * kr;
+            q[32 * u + lane] = qv[u] * qr;
+            k[32 * u + lane] = kv[u] * kr;
         }
-        vt = v, beta = sigm(b0);
-        const float al = b1 + dth;
-        decay = expf((al > 20.0f ? al : log1pf(expf(al))) * ah);
-    };
-    float vt, beta, decay;
-    load(0);
-    prep(0, vt, beta, decay);
-    __syncwarp();
-    for (int t = 0; t < T; ++t) {
-        load(min(t + 1, T - 1));  // past the last token: a repeat, prepared into the unused buffer
-        const float* kh_ = k[t & 1] + half * HR;
-        const float* qh = q[t & 1] + half * HR;
+        __syncwarp();
+        const float vt = v, beta = sigm(b0), al = b1 + dth;
+        if (t + 1 < T) load(t + 1);
+        const float decay = expf((al > 20.0f ? al : log1pf(expf(al))) * ah);
+        const float* kh_ = k + half * HR;
+        const float* qh = q + half * HR;
         float kvm[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int i = 0; i < HR; ++i) {
@@ -216,8 +209,6 @@ __global__ void __launch_bounds__(32) k_gdn_step(const float* conv, const float*
         float km = (kvm[0] + kvm[1]) + (kvm[2] + kvm[3]);
         km += __shfl_xor_sync(0xffffffffu, km, 16);
         const float delta = (vt - km) * beta;
-        float nv, nbeta, ndecay;
-        prep((t + 1) & 1, nv, nbeta, ndecay);
         float o[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int i = 0; i < HR; ++i) {
@@ -229,7 +220,6 @@ __global__ void __launch_bounds__(32) k_gdn_step(const float* conv, const float*
             om += __shfl_xor_sync(0xffffffffu, om, 16);
             if (half == 0) o_all[(int64_t)t * VH * HD + h * HD + j] = om;
         }
-        vt = nv, beta = nbeta, decay = ndecay;
         __syncwarp();
     }
     if (M != Recur::Verify)
