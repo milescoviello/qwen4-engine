@@ -18,11 +18,14 @@ constexpr int RING = 32;   // raw indexer key rows kept (row p at p % RING): a w
 constexpr int KVROW = geo::AD / 2 + geo::AD / 16;
 }  // namespace qsa
 
-/// The union a session's attention reads: count pools, each with the mask of the window tokens that picked it.
+/// The union a session's attention reads: count pools, each with the mask of the window tokens that picked it; and
+/// per window row its picks among them in union order (lists[row][TOP + 1], lcount[row] of them).
 struct QsaUnion {
     int32_t* pools;
     uint32_t* masks;
     int32_t* count;
+    int32_t* lists;
+    int32_t* lcount;
 };
 
 /// A session's device scratch of the selection for caches of up to max_cells cells; hist, sel, any and done stay zero
