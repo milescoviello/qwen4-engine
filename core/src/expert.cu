@@ -27,12 +27,14 @@ constexpr int kNsC = kNsF / kC;                            // the down activatio
 struct Args {
     const uint8_t *gate_up, *down;
     const uint2* xh;   // the chunk's fp16 windows back to back (prep_h)
-    const int* mat;    // per slot its expert,
-    const int* count;  // (slots in use)
-    const int* ntok;   // its tokens (1..kSlot),
-    const int* tok;    // their indices in the chunk (kSlot a slot)
-    const int* pair;   // and their output rows
-    float* out;        // [pair][kHidden]
+    const int* mat;    // per slot its expert (less mat_base: its matrix in gate_up, down),
+    const int* count;  // (slots to here)
+    const int* first;  // (from here; null: 0)
+    int mat_base;
+    const int* ntok;  // its tokens (1..kSlot),
+    const int* tok;   // their indices in the chunk (kSlot a slot)
+    const int* pair;  // and their output rows
+    float* out;       // [pair][kHidden]
 };
 
 constexpr int kMT = kSlot / 16;  // 16-token tiles a slot
@@ -122,9 +124,9 @@ __global__ void __cluster_dims__(kC, 1, 1) __launch_bounds__(32 * kWarps, 2) k_e
     float (*gu)[kGuRows] = reinterpret_cast<float (*)[kGuRows]>(buf);
     uint2* act = reinterpret_cast<uint2*>(buf);
     cg::cluster_group cl = cg::this_cluster();
-    const int c = (int)cl.block_rank(), slot = blockIdx.x / kC;
+    const int c = (int)cl.block_rank(), slot = (a.first ? *a.first : 0) + blockIdx.x / kC;
     if (slot >= *a.count) return;  // the whole cluster leaves together
-    const int64_t mat = a.mat[slot];
+    const int64_t mat = a.mat[slot] - a.mat_base;
     const int T = a.ntok[slot], mt = (T + 15) / 16;
     if (mt == 1)
         gate_up<F, 1>(a, slot, T, c, mat, gu);
@@ -162,15 +164,26 @@ __global__ void __cluster_dims__(kC, 1, 1) __launch_bounds__(32 * kWarps, 2) k_e
 
 }  // namespace
 
+namespace {
+
+void launch(const Args& a, bool q8, bool nl, int blocks, cudaStream_t st) {
+    if (q8)
+        k_expert<hgemm::HQ8><<<blocks, 32 * kWarps, 0, st>>>(a);
+    else if (nl)
+        k_expert<hgemm::HIq4Nl><<<blocks, 32 * kWarps, 0, st>>>(a);
+    else
+        k_expert<hgemm::HIq4><<<blocks, 32 * kWarps, 0, st>>>(a);
+}
+
+}  // namespace
+
 void experts_chunk(const MoeWeights& w, const uint2* xh, const int* mat, const int* count, const int* ntok,
                    const int* tok, const int* pair, int max_slots, float* out, cudaStream_t st) {
-    const Args a{w.gate_up, w.down, xh, mat, count, ntok, tok, pair, out};
-    if (w.q8)
-        k_expert<hgemm::HQ8><<<max_slots * kC, 32 * kWarps, 0, st>>>(a);
-    else if (w.nl)
-        k_expert<hgemm::HIq4Nl><<<max_slots * kC, 32 * kWarps, 0, st>>>(a);
-    else
-        k_expert<hgemm::HIq4><<<max_slots * kC, 32 * kWarps, 0, st>>>(a);
+    // the routed slots (to count[1]), then the shared expert's (count[1] .. count[0]) from its own weights
+    launch(Args{w.gate_up, w.down, xh, mat, count + 1, nullptr, 0, ntok, tok, pair, out}, w.q8, w.nl, max_slots * kC,
+           st);
+    launch(Args{w.sh_gate_up, w.sh_down, xh, mat, count, count + 1, kExperts, ntok, tok, pair, out}, w.sh_q8, w.sh_nl,
+           (kMaxChunk / kSlot) * kC, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("experts_chunk: ") + cudaGetErrorString(e));
 }

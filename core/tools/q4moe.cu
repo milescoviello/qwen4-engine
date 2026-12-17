@@ -64,6 +64,10 @@ int main(int argc, char** argv) {
     const int wtype = (int)f.need(b + "ffn_gate_exps.weight").type;
     raw.nl = wtype == q4::T_IQ4_NL;
     raw.q8 = wtype == q4::T_Q8_0;
+    const int stype = (int)f.need(b + "ffn_gate_shexp.weight").type;
+    raw.sh_nl = stype == q4::T_IQ4_NL;
+    raw.sh_q8 = stype == q4::T_Q8_0;
+    const uint64_t ssb = raw.sh_q8 ? 8 * 34 : raw.sh_nl ? 8 * 18 : 136;
     const uint64_t sb = raw.q8 ? 8 * 34 : raw.nl ? 8 * 18 : 136;  // bytes of 256 values
     cudaStream_t st;
     CK(cudaStreamCreate(&st));
@@ -74,9 +78,9 @@ int main(int argc, char** argv) {
     const Host G{f.data(f.need(b + "ffn_gate_exps.weight")), 2048 / 256 * sb, wtype};
     const Host U{f.data(f.need(b + "ffn_up_exps.weight")), 2048 / 256 * sb, wtype};
     const Host D{f.data(f.need(b + "ffn_down_exps.weight")), 512 / 256 * sb, wtype};
-    const Host SG{f.data(f.need(b + "ffn_gate_shexp.weight")), 2048 / 256 * sb, wtype};
-    const Host SU{f.data(f.need(b + "ffn_up_shexp.weight")), 2048 / 256 * sb, wtype};
-    const Host SD{f.data(f.need(b + "ffn_down_shexp.weight")), 512 / 256 * sb, wtype};
+    const Host SG{f.data(f.need(b + "ffn_gate_shexp.weight")), 2048 / 256 * ssb, stype};
+    const Host SU{f.data(f.need(b + "ffn_up_shexp.weight")), 2048 / 256 * ssb, stype};
+    const Host SD{f.data(f.need(b + "ffn_down_shexp.weight")), 512 / 256 * ssb, stype};
 
     const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
     const double max_rel = std::getenv("Q4_MAX_REL") ? std::atof(std::getenv("Q4_MAX_REL")) : 1e-4;

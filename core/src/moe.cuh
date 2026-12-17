@@ -12,21 +12,25 @@ constexpr int kExperts = 256, kTopK = 8, kExpertFF = 512, kHidden = 2048;
 constexpr int kMats = kExperts + 1;  // the shared expert is matrix 256
 constexpr int kMaxSlots = 16 * kTopK + 1;
 
-/// router: F32 [257][2048] (row 256 = the shared expert's gate). gate_up: tiled IQ4_XS, IQ4_NL (nl) or Q8_0 (q8), 257 x
-/// [gate 512 | up 512] rows of 2048. down: the same, 257 x [2048] rows of 512.
+/// router: F32 [257][2048] (row 256 = the shared expert's gate). gate_up: tiled IQ4_XS, IQ4_NL (nl) or Q8_0 (q8), 256 x
+/// [gate 512 | up 512] rows of 2048. down: the same, 256 x [2048] rows of 512. sh_gate_up, sh_down: the shared
+/// expert's, in its own format (sh_nl, sh_q8); its slot is the last of a window's (or a chunk's last ones).
 struct MoeWeights {
     float* router = nullptr;
     uint8_t* gate_up = nullptr;
     uint8_t* down = nullptr;
     bool nl = false, q8 = false;
+    uint8_t* sh_gate_up = nullptr;
+    uint8_t* sh_down = nullptr;
+    bool sh_nl = false, sh_q8 = false;
     uint32_t* hits = nullptr;  // the tokens routed to each expert so far (kExperts counters), when set
 };
 
 /// Raw GGUF tensors on the device: gate/up/down_exps (256 stacked), the shared expert's three, both router vectors.
 struct MoeRaw {
-    const uint8_t *gate, *up, *down, *sh_gate, *sh_up, *sh_down;  // all IQ4_XS, all IQ4_NL (nl) or all Q8_0 (q8)
-    const float *router, *sh_router;
-    bool nl = false, q8 = false;
+    const uint8_t *gate, *up, *down, *sh_gate, *sh_up, *sh_down;  // IQ4_XS, IQ4_NL (nl) or Q8_0 (q8); the shared three
+    const float *router, *sh_router;                              // by sh_nl, sh_q8
+    bool nl = false, q8 = false, sh_nl = false, sh_q8 = false;
 };
 
 MoeWeights moe_prepare(const MoeRaw& raw, cudaStream_t st);
@@ -39,11 +43,11 @@ struct MoeScratch {
     int* slot_of;   // [16][8]
     float* shw;     // [16] sigmoid of the shared gate
     int* ids;       // [129] union in id order, then 256
-    int* count;
-    int* ntok;    // [129] tokens routed to each slot
-    int* tok;     // [129][16] their indices in the window, in order
-    float* gu;    // [129][16][1024]
-    float* down;  // [129][16][2048]
+    int* count;     // [2]: the slots, and those before the shared expert's
+    int* ntok;      // [129] tokens routed to each slot
+    int* tok;       // [129][16] their indices in the window, in order
+    float* gu;      // [129][16][1024]
+    float* down;    // [129][16][2048]
     QAct x, h;
 };
 
@@ -56,8 +60,9 @@ struct MoeChunk {
     float* logits;  // router partials [4][kMaxChunk][257]
     int* topk;      // [kMaxChunk][8]
     float *topw, *shw;
-    int *mat, *ntok, *tok, *pair, *count;  // per slot its expert, tokens, their chunk indices and output rows (kSlot)
-    float* out;  // [token][9][kHidden]: each (token, expert) pair's output, the shared expert last
+    int *mat, *ntok, *tok, *pair;  // per slot its expert, tokens, their chunk indices and output rows (kSlot)
+    int* count;                    // [2]: the slots, and those before the shared expert's
+    float* out;                    // [token][9][kHidden]: each (token, expert) pair's output, the shared expert last
 };
 MoeChunk moe_chunk_alloc();
 void moe_chunk_free(MoeChunk& s);
@@ -69,8 +74,8 @@ void moe_free(MoeScratch& s);
 /// y[t] = sum over the token's 8 experts of w * expert(x[t]) + sigmoid(gate . x[t]) * shared(x[t]).
 /// With y null the experts' outputs stay in s for moe_combine (or a fused consumer, see HcMoeSum).
 void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, float* y, cudaStream_t st);
-/// The experts of a chunk's slots (mat, ntok, tok; *count of max_slots) on its fp16 windows, on the fp16 tensor cores:
-/// out[pair[slot][pos]].
+/// The experts of a chunk's slots (mat, ntok, tok; count[0] of max_slots, the shared expert's from count[1]) on its
+/// fp16 windows, on the fp16 tensor cores: out[pair[slot][pos]].
 void experts_chunk(const MoeWeights& w, const uint2* xh, const int* mat, const int* count, const int* ntok,
                    const int* tok, const int* pair, int max_slots, float* out, cudaStream_t st);
 /// y[t] from the experts' outputs the last moe_forward left in s.
