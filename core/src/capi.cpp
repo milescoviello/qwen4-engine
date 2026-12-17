@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -120,9 +121,12 @@ struct q4_engine {
             e.set_session_extra(d->session_bytes());
         }
         // plus what the first steps still allocate (their graphs and buffers: up to 330 MiB measured with four
-        // sessions busy)
+        // sessions busy; Q4_STEP_VRAM_MIB, default 512)
+        const char* step_env = std::getenv("Q4_STEP_VRAM_MIB");
+        const uint64_t step_mib = step_env != nullptr ? std::strtoull(step_env, nullptr, 10) : 512;
+        if (step_mib < 330) throw std::runtime_error("q4_open: Q4_STEP_VRAM_MIB under the 330 MiB the steps take");
         if (o.vram_free_mib > 0)
-            e.fit_vram((uint64_t)(o.vram_free_mib + 512) << 20,
+            e.fit_vram((uint64_t)(o.vram_free_mib + step_mib) << 20,
                        o.vram_cells > 0 && o.vram_cells < o.max_ctx ? o.vram_cells : o.max_ctx);
         ntap = (int)opts(o).taps.size();
     }
