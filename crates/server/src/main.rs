@@ -539,23 +539,29 @@ async fn main() {
     let _ = engine.join();
 }
 
-// the parked conversations of this model file (its name, size and change time name their folder): Q4_PARK, else the
-// user's cache folder; up to Q4_PARK_GB, leaving Q4_PARK_FREE_GB of the disk free
+// the parked conversations of this model (its files' names, sizes and change times, overlays included, name their
+// folder): Q4_PARK, else the user's cache folder; up to Q4_PARK_GB, leaving Q4_PARK_FREE_GB of the disk free
 fn park_store(model: &str, gb: u64, free_gb: u64) -> park::Store {
-    let meta = std::fs::metadata(model).unwrap_or_else(|e| {
-        eprintln!("q4serve: {model}: {e}");
-        std::process::exit(1)
-    });
     let since = |t: std::io::Result<SystemTime>| t.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-    let name = std::path::Path::new(model)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("model");
-    let id = format!(
-        "{name}-{}-{}",
-        meta.len(),
-        since(meta.modified()).map_or(0, |d| d.as_secs())
-    );
+    let id = model
+        .split(',')
+        .map(|file| {
+            let meta = std::fs::metadata(file).unwrap_or_else(|e| {
+                eprintln!("q4serve: {file}: {e}");
+                std::process::exit(1)
+            });
+            let name = std::path::Path::new(file)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("model");
+            format!(
+                "{name}-{}-{}",
+                meta.len(),
+                since(meta.modified()).map_or(0, |d| d.as_secs())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("+");
     let base = std::env::var("Q4_PARK")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| {
