@@ -82,6 +82,7 @@ extern "C" {
     fn q4_save(e: *mut RawEngine, s: c_int, id: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_restore(e: *mut RawEngine, s: c_int, id: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_reset(e: *mut RawEngine, s: c_int, err: *mut c_char, len: usize) -> c_int;
+    fn q4_wait(e: *mut RawEngine, err: *mut c_char, len: usize) -> c_int;
     fn q4_copy(e: *mut RawEngine, src: c_int, id: c_int, dst: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_layout(e: *mut RawEngine, cells: *const c_int, hot: *const c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_park(
@@ -329,6 +330,11 @@ impl Engine {
     pub fn reset(&mut self, session: usize) -> Result<(), String> {
         // SAFETY: p is a live engine; the error buffer is ERR bytes.
         call(|e| unsafe { q4_reset(self.p, session as c_int, e, ERR) })
+    }
+    /// Waits for the engine's queued GPU work (a prompt chunk feed left running).
+    pub fn wait(&mut self) -> Result<(), String> {
+        // SAFETY: p is a live engine; the error buffer is ERR bytes.
+        call(|e| unsafe { q4_wait(self.p, e, ERR) })
     }
     /// Resizable engines: session i holds up to cells[i] cells (0: closed and reset); the VRAM K/V goes to the
     /// sessions with hot[i]. One entry a session.

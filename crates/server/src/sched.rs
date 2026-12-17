@@ -181,6 +181,7 @@ struct Active {
     generated: usize,
     rounds: usize,
     t0: Instant,
+    writing: Option<Instant>, // when its reply began (its prompt read)
 }
 
 struct Session {
@@ -646,6 +647,7 @@ impl Sched {
                     prevs,
                     fed: pos,
                     pending: None,
+                    writing: None,
                     called: false,
                     generated: 0,
                     rounds: 0,
@@ -766,6 +768,7 @@ impl Sched {
                 if end == n {
                     let a = self.s[i].job.as_mut().unwrap();
                     a.pending = Some(next);
+                    a.writing = Some(Instant::now());
                     a.t0 = Instant::now();
                     if let Some(stop) = self.emit(i, &[next]) {
                         self.finish(i, Ok(stop));
@@ -862,7 +865,10 @@ impl Sched {
                     position: self.e.position(i),
                     reading: a.map_or(0, |a| a.job.prompt.len() - a.fed),
                     generated: a.map_or(0, |a| a.generated),
-                    tok_s: a.map_or(0.0, |a| a.generated as f64 / a.t0.elapsed().as_secs_f64().max(1e-3)),
+                    tok_s: a.map_or(0.0, |a| {
+                        a.writing
+                            .map_or(0.0, |w| a.generated as f64 / w.elapsed().as_secs_f64().max(1e-3))
+                    }),
                     cells: self.e.session_ctx(i).0,
                     vram_cells: self.e.session_ctx(i).1,
                 }
@@ -887,7 +893,12 @@ pub fn run(
     park: Option<Store>,
     stats: Arc<Mutex<Stats>>,
 ) {
-    let Budget { total, ram_free } = budget;
+    let Budget {
+        total,
+        ram_free,
+        decode_share,
+    } = budget;
+    let mut turns = Turns::new(decode_share);
     let n = e.sessions();
     let most = e.max_ctx();
     let cell = e.cell_host_bytes();
@@ -970,15 +981,27 @@ pub fn run(
         // one prompt chunk, the sessions reading in turn: a short tool result does not wait behind a long prompt, and
         // a long one is not put off by a stream of short ones
         let reading = |i: usize| s.s[i].job.as_ref().is_some_and(|a| a.pending.is_none());
-        if let Some(i) = (1..=n).map(|k| (turn + k) % n).find(|&i| reading(i)) {
-            s.read(i);
-            turn = i;
+        let writing = (0..n).any(|i| s.s[i].job.as_ref().is_some_and(|a| a.pending.is_some()));
+        if turns.may_read(writing) {
+            if let Some(i) = (1..=n).map(|k| (turn + k) % n).find(|&i| reading(i)) {
+                let t = Instant::now();
+                s.read(i);
+                if writing {
+                    if let Err(e) = s.e.wait() {
+                        eprintln!("q4serve: waiting for a prompt chunk: {e}");
+                    }
+                }
+                turns.read(t.elapsed(), writing);
+                turn = i;
+            }
         }
         let gen: Vec<usize> = (0..n)
             .filter(|&i| s.s[i].job.as_ref().is_some_and(|a| a.pending.is_some()))
             .collect();
         if !gen.is_empty() {
+            let t = Instant::now();
             s.round(&gen);
+            turns.round(t.elapsed());
         }
         s.publish(queue.len());
     }
@@ -988,6 +1011,39 @@ pub fn run(
 pub struct Budget {
     pub total: usize,
     pub ram_free: u64,
+    /// the share of the GPU's time the sessions writing a reply get while another reads a prompt (0: a decode round
+    /// a prompt chunk, as before)
+    pub decode_share: f64,
+}
+
+/// Prompt reading and decode rounds in turn by time: while a session writes, each prompt chunk owes the writers
+/// `share / (1 - share)` of the chunk's time in rounds before the next chunk is read (one agent's long tool result read
+/// at a few hundred ms a chunk must not hold another's reply to a round every chunk).
+pub struct Turns {
+    owed: Duration,
+    ratio: f64,
+}
+
+impl Turns {
+    pub fn new(share: f64) -> Turns {
+        Turns {
+            owed: Duration::ZERO,
+            ratio: share / (1.0 - share),
+        }
+    }
+    pub fn may_read(&self, writing: bool) -> bool {
+        !writing || self.owed.is_zero()
+    }
+    pub fn read(&mut self, took: Duration, writing: bool) {
+        self.owed = if writing {
+            self.owed + took.mul_f64(self.ratio)
+        } else {
+            Duration::ZERO
+        };
+    }
+    pub fn round(&mut self, took: Duration) {
+        self.owed = self.owed.saturating_sub(took);
+    }
 }
 
 /// The cells sessions may hold together under `total` (0: fixed sizes, no budget) when they hold `held` now and the
@@ -1012,7 +1068,30 @@ pub fn mem_available() -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{align, ram_budget};
+    use super::{align, ram_budget, Turns};
+    use std::time::Duration;
+
+    // while a session writes, a prompt chunk is followed by rounds for its share of the time; with none writing,
+    // chunks follow one another; share 0 is a round a chunk as before
+    #[test]
+    fn writers_get_their_share_of_the_time() {
+        let ms = Duration::from_millis;
+        let mut t = Turns::new(0.5);
+        assert!(t.may_read(true));
+        t.read(ms(200), true);
+        assert!(!t.may_read(true));
+        assert!(t.may_read(false));
+        t.round(ms(120));
+        assert!(!t.may_read(true));
+        t.round(ms(80));
+        assert!(t.may_read(true));
+        t.read(ms(200), true);
+        t.read(ms(200), false);
+        assert!(t.may_read(true));
+        let mut z = Turns::new(0.0);
+        z.read(ms(200), true);
+        assert!(z.may_read(true));
+    }
 
     // the budget follows the RAM left above the floor, never past the configured total; fixed sizes have none
     #[test]

@@ -441,5 +441,10 @@ int q4_reset(q4_engine* E, int session, char* err, size_t len) {
         se = Session{};
     });
 }
+int q4_wait(q4_engine* E, char* err, size_t len) {
+    return guard(err, len, [&] {
+        if (cudaStreamSynchronize(E->e.stream()) != cudaSuccess) throw std::runtime_error("q4_wait: the stream failed");
+    });
+}
 
 }  // extern "C"
