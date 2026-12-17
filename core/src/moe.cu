@@ -17,30 +17,50 @@ void check(const char* w) {
 
 constexpr int kRouterChunks = 4, kChunk = kHidden / kRouterChunks;
 
+// the warp's sums of its row piece w against the 16 tokens of xs, each formed as the butterfly (xor 16, 8, 4, 2, 1) of
+// the lanes' sums forms it, the tokens split between the partners at each level so a level trades only the half kept by
+// the other side: 16 shuffles, not 80. Lane l ends with token l / 2's sum.
+__device__ __forceinline__ float row_sums16(const float4 (&w)[4], const float4 (*xs)[kChunk / 4], int lane) {
+    float a[16];
+#pragma unroll
+    for (int t = 0; t < 16; ++t) {
+        a[t] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float4 v = xs[t][lane + 32 * i];
+            a[t] += w[i].x * v.x + w[i].y * v.y + w[i].z * v.z + w[i].w * v.w;
+        }
+    }
+#pragma unroll
+    for (int o = 16, n = 8; o > 1; o >>= 1, n >>= 1) {
+        const bool up = lane & o;
+#pragma unroll
+        for (int i = 0; i < n; ++i) {
+            const float send = up ? a[i] : a[n + i], keep = up ? a[n + i] : a[i];
+            a[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+        }
+    }
+    return a[0] + __shfl_xor_sync(0xffffffffu, a[0], 1);
+}
+
 // partial[c][t][row] = W[row][chunk c] . x[t][chunk c]; one warp per row, the chunk of every token in shared memory
 __global__ void __launch_bounds__(256)
     k_router(const float* __restrict__ W, const float* __restrict__ x, int T, float* __restrict__ partial) {
     __shared__ float4 xs[16][kChunk / 4];
     const int c = blockIdx.y, row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    for (int i = threadIdx.x; i < T * kChunk / 4; i += blockDim.x)
+    for (int i = threadIdx.x; i < 16 * kChunk / 4; i += blockDim.x)
         xs[i / (kChunk / 4)][i % (kChunk / 4)] =
-            reinterpret_cast<const float4*>(x + (int64_t)(i / (kChunk / 4)) * kHidden + c * kChunk)[i % (kChunk / 4)];
+            i / (kChunk / 4) < T ? reinterpret_cast<const float4*>(x + (int64_t)(i / (kChunk / 4)) * kHidden +
+                                                                   c * kChunk)[i % (kChunk / 4)]
+                                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     __syncthreads();
     if (row >= kMats) return;
     float4 w[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
         w[i] = __ldg(reinterpret_cast<const float4*>(W + (int64_t)row * kHidden + c * kChunk) + lane + 32 * i);
-    for (int t = 0; t < T; ++t) {
-        float a = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float4 v = xs[t][lane + 32 * i];
-            a += w[i].x * v.x + w[i].y * v.y + w[i].z * v.z + w[i].w * v.w;
-        }
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-        if (lane == 0) partial[((int64_t)c * 16 + t) * kMats + row] = a;
-    }
+    const float a = row_sums16(w, xs, lane);
+    if ((lane & 1) == 0 && lane / 2 < T) partial[((int64_t)c * 16 + lane / 2) * kMats + row] = a;
 }
 
 // k_router over a prompt chunk of n tokens: partial[c][t][row], blockIdx.z taking 64 of them with each warp's piece
@@ -57,21 +77,15 @@ __global__ void __launch_bounds__(256)
     for (int t0 = blockIdx.z * 64; t0 < min(n, (int)(blockIdx.z + 1) * 64); t0 += 16) {
         const int T = min(16, n - t0);
         __syncthreads();
-        for (int i = threadIdx.x; i < T * kChunk / 4; i += blockDim.x)
-            xs[i / (kChunk / 4)][i % (kChunk / 4)] = reinterpret_cast<const float4*>(
-                x + (int64_t)(t0 + i / (kChunk / 4)) * kHidden + c * kChunk)[i % (kChunk / 4)];
+        for (int i = threadIdx.x; i < 16 * kChunk / 4; i += blockDim.x)
+            xs[i / (kChunk / 4)][i % (kChunk / 4)] =
+                i / (kChunk / 4) < T ? reinterpret_cast<const float4*>(x + (int64_t)(t0 + i / (kChunk / 4)) * kHidden +
+                                                                       c * kChunk)[i % (kChunk / 4)]
+                                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         __syncthreads();
         if (row >= kMats) continue;
-        for (int t = 0; t < T; ++t) {
-            float a = 0.0f;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float4 v = xs[t][lane + 32 * i];
-                a += w[i].x * v.x + w[i].y * v.y + w[i].z * v.z + w[i].w * v.w;
-            }
-            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-            if (lane == 0) partial[((int64_t)c * kMaxChunk + t0 + t) * kMats + row] = a;
-        }
+        const float a = row_sums16(w, xs, lane);
+        if ((lane & 1) == 0 && lane / 2 < T) partial[((int64_t)c * kMaxChunk + t0 + lane / 2) * kMats + row] = a;
     }
 }
 
