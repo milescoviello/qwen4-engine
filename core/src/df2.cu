@@ -549,6 +549,7 @@ struct Drafter::Impl {
             if (e != nullptr) cudaEventDestroy(e);
         if (ds != nullptr) cudaStreamDestroy(ds);
         if (h_meta != nullptr) cudaFreeHost(h_meta);
+        for (void* p : host_owned) cudaFreeHost(p);
         if (h_ring != nullptr) cudaFreeHost(h_ring);
         for (cudaEvent_t e : ring_ev)
             if (e != nullptr) cudaEventDestroy(e);
@@ -559,6 +560,7 @@ struct Drafter::Impl {
         for (auto& y : Ls)
             for (int sl = 0; sl < MAXS; ++sl) cudaFree(y.rk[sl]), cudaFree(y.rv[sl]);
     }
+    std::vector<void*> host_owned;
     template <class P>
     P* dalloc(size_t n) {
         P* p = nullptr;
@@ -653,8 +655,12 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions)
           {&I.succ, "candidate_selector.successor_codebook"}}) {
         const Df2Tensor& t = pk.need(name);
         if (t.dtype != "bf16" || t.cols != RANK) throw std::runtime_error(std::string("drafter: unexpected ") + name);
-        *dst = I.dalloc<__nv_bfloat16>((size_t)t.rows * RANK);
-        ck(cudaMemcpy(*dst, pk.data(t), t.bytes, cudaMemcpyHostToDevice), name);
+        // in mapped pinned host memory, not VRAM: a draft reads about 17 rows of a codebook (a few KB over the bus)
+        void* h = nullptr;
+        ck(cudaHostAlloc(&h, t.bytes, cudaHostAllocMapped | cudaHostAllocWriteCombined), name);
+        I.host_owned.push_back(h);
+        std::memcpy(h, pk.data(t), t.bytes);
+        ck(cudaHostGetDevicePointer(reinterpret_cast<void**>(dst), h, 0), name);
     }
     // the head rows of the draft vocabulary, gathered from the target's GGUF and tiled
     {
