@@ -36,7 +36,9 @@ rules for working here.
   conversation's session while another is free; a new conversation with the same tools and system prompt starts from
   another session's state, read once, through checkpoints where a prompt's second and third messages start; a reply's
   end token is not read, so the checkpoint after a reply is where the next turn goes on). `Q4_MODEL`, `Q4_DF2` and
-  `Q4_DF2_VOCAB` name the files; `Q4_PORT` (8092), `Q4_HOST` (127.0.0.1; 0.0.0.0
+  `Q4_DF2_VOCAB` name the files (`Q4_MODEL` may list overlays after the model, comma-separated: their tensors replace
+  the model's of the same name and shape, such as Q8_0 projections, lm head or whole expert layers made by
+  `tools/overlay.py` from a higher-precision GGUF); `Q4_PORT` (8092), `Q4_HOST` (127.0.0.1; 0.0.0.0
   listens on every interface), `Q4_SESSIONS` (4), `Q4_CTX` (cells a session, 262144), `Q4_AUX_CTX` and
   `Q4_AUX_VRAM_CELLS` (short sessions after the first, for side requests: their cells and the most of them in VRAM),
   `Q4_TOTAL_CTX` (above 0: sessions sized as they are used, sharing that many cells, each up to `Q4_CTX`, and no more

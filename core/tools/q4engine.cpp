@@ -2,7 +2,9 @@
 // time of one window step for several window sizes.
 //   q4engine MODEL.gguf IDS ORACLE_DIR [W]
 // With Q4_ORACLE_FROM=N the oracle's logits start at position N (q4oracle's option of the same name) and only
-// positions from N are compared.
+// positions from N are compared. With Q4_LOGITS_OUT=FILE and ORACLE_DIR "-" the engine's own logits of those positions
+// go to FILE (float32 rows, as the oracle's), a reference for another model file or overlay. Q4_HITS_OUT=FILE: the
+// tokens routed to each (layer, expert) over the run, uint32 [layer][expert].
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -44,15 +46,26 @@ int main(int argc, char** argv) {
         while (ss >> v) toks.push_back(v);
     }
     const int W = argc > 4 ? std::atoi(argv[4]) : 1;
-    const std::vector<float> ol = load(std::string(argv[3]) + "/logits.f32");
+    const char* out_path = std::getenv("Q4_LOGITS_OUT");
+    const bool write = std::string(argv[3]) == "-";
+    if (write != (out_path != nullptr)) {
+        std::fprintf(stderr, "FAIL: Q4_LOGITS_OUT goes with ORACLE_DIR \"-\"\n");
+        return 2;
+    }
+    const std::vector<float> ol = write ? std::vector<float>{} : load(std::string(argv[3]) + "/logits.f32");
     const int from = std::getenv("Q4_ORACLE_FROM") ? std::atoi(std::getenv("Q4_ORACLE_FROM")) : 0;
     q4::EngineOptions o;
     o.gguf = argv[1];
     o.max_ctx = std::max(2048, ((int)toks.size() + 16 + 63) / 64 * 64);
     q4::Engine e(o);
     const int V = e.n_vocab(), N = (int)toks.size(), NC = N - from;
-    if (from < 0 || NC < 1 || ol.size() < (size_t)V * NC) {
+    if (from < 0 || NC < 1 || (!write && ol.size() < (size_t)V * NC)) {
         std::fprintf(stderr, "FAIL: oracle logits missing\n");
+        return 1;
+    }
+    std::FILE* out = write ? std::fopen(out_path, "wb") : nullptr;
+    if (write && out == nullptr) {
+        std::fprintf(stderr, "FAIL: cannot write %s\n", out_path);
         return 1;
     }
     std::vector<float> lg((size_t)16 * V);
@@ -70,6 +83,13 @@ int main(int argc, char** argv) {
             float* a = lg.data() + (size_t)t * V;
             argmax_diff += dev[t] != (int32_t)(std::max_element(a, a + V) - a);
             if (p + t < from) continue;
+            if (write) {
+                if (std::fwrite(a, 4, V, out) != (size_t)V) {
+                    std::fprintf(stderr, "FAIL: write to %s\n", out_path);
+                    return 1;
+                }
+                continue;
+            }
             const float* r = ol.data() + (size_t)(p + t - from) * V;
             if (perturb)
                 for (int i = 0; i < V; ++i) a[i] += 3.0f * std::sin(0.37f * i + p + t);
@@ -92,6 +112,20 @@ int main(int argc, char** argv) {
             kl_sum += kl;
             agree += ia == ib;
         }
+    }
+    if (const char* hp = std::getenv("Q4_HITS_OUT")) {  // tokens routed to each (layer, expert), uint32
+        const std::vector<uint32_t> h = e.expert_hits();
+        std::FILE* hf = std::fopen(hp, "wb");
+        if (hf == nullptr || std::fwrite(h.data(), 4, h.size(), hf) != h.size()) {
+            std::fprintf(stderr, "FAIL: write to %s\n", hp);
+            return 1;
+        }
+        std::fclose(hf);
+    }
+    if (write) {
+        std::fclose(out);
+        std::printf("wrote %d rows of logits to %s\n", NC, out_path);
+        return 0;
     }
     const double kl = kl_sum / NC;
     // the oracle keeps full-precision K/V; the engine's NVFP4 cache (the trained format) alone moves llama.cpp's own

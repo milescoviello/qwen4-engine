@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "kfmt.cuh"
 #include "mmh.cuh"
 #include "moe.cuh"
 
@@ -26,13 +27,16 @@ constexpr int kNsC = kNsF / kC;                            // the down activatio
 
 struct Args {
     const uint8_t *gate_up, *down;
-    const uint2* xh;   // the chunk's fp16 windows back to back (prep_h)
-    const int* mat;    // per slot its expert,
-    const int* count;  // (slots in use)
-    const int* ntok;   // its tokens (1..kSlot),
-    const int* tok;    // their indices in the chunk (kSlot a slot)
-    const int* pair;   // and their output rows
-    float* out;        // [pair][kHidden]
+    const uint8_t *const *gu_tab, *const *dn_tab;  // per matrix its tiles (null: at mat in gate_up, down)
+    const uint2* xh;                               // the chunk's fp16 windows back to back (prep_h)
+    const int* mat;                                // per slot its expert (less mat_base: its matrix in gate_up, down),
+    const int* count;                              // (slots to here)
+    const int* first;                              // (from here; null: 0)
+    int mat_base;
+    const int* ntok;  // its tokens (1..kSlot),
+    const int* tok;   // their indices in the chunk (kSlot a slot)
+    const int* pair;  // and their output rows
+    float* out;       // [pair][kHidden]
 };
 
 constexpr int kMT = kSlot / 16;  // 16-token tiles a slot
@@ -75,9 +79,11 @@ __device__ __forceinline__ void gate_up(const Args& a, int slot, int T, int c, i
     const Gather g = gather(a, slot, T, lane);
     for (int pass = 0; pass < 2; ++pass) {
         const int t0 = warp * 4 + pass * NT;  // of the block's 32 tiles: 0..15 gate, 16..31 up
-        const int64_t tile0 = mat * (2 * kExpertFF / 8) + (t0 < 16 ? c * 16 + t0 : kExpertFF / 8 + c * 16 + t0 - 16);
+        const int64_t tile0 = (a.gu_tab != nullptr ? 0 : mat * (2 * kExpertFF / 8)) +
+                              (t0 < 16 ? c * 16 + t0 : kExpertFF / 8 + c * 16 + t0 - 16);
         float acc[MT][NT][4] = {};
-        hgemm::tile_sums_h<F, NT, MT>(a.gate_up, tile0, kHidden / 256, g, lane, acc);
+        hgemm::tile_sums_h<F, NT, MT>(a.gu_tab != nullptr ? a.gu_tab[mat] : a.gate_up, tile0, kHidden / 256, g, lane,
+                                      acc);
 #pragma unroll
         for (int m = 0; m < MT; ++m)
 #pragma unroll
@@ -96,9 +102,10 @@ __device__ __forceinline__ void down(const Args& a, int slot, int T, int c, int6
     const Shared sh{act + lane};
     for (int pass = 0; pass < 4; ++pass) {
         const int t0 = warp * 8 + pass * NT;
-        const int64_t tile0 = mat * (kHidden / 8) + c * (kDnRows / 8) + t0;
+        const int64_t tile0 = (a.dn_tab != nullptr ? 0 : mat * (kHidden / 8)) + c * (kDnRows / 8) + t0;
         float acc[MT][NT][4] = {};
-        hgemm::tile_sums_h<F, NT, MT>(a.down, tile0, kExpertFF / 256, sh, lane, acc);
+        hgemm::tile_sums_h<F, NT, MT>(a.dn_tab != nullptr ? a.dn_tab[mat] : a.down, tile0, kExpertFF / 256, sh, lane,
+                                      acc);
 #pragma unroll
         for (int m = 0; m < MT; ++m)
 #pragma unroll
@@ -112,7 +119,7 @@ __device__ __forceinline__ void down(const Args& a, int slot, int T, int c, int6
     }
 }
 
-template <class F>
+template <class F, class FD>
 __global__ void __cluster_dims__(kC, 1, 1) __launch_bounds__(32 * kWarps, 2) k_expert(Args a) {
     // the gate and up sums [token][gate 128 | up 128], then, once read, the down activations [plane][16-step][lane]
     __shared__ __align__(16) float buf[kSlot * kGuRows];
@@ -122,9 +129,9 @@ __global__ void __cluster_dims__(kC, 1, 1) __launch_bounds__(32 * kWarps, 2) k_e
     float (*gu)[kGuRows] = reinterpret_cast<float (*)[kGuRows]>(buf);
     uint2* act = reinterpret_cast<uint2*>(buf);
     cg::cluster_group cl = cg::this_cluster();
-    const int c = (int)cl.block_rank(), slot = blockIdx.x / kC;
+    const int c = (int)cl.block_rank(), slot = (a.first ? *a.first : 0) + blockIdx.x / kC;
     if (slot >= *a.count) return;  // the whole cluster leaves together
-    const int64_t mat = a.mat[slot];
+    const int64_t mat = a.mat[slot] - a.mat_base;
     const int T = a.ntok[slot], mt = (T + 15) / 16;
     if (mt == 1)
         gate_up<F, 1>(a, slot, T, c, mat, gu);
@@ -155,20 +162,53 @@ __global__ void __cluster_dims__(kC, 1, 1) __launch_bounds__(32 * kWarps, 2) k_e
     }
     cl.sync();  // no block's shared memory is read by another after this
     if (mt == 1)
-        down<F, 1>(a, slot, T, c, mat, act);
+        down<FD, 1>(a, slot, T, c, mat, act);
     else
-        down<F, kMT>(a, slot, T, c, mat, act);
+        down<FD, kMT>(a, slot, T, c, mat, act);
+}
+
+}  // namespace
+
+namespace {
+
+// gate and up in format F (gu), down in its own (the same, Q8_0, Q5_K or Q6_K)
+template <class F>
+void launch_f(const Args& a, XFmt gu, XFmt dn, int blocks, cudaStream_t st) {
+    if (dn == gu)
+        k_expert<F, F><<<blocks, 32 * kWarps, 0, st>>>(a);
+    else if (dn == XFmt::Q8)
+        k_expert<F, hgemm::HQ8><<<blocks, 32 * kWarps, 0, st>>>(a);
+    else if (dn == XFmt::Q5K)
+        k_expert<F, hgemm::HQ5><<<blocks, 32 * kWarps, 0, st>>>(a);
+    else if (dn == XFmt::Q6K)
+        k_expert<F, hgemm::HQ6><<<blocks, 32 * kWarps, 0, st>>>(a);
+    else
+        throw std::runtime_error("experts_chunk: down in a format the chunk kernel does not pair with gate and up");
+}
+void launch(const Args& a, XFmt gu, XFmt dn, int blocks, cudaStream_t st) {
+    switch (gu) {
+        case XFmt::Iq4Xs:
+            return launch_f<hgemm::HIq4>(a, gu, dn, blocks, st);
+        case XFmt::Iq4Nl:
+            return launch_f<hgemm::HIq4Nl>(a, gu, dn, blocks, st);
+        case XFmt::Q8:
+            return launch_f<hgemm::HQ8>(a, gu, dn, blocks, st);
+        case XFmt::Q6K:
+            return launch_f<hgemm::HQ6>(a, gu, dn, blocks, st);
+        default:
+            throw std::runtime_error("experts_chunk: no chunk kernel for gate and up in this format");
+    }
 }
 
 }  // namespace
 
 void experts_chunk(const MoeWeights& w, const uint2* xh, const int* mat, const int* count, const int* ntok,
                    const int* tok, const int* pair, int max_slots, float* out, cudaStream_t st) {
-    const Args a{w.gate_up, w.down, xh, mat, count, ntok, tok, pair, out};
-    if (w.nl)
-        k_expert<hgemm::HIq4Nl><<<max_slots * kC, 32 * kWarps, 0, st>>>(a);
-    else
-        k_expert<hgemm::HIq4><<<max_slots * kC, 32 * kWarps, 0, st>>>(a);
+    // the routed slots (to count[1]), then the shared expert's (count[1] .. count[0]) from its own weights
+    launch(Args{w.gate_up, w.down, w.gu_tab, w.dn_tab, xh, mat, count + 1, nullptr, 0, ntok, tok, pair, out}, w.gu,
+           w.dn, max_slots * kC, st);
+    launch(Args{w.sh_gate_up, w.sh_down, nullptr, nullptr, xh, mat, count, count + 1, kExperts, ntok, tok, pair, out},
+           w.sh, w.sh, (kMaxChunk / kSlot) * kC, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("experts_chunk: ") + cudaGetErrorString(e));
 }

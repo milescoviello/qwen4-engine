@@ -142,17 +142,23 @@ struct Reader {
 
 }  // namespace
 
-GgufFile::GgufFile(const std::string& path) : path_(path) {
-    fd_ = ::open(path.c_str(), O_RDONLY);
-    if (fd_ < 0) throw std::runtime_error("gguf: cannot open " + path);
+void GgufFile::open_part(const std::string& path, std::map<std::string, MetaValue>* meta,
+                         std::vector<TensorInfo>& out) {
+    Part pt;
+    pt.path = path;
+    pt.fd = ::open(path.c_str(), O_RDONLY);
+    if (pt.fd < 0) throw std::runtime_error("gguf: cannot open " + path);
     struct stat st{};
-    if (fstat(fd_, &st) != 0) throw std::runtime_error("gguf: cannot stat " + path);
-    size_ = (uint64_t)st.st_size;
-    void* m = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
+    if (fstat(pt.fd, &st) != 0) throw std::runtime_error("gguf: cannot stat " + path);
+    pt.size = (uint64_t)st.st_size;
+    void* m = mmap(nullptr, pt.size, PROT_READ, MAP_SHARED, pt.fd, 0);
     if (m == MAP_FAILED) throw std::runtime_error("gguf: cannot mmap " + path);
-    base_ = static_cast<const uint8_t*>(m);
+    pt.base = static_cast<const uint8_t*>(m);
+    parts_.push_back(pt);
+    const int part = (int)parts_.size() - 1;
+    std::map<std::string, MetaValue> mv;
 
-    Reader r{base_, base_ + size_};
+    Reader r{pt.base, pt.base + pt.size};
     if (r.get<uint32_t>() != 0x46554747u) throw std::runtime_error("gguf: bad magic in " + path);  // "GGUF"
     const uint32_t version = r.get<uint32_t>();
     if (version < 2 || version > 3) throw std::runtime_error("gguf: unsupported version");
@@ -161,14 +167,14 @@ GgufFile::GgufFile(const std::string& path) : path_(path) {
         const std::string key = r.str();
         const uint32_t t = r.get<uint32_t>();
         if (t == STR) {
-            meta_[key] = r.str();
+            mv[key] = r.str();
         } else if (t == ARR) {
             const uint32_t et = r.get<uint32_t>();
             const uint64_t n = r.get<uint64_t>();
             if (et == STR) {
                 std::vector<std::string> v(n);
                 for (auto& s : v) s = r.str();
-                meta_[key] = std::move(v);
+                mv[key] = std::move(v);
             } else {
                 std::vector<int64_t> iv;
                 std::vector<double> fv;
@@ -182,20 +188,20 @@ GgufFile::GgufFile(const std::string& path) : path_(path) {
                     fv.push_back(d);
                 }
                 if (any_float)
-                    meta_[key] = std::move(fv);
+                    mv[key] = std::move(fv);
                 else
-                    meta_[key] = std::move(iv);
+                    mv[key] = std::move(iv);
             }
         } else {
             bool is_int;
             int64_t x = 0;
             const double d = r.num(t, is_int, x);
             if (t == BOOL)
-                meta_[key] = x != 0;
+                mv[key] = x != 0;
             else if (is_int)
-                meta_[key] = x;
+                mv[key] = x;
             else
-                meta_[key] = d;
+                mv[key] = d;
         }
     }
     for (uint64_t i = 0; i < n_tensors; ++i) {
@@ -207,16 +213,40 @@ GgufFile::GgufFile(const std::string& path) : path_(path) {
         ti.offset = r.get<uint64_t>();
         const BlockGeom g = block_geom(ti.type);
         ti.bytes = g.elems ? (uint64_t)(ti.elems() / g.elems * g.bytes) : 0;
-        index_[ti.name] = tensors_.size();
-        tensors_.push_back(std::move(ti));
+        ti.part = part;
+        out.push_back(std::move(ti));
     }
     uint64_t align = 32;
-    if (has("general.alignment")) align = (uint64_t)get_int("general.alignment");
-    const uint64_t pos = (uint64_t)(r.p - base_);
-    data_start_ = (pos + align - 1) / align * align;
-    for (const auto& t : tensors_)
-        if (data_start_ + t.offset + t.bytes > size_)
-            throw std::runtime_error("gguf: tensor " + t.name + " runs past the file");
+    if (const auto it = mv.find("general.alignment"); it != mv.end()) align = (uint64_t)std::get<int64_t>(it->second);
+    const uint64_t pos = (uint64_t)(r.p - pt.base);
+    parts_[part].data_start = (pos + align - 1) / align * align;
+    for (const auto& t : out)
+        if (parts_[part].data_start + t.offset + t.bytes > pt.size)
+            throw std::runtime_error("gguf: tensor " + t.name + " runs past " + path);
+    if (meta != nullptr) *meta = std::move(mv);
+}
+
+GgufFile::GgufFile(const std::string& paths) {
+    std::vector<std::string> files;
+    for (size_t at = 0;;) {
+        const size_t c = paths.find(',', at);
+        files.push_back(paths.substr(at, c == std::string::npos ? std::string::npos : c - at));
+        if (c == std::string::npos) break;
+        at = c + 1;
+    }
+    open_part(files[0], &meta_, tensors_);
+    for (size_t i = 0; i < tensors_.size(); ++i) index_[tensors_[i].name] = i;
+    for (size_t f = 1; f < files.size(); ++f) {
+        std::vector<TensorInfo> over;
+        open_part(files[f], nullptr, over);
+        for (auto& t : over) {
+            const auto it = index_.find(t.name);
+            if (it == index_.end()) throw std::runtime_error("gguf: " + files[f] + " replaces no tensor " + t.name);
+            if (tensors_[it->second].shape != t.shape)
+                throw std::runtime_error("gguf: " + files[f] + " gives " + t.name + " another shape");
+            tensors_[it->second] = std::move(t);
+        }
+    }
 }
 
 namespace {
@@ -232,13 +262,16 @@ std::pair<uintptr_t, size_t> pages(const void* p, size_t n) {
 
 void GgufFile::release(const TensorInfo& t) const {
     const auto [a, len] = pages(data(t), t.bytes);
+    const Part& p = parts_[t.part];
     madvise(reinterpret_cast<void*>(a), len, MADV_DONTNEED);
-    posix_fadvise(fd_, (off_t)(a - (uintptr_t)base_), (off_t)len, POSIX_FADV_DONTNEED);
+    posix_fadvise(p.fd, (off_t)(a - (uintptr_t)p.base), (off_t)len, POSIX_FADV_DONTNEED);
 }
 
 GgufFile::~GgufFile() {
-    if (base_ != nullptr) munmap(const_cast<uint8_t*>(base_), size_);
-    if (fd_ >= 0) ::close(fd_);
+    for (const Part& p : parts_) {
+        if (p.base != nullptr) munmap(const_cast<uint8_t*>(p.base), p.size);
+        if (p.fd >= 0) ::close(p.fd);
+    }
 }
 
 const TensorInfo* GgufFile::find(const std::string& name) const {

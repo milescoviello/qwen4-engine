@@ -20,6 +20,9 @@ struct QAct {
 struct MmvBatch {
     const int* ids = nullptr;
     const int* count = nullptr;
+    const int* first = nullptr;           // routed: the slots from *first only (null: from 0)
+    int id_base = 0;                      // routed: slot s takes matrix ids[s] - id_base of W
+    const uint8_t* const* tab = nullptr;  // routed: matrix m's tiles at tab[m] (null: at m in W)
     uint64_t frag_stride = 0, scale_stride = 0;
     int64_t y_stride = 0;
 };
@@ -53,6 +56,14 @@ void mmv_iq4xs_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, floa
                       const int* ntok, const int* tok, cudaStream_t st);
 void mmv_iq4nl_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
                       const int* ntok, const int* tok, cudaStream_t st);
+void mmv_q8_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                   const int* ntok, const int* tok, cudaStream_t st);
+/// Q5_K (tiled as tile_q5k): weights d q - m, the minimums against each token's activation sums.
+void mmv_q5k_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                    const int* ntok, const int* tok, cudaStream_t st);
+/// Q6_K (tiled as tile_q6k): a scale per row and 16 values.
+void mmv_q6k_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                    const int* ntok, const int* tok, cudaStream_t st);
 
 uint64_t tiled_q8_bytes(int64_t n_out, int K);
 /// Reorders Q8_0 blocks (fp16 d, 32 int8) of a row-major matrix into the tile layout mmv_q8 reads (same bytes).

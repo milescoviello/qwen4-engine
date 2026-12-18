@@ -13,5 +13,7 @@ void prep_h(const float* x, int T, int K, uint2* frag, cudaStream_t st);
 void mmh_iq4xs(const uint8_t* W, int64_t rows, int K, const uint2* frag, int nwin, float* y, cudaStream_t st);
 /// The same for tiled IQ4_NL.
 void mmh_iq4nl(const uint8_t* W, int64_t rows, int K, const uint2* frag, int nwin, float* y, cudaStream_t st);
+/// the same for tiled Q8_0 (mmv.cuh: tile_q8)
+void mmh_q8(const uint8_t* W, int64_t rows, int K, const uint2* frag, int nwin, float* y, cudaStream_t st);
 
 }  // namespace q4

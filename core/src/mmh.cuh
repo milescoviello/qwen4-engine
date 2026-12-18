@@ -59,7 +59,7 @@ constexpr uint32_t kOnesH2 = 0x3C003C00u;
 // IQ4_XS: codes(b) gives row lane >> 2's codes of 32-block ib as fp16 pairs (b[0], b[1]: K 4c..4c+3; b[2], b[3]:
 // 16+4c..16+4c+3), scale the 32-block scales of rows 2c and 2c + 1 (lane (n, c)'s accumulator rows)
 struct HIq4 {
-    static constexpr bool kMin = false;
+    static constexpr bool kMin = false, kGroup16 = false;
     template <int NT>
     using Slab = i8::Iq4Fmt::Slab<NT>;
     template <int NT>
@@ -84,7 +84,7 @@ struct HIq4 {
 };
 // IQ4_NL: as HIq4 with fp16 block scales
 struct HIq4Nl {
-    static constexpr bool kMin = false;
+    static constexpr bool kMin = false, kGroup16 = false;
     template <int NT>
     using Slab = i8::Iq4NlFmt::Slab<NT>;
     template <int NT>
@@ -101,6 +101,32 @@ struct HIq4Nl {
     template <int NT>
     __device__ __forceinline__ static float2 scale(const Slab<NT>& s, int j, int ib) {
         return i8::Iq4NlFmt::scales(s, j, ib);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 min(const Slab<NT>&, int, int) {
+        return make_float2(0.0f, 0.0f);
+    }
+};
+
+// Q8_0: as HIq4Nl with the codes stored as they are
+struct HQ8 {
+    static constexpr bool kMin = false, kGroup16 = false;
+    template <int NT>
+    using Slab = i8::Q8Fmt::Slab<NT>;
+    template <int NT>
+    __device__ __forceinline__ static void load(Slab<NT>& s, const uint8_t* W, int64_t tile0, int nsb, int sb,
+                                                int lane) {
+        i8::Q8Fmt::load(s, W, tile0, nsb, sb, lane);
+    }
+    template <int NT>
+    __device__ __forceinline__ static void codes(const Slab<NT>& s, int j, int ib, uint32_t (&b)[4]) {
+        const int2 q = i8::Q8Fmt::codes(s, j, ib);
+        s8_h2((uint32_t)q.x, b[0], b[1]);
+        s8_h2((uint32_t)q.y, b[2], b[3]);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 scale(const Slab<NT>& s, int j, int ib) {
+        return i8::Q8Fmt::scales(s, j, ib);
     }
     template <int NT>
     __device__ __forceinline__ static float2 min(const Slab<NT>&, int, int) {
@@ -135,11 +161,25 @@ void act_sums_h(const uint2* frag, int nwin, int K, float* sums, cudaStream_t st
 
 // one warp's NT weight tiles over all of K against MT 16-token tiles of activations, act.load(m, s, p0, p1) giving the
 // lane's fp16 pair of tile m's 16-step s, token planes 0 and 1: each weight fragment decoded once for the MT tiles
+// block_sums for the formats with a scale per 16-step (s16[j][st]) and no minimums
+template <int NT>
+__device__ __forceinline__ void block_sums16(const uint32_t (&a)[2][4], const uint32_t (&b)[NT][4],
+                                             const float2 (&s16)[NT][2], float (&acc)[NT][4]) {
+#pragma unroll
+    for (int st = 0; st < 2; ++st)
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            float p[4] = {};
+            mma_f16(p, a[st], b[j][2 * st], b[j][2 * st + 1]);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) acc[j][u] = fmaf(p[u], (u & 1) ? s16[j][st].y : s16[j][st].x, acc[j][u]);
+        }
+}
+
 template <class F, int NT, int MT, class A>
 __device__ __forceinline__ void tile_sums_h(const uint8_t* __restrict__ W, int64_t tile0, int nsb, const A& act,
                                             int lane, float (&acc)[MT][NT][4]) {
-    static_assert(!F::kMin, "tile_sums_h: formats without minimums");
-    const float no_sums[4] = {};
+    float sx[MT][4] = {};
     typename F::template Slab<NT> cur, nxt;
     F::load(cur, W, tile0, nsb, 0, lane);
     for (int sb = 0; sb < nsb; ++sb) {
@@ -147,12 +187,17 @@ __device__ __forceinline__ void tile_sums_h(const uint8_t* __restrict__ W, int64
 #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
             uint32_t b[NT][4];
-            float2 sc[NT], mn[NT];
+            float2 sc[NT], mn[NT], s16[NT][2];
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
                 F::codes(cur, j, ib, b[j]);
-                sc[j] = F::scale(cur, j, ib);
-                mn[j] = F::min(cur, j, ib);
+                if constexpr (F::kGroup16) {
+                    s16[j][0] = F::scale16(cur, j, ib, 0);
+                    s16[j][1] = F::scale16(cur, j, ib, 1);
+                } else {
+                    sc[j] = F::scale(cur, j, ib);
+                    mn[j] = F::min(cur, j, ib);
+                }
             }
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
@@ -163,7 +208,18 @@ __device__ __forceinline__ void tile_sums_h(const uint8_t* __restrict__ W, int64
                     act.load(m, sb * 16 + ib * 2 + st, p0, p1);
                     a[st][0] = p0.x, a[st][1] = p1.x, a[st][2] = p0.y, a[st][3] = p1.y;
                 }
-                block_sums<F, NT>(a, b, sc, mn, no_sums, acc[m]);
+                if constexpr (F::kGroup16) {
+                    block_sums16<NT>(a, b, s16, acc[m]);
+                } else {
+                    if constexpr (F::kMin) {  // the tokens' activation sums over the 32-block, as act_sums_h forms them
+                        float s4[4] = {};
+                        mma_f16(s4, a[0], kOnesH2, kOnesH2);
+                        mma_f16(s4, a[1], kOnesH2, kOnesH2);
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) sx[m][u] = s4[u];
+                    }
+                    block_sums<F, NT>(a, b, sc, mn, sx[m], acc[m]);
+                }
             }
         }
         if (sb + 1 < nsb) cur = nxt;

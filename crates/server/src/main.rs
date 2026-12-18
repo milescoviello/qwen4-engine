@@ -12,6 +12,7 @@
 //! space parking leaves free, 20 GB),
 //! Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
 //! (VRAM left free once loaded, by fewer VRAM cells if needed: the desktop needs room to wake its screens; 500),
+//! Q4_STEP_VRAM_MIB (VRAM kept for what the first steps allocate, at least the 330 MiB they take; 512),
 //! Q4_MODEL_NAME, Q4_HOST (the address it listens on, 127.0.0.1; 0.0.0.0 for every interface the firewall lets
 //! through), Q4_CHATS (the panel's chats). The control panel is at /. Logs carry token counts only, never message text.
 //! `q4serve render` reads one request (JSON) on stdin and prints the prompt's token ids as the server would read
@@ -374,8 +375,13 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
     }
 }
 
+/// The model file of Q4_MODEL, before any overlays (comma-separated after it): the tokenizer's metadata are there.
+fn base_model(model: &str) -> &str {
+    model.split(',').next().unwrap_or(model)
+}
+
 fn render_stdin() {
-    let tok = Tokenizer::open(&need("Q4_MODEL")).unwrap_or_else(|e| {
+    let tok = Tokenizer::open(base_model(&need("Q4_MODEL"))).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
         std::process::exit(1)
     });
@@ -424,7 +430,7 @@ async fn main() {
     let park_gb: u64 = env("Q4_PARK_GB", "16").parse().expect("Q4_PARK_GB: GB");
     let vram_free: usize = env("Q4_VRAM_FREE_MIB", "500").parse().expect("Q4_VRAM_FREE_MIB: MiB");
     let loop_guard = loop_guard();
-    let tok = Tokenizer::open(&model).unwrap_or_else(|e| {
+    let tok = Tokenizer::open(base_model(&model)).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
         std::process::exit(1)
     });
@@ -571,23 +577,43 @@ async fn main() {
     let _ = engine.join();
 }
 
-// the parked conversations of this model file (its name, size and change time name their folder): Q4_PARK, else the
-// user's cache folder; up to Q4_PARK_GB, leaving Q4_PARK_FREE_GB of the disk free
+// the model files' parts joined by "+"; past the file system's 255 bytes for a name, the first file's part and an
+// FNV-1a hash of the others'
+fn park_folder_name(parts: &[String]) -> String {
+    let joined = parts.join("+");
+    if joined.len() <= 255 {
+        return joined;
+    }
+    let rest = parts[1..].join("+");
+    let h = rest
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    format!("{}+overlays-{h:016x}", parts[0])
+}
+
+// the parked conversations of this model (its files' names, sizes and change times, overlays included, name their
+// folder): Q4_PARK, else the user's cache folder; up to Q4_PARK_GB, leaving Q4_PARK_FREE_GB of the disk free
 fn park_store(model: &str, gb: u64, free_gb: u64) -> park::Store {
-    let meta = std::fs::metadata(model).unwrap_or_else(|e| {
-        eprintln!("q4serve: {model}: {e}");
-        std::process::exit(1)
-    });
     let since = |t: std::io::Result<SystemTime>| t.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-    let name = std::path::Path::new(model)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("model");
-    let id = format!(
-        "{name}-{}-{}",
-        meta.len(),
-        since(meta.modified()).map_or(0, |d| d.as_secs())
-    );
+    let id = model
+        .split(',')
+        .map(|file| {
+            let meta = std::fs::metadata(file).unwrap_or_else(|e| {
+                eprintln!("q4serve: {file}: {e}");
+                std::process::exit(1)
+            });
+            let name = std::path::Path::new(file)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("model");
+            format!(
+                "{name}-{}-{}",
+                meta.len(),
+                since(meta.modified()).map_or(0, |d| d.as_secs())
+            )
+        })
+        .collect::<Vec<_>>();
+    let id = park_folder_name(&id);
     let base = std::env::var("Q4_PARK")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| {
@@ -600,4 +626,25 @@ fn park_store(model: &str, gb: u64, free_gb: u64) -> park::Store {
         eprintln!("q4serve: the parked conversations: {e}");
         std::process::exit(1)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::park_folder_name;
+
+    #[test]
+    fn park_folder_names_fit_the_file_system() {
+        let short = vec!["base.gguf-1-2".to_string(), "ov.gguf-3-4".to_string()];
+        assert_eq!(park_folder_name(&short), "base.gguf-1-2+ov.gguf-3-4");
+        let base = "Qwen4-35B-A3B-UNCENSORED-IQ4_NL-plebf16.gguf-61786643840-1797225768".to_string();
+        let ov = |n: &str| format!("overlay-{n}.gguf-1359222976-1797300000");
+        let long: Vec<String> = std::iter::once(base.clone())
+            .chain(["dense-q8", "head-q8", "shexp-q8", "down-q5k-L0-19"].map(ov))
+            .collect();
+        let name = park_folder_name(&long);
+        assert!(name.len() <= 255 && name.starts_with(&base), "{name}");
+        let mut other = long.clone();
+        other[4] = ov("down-q5k");
+        assert_ne!(park_folder_name(&other), name);
+    }
 }

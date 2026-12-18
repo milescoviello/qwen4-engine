@@ -486,6 +486,7 @@ struct Drafter::Impl {
     Layer Ls[L];
     Mat fc, hp;
     uint8_t* head;
+    bool head_q8 = false;  // the target's head as Q8_0, else Q6_K
     float *hidden_norm, *norm;
     __nv_bfloat16 *pred, *succ;
     int32_t* vocab;
@@ -548,6 +549,7 @@ struct Drafter::Impl {
             if (e != nullptr) cudaEventDestroy(e);
         if (ds != nullptr) cudaStreamDestroy(ds);
         if (h_meta != nullptr) cudaFreeHost(h_meta);
+        for (void* p : host_owned) cudaFreeHost(p);
         if (h_ring != nullptr) cudaFreeHost(h_ring);
         for (cudaEvent_t e : ring_ev)
             if (e != nullptr) cudaEventDestroy(e);
@@ -558,6 +560,7 @@ struct Drafter::Impl {
         for (auto& y : Ls)
             for (int sl = 0; sl < MAXS; ++sl) cudaFree(y.rk[sl]), cudaFree(y.rv[sl]);
     }
+    std::vector<void*> host_owned;
     template <class P>
     P* dalloc(size_t n) {
         P* p = nullptr;
@@ -652,8 +655,12 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions)
           {&I.succ, "candidate_selector.successor_codebook"}}) {
         const Df2Tensor& t = pk.need(name);
         if (t.dtype != "bf16" || t.cols != RANK) throw std::runtime_error(std::string("drafter: unexpected ") + name);
-        *dst = I.dalloc<__nv_bfloat16>((size_t)t.rows * RANK);
-        ck(cudaMemcpy(*dst, pk.data(t), t.bytes, cudaMemcpyHostToDevice), name);
+        // in mapped pinned host memory, not VRAM: a draft reads about 17 rows of a codebook (a few KB over the bus)
+        void* h = nullptr;
+        ck(cudaHostAlloc(&h, t.bytes, cudaHostAllocMapped | cudaHostAllocWriteCombined), name);
+        I.host_owned.push_back(h);
+        std::memcpy(h, pk.data(t), t.bytes);
+        ck(cudaHostGetDevicePointer(reinterpret_cast<void**>(dst), h, 0), name);
     }
     // the head rows of the draft vocabulary, gathered from the target's GGUF and tiled
     {
@@ -664,9 +671,11 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions)
         while (std::fread(&id, 4, 1, vf) == 1) ids.push_back(id);
         std::fclose(vf);
         const TensorInfo& ht = tg.gguf->need("output.weight");
-        if (ht.type != TensorType::Q6_K || ht.shape[0] != N || ids.empty() || ids.size() % 16 != 0)
+        if ((ht.type != TensorType::Q6_K && ht.type != TensorType::Q8_0) || ht.shape[0] != N || ids.empty() ||
+            ids.size() % 16 != 0)
             throw std::runtime_error("drafter: the head or the draft vocabulary is not what it expects");
-        const uint64_t rb = (uint64_t)N / 256 * 210;
+        I.head_q8 = ht.type == TensorType::Q8_0;
+        const uint64_t rb = I.head_q8 ? (uint64_t)N / 32 * 34 : (uint64_t)N / 256 * 210;
         std::vector<uint8_t> rows(ids.size() * rb);
         for (size_t i = 0; i < ids.size(); ++i) {
             if (ids[i] < 0 || ids[i] >= ht.shape[1])
@@ -678,8 +687,11 @@ Drafter::Drafter(const std::string& path, const DrafterTarget& tg, int sessions)
         uint8_t* raw = nullptr;
         ck(cudaMalloc(&raw, rows.size()), "head rows");
         ck(cudaMemcpy(raw, rows.data(), rows.size(), cudaMemcpyHostToDevice), "head rows");
-        I.head = I.dalloc<uint8_t>(tiled_q6k_bytes(I.nvocab, N));
-        tile_q6k(raw, I.nvocab, N, I.head, nullptr);
+        I.head = I.dalloc<uint8_t>(I.head_q8 ? tiled_q8_bytes(I.nvocab, N) : tiled_q6k_bytes(I.nvocab, N));
+        if (I.head_q8)
+            tile_q8(raw, I.nvocab, N, I.head, nullptr);
+        else
+            tile_q6k(raw, I.nvocab, N, I.head, nullptr);
         ck(cudaDeviceSynchronize(), "head tile");
         cudaFree(raw);
         I.vocab = I.dalloc<int32_t>(ids.size());
@@ -783,7 +795,8 @@ const int32_t* Drafter::candidate_tokens() const {
 }
 uint64_t Drafter::draft_bytes() const {
     const Impl& I = *p_;
-    uint64_t b = Impl::bytes(I.fc) + Impl::bytes(I.hp) + tiled_q6k_bytes(I.nvocab, N);
+    uint64_t b = Impl::bytes(I.fc) + Impl::bytes(I.hp) +
+                 (I.head_q8 ? tiled_q8_bytes(I.nvocab, N) : tiled_q6k_bytes(I.nvocab, N));
     for (const auto& y : I.Ls)
         for (const Impl::Mat* m : {&y.akp, &y.mkp, &y.qkv, &y.o, &y.gu, &y.down}) b += Impl::bytes(*m);
     return b;
@@ -859,8 +872,12 @@ void Drafter::Impl::record_draft(int G) {
     }
     // every row of the final norm: the head over the draft vocabulary, its top 16, the selector projection
     quant(fn, R, N);
-    if (R > MAXR)
+    if (R > MAXR && head_q8)
+        mmv_q8_pair(head, nvocab, N, qa, qb, logits, logits + (int64_t)MAXR * nvocab, ds);
+    else if (R > MAXR)
         mmv_q6k_pair(head, nvocab, N, qa, qb, logits, logits + (int64_t)MAXR * nvocab, ds);
+    else if (head_q8)
+        mmv_q8(head, nvocab, N, qa, logits, ds);
     else
         mmv_q6k(head, nvocab, N, qa, logits, ds);
     mm(hp, RANK, N, R, hsel);

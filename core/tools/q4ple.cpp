@@ -22,7 +22,7 @@ int main(int argc, char** argv) {
     const q4::TensorInfo& t = f.need("per_layer_token_embd.weight");
     const q4::BlockGeom g = q4::block_geom(t.type);
     const uint64_t rb = (uint64_t)(t.shape[0] / g.elems * g.bytes), nrows = (uint64_t)t.shape[1];
-    q4::RowReader rd(f.path(), f.file_offset(t), (uint32_t)rb);
+    q4::RowReader rd(f.path(t), f.file_offset(t), (uint32_t)rb);
     const int n = argc > 2 ? std::atoi(argv[2]) : 4096;
     const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
     std::mt19937_64 rng(std::random_device{}());

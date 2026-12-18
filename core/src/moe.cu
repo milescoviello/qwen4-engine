@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "mmg.cuh"
 #include "moe.cuh"
+#include "mq5.cuh"
+#include "mq6.cuh"
 
 namespace q4 {
 namespace {
@@ -173,7 +176,7 @@ __global__ void k_route(const float* __restrict__ partial, int T, int* topk, flo
         if (e == kExperts - 1) {
             const int n = p + used[e];
             ids[n] = kExperts;
-            *count = n + 1;
+            count[0] = n + 1, count[1] = n;
         }
     }
     __syncthreads();
@@ -232,7 +235,7 @@ __global__ void k_group(const int* __restrict__ topk, int n, int* mat, int* ntok
     if (threadIdx.x == 0) {
         base[0] = 0;
         for (int e = 0; e < kMats; ++e) base[e + 1] = base[e] + (cnt[e] + kSlot - 1) / kSlot;
-        *count = base[kMats];
+        count[0] = base[kMats], count[1] = base[kExperts];
     }
     __syncthreads();
     for (int e = threadIdx.x; e < kMats; e += blockDim.x)
@@ -271,54 +274,190 @@ P* alloc(size_t n) {
 
 }  // namespace
 
-MoeWeights moe_prepare(const MoeRaw& r, cudaStream_t st) {
-    const uint64_t sb = r.nl ? 8 * 18 : 136;  // bytes of 256 values
-    const uint64_t rb_h = kHidden / 256 * sb, rb_f = kExpertFF / 256 * sb;
-    const uint64_t mat_h = (uint64_t)kExpertFF * rb_h, mat_f = (uint64_t)kHidden * rb_f;
-    uint8_t* gu_raw = alloc<uint8_t>(kMats * 2 * mat_h);
-    uint8_t* dn_raw = alloc<uint8_t>(kMats * mat_f);
-    for (int e = 0; e < kMats; ++e) {
-        const uint8_t* g = e < kExperts ? r.gate + e * mat_h : r.sh_gate;
-        const uint8_t* u = e < kExperts ? r.up + e * mat_h : r.sh_up;
-        const uint8_t* d = e < kExperts ? r.down + e * mat_f : r.sh_down;
-        cudaMemcpyAsync(gu_raw + 2 * e * mat_h, g, mat_h, cudaMemcpyDeviceToDevice, st);
-        cudaMemcpyAsync(gu_raw + (2 * e + 1) * mat_h, u, mat_h, cudaMemcpyDeviceToDevice, st);
-        cudaMemcpyAsync(dn_raw + e * mat_f, d, mat_f, cudaMemcpyDeviceToDevice, st);
+namespace {
+
+using RoutedMmv = void (*)(const uint8_t*, int64_t, int, const QAct&, float*, const MmvBatch&, int, const int*,
+                           const int*, cudaStream_t);
+RoutedMmv routed_mmv(XFmt f) {
+    switch (f) {
+        case XFmt::Iq4Xs:
+            return mmv_iq4xs_routed;
+        case XFmt::Iq4Nl:
+            return mmv_iq4nl_routed;
+        case XFmt::Q8:
+            return mmv_q8_routed;
+        case XFmt::Q5K:
+            return mmv_q5k_routed;
+        case XFmt::Q6K:
+            return mmv_q6k_routed;
     }
+    throw std::runtime_error("moe: unknown expert format");
+}
+
+uint64_t (*tiled_bytes(XFmt f))(int64_t, int) {
+    switch (f) {
+        case XFmt::Iq4Xs:
+            return tiled_iq4xs_bytes;
+        case XFmt::Iq4Nl:
+            return tiled_iq4nl_bytes;
+        case XFmt::Q8:
+            return tiled_q8_bytes;
+        case XFmt::Q5K:
+            return tiled_q5k_bytes;
+        case XFmt::Q6K:
+            return tiled_q6k_bytes;
+    }
+    throw std::runtime_error("moe: unknown expert format");
+}
+void (*tiler(XFmt f))(const uint8_t*, int64_t, int, uint8_t*, cudaStream_t) {
+    switch (f) {
+        case XFmt::Iq4Xs:
+            return tile_iq4xs;
+        case XFmt::Iq4Nl:
+            return tile_iq4nl;
+        case XFmt::Q8:
+            return tile_q8;
+        case XFmt::Q5K:
+            return tile_q5k;
+        case XFmt::Q6K:
+            return tile_q6k;
+    }
+    throw std::runtime_error("moe: unknown expert format");
+}
+
+// n experts' gate, up (format gu) and down (dn) (raw GGUF blocks, expert e at e times a matrix) tiled into [gate | up]
+// and down
+void tile_experts(const uint8_t* gate, const uint8_t* up, const uint8_t* down, int n, XFmt gu, XFmt dnf,
+                  uint8_t*& gate_up, uint8_t*& dn, cudaStream_t st) {
+    const uint64_t sb = xfmt_block_bytes(gu);
+    const uint64_t mat_h = (uint64_t)kExpertFF * (kHidden / 256 * sb);
+    uint8_t* gu_raw = alloc<uint8_t>(n * 2 * mat_h);
+    for (int e = 0; e < n; ++e) {
+        cudaMemcpyAsync(gu_raw + 2 * e * mat_h, gate + e * mat_h, mat_h, cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(gu_raw + (2 * e + 1) * mat_h, up + e * mat_h, mat_h, cudaMemcpyDeviceToDevice, st);
+    }
+    gate_up = alloc<uint8_t>(tiled_bytes(gu)((int64_t)n * 2 * kExpertFF, kHidden));
+    dn = alloc<uint8_t>(tiled_bytes(dnf)((int64_t)n * kHidden, kExpertFF));
+    tiler(gu)(gu_raw, (int64_t)n * 2 * kExpertFF, kHidden, gate_up, st);
+    tiler(dnf)(down, (int64_t)n * kHidden, kExpertFF, dn, st);
+    cudaStreamSynchronize(st);
+    cudaFree(gu_raw);
+}
+
+}  // namespace
+
+XFmt xfmt_of(int t) {
+    switch (t) {
+        case 23:
+            return XFmt::Iq4Xs;
+        case 20:
+            return XFmt::Iq4Nl;
+        case 8:
+            return XFmt::Q8;
+        case 13:
+            return XFmt::Q5K;
+        case 14:
+            return XFmt::Q6K;
+    }
+    throw std::runtime_error("moe: expert weights of GGUF type " + std::to_string(t) +
+                             " (IQ4_XS, IQ4_NL, Q8_0, Q5_K or Q6_K)");
+}
+uint64_t xfmt_block_bytes(XFmt f) {
+    switch (f) {
+        case XFmt::Iq4Xs:
+            return 136;
+        case XFmt::Iq4Nl:
+            return 144;
+        case XFmt::Q8:
+            return 272;
+        case XFmt::Q5K:
+            return 176;
+        case XFmt::Q6K:
+            return 210;
+    }
+    throw std::runtime_error("moe: unknown expert format");
+}
+
+uint64_t expert_bytes(XFmt gu, XFmt dn) {
+    return tiled_bytes(gu)(2 * kExpertFF, kHidden) + tiled_bytes(dn)(kHidden, kExpertFF);
+}
+
+namespace {
+
+// the routed experts tiled straight to their places: the ones flagged cold to pinned host memory, the others to a
+// compact device buffer; per expert its tiles' address in gu_tab and dn_tab
+void tile_placed(const MoeRaw& r, MoeWeights& w, cudaStream_t st) {
+    if (w.gu == XFmt::Iq4Xs || w.gu == XFmt::Iq4Nl || w.dn == XFmt::Iq4Xs || w.dn == XFmt::Iq4Nl)
+        throw std::runtime_error("moe: experts in host RAM need tiles that hold their scales (Q8_0, Q5_K, Q6_K)");
+    const uint64_t gb = tiled_bytes(w.gu)(2 * kExpertFF, kHidden), db = tiled_bytes(w.dn)(kHidden, kExpertFF);
+    const uint64_t mat_h = (uint64_t)kExpertFF * (kHidden / 256 * xfmt_block_bytes(w.gu));  // a raw gate or up
+    const uint64_t mat_d = (uint64_t)kHidden * (kExpertFF / 256 * xfmt_block_bytes(w.dn));  // a raw down
+    int nc = 0;
+    for (int e = 0; e < kExperts; ++e) nc += r.cold[e] != 0;
+    uint8_t* dev = alloc<uint8_t>((kExperts - nc) * (gb + db));
+    if (cudaHostAlloc(&w.host, nc * (gb + db), cudaHostAllocMapped) != cudaSuccess)
+        throw std::runtime_error("moe: no pinned host memory for the cold experts");
+    uint8_t* host_dev = nullptr;
+    if (cudaHostGetDevicePointer(&host_dev, w.host, 0) != cudaSuccess)
+        throw std::runtime_error("moe: the cold experts' host memory is not mapped");
+    uint8_t* gu_raw = alloc<uint8_t>(2 * mat_h);  // one expert's gate | up
+    std::vector<const uint8_t*> tab(2 * kExperts);
+    int hot_i = 0, cold_i = 0;
+    for (int e = 0; e < kExperts; ++e) {
+        uint8_t* g = r.cold[e] ? host_dev + cold_i++ * (gb + db) : dev + hot_i++ * (gb + db);
+        cudaMemcpyAsync(gu_raw, r.gate + e * mat_h, mat_h, cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(gu_raw + mat_h, r.up + e * mat_h, mat_h, cudaMemcpyDeviceToDevice, st);
+        tiler(w.gu)(gu_raw, 2 * kExpertFF, kHidden, g, st);
+        tiler(w.dn)(r.down + e * mat_d, kHidden, kExpertFF, g + gb, st);
+        tab[e] = g, tab[kExperts + e] = g + gb;
+    }
+    const uint8_t** t = alloc<const uint8_t*>(2 * kExperts);
+    cudaMemcpyAsync(t, tab.data(), tab.size() * sizeof(uint8_t*), cudaMemcpyHostToDevice, st);
+    cudaStreamSynchronize(st);
+    cudaFree(gu_raw);
+    w.gate_up = dev, w.down = nullptr;  // the hot experts' buffer (freed by moe_release)
+    w.gu_tab = t, w.dn_tab = t + kExperts;
+}
+
+}  // namespace
+
+MoeWeights moe_prepare(const MoeRaw& r, cudaStream_t st) {
     MoeWeights w;
-    w.nl = r.nl;
-    const auto bytes = r.nl ? tiled_iq4nl_bytes : tiled_iq4xs_bytes;
-    const auto tile = r.nl ? tile_iq4nl : tile_iq4xs;
-    w.gate_up = alloc<uint8_t>(bytes((int64_t)kMats * 2 * kExpertFF, kHidden));
-    w.down = alloc<uint8_t>(bytes((int64_t)kMats * kHidden, kExpertFF));
-    tile(gu_raw, (int64_t)kMats * 2 * kExpertFF, kHidden, w.gate_up, st);
-    tile(dn_raw, (int64_t)kMats * kHidden, kExpertFF, w.down, st);
+    w.gu = r.gu, w.dn = r.dn, w.sh = r.sh;
+    if (r.cold != nullptr)
+        tile_placed(r, w, st);
+    else
+        tile_experts(r.gate, r.up, r.down, kExperts, r.gu, r.dn, w.gate_up, w.down, st);
+    tile_experts(r.sh_gate, r.sh_up, r.sh_down, 1, r.sh, r.sh, w.sh_gate_up, w.sh_down, st);
     w.router = alloc<float>((size_t)kMats * kHidden);
     cudaMemcpyAsync(w.router, r.router, (size_t)kExperts * kHidden * 4, cudaMemcpyDeviceToDevice, st);
     cudaMemcpyAsync(w.router + (size_t)kExperts * kHidden, r.sh_router, kHidden * 4, cudaMemcpyDeviceToDevice, st);
     cudaStreamSynchronize(st);
-    cudaFree(gu_raw);
-    cudaFree(dn_raw);
     check("prepare");
     return w;
 }
 
 void moe_release(MoeWeights& w) {
+    if (w.gu_tab != nullptr) cudaFree(const_cast<const uint8_t**>(w.gu_tab));
+    if (w.host != nullptr) cudaFreeHost(w.host);
     cudaFree(w.router);
     cudaFree(w.gate_up);
     cudaFree(w.down);
+    cudaFree(w.sh_gate_up);
+    cudaFree(w.sh_down);
     w = MoeWeights{};
 }
 
 MoeScratch moe_alloc() {
     MoeScratch s{};
+    s.side = side_create();
     s.logits = alloc<float>(4 * 16 * kMats);
     s.topk = alloc<int>(16 * kTopK);
     s.topw = alloc<float>(16 * kTopK);
     s.slot_of = alloc<int>(16 * kTopK);
     s.shw = alloc<float>(16);
     s.ids = alloc<int>(kMaxSlots);
-    s.count = alloc<int>(1);
+    s.count = alloc<int>(2);
     s.ntok = alloc<int>(kMaxSlots);
     s.tok = alloc<int>(kMaxSlots * 16);
     s.gu = alloc<float>((size_t)kMaxSlots * 16 * 2 * kExpertFF);
@@ -335,6 +474,7 @@ void moe_free(MoeScratch& s) {
                     (void*)s.count, (void*)s.ntok, (void*)s.tok, (void*)s.gu, (void*)s.down, (void*)s.x.frag,
                     (void*)s.x.scale, (void*)s.h.frag, (void*)s.h.scale})
         cudaFree(p);
+    side_free(s.side);
     s = MoeScratch{};
 }
 
@@ -349,15 +489,50 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
     b.ids = s.ids;
     b.count = s.count;
     b.y_stride = 16 * 2 * kExpertFF;
-    const auto mm = w.nl ? mmv_iq4nl_routed : mmv_iq4xs_routed;
-    mm(w.gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, b, slots, s.ntok, s.tok, st);
+    const auto mm = routed_mmv(w.gu), mm_dn = routed_mmv(w.dn), mm_sh = routed_mmv(w.sh);
+    // the routed slots, then the shared expert's (the last) from its own weights
+    MmvBatch br = b, bs = b;
+    br.count = s.count + 1;
+    br.tab = w.gu_tab;
+    bs.first = s.count + 1, bs.id_base = kExperts;
+    // the shared expert's matmuls (its own format) beside the routed experts'
+    cudaEventRecord(s.side.fork, st);
+    cudaStreamWaitEvent(s.side.s, s.side.fork);
+    mm_sh(w.sh_gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, bs, slots, s.ntok, s.tok, s.side.s);
+    cudaEventRecord(s.side.join, s.side.s);
+    mm(w.gate_up, 2 * kExpertFF, kHidden, s.x, s.gu, br, slots, s.ntok, s.tok, st);
+    cudaStreamWaitEvent(st, s.side.join);
     quantize_act_batch(s.gu, T, kExpertFF, s.h, s.count, slots, 16 * 2 * kExpertFF, true, st);
     MmvBatch bd = b;
     bd.frag_stride = qact_frag_bytes(kExpertFF) / 16;
     bd.scale_stride = qact_scale_bytes(kExpertFF) / 16;
     bd.y_stride = 16 * kHidden;
-    mm(w.down, kHidden, kExpertFF, s.h, s.down, bd, slots, s.ntok, s.tok, st);
+    MmvBatch bdr = bd, bds = bd;
+    bdr.count = s.count + 1;
+    bdr.tab = w.dn_tab;
+    bds.first = s.count + 1, bds.id_base = kExperts;
+    cudaEventRecord(s.side.fork, st);
+    cudaStreamWaitEvent(s.side.s, s.side.fork);
+    mm_sh(w.sh_down, kHidden, kExpertFF, s.h, s.down, bds, slots, s.ntok, s.tok, s.side.s);
+    cudaEventRecord(s.side.join, s.side.s);
+    mm_dn(w.down, kHidden, kExpertFF, s.h, s.down, bdr, slots, s.ntok, s.tok, st);
+    cudaStreamWaitEvent(st, s.side.join);
     if (y != nullptr) moe_combine(s, T, y, st);
+}
+
+Side side_create() {
+    Side d;
+    if (cudaStreamCreateWithFlags(&d.s, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&d.fork, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&d.join, cudaEventDisableTiming) != cudaSuccess)
+        throw std::runtime_error("moe: no side stream");
+    return d;
+}
+void side_free(Side& d) {
+    if (d.s != nullptr) cudaStreamDestroy(d.s);
+    if (d.fork != nullptr) cudaEventDestroy(d.fork);
+    if (d.join != nullptr) cudaEventDestroy(d.join);
+    d = Side{};
 }
 
 MoeChunk moe_chunk_alloc() {
@@ -371,7 +546,7 @@ MoeChunk moe_chunk_alloc() {
     s.ntok = alloc<int>(kMaxChunkSlots);
     s.tok = alloc<int>(kMaxChunkSlots * kSlot);
     s.pair = alloc<int>(kMaxChunkSlots * kSlot);
-    s.count = alloc<int>(1);
+    s.count = alloc<int>(2);
     s.out = alloc<float>((size_t)kMaxChunk * (kTopK + 1) * kHidden);
     return s;
 }
