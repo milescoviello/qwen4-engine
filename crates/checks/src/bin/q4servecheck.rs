@@ -691,11 +691,12 @@ fn run_side(binary: &str, env: &[(&str, &str)]) {
     srv.stop();
 }
 
-// three clients' first messages: the same long context (a client's files and memory), then words of their own
+// three clients' first messages after the same long system prompt (an agent client's tools and instructions): the
+// same long context (a client's files and memory), then words of their own
 fn run_learned(binary: &str, env: &[(&str, &str)]) {
     let first = |who: &str, words: &str| {
         let mut r = greedy(&format!("{}{words}", "lantern ".repeat(9000)), 16);
-        r["system"] = json!("You are an agent.");
+        r["system"] = json!(format!("{}You are an agent.", "harbor ".repeat(3000)));
         r["metadata"] = json!({"user_id": who});
         r
     };
