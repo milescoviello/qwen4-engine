@@ -40,11 +40,14 @@ void sqrelu(float* x, int xs, int n, int T, cudaStream_t st);
 /// y[t][i] += a[t][i]
 void add(float* y, int ys, const float* a, int as, int n, int T, cudaStream_t st);
 
-/// causal conv (kernel 4) + silu over the q k v channels of each token's projection; hist holds the last 3 inputs
-void gdp_conv(const float* proj, float* hist, const float* w, float* out, int T, cudaStream_t st);
-/// gated delta product: per value head, decay, then 3 delta-rule updates, then read with q; o[t][1536]
+/// causal conv (kernel 4) + silu over the q k v channels of each token's projection; hist holds the last 3 inputs; with
+/// snap, the history after each token but the last ([T - 1][3][GCONV])
+void gdp_conv(const float* proj, float* hist, const float* w, float* out, int T, cudaStream_t st,
+              float* snap = nullptr);
+/// gated delta product: per value head, decay, then 3 delta-rule updates, then read with q; o[t][1536]; with snap, the
+/// state after each token but the last ([T - 1][GH][GK][GV])
 void gdp_step(const float* conv, const float* proj, const float* a_log, const float* dt_bias, float* S, float* o, int T,
-              cudaStream_t st);
+              cudaStream_t st, float* snap = nullptr);
 /// y = grouped rms(o silu(gate)) w, groups of 64
 void gdp_gate_norm(const float* o, const float* proj, const float* w, float* y, int T, cudaStream_t st);
 

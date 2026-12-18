@@ -40,6 +40,7 @@ struct Options {
     // lower-precision copy serves only once KL and the hard benchmark show no loss (the head's int8: KL 2e-5)
     int q8 = 0;
     bool c12 = true;  // the other BF16 projections in 12.5 bits a weight, decoded exactly (c12.cuh)
+    bool mtp = true;  // load the MTP block (drafting); its routed experts are the store's last layer
 };
 
 struct Stats {
@@ -80,8 +81,23 @@ public:
     bool has_checkpoint(int id) const { return snaps_.count(id) > 0; }
     /// the tokens the session has read, to its position
     const std::vector<int32_t>& history() const { return hist_; }
-    /// a hash of the session's state (recurrent states, attention cells and tokens to its position), for tests
+    /// a hash of the session's state (recurrent states, attention cells, the MTP block's too, and tokens to its
+    /// position), for tests
     uint64_t state_hash();
+    /// the MTP block on a prompt (n <= span): how often its first draft at each position from `from` is the token that
+    /// follows (mtp.cu)
+    double mtp_agreement(const int32_t* tokens, int n, int from);
+    /// drafting with the MTP block (mtp.cu): its cells kept up from now on (call before a conversation is read)
+    void set_drafting(bool on) { drafting_ = on && o_.mtp; }
+    bool drafting() const { return drafting_; }
+    static constexpr int VMAX = 4;  // tokens a verification reads: the pending one and up to 3 drafts
+    /// a draft: the MTP block's most likely token after `tok` (step 0: tok is the pending token, at the position the
+    /// session is at; step i: tok is draft i - 1)
+    int draft(int32_t tok, int step);
+    /// a verification: tokens [pending, drafts...] (2 to VMAX) read in one pass; each one's next-token logits to
+    /// logits (host, T rows of V); then accept(k): the first k of them stay read (the rest as if never read)
+    void verify(const int32_t* tokens, int T, float* logits);
+    void accept(int k);
     /// every projection of the model as a matvec and as a tensor-core matmul on the same T tokens: the largest relative
     /// difference, with the matrix it was in
     std::pair<double, std::string> check_proj(int T);
@@ -110,6 +126,12 @@ private:
     struct DenseW {
         Mat w1, w2;
     };
+    struct MtpW {
+        Mat lin;  // [embedding, hidden] (each normalized) to the block's residual
+        float *norm_e, *norm_h, *norm, *attn_norm, *ffn_norm;
+        AttnW a;
+        MoeW m;
+    };
     struct BlockW {
         float *mix_norm = nullptr, *mix_read = nullptr, *mix_write = nullptr, *mix_retain = nullptr;
         float *ffn_norm = nullptr, *ffn_read = nullptr, *ffn_write = nullptr, *ffn_retain = nullptr;
@@ -128,9 +150,17 @@ private:
     double sync_now();
     void mixer_gdp(const Block& b, int T);
     void mixer_attn(const Block& b, int pos, int T);
+    void attn_layer(const AttnW& a, const AttnCache& c, int pos, int T, bool attend);
     void moe(const Block& b, int T);
     void route_early(const Block& b, int T);
-    void moe_pairs(const Block& b, int T);
+    // the MTP block (mtp.cu): its residual for n pairs, its cell rows from pos, one draft (hidden and logits out), and
+    // the rows a forward pass of T tokens makes
+    void mtp_in(const uint16_t* emb, const float* h, int hs, int n);
+    void mtp_rows(const uint16_t* emb, const float* h, int hs, int pos, int n);
+    void mtp_draft(const uint16_t* emb, const float* h, int pos, float* h_out, float* logits);
+    void mtp_after(int T);
+    void moe_pairs(int layer,
+                   int T);  // a decode-sized step's routed experts of MoE layer `layer` (the MTP block's: the last)
     void experts_gpu(int T);
     void shared_expert(const MoeW& m, int T);
     void upload_cpu();
@@ -139,7 +169,7 @@ private:
     void seg_pre(int i);
     void seg_post(int i);
     void capture(std::vector<cudaGraphExec_t>& out, int n, void (Engine::*seg)(int));
-    void decode_token(int32_t tok);
+    void decode_tokens(const int32_t* toks, int T);
     void moe_grouped(const Block& b, int T);
     void dense(const Block& b, int T);
     void forward(const int32_t* tokens, int T);
@@ -154,6 +184,15 @@ private:
     std::vector<GdpW> gdp_;
     std::vector<AttnW> attn_;
     std::vector<MoeW> moe_;
+    MtpW mtp_{};             // with o_.mtp: its experts are the store's layer moe_.size()
+    AttnCache mtp_cache_{};  // the MTP block's attention cells: row p from the hidden at p and the token at p+1
+    bool drafting_ = false;  // the MTP block's cells kept up as tokens are read
+    int verifying_ = 0;      // a verification's token count while it reads (the GDP layers keep each prefix's state)
+    int vread_ = 0;          // the last verification's token count, until accept()
+    float *vsnap_S_ = nullptr, *vsnap_h_ = nullptr, *vlogits_ = nullptr;
+    int mtp_wait_ = -2;  // the cell row that waits for the next token (its hidden in mtp_h_)
+    float *mtp_e_ = nullptr, *mtp_pair_ = nullptr, *mtp_u_ = nullptr, *mtp_h_ = nullptr, *mtp_o_ = nullptr;
+    float* mtp_logits_ = nullptr;
     std::vector<DenseW> dense_;
     Mat out_;
     float *final_norm_ = nullptr, *readout_ = nullptr;
@@ -206,11 +245,13 @@ private:
     std::condition_variable watch_cv_;
     bool watch_stop_ = false;
     std::thread watch_;
-    int* pos_d_ = nullptr;                     // device: the position the attention kernels start at (and a second one)
-    int* pos_h_ = nullptr;                     // pinned: the decoding position a captured graph copies to pos_d_
-    bool capturing_ = false;                   // a decoding graph is being captured
-    std::vector<size_t> moe_blocks_;           // the blocks with an MoE
-    std::vector<cudaGraphExec_t> pre_, post_;  // a decoding step's graphs (seg_pre, seg_post)
+    int* pos_d_ = nullptr;            // device: the position the attention kernels start at (and a second one)
+    int* pos_h_ = nullptr;            // pinned: the decoding position a captured graph copies to pos_d_
+    bool capturing_ = false;          // a decoding graph is being captured
+    std::vector<size_t> moe_blocks_;  // the blocks with an MoE
+    // a decoding step's graphs (seg_pre, seg_post) by its token count: 1, or a verification's
+    std::vector<cudaGraphExec_t> pre_[VMAX + 1], post_[VMAX + 1];
+    int gt_ = 1;  // the token count of the decoding step captured or run
     std::unique_ptr<CpuExperts> cpu_;
     float *lat_h_ = nullptr, *ycpu_h_ = nullptr;  // pinned: routed latents, the CPU's expert outputs
     cudaEvent_t routed_ = nullptr;                // a decode-sized step's routing is on the host side

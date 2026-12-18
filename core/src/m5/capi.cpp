@@ -42,6 +42,9 @@ int guard(char* err, size_t len, F f) {
 struct q4_engine {
     std::unique_ptr<m5::Engine> e;
     bool profile = false;  // M5_PROFILE: each prompt read's time by kind of block, to stderr
+    int drafts = 0;        // M5_DRAFT: drafts a decode round makes with the MTP block (0: none)
+    std::vector<float> vlog;
+    uint64_t drafted_tokens = 0, kept_tokens = 0;
     int ctx;
     int span;  // a forward pass's tokens: each pass reads every routed expert it uses once
     q4::Rng rng;
@@ -59,16 +62,38 @@ struct q4_engine {
             throw std::runtime_error("Mistral 5: the loop guard is not implemented (Q4_LOOP_GUARD=0)");
         if (!seeded) rng.seed(s.seed), seeded = true;
     }
-    // the token drawn from the logits of the last token read
-    int32_t draw(const q4_sampling& s) {
+    // the distribution the sampler draws from, over the top TOPN of a row of logits
+    q4::Dist dist(const float* lg, const q4_sampling& s) {
         std::iota(order.begin(), order.end(), 0);
-        std::partial_sort(order.begin(), order.begin() + TOPN, order.end(), [&](int32_t a, int32_t b) {
-            return logits[a] > logits[b] || (logits[a] == logits[b] && a < b);
-        });
+        std::partial_sort(order.begin(), order.begin() + TOPN, order.end(),
+                          [&](int32_t a, int32_t b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
         float v[TOPN];
-        for (int i = 0; i < TOPN; ++i) v[i] = logits[order[i]];
-        return q4::draw(q4::top_dist(v, order.data(), TOPN, s.temperature, s.top_k, s.top_p, nullptr, -1, nullptr, 0),
-                        rng);
+        for (int i = 0; i < TOPN; ++i) v[i] = lg[order[i]];
+        return q4::top_dist(v, order.data(), TOPN, s.temperature, s.top_k, s.top_p, nullptr, -1, nullptr, 0);
+    }
+    // the token drawn from the logits of the last token read
+    int32_t draw(const q4_sampling& s) { return q4::draw(dist(logits.data(), s), rng); }
+    // a round with drafts: the MTP block's most likely tokens after the pending one, read with it in one pass; each
+    // kept with the model's own probability of it (else the token drawn in its place ends the round), and after all of
+    // them one drawn: out gets the kept drafts and the new pending token, their count returned (as without drafts in
+    // distribution)
+    int drafted(const q4_sampling& s, int32_t* out) {
+        int32_t t[m5::Engine::VMAX] = {pending};
+        for (int i = 0; i < drafts; ++i) t[i + 1] = e->draft(t[i], i);
+        const int T = drafts + 1;
+        vlog.resize(size_t(T) * m5::geo::V);
+        e->verify(t, T, vlog.data());
+        int kept = 1, i = 0;
+        int32_t next = -1;
+        for (; i + 1 < T && next < 0; ++i) {
+            next = q4::verify_fixed(dist(vlog.data() + size_t(i) * m5::geo::V, s), t[i + 1], rng);
+            if (next < 0) out[kept++ - 1] = t[i + 1];
+        }
+        if (next < 0) next = q4::draw(dist(vlog.data() + size_t(T - 1) * m5::geo::V, s), rng);
+        e->accept(kept);
+        out[kept - 1] = next;
+        drafted_tokens += drafts, kept_tokens += kept - 1;
+        return kept;
     }
 };
 
@@ -92,10 +117,13 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         mo.profile = pf != nullptr && std::strcmp(pf, "0") != 0;
         auto* E = new q4_engine;
         E->ctx = o->max_ctx;
+        // M5_DRAFT=N (1 to 3): N drafts a decode round from the MTP block, verified in one pass
+        if (const char* d = std::getenv("M5_DRAFT")) E->drafts = std::clamp(std::atoi(d), 0, m5::Engine::VMAX - 1);
         E->profile = mo.profile;
         E->span = mo.span;
         try {
             E->e = std::make_unique<m5::Engine>(mo);
+            E->e->set_drafting(E->drafts > 0);
         } catch (...) {
             delete E;
             throw;
@@ -189,6 +217,11 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
         E->check(sessions[0]);
         if (E->pending < 0) throw std::runtime_error("q4_decode: the session has no pending token (q4_feed first)");
         E->sampler(s[0]);
+        if (E->drafts > 0 && E->e->position() + m5::Engine::VMAX <= E->ctx) {
+            nout[0] = E->drafted(s[0], out);
+            E->pending = out[nout[0] - 1];
+            return;
+        }
         E->e->feed(&E->pending, 1, E->logits.data());
         E->pending = E->draw(s[0]);
         out[0] = E->pending;

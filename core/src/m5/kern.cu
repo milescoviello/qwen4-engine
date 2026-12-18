@@ -314,7 +314,8 @@ __global__ void k_add(float* y, int ys, const float* a, int as, int n, int total
     y[size_t(idx / n) * ys + idx % n] += a[size_t(idx / n) * as + idx % n];
 }
 
-__global__ void k_gdp_conv(const float* proj, float* hist, const float* w, float* out, int T) {
+// with snap: the history after each token but the last, [T - 1][3][GCONV] (a verification's accepted prefixes)
+__global__ void k_gdp_conv(const float* proj, float* hist, const float* w, float* out, int T, float* snap) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= GCONV) return;
     float h0 = hist[c], h1 = hist[GCONV + c], h2 = hist[2 * GCONV + c];
@@ -324,13 +325,18 @@ __global__ void k_gdp_conv(const float* proj, float* hist, const float* w, float
         float s = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x;
         out[size_t(t) * GCONV + c] = s * sigm(s);
         h0 = h1, h1 = h2, h2 = x;
+        if (snap && t + 1 < T) {
+            float* d = snap + size_t(t) * 3 * GCONV;
+            d[c] = h0, d[GCONV + c] = h1, d[2 * GCONV + c] = h2;
+        }
     }
     hist[c] = h0, hist[GCONV + c] = h1, hist[2 * GCONV + c] = h2;
 }
 
-// one block per value head; thread (ig, j) keeps S[ig * 32 .. ig * 32 + 31][j] in registers
+// one block per value head; thread (ig, j) keeps S[ig * 32 .. ig * 32 + 31][j] in registers; with snap: the state
+// after each token but the last, [T - 1][GH][GK][GV]
 __global__ void __launch_bounds__(256) k_gdp_step(const float* conv, const float* proj, const float* a_log,
-                                                  const float* dt_bias, float* S, float* o, int T) {
+                                                  const float* dt_bias, float* S, float* o, int T, float* snap) {
     int h = blockIdx.x, tid = threadIdx.x, j = tid & 63, ig = tid >> 6, w = tid >> 5, lane = tid & 31;
     __shared__ float q[GK], k[NHH][GK], v[NHH][GV], red[4][GV], gb[1 + NHH];
     float* Sh = S + size_t(h) * GK * GV;
@@ -384,6 +390,11 @@ __global__ void __launch_bounds__(256) k_gdp_step(const float* conv, const float
         red[ig][j] = part;
         __syncthreads();
         if (ig == 0) o[size_t(t) * GO + h * GV + j] = red[0][j] + red[1][j] + red[2][j] + red[3][j];
+        if (snap && t + 1 < T) {
+            float* d = snap + (size_t(t) * GH + h) * GK * GV;
+#pragma unroll
+            for (int r = 0; r < 32; ++r) d[(ig * 32 + r) * GV + j] = s[r];
+        }
         __syncthreads();
     }
 #pragma unroll
@@ -790,12 +801,12 @@ void sqrelu(float* x, int xs, int n, int T, cudaStream_t st) {
 void add(float* y, int ys, const float* a, int as, int n, int T, cudaStream_t st) {
     k_add<<<blocks(int64_t(T) * n, 256), 256, 0, st>>>(y, ys, a, as, n, T * n);
 }
-void gdp_conv(const float* proj, float* hist, const float* w, float* out, int T, cudaStream_t st) {
-    k_gdp_conv<<<blocks(GCONV, 256), 256, 0, st>>>(proj, hist, w, out, T);
+void gdp_conv(const float* proj, float* hist, const float* w, float* out, int T, cudaStream_t st, float* snap) {
+    k_gdp_conv<<<blocks(GCONV, 256), 256, 0, st>>>(proj, hist, w, out, T, snap);
 }
 void gdp_step(const float* conv, const float* proj, const float* a_log, const float* dt_bias, float* S, float* o, int T,
-              cudaStream_t st) {
-    k_gdp_step<<<GH, 256, 0, st>>>(conv, proj, a_log, dt_bias, S, o, T);
+              cudaStream_t st, float* snap) {
+    k_gdp_step<<<GH, 256, 0, st>>>(conv, proj, a_log, dt_bias, S, o, T, snap);
 }
 void gdp_gate_norm(const float* o, const float* proj, const float* w, float* y, int T, cudaStream_t st) {
     k_gdp_gate_norm<<<dim3(T, GH), GV, 0, st>>>(o, proj, w, y);

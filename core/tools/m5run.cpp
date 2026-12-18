@@ -1,4 +1,5 @@
 // m5run - load a Mistral 5 checkpoint, read a prompt of token ids, decode greedily; prints ids and speeds.
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +33,8 @@ int main(int argc, char** argv) {
     bool stepwise = false, check = false;
     int repeat = 1;
     int n = 16;
+    int agree_from = -1;  // --mtp-agreement FROM: the MTP block's first drafts against the prompt's tokens
+    int drafts = 0;       // --draft D: greedy decoding with D drafts a round, verified in one pass
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -69,6 +72,10 @@ int main(int argc, char** argv) {
             o.q8 = std::atoi(next().c_str());
         else if (a == "--no-c12")
             o.c12 = false;
+        else if (a == "--mtp-agreement")
+            agree_from = std::atoi(next().c_str());
+        else if (a == "--draft")
+            drafts = std::atoi(next().c_str());
         else if (a == "--stepwise")
             stepwise = true;
         else if (a == "--mv-max")
@@ -110,6 +117,12 @@ int main(int argc, char** argv) {
         double t1 = now();
         std::fprintf(stderr, "loaded in %.1f s, %d resident VRAM expert slots, %d pinned RAM slots\n", t1 - t0,
                      e.expert_slots(), e.ram_slots());
+        if (agree_from >= 0) {
+            double r = e.mtp_agreement(prompt.data(), int(prompt.size()), agree_from);
+            std::printf("MTP first drafts equal to the next token: %.1f%% of %d positions\n", 100 * r,
+                        int(prompt.size()) - 2 - agree_from);
+            return 0;
+        }
         if (check) {
             auto w = e.check_proj(37);
             std::printf("matvec vs matmul: worst rel diff %.3e in %s\n", w.first, w.second.c_str());
@@ -118,6 +131,7 @@ int main(int argc, char** argv) {
         std::vector<float> logits(logits_file.empty() ? 0 : m5::geo::V);
         for (int rep = 0; rep < repeat; ++rep) {
             if (rep) e.reset(), t1 = now();
+            e.set_drafting(drafts > 0);
             float* lp = logits_file.empty() ? nullptr : logits.data();
             int tok = 0;
             if (stepwise)
@@ -138,7 +152,36 @@ int main(int argc, char** argv) {
             if (!forced.empty()) n = int(forced.size()) + 1;
             std::ofstream lf;
             if (!forced.empty() && !logits_file.empty()) lf.open(logits_file + ".steps", std::ios::binary);
-            for (int i = 1; i < n; ++i) {
+            uint64_t drafted = 0, kept = 0;
+            double t_draft = 0, t_verify = 0;
+            int made = n - 1;  // tokens decoded after the first
+            std::vector<float> vl;
+            auto top = [](const float* l) { return int(std::max_element(l, l + m5::geo::V) - l); };
+            for (int i = 1; drafts > 0 && i < n;) {
+                int32_t t[m5::Engine::VMAX] = {tok};
+                const double a0 = now();
+                for (int d = 0; d < drafts; ++d) t[d + 1] = e.draft(t[d], d);
+                const int T = drafts + 1;
+                vl.resize(size_t(T) * m5::geo::V);
+                const double a1 = now();
+                e.verify(t, T, vl.data());
+                t_draft += a1 - a0, t_verify += now() - a1;
+                int k = 1, next = -1;
+                for (int d = 0; d + 1 < T && next < 0; ++d) {
+                    const int a = top(vl.data() + size_t(d) * m5::geo::V);
+                    if (a == t[d + 1])
+                        ++k, std::printf(",%d", a);
+                    else
+                        next = a;
+                }
+                if (next < 0) next = top(vl.data() + size_t(T - 1) * m5::geo::V);
+                e.accept(k);
+                std::printf(",%d", next);
+                std::fflush(stdout);
+                drafted += drafts, kept += k - 1, i += k, tok = next;
+                made = i - 1;
+            }
+            for (int i = 1; drafts == 0 && i < n; ++i) {
                 if (!forced.empty()) tok = forced[i - 1];
                 tok = e.feed(&tok, 1, lf.is_open() ? logits.data() : nullptr);
                 if (lf.is_open()) lf.write(reinterpret_cast<const char*>(logits.data()), logits.size() * 4);
@@ -153,8 +196,13 @@ int main(int argc, char** argv) {
                 f.write(reinterpret_cast<const char*>(e.expert_uses().data()), e.expert_uses().size() * 4);
             }
             std::fprintf(stderr, "prompt %zu tokens in %.2f s (%.1f tok/s); decode %d tokens in %.2f s (%.2f tok/s)\n",
-                         prompt.size(), t2 - t1, prompt.size() / (t2 - t1), n - 1, t3 - t2, (n - 1) / (t3 - t2));
+                         prompt.size(), t2 - t1, prompt.size() / (t2 - t1), made, t3 - t2, made / (t3 - t2));
             std::fprintf(stderr, "prompt: %.2f s waiting for streamed experts\n", s0.t_bank);
+            if (drafts > 0)
+                std::fprintf(stderr,
+                             "drafts: %llu of %llu kept (%.2f tokens a round); drafting %.2f s, verifying %.2f s\n",
+                             (unsigned long long)kept, (unsigned long long)drafted,
+                             1.0 + double(kept) * drafts / std::max<uint64_t>(drafted, 1), t_draft, t_verify);
             if (o.profile)
                 std::fprintf(stderr, "decode graphs (GPU): %.2f s before routing, %.2f s after, %.2f s between\n",
                              s1.g_pre - s0.g_pre, s1.g_post - s0.g_post, s1.g_gap - s0.g_gap);
