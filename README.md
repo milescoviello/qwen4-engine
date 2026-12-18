@@ -1,12 +1,19 @@
 # qwen4-engine
 
-A decode engine for Qwen4-35B-A3B (an uncensored fine-tune, IQ4_NL or IQ4_XS GGUF) on an RTX 5090 Laptop GPU, for one
-session or up to four batched in each step. The decode path streams each layer's weights at close to full memory speed
-on the int8 tensor cores. The goals: about 600 tok/s on code in one session with a 1M window, 1000 tok/s in all across
-four sessions of 262k, 10,000 tok/s sustained cold prompt reading, with quality judged by how well it does on the hard
-benchmark (`bench/`).
+A decode engine for local models on an RTX 5090 Laptop GPU, on our own kernels.
 
-Status: the whole forward pass and the DFlash2 drafter run on our own kernels and match the reference, past 2,051
+Current focus: Mistral 5 Nano (an uncensored checkpoint, read straight from its safetensors; `core/src/m5/`, #245), one
+session served to Claude Code through `q4serve`. Goals: the best quality possible, 200 tok/s decode in real interactive
+agent sessions, 10,000 tok/s prompt reading with exact prompt math, and a 1M window whose cache grows as it is used. Its
+routed experts live in VRAM, pinned RAM and the checkpoint; the BF16 projections are stored in 12.5 bits a weight and
+decoded exactly.
+
+Paused: Qwen4-35B-A3B (an uncensored fine-tune, IQ4_NL or IQ4_XS GGUF), one session or up to four batched in each step.
+Its decode path streams each layer's weights at close to full memory speed on the int8 tensor cores. Its goals: about
+600 tok/s on code in one session with a 1M window, 1000 tok/s in all across four sessions of 262k, 10,000 tok/s
+sustained cold prompt reading, with quality judged by how well it does on the hard benchmark (`bench/`).
+
+Qwen4 status: the whole forward pass and the DFlash2 drafter run on our own kernels and match the reference, past 2,051
 tokens too (QSA block selection). K/V is NVFP4 and the indexer keys E4M3 (the trained formats); about 650k cells fit
 in VRAM beside the weights, and longer windows keep the newest cells in a VRAM ring and read the rest from pinned host
 memory (`vram_cells`). Prompts are read in chunks of up to 512 tokens (a tail of 128 or more as one shorter chunk) a
