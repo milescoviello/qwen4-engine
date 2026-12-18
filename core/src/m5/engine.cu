@@ -507,7 +507,7 @@ void Engine::alloc_state() {
     ck_cuda(cudaMallocHost(&tok_h_, S * K * 4), "pinned");
     ck_cuda(cudaMallocHost(&pair_h_, S * K * 4), "pinned");
     ck_cuda(cudaMallocHost(&tiles_h_, maxtiles * sizeof(GemmTile)), "pinned");
-    cpu_ = std::make_unique<CpuExperts>(CPU_THREADS);
+    cpu_ = std::make_unique<CpuExperts>(o_.cpu_threads);
     ck_cuda(cudaMallocHost(&lat_h_, TD * LAT * 4), "pinned");
     if (o_.draft_card && o_.mtp) {
         card_table_d_ = static_cast<const uint8_t**>(dalloc(uint64_t(NE) * sizeof(void*)));

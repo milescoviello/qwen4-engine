@@ -169,6 +169,7 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         if (const char* h = std::getenv("M5_HITS")) mo.hits = h;
         if (const char* x = std::getenv("M5_EXPERTS")) mo.experts = x;
         if (const char* k = std::getenv("M5_RAM_KEEP_MIB")) mo.ram_keep_mib = std::atoll(k);
+        if (const char* t = std::getenv("M5_CPU_THREADS")) mo.cpu_threads = std::max(1, std::atoi(t));
         // M5_Q8: the BF16 projections as int8 with a scale per 32 (Options::q8 bits: 1 GDP q k v gate, 2 GDP out, 4 the
         // output head)
         if (const char* q = std::getenv("M5_Q8")) mo.q8 = std::atoi(q);

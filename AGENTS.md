@@ -90,7 +90,7 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   available, 4096 by default: given back within a second when the system needs it, taken back while idle; copies of experts in VRAM give way
   first, `M5_RAM_COPIES=1` keeps them) and the
   checkpoint (16 reader threads; a decoding step's reads in eight parallel pieces); a decoding step's experts that are not in VRAM run on the CPU
-  (`cpuexp.hpp`, AVX-VNNI with int8 latents, an expert's tokens of a step together); `M5_EXPERTS` names the expert file `m5repack` writes (every expert's blob aligned, its down projection grouped:
+  (`cpuexp.hpp`, AVX-VNNI with int8 latents, an expert's tokens of a step together, `M5_CPU_THREADS` threads, 12 by default); `M5_EXPERTS` names the expert file `m5repack` writes (every expert's blob aligned, its down projection grouped:
   reads take it as it is) to read them from instead of the checkpoint; `M5_HITS` names the file of hit counts that places them at
   start, and a decaying count of the session's own routes moves them after; `M5_PROFILE=1` reports where each prompt read's and decoding's time went. Its BF16 projections are kept in 12.5 bits a weight
   and decoded exactly (`c12.cuh`; `m5run --no-c12` keeps BF16); `M5_Q8` (`m5run --q8`) a mask of those served as int8

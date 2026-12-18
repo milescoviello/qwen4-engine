@@ -47,6 +47,7 @@ struct Options {
     double heat_margin = 1.15;  // the heat over the VRAM slot's expert a promotion needs
     bool draft_card = false;    // drafts use only the MTP experts the card holds: no host round trip mid-draft
     bool ram_copies = false;    // RAM copies of experts in VRAM kept (false: they give way first when RAM needs a slot)
+    int cpu_threads = 12;       // the threads that compute the routed experts not in VRAM
     int mv_max = 8;             // up to this many tokens a projection is a matvec, past it a tensor-core matmul
     float jitter = 0;        // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
     bool bf16_all = false;   // keep the projections that ship FP8 scales in BF16 too
@@ -276,7 +277,6 @@ private:
     // workspaces: a span (layer by layer), a mixer chunk, a decode-sized step
     static constexpr int SCORE_Q = 64;       // index queries scored at a time
     static constexpr int LOAD_THREADS = 16;  // threads reading experts from the checkpoint into RAM (8: 2.5 GiB/s)
-    static constexpr int CPU_THREADS = 12;   // routed experts computed on the CPU
     static constexpr int PMAX = 8192;        // routed (token, expert) pairs one grouped matmul takes
     // from this many tokens a span reads the next layer's experts ahead (shorter spans use too few of them: a 672-token
     // prompt used 899 of 4,360 read ahead; a 6,501-token one is faster with them)
