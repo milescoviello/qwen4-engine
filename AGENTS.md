@@ -24,7 +24,7 @@ These come from the owner and override any other rule or measurement here. A cha
 - Real use is long interactive Claude Code sessions (many turns, tool calls, a growing context, compaction): real-use
   checks replay or drive those, not one-shot prompts.
 - Qwen4 (current focus): 600 tok/s in one session with a 1M window, at full quality and deep context; 1000 tok/s in all
-  for four sessions of at least 262k each.
+  for four sessions of at least 262k each; 20,000 tok/s cold prompt reading.
 - Performance is useful work per second. A reply that loops, runs on to max_tokens, or makes the engine read a
   conversation again counts against speed; a change that is faster but loops more or answers worse is not faster.
   Speed reports include the loop rate, the replies cut at max_tokens and the time spent reading context again.

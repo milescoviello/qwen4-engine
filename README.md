@@ -4,7 +4,7 @@ A decode engine for local models on an RTX 5090 Laptop GPU, on our own kernels.
 
 Current focus: Qwen4-35B-A3B (an uncensored fine-tune, IQ4_NL or IQ4_XS GGUF), one session or up to four batched in each
 step. Its decode path streams each layer's weights at close to full memory speed on the int8 tensor cores. Its goals:
-about 600 tok/s on code in one session with a 1M window, 1000 tok/s in all across four sessions of 262k, 10,000 tok/s
+about 600 tok/s on code in one session with a 1M window, 1000 tok/s in all across four sessions of 262k, 20,000 tok/s
 sustained cold prompt reading, with quality judged by how well it does on the hard benchmark (`bench/`), and its caching
 first: a conversation, a restart or a new conversation that starts like an earlier one is not read again.
 
