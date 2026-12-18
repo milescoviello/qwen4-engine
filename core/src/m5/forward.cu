@@ -161,13 +161,14 @@ void Engine::route_next(const Block& b, int T) {
         "event");
 }
 
-// the guessed experts of MoE layer `layer` that are in neither VRAM nor RAM start coming in from the checkpoint (to the
-// cold end of RAM: a wrong guess goes first)
+// each token's GUESS_READS most likely guessed experts of MoE layer `layer` (the router gives them best first) that are
+// in neither VRAM nor RAM start coming in from the checkpoint, to the cold end of RAM (a wrong guess goes first)
 void Engine::guess_next(int layer, int T) {
     ck_cuda(cudaEventSynchronize(guessed_), "guess");
     guess_.assign(idsn_h_, idsn_h_ + T * K);
     const uint64_t reads = store_->stats().disk_reads;
-    for (int id : guess_) store_->prefetch_layer(layer * NE + id, layer * NE + id + 1);
+    for (int p = 0; p < T * K; ++p)
+        if (p % K < GUESS_READS) store_->prefetch_layer(layer * NE + guess_[p], layer * NE + guess_[p] + 1);
     stats_.guess_reads += store_->stats().disk_reads - reads;
 }
 
