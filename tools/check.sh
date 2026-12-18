@@ -71,6 +71,8 @@ if [ -n "${M5_MODEL:-}" ]; then
     must_pass core/build/m5park "$M5_MODEL" "${TMPDIR:-/tmp}/m5park.$$"
     must_fail core/build/m5park "$M5_MODEL" "${TMPDIR:-/tmp}/m5park.$$"
     rm -f "${TMPDIR:-/tmp}/m5park.$$"
+    must_pass core/build/m5draft "$M5_MODEL"
+    must_fail core/build/m5draft "$M5_MODEL"
     must_pass cargo test --release -p q4tok --test tekken_ids
     must_fail cargo test --release -p q4tok --test tekken_ids
 fi

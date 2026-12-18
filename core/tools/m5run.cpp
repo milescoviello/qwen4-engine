@@ -153,15 +153,19 @@ int main(int argc, char** argv) {
             std::ofstream lf;
             if (!forced.empty() && !logits_file.empty()) lf.open(logits_file + ".steps", std::ios::binary);
             uint64_t drafted = 0, kept = 0;
+            double t_draft = 0, t_verify = 0;
             int made = n - 1;  // tokens decoded after the first
             std::vector<float> vl;
             auto top = [](const float* l) { return int(std::max_element(l, l + m5::geo::V) - l); };
             for (int i = 1; drafts > 0 && i < n;) {
                 int32_t t[m5::Engine::VMAX] = {tok};
+                const double a0 = now();
                 for (int d = 0; d < drafts; ++d) t[d + 1] = e.draft(t[d], d);
                 const int T = drafts + 1;
                 vl.resize(size_t(T) * m5::geo::V);
+                const double a1 = now();
                 e.verify(t, T, vl.data());
+                t_draft += a1 - a0, t_verify += now() - a1;
                 int k = 1, next = -1;
                 for (int d = 0; d + 1 < T && next < 0; ++d) {
                     const int a = top(vl.data() + size_t(d) * m5::geo::V);
@@ -195,8 +199,10 @@ int main(int argc, char** argv) {
                          prompt.size(), t2 - t1, prompt.size() / (t2 - t1), made, t3 - t2, made / (t3 - t2));
             std::fprintf(stderr, "prompt: %.2f s waiting for streamed experts\n", s0.t_bank);
             if (drafts > 0)
-                std::fprintf(stderr, "drafts: %llu of %llu kept (%.2f tokens a round)\n", (unsigned long long)kept,
-                             (unsigned long long)drafted, 1.0 + double(kept) * drafts / std::max<uint64_t>(drafted, 1));
+                std::fprintf(stderr,
+                             "drafts: %llu of %llu kept (%.2f tokens a round); drafting %.2f s, verifying %.2f s\n",
+                             (unsigned long long)kept, (unsigned long long)drafted,
+                             1.0 + double(kept) * drafts / std::max<uint64_t>(drafted, 1), t_draft, t_verify);
             if (o.profile)
                 std::fprintf(stderr, "decode graphs (GPU): %.2f s before routing, %.2f s after, %.2f s between\n",
                              s1.g_pre - s0.g_pre, s1.g_post - s0.g_post, s1.g_gap - s0.g_gap);
