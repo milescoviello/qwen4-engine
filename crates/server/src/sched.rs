@@ -309,8 +309,10 @@ impl Sched {
     }
     // the job takes over idle session i's conversation, which is not asked for again: it does not go on from it, and
     // it is that conversation again after another system prompt (half of it at least, and SHARE_MIN tokens, as for a
-    // summary of it), or the client's next one after a reply there that ended its turn
-    fn over(&self, i: usize, job: &Job, body: usize, keeps: &[usize]) -> bool {
+    // summary of it); with `guess`, also the client's next one after a reply there that ended its turn (only a guess:
+    // a client's side requests, such as Claude Code's session title, come between its turns too, so it never decides
+    // whether the conversation parks)
+    fn over(&self, i: usize, job: &Job, body: usize, keeps: &[usize], guess: bool) -> bool {
         let s = &self.s[i];
         let held = s.history.len().saturating_sub(s.body);
         if s.job.is_some() || held == 0 || keeps[i] > s.body {
@@ -318,7 +320,7 @@ impl Sched {
         }
         let same = common(&job.prompt[body..], &s.history[s.body..]);
         let again = same >= SHARE_MIN && 2 * same >= held;
-        again || (!s.back && job.client.is_some() && job.client == s.client)
+        again || (guess && !s.back && job.client.is_some() && job.client == s.client)
     }
     // what session i gives a job: its own checkpoint, or another session's mark (then all of its cache goes), and its
     // cached tokens the job writes over as likely asked for again
@@ -333,7 +335,7 @@ impl Sched {
         // (a job that goes on from the session's own conversation writes over an older branch of it)
         let loss = if s.job.is_some() {
             lost
-        } else if self.over(i, job, body, keeps) {
+        } else if self.over(i, job, body, keeps, true) {
             0
         } else if s.used.elapsed() >= STALE {
             lost / 10
@@ -375,7 +377,10 @@ impl Sched {
         // an idle session whose client comes back in a moment is not taken by a job that does not go on from it
         let held = |i: usize| {
             let s = &self.s[i];
-            s.tool && s.used.elapsed() < BACK_HOLD && self.own(i, &keeps) <= s.body && !self.over(i, job, body, &keeps)
+            s.tool
+                && s.used.elapsed() < BACK_HOLD
+                && self.own(i, &keeps) <= s.body
+                && !self.over(i, job, body, &keeps, true)
         };
         let idle = holds
             .iter()
@@ -599,7 +604,8 @@ impl Sched {
         let mut evicted = plan
             .as_ref()
             .map_or(0, |p| p.1.iter().filter(|&&j| !self.s[j].history.is_empty()).count());
-        if (copy.is_some() || parked.is_some() || own <= self.s[i].body) && !self.over(i, &job, body_of, &keeps) {
+        if (copy.is_some() || parked.is_some() || own <= self.s[i].body) && !self.over(i, &job, body_of, &keeps, false)
+        {
             evicted += !self.s[i].history.is_empty() as usize;
             self.park_session(i);
         }
