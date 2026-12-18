@@ -228,15 +228,24 @@ __global__ void mv_q8(const int8_t* __restrict__ W, const float* __restrict__ S,
     mv16<T, RW>([&](int row, int i, float (&f)[16]) { q8_piece(W, S, cols, row, i, f); }, rows, cols, x, xs, y, ys);
 }
 
+// int8 codes with a scale per 32: the scale among (1 - k / 100) max / 127, k 0..Q8_STEPS (the largest clipped below
+// 1) with the least squared error over the 32 (the first of equals); the sums in xor-butterfly order, products and
+// differences rounded alone, so the host reference repeats it bit for bit
 __global__ void k_to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t blocks) {
     int64_t b = int64_t(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     if (b >= blocks) return;
-    float v = bf(w[b * 32 + lane]);
-    float m = warp_max(fabsf(v));
-    float s = m / 127.f;
-    q[b * 32 + lane] = int8_t(s > 0.f ? __float2int_rn(v / s) : 0);
-    if (lane == 0) sc[b] = s;
+    const float v = bf(w[b * 32 + lane]), m = warp_max(fabsf(v));
+    float best = __fdiv_rn(m, 127.f), err = INFINITY;
+    for (int k = 0; m > 0.f && k <= Q8_STEPS; ++k) {
+        const float s = __fmul_rn(__fdiv_rn(m, 127.f), __fsub_rn(1.f, __fmul_rn(0.01f, float(k))));
+        const float c = fminf(fmaxf(rintf(__fdiv_rn(v, s)), -127.f), 127.f), d = __fsub_rn(v, __fmul_rn(c, s));
+        float e = __fmul_rn(d, d);
+        for (int o = 16; o; o >>= 1) e = __fadd_rn(e, __shfl_xor_sync(0xffffffffu, e, o));
+        if (e < err) err = e, best = s;
+    }
+    q[b * 32 + lane] = int8_t(m > 0.f ? fminf(fmaxf(rintf(__fdiv_rn(v, best)), -127.f), 127.f) : 0.f);
+    if (lane == 0) sc[b] = best;
 }
 
 template <int T>

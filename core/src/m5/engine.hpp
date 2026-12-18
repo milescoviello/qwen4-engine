@@ -40,8 +40,8 @@ struct Options {
     bool bf16_all = false;  // keep the projections that ship FP8 scales in BF16 too
     bool graphs = true;     // single-token steps in captured CUDA graphs
     bool profile = false;   // diagnostic: time each kind of block (the stream synchronized around each)
-    // BF16 projections as int8 with a scale per 32, bits: 1 GDP q k v gate, 2 GDP out, 4 the output head. Off: a
-    // lower-precision copy serves only once KL and the hard benchmark show no loss (the head's int8: KL 2e-5)
+    // BF16 projections as int8 with a scale per 32 (the scale with the least squared error), bits: 1 GDP q k v gate,
+    // 2 GDP out, 4 the output head, 8 / 16 / 32 / 64 the GDP q / k / v / gate alone
     int q8 = 0;
     bool c12 = true;  // the other BF16 projections in 12.5 bits a weight, decoded exactly (c12.cuh)
     bool mtp = true;  // load the MTP block (drafting); its routed experts are the store's last layer
@@ -116,7 +116,10 @@ public:
 
 private:
     struct GdpW {
-        Mat proj, pbd, wo;  // q k v gate | beta decay (BF16: they set how fast the state decays) | out
+        // q k v gate as runs of adjacent parts in one format, each with its first row; beta decay (BF16: they set how
+        // fast the state decays); out
+        std::vector<std::pair<Mat, int>> proj;
+        Mat pbd, wo;
         float *conv, *o_norm, *a_log, *dt_bias;
     };
     struct AttnW {
@@ -146,6 +149,7 @@ private:
     void load();
     Mat upload_bf16(const std::vector<const Tensor*>& parts, int cols);
     Mat upload_q8(const std::vector<const Tensor*>& parts, int cols, int bit);  // BF16 parts, int8 when o_.q8 & bit
+    Mat to_int8(const std::vector<const Tensor*>& parts, int cols);             // BF16 parts as int8
     Mat upload_q4(const Tensor& t, int cols);  // a BF16 matrix in 4 bits (what does not decide the output)
     Mat upload_fp8(const std::vector<std::pair<const Tensor*, const Tensor*>>& parts, int cols);
     float* upload_f32(const Tensor& t);

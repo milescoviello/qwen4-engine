@@ -91,6 +91,8 @@ void moe_sum(const float* y, const float* wts, float* acc, int T, cudaStream_t s
 void to_fp8(const uint16_t* w, const float* qs, uint8_t* out, int8_t* se, int64_t rows, int cols, cudaStream_t st);
 void bf16_to_f32(const uint16_t* x, float* y, int64_t n, cudaStream_t st);
 /// int8 codes and fp32 scales (absmax / 127 per 32 columns of a row) of a BF16 matrix
+/// the int8 scale search: (1 - k / 100) max / 127 for k 0..Q8_STEPS, the least squared error kept
+constexpr int Q8_STEPS = 30;
 void to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st);
 /// BF16 rows to 4-bit codes and a scale per 32 (the block's largest magnitude / 7)
 void to_q4(const uint16_t* w, uint8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st);

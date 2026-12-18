@@ -6,10 +6,10 @@ commits, issues, PRs) as if it is public: no personal names, home paths, private
 Paths and machine settings come from environment variables or arguments.
 
 Decode engine for local models on the RTX 5090 Laptop GPU (sm_120, 24 GB, 862 GB/s measured). Current focus: Mistral
-5 Nano (an uncensored checkpoint, safetensors; `core/src/m5/`, #245) in one session, served to Claude Code: the best
-quality possible, 200 tok/s decode and 10,000 tok/s prompt reading, a 1M window whose cache grows as it is used. The
-Qwen4-35B-A3B engine (an uncensored fine-tune, IQ4_NL or IQ4_XS GGUF, up to four sessions a step) is paused; its goals
-stay below. Its plan and byte budget: [DESIGN.md](DESIGN.md).
+5 Nano (an uncensored checkpoint, safetensors; `core/src/m5/`, #245) served to Claude Code, faster and on fewer
+resources, 8-bit weights where they keep the most quality. The Qwen4-35B-A3B engine (an uncensored fine-tune, IQ4_NL or
+IQ4_XS GGUF, up to four sessions a step) is paused, its caching work kept; its goals stay below. Its plan and byte
+budget: [DESIGN.md](DESIGN.md).
 
 ## The owner's requirements (hard rules)
 
@@ -18,13 +18,15 @@ These come from the owner and override any other rule or measurement here. A cha
 - Mistral 5 Nano (current focus): the best quality possible; 200 tok/s decode, counted as tokens a second in real
   interactive agent sessions (drafted tokens included); 10,000 tok/s prompt reading; one session, a 1M window whose
   cache grows as it is used (taking room from the expert cache). Prompt math stays as exact as today: no
-  lower-precision activations. No lower-precision weights serve, whatever a benchmark shows: the weights stay at their
-  shipped precision or a lossless form of it (the 12.5-bit format). MTP drafting, which keeps the model's own
-  distribution, is not held behind the hard benchmark: the fastest measured number of drafts serves.
+  lower-precision activations. 8-bit weights serve where they keep the most quality: a BF16 matrix serves as int8 with
+  a scale per 32 (the scale with the least error) when its KL against the exact build stays at the run-to-run noise
+  floor (the output head), else only with no hard-benchmark loss; the rest stay at their shipped precision or a lossless
+  form of it (the 12.5-bit format); the routed experts stay as shipped (MXFP4). MTP drafting, which keeps the model's
+  own distribution, is not held behind the hard benchmark: the fastest measured number of drafts serves.
 - Real use is long interactive Claude Code sessions (many turns, tool calls, a growing context, compaction): real-use
   checks replay or drive those, not one-shot prompts.
-- Qwen4 (paused): 600 tok/s in one session with a 1M window, at full quality and deep context; 1000 tok/s in all for
-  four sessions of at least 262k each.
+- Qwen4 (paused): 600 tok/s in one session with a 1M window, at full quality and deep context; 1000 tok/s in all
+  for four sessions of at least 262k each; 20,000 tok/s cold prompt reading.
 - Performance is useful work per second. A reply that loops, runs on to max_tokens, or makes the engine read a
   conversation again counts against speed; a change that is faster but loops more or answers worse is not faster.
   Speed reports include the loop rate, the replies cut at max_tokens and the time spent reading context again.
@@ -81,7 +83,9 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   checkpoint (16 reader threads; a decoding step's reads in four parallel pieces); a decoding step's experts that are not in VRAM run on the CPU
   (`cpuexp.hpp`, an expert's tokens of a step together); `M5_HITS` names the file of hit counts that places them at
   start, and a decaying count of the session's own routes moves them after; `M5_PROFILE=1` reports where each prompt read's and decoding's time went. Its BF16 projections are kept in 12.5 bits a weight
-  and decoded exactly (`c12.cuh`; `m5run --no-c12` keeps BF16). Its MTP block drafts tokens (`mtp.cu`): `M5_DRAFT=N`
+  and decoded exactly (`c12.cuh`; `m5run --no-c12` keeps BF16); `M5_Q8` (`m5run --q8`) a mask of those served as int8
+  (1 the GDP q k v gate, 2 the GDP out, 4 the output head, 8 / 16 / 32 / 64 a GDP part alone). Its MTP block drafts
+  tokens (`mtp.cu`): `M5_DRAFT=N`
   makes N drafts a decoding round, verified in one pass and each kept with the model's own probability (off by
   default); `m5draft` holds drafted greedy decoding to plain greedy decoding.
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
