@@ -508,8 +508,10 @@ void Engine::preload() {
     f.seekg(0, std::ios::end);
     const uint64_t bytes = uint64_t(f.tellg());
     f.seekg(0);
-    // a file from before the MTP block's experts were counted holds the model's layers alone
-    if ((bytes != h.size() * 4 && bytes != moe_.size() * NE * 4) || !f.read(reinterpret_cast<char*>(h.data()), bytes))
+    // the model's layers, then the MTP block's when the file was written with it loaded (read here only if it is)
+    const uint64_t model = moe_.size() * NE * 4, with_mtp = model + NE * 4;
+    if ((bytes != model && bytes != with_mtp) ||
+        !f.read(reinterpret_cast<char*>(h.data()), std::min<uint64_t>(bytes, h.size() * 4)))
         throw std::runtime_error(o_.hits + ": not this model's hit counts");
     uses_ = h;
     const int n = int(uses_.size() / NE), nv = store_->resident_slots() / n, nr = (store_->ram_slots() - NE) / n;

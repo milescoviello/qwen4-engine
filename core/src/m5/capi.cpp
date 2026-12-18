@@ -119,6 +119,7 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         E->ctx = o->max_ctx;
         // M5_DRAFT=N (1 to 3): N drafts a decode round from the MTP block, verified in one pass
         if (const char* d = std::getenv("M5_DRAFT")) E->drafts = std::clamp(std::atoi(d), 0, m5::Engine::VMAX - 1);
+        mo.mtp = E->drafts > 0;  // the block and its buffers only when it drafts (its VRAM is the expert cache's else)
         E->profile = mo.profile;
         E->span = mo.span;
         try {
