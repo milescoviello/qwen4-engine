@@ -72,8 +72,9 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   generated math, code, long-context and agent tasks it cannot ace, with gates against a baseline run; `gate.py`, the
   release gate's real Claude Code runs.
 - `crates/`: Rust. `tokenizer` (byte-level BPE from the GGUF and the chat template, tested against llama.cpp ids
-  in `oracle/tok`; Mistral 5's Tekken and request layout, tested against mistral-common's ids in `oracle/tok-m5`), `q4sys` (the C interface; its `unsafe`), `server` (`q4serve`, tested end to end by
-  `q4servecheck`), `checks` (`q4servecheck`, `q4quality`, `q4kl`).
+  in `oracle/tok`; Mistral 5's Tekken and request layout, tested against mistral-common's ids in `oracle/tok-m5`),
+  `q4sys` (the C interface; its `unsafe`), `server` (`q4serve`, tested end to end by `q4servecheck`), `checks`
+  (`q4servecheck`, `q4quality`, `q4kl`).
 
 ## Check before every push
 

@@ -29,6 +29,7 @@ static std::vector<int32_t> parse_ids(const std::string& s) {
 int main(int argc, char** argv) {
     m5::Options o;
     std::string ids, ids_file, logits_file, force;
+    bool stepwise = false, check = false;
     int n = 16;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -59,10 +60,21 @@ int main(int argc, char** argv) {
             force = next();
         else if (a == "--bf16")
             o.bf16_all = true;
+        else if (a == "--stepwise")
+            stepwise = true;
+        else if (a == "--mv-max")
+            o.mv_max = std::atoi(next().c_str());
+        else if (a == "--jitter")
+            o.jitter = float(std::atof(next().c_str()));
+        else if (a == "--check-proj")
+            check = true;
+        else if (a == "--mix")
+            o.mix = std::atoi(next().c_str());
         else {
-            std::fprintf(stderr,
-                         "usage: m5run --model DIR (--ids 1,2,3 | --ids-file F) [-n N] [--ctx N] [--chunk N] "
-                         "[--keep-mib N] [--logits OUT.f32] [--force IDS] [--bf16]\n");
+            std::fprintf(
+                stderr,
+                "usage: m5run --model DIR (--ids 1,2,3 | --ids-file F) [-n N] [--ctx N] [--chunk N] "
+                "[--keep-mib N] [--logits OUT.f32] [--force IDS] [--bf16] [--stepwise] [--mv-max N] [--mix N]\n");
             return 2;
         }
     }
@@ -82,8 +94,19 @@ int main(int argc, char** argv) {
         m5::Engine e(o);
         double t1 = now();
         std::fprintf(stderr, "loaded in %.1f s, %d expert slots\n", t1 - t0, e.expert_slots());
+        if (check) {
+            auto w = e.check_proj(37);
+            std::printf("matvec vs matmul: worst rel diff %.3e in %s\n", w.first, w.second.c_str());
+            return 0;
+        }
         std::vector<float> logits(logits_file.empty() ? 0 : m5::geo::V);
-        int tok = e.feed(prompt.data(), int(prompt.size()), logits_file.empty() ? nullptr : logits.data());
+        float* lp = logits_file.empty() ? nullptr : logits.data();
+        int tok = 0;
+        if (stepwise)
+            for (size_t i = 0; i < prompt.size(); ++i)
+                tok = e.feed(&prompt[i], 1, i + 1 == prompt.size() ? lp : nullptr);
+        else
+            tok = e.feed(prompt.data(), int(prompt.size()), lp);
         double t2 = now();
         if (!logits_file.empty()) {
             std::ofstream f(logits_file, std::ios::binary);

@@ -5,8 +5,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <vector>
 
+#include "m5/gemm.cuh"
 #include "m5/geo.hpp"
 #include "m5/kern.cuh"
 #include "m5/st.hpp"
@@ -21,16 +23,13 @@ static float bf(uint16_t h) {
     return f;
 }
 
+// nearest E4M3 value (ties to even), saturating at 448
 static float e4m3_round(float v) {
-    float a = std::fabs(v), best = 0.f;
-    for (int e = 0; e < 16; ++e)
-        for (int m = 0; m < 8; ++m) {
-            if (e == 15 && m == 7) continue;
-            float g = e == 0 ? (m / 8.f) * std::ldexp(1.f, -6) : (1 + m / 8.f) * std::ldexp(1.f, e - 7);
-            if (std::fabs(g - a) < std::fabs(best - a) || (std::fabs(g - a) == std::fabs(best - a) && (m & 1) == 0))
-                best = g;
-        }
-    return v < 0 ? -best : best;
+    float a = std::fabs(v);
+    if (a >= 448.f) return std::copysign(448.f, v);
+    int e = a < std::ldexp(1.f, -6) ? -6 : std::ilogb(a);
+    float step = std::ldexp(1.f, e - 3);
+    return std::copysign(std::nearbyint(a / step) * step, v);
 }
 
 template <class T>
@@ -99,6 +98,132 @@ static void test_mv(const Checkpoint& c, const std::string& name, int rows, int 
     cudaFree(dx), cudaFree(dy), cudaFree(dw), cudaFree(ds), cudaFree(d8), cudaFree(de);
 }
 
+static uint16_t to_bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFF + ((u >> 16) & 1);
+    return uint16_t(u >> 16);
+}
+
+// the tensor-core matmul over T tokens against the CPU (BF16 inputs, fp64 sums), BF16 and FP8 weights
+static void test_gemm(const Checkpoint& c, const std::string& name, int rows, int cols, int T) {
+    const Tensor& w = c.get(name + ".weight", DType::BF16, {rows, cols});
+    const Tensor& s = c.get(name + ".qscale_weight", DType::F32, {rows, cols / 32});
+    const uint16_t* W = reinterpret_cast<const uint16_t*>(w.data);
+    const float* S = reinterpret_cast<const float*>(s.data);
+    std::vector<uint16_t> xb(size_t(T) * cols);
+    for (size_t i = 0; i < xb.size(); ++i) xb[i] = to_bf(float(std::sin(0.37 * i) + 0.1 * std::cos(1.3 * i)));
+    if (perturb) xb[0] = to_bf(bf(xb[0]) + 1.f);
+    std::vector<double> ref(size_t(T) * rows), ref8(size_t(T) * rows);
+    std::vector<float> wf(cols), w8(cols), xf(size_t(T) * cols);
+    for (size_t i = 0; i < xf.size(); ++i) xf[i] = bf(xb[i]);
+    if (perturb) xf[0] -= 1.f;
+    for (int r = 0; r < rows; ++r) {
+        for (int k = 0; k < cols; ++k) {
+            float sc = S[size_t(r) * (cols / 32) + k / 32];
+            wf[k] = bf(W[size_t(r) * cols + k]), w8[k] = e4m3_round(wf[k] / sc) * sc;
+        }
+        for (int t = 0; t < T; ++t) {
+            double a = 0, a8 = 0;
+            for (int k = 0; k < cols; ++k)
+                a += double(wf[k]) * xf[size_t(t) * cols + k], a8 += double(w8[k]) * xf[size_t(t) * cols + k];
+            ref[size_t(t) * rows + r] = a, ref8[size_t(t) * rows + r] = a8;
+        }
+    }
+    std::vector<uint16_t> wh(W, W + size_t(rows) * cols), xsplit(xb);
+    xsplit.resize(2 * xb.size(), 0);  // the BF16 inputs are exact: a zero second plane
+    std::vector<float> sh(S, S + size_t(rows) * cols / 32);
+    uint16_t *dw = dev(wh), *dx = dev(xsplit);
+    float* ds = dev(sh);
+    float* dy;
+    cudaMalloc(&dy, size_t(T) * rows * 4);
+    std::vector<float> y(size_t(T) * rows);
+    gemm(GemmW{WFmt::BF16, rows, cols, dw, nullptr}, dx, cols, T, dy, rows, nullptr);
+    cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+    report((name + " gemm bf16 T=" + std::to_string(T)).c_str(), rel(ref, y), 1e-5);
+    uint8_t* d8;
+    int8_t* de;
+    cudaMalloc(&d8, size_t(rows) * cols);
+    cudaMalloc(&de, size_t(rows) * cols / 32);
+    to_fp8(dw, ds, d8, de, rows, cols, nullptr);
+    gemm(GemmW{WFmt::FP8, rows, cols, d8, de}, dx, cols, T, dy, rows, nullptr);
+    cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+    report((name + " gemm fp8 T=" + std::to_string(T)).c_str(), rel(ref8, y), 1e-5);
+    cudaFree(dw), cudaFree(dx), cudaFree(ds), cudaFree(dy), cudaFree(d8), cudaFree(de);
+}
+
+// the grouped expert matmuls (up with sqrelu to BF16, then down to each pair's row) against the CPU
+static void test_grouped(const Checkpoint& c, int layer) {
+    static const float lut[16] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6};
+    const int experts[2] = {0, 3}, T = 150;
+    std::vector<std::vector<uint8_t>> rec(2);
+    for (int g = 0; g < 2; ++g) {
+        std::string pre = "layers." + std::to_string(layer) + ".experts." + std::to_string(experts[g]);
+        for (auto [suf, r, cc] : {std::tuple<const char*, int, int>{".w1.weight", FE, LAT / 2},
+                                  {".w1.weight_scale", FE, LAT / 32},
+                                  {".w2.weight", LAT, FE / 2},
+                                  {".w2.weight_scale", LAT, FE / 32}}) {
+            const Tensor& t = c.get(pre + suf, DType::U8, {r, cc});
+            rec[g].insert(rec[g].end(), t.data, t.data + t.bytes);
+        }
+    }
+    auto deq = [&](const uint8_t* codes, const uint8_t* sc, int cols, int r, int k) {
+        uint8_t b = codes[size_t(r) * cols / 2 + k / 2];
+        uint8_t ex = sc[size_t(r) * cols / 32 + k / 32];
+        return lut[k & 1 ? b >> 4 : b & 15] * (ex ? std::ldexp(1.f, int(ex) - 127) : std::ldexp(1.f, -127));
+    };
+    std::vector<uint16_t> lat(size_t(T) * LAT);
+    for (size_t i = 0; i < lat.size(); ++i) lat[i] = to_bf(float(std::sin(0.11 * i + 0.5)));
+    // order positions: expert 0 takes tokens 0, 2, 4, ... (75), expert 3 takes tokens 1, 4, 7, ... (50)
+    std::vector<int> token_of, pair_of;
+    std::vector<int> start{0};
+    for (int t = 0; t < T; t += 2) token_of.push_back(t), pair_of.push_back(t * K);
+    start.push_back(int(token_of.size()));
+    for (int t = 1; t < T; t += 3) token_of.push_back(t), pair_of.push_back(t * K + 1);
+    start.push_back(int(token_of.size()));
+    const int P = int(token_of.size());
+    std::vector<double> yref(size_t(T) * K * LAT, 0.0);
+    for (int g = 0; g < 2; ++g) {
+        const uint8_t* e = rec[g].data();
+        for (int i = start[g]; i < start[g + 1]; ++i) {
+            std::vector<float> h(FE);
+            for (int r = 0; r < FE; ++r) {
+                double a = 0;
+                for (int k = 0; k < LAT; ++k)
+                    a += deq(e, e + W1B, LAT, r, k) * double(bf(lat[size_t(token_of[i]) * LAT + k]));
+                double v = CLAMP * std::tanh(a / CLAMP);
+                h[r] = float(v > 0 ? v * v : 0);
+            }
+            for (int r = 0; r < LAT; ++r) {
+                double a = 0;
+                for (int k = 0; k < FE; ++k) a += deq(e + W1B + S1B, e + W1B + S1B + W2B, FE, r, k) * double(h[k]);
+                yref[size_t(pair_of[i]) * LAT + r] = a;
+            }
+        }
+    }
+    if (perturb) lat[0] = to_bf(bf(lat[0]) + 1.f);
+    lat.resize(2 * lat.size(), 0);
+    uint8_t *r0 = dev(rec[0]), *r1 = dev(rec[1]);
+    std::vector<GemmTile> tiles;
+    for (int g = 0; g < 2; ++g)
+        for (int t0 = start[g]; t0 < start[g + 1]; t0 += 64)
+            tiles.push_back({g ? r1 : r0, t0, std::min(t0 + 64, start[g + 1])});
+    GemmTile* dt = dev(tiles);
+    int *dtok = dev(token_of), *dpair = dev(pair_of);
+    uint16_t* dl = dev(lat);
+    uint16_t* dh;
+    float* dy;
+    cudaMalloc(&dh, size_t(P) * FE * 4);
+    cudaMalloc(&dy, size_t(T) * K * LAT * 4);
+    cudaMemset(dy, 0, size_t(T) * K * LAT * 4);
+    gemm_experts_up(dl, T, dtok, dt, int(tiles.size()), dh, uint64_t(P) * FE, nullptr);
+    gemm_experts_down(dh, uint64_t(P) * FE, dpair, dt, int(tiles.size()), dy, nullptr);
+    std::vector<float> y(size_t(T) * K * LAT);
+    cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+    report(("grouped experts layer " + std::to_string(layer)).c_str(), rel(yref, y), 2e-3);
+    cudaFree(r0), cudaFree(r1), cudaFree(dt), cudaFree(dtok), cudaFree(dpair), cudaFree(dl), cudaFree(dh), cudaFree(dy);
+}
+
 static void test_expert(const Checkpoint& c, int layer, int e) {
     static const float lut[16] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6};
     std::string pre = "layers." + std::to_string(layer) + ".experts." + std::to_string(e);
@@ -161,6 +286,9 @@ int main(int argc, char** argv) {
         test_mv(c, "layers.1.ffn.ffn.w2", E, FD, 1);
         test_expert(c, 5, 0);
         test_expert(c, 41, 311);
+        test_gemm(c, "layers.5.shared_experts.w2", E, SH, 100);
+        test_gemm(c, "layers.12.attention.wq", AQ, E, 70);
+        test_grouped(c, 5);
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "m5test: %s\n", ex.what());
         return 1;

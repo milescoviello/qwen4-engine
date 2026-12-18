@@ -1,6 +1,8 @@
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 
 #include "engine.hpp"
 #include "json.hpp"
@@ -14,8 +16,6 @@ namespace {
 void ck_cuda(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
-
-constexpr int STAGE = 16;  // experts in flight from the checkpoint to the pool
 
 void expect(const Json& j, const char* key, double v) {
     double x = j.at(key).num;
@@ -161,9 +161,8 @@ Engine::~Engine() {
     while (!snaps_.empty()) drop_snap(snaps_.begin());
     for (auto e : stage_ev_) cudaEventDestroy(e);
     if (stage_) cudaFreeHost(stage_);
-    if (emb_h_) cudaFreeHost(emb_h_);
-    if (ids_h_) cudaFreeHost(ids_h_);
-    if (slots_h_) cudaFreeHost(slots_h_);
+    for (void* p : {(void*)emb_h_, (void*)ids_h_, (void*)slots_h_, (void*)tok_h_, (void*)pair_h_, (void*)tiles_h_})
+        if (p) cudaFreeHost(p);
     for (void* p : allocs_) cudaFree(p);
     if (st_) cudaStreamDestroy(st_);
 }
@@ -263,7 +262,8 @@ void Engine::load() {
 }
 
 void Engine::alloc_state() {
-    const int TM = o_.chunk, C = o_.ctx;
+    const int C = o_.ctx;
+    if (o_.mix < o_.chunk || o_.span < o_.mix) throw std::runtime_error("options: chunk <= mix <= span");
     auto f = [&](uint64_t n) { return static_cast<float*>(dalloc(n * 4)); };
     gdp_S_ = f(uint64_t(gdp_.size()) * GH * GK * GV);
     gdp_hist_ = f(uint64_t(gdp_.size()) * 3 * GCONV);
@@ -278,38 +278,56 @@ void Engine::alloc_state() {
         c.iks = f(C);
         cache_.push_back(c);
     }
-    R_ = f(uint64_t(TM) * WR * E);
-    Rin_ = f(uint64_t(TM) * WR * E);
-    xn_ = f(uint64_t(TM) * E);
-    rx_ = f(uint64_t(TM) * E);
-    u_ = f(uint64_t(TM) * E);
-    u2_ = f(uint64_t(TM) * E);
-    proj_ = f(uint64_t(TM) * GPROJ);
-    conv_ = f(uint64_t(TM) * GCONV);
-    og_ = f(uint64_t(TM) * GO);
-    ax_ = f(uint64_t(TM) * AXR);
-    xq_ = f(uint64_t(TM) * E);
-    qi_ = f(uint64_t(TM) * IH * ID);
-    wi_ = f(uint64_t(TM) * IH);
-    ao_ = f(uint64_t(TM) * AQ);
-    rl_ = f(uint64_t(TM) * RX);
-    h_ = f(uint64_t(TM) * K * FE);
-    y_ = f(uint64_t(TM) * K * LAT);
-    wts_ = f(uint64_t(TM) * K);
-    acc_ = f(uint64_t(TM) * LAT);
-    accn_ = f(uint64_t(TM) * LAT);
-    sh_ = f(uint64_t(TM) * SH);
-    ff_ = f(uint64_t(TM) * FD);
-    scores_ = f(uint64_t(TM) * C);
+    const uint64_t S = o_.span, M = o_.mix, TD = o_.chunk;
+    R_ = f(S * WR * E);
+    rx_ = f(S * E);
+    xn_ = f(S * E);
+    u_ = f(S * E);
+    u2_ = f(S * E);
+    sh_ = f(S * SH);
+    rl_ = f(S * RX);
+    acc_ = f(S * LAT);
+    accn_ = f(S * LAT);
+    wts_ = f(S * K);
+    y_ = f(S * K * LAT);
+    xm_ = f(M * E);
+    um_ = f(M * E);
+    proj_ = f(M * GPROJ);
+    conv_ = f(M * GCONV);
+    og_ = f(M * GO);
+    ax_ = f(M * AXR);
+    xq_ = f(M * E);
+    qi_ = f(M * IH * ID);
+    wi_ = f(M * IH);
+    ao_ = f(M * AQ);
+    ff_ = f(M * FD);
+    scores_ = f(uint64_t(SCORE_Q) * C);
+    h_ = f(TD * K * FE);
     logits_ = f(V);
-    sel_ = static_cast<int*>(dalloc(uint64_t(TM) * TOPK * 4));
-    ids_ = static_cast<int*>(dalloc(uint64_t(TM) * K * 4));
+    if (o_.jitter != 0) {
+        std::vector<float> j(E);
+        for (int i = 0; i < E; ++i) j[i] = o_.jitter * float(std::sin(1.7 * i + 0.3));
+        jit_ = f(E);
+        h2d(jit_, j.data(), E * 4);
+    }
+    sel_ = static_cast<int*>(dalloc(M * TOPK * 4));
+    ids_ = static_cast<int*>(dalloc(S * K * 4));
     next_ = static_cast<int*>(dalloc(4));
-    emb_d_ = static_cast<uint16_t*>(dalloc(uint64_t(TM) * E * 2));
-    slots_d_ = static_cast<const uint8_t**>(dalloc(uint64_t(TM) * K * sizeof(void*)));
-    ck_cuda(cudaMallocHost(&emb_h_, uint64_t(TM) * E * 2), "pinned");
-    ck_cuda(cudaMallocHost(&ids_h_, uint64_t(TM) * K * 4), "pinned");
-    ck_cuda(cudaMallocHost(&slots_h_, uint64_t(TM) * K * sizeof(void*)), "pinned");
+    xb_ = static_cast<uint16_t*>(dalloc(std::max(S * SH, M * FD) * 4));
+    latb_ = static_cast<uint16_t*>(dalloc(S * LAT * 4));
+    hb_ = static_cast<uint16_t*>(dalloc(uint64_t(PMAX) * FE * 4));
+    emb_d_ = static_cast<uint16_t*>(dalloc(S * E * 2));
+    slots_d_ = static_cast<const uint8_t**>(dalloc(TD * K * sizeof(void*)));
+    tok_d_ = static_cast<int*>(dalloc(S * K * 4));
+    pair_d_ = static_cast<int*>(dalloc(S * K * 4));
+    const uint64_t maxtiles = S * K / 64 + NE;
+    tiles_d_ = static_cast<GemmTile*>(dalloc(maxtiles * sizeof(GemmTile)));
+    ck_cuda(cudaMallocHost(&emb_h_, S * E * 2), "pinned");
+    ck_cuda(cudaMallocHost(&ids_h_, S * K * 4), "pinned");
+    ck_cuda(cudaMallocHost(&slots_h_, TD * K * sizeof(void*)), "pinned");
+    ck_cuda(cudaMallocHost(&tok_h_, S * K * 4), "pinned");
+    ck_cuda(cudaMallocHost(&pair_h_, S * K * 4), "pinned");
+    ck_cuda(cudaMallocHost(&tiles_h_, maxtiles * sizeof(GemmTile)), "pinned");
     ck_cuda(cudaMallocHost(&stage_, STAGE * SLOT), "pinned");
     stage_ev_.resize(STAGE);
     for (auto& e : stage_ev_) {
@@ -320,7 +338,7 @@ void Engine::alloc_state() {
     ck_cuda(cudaMemGetInfo(&freeb, &total), "cudaMemGetInfo");
     int64_t room = int64_t(freeb) - o_.vram_keep_mib * (1 << 20);
     nslots_ = room > 0 ? int(room / int64_t(SLOT)) : 0;
-    if (nslots_ < TM * K) throw std::runtime_error("not enough VRAM for the routed expert cache");
+    if (nslots_ < NE) throw std::runtime_error("not enough VRAM for the routed expert cache (one layer's 512 experts)");
     pool_ = static_cast<uint8_t*>(dalloc(uint64_t(nslots_) * SLOT));
     slot_of_.assign(moe_.size() * NE, -1);
     owner_.assign(nslots_, -1);
@@ -370,147 +388,6 @@ void Engine::reset() {
     ck_cuda(cudaStreamSynchronize(st_), "reset");
     pos_ = 0;
     while (!snaps_.empty()) drop_snap(snaps_.begin());
-}
-
-void Engine::ensure_experts(int moe_i, int P) {
-    ++call_;
-    const MoeW& m = moe_[moe_i];
-    for (int p = 0; p < P; ++p) {
-        int key = moe_i * NE + ids_h_[p];
-        int s = slot_of_[key];
-        ++stats_.expert_uses;
-        if (s < 0) {
-            s = lru_.front();
-            while (stamp_[s] == call_) {
-                lru_.splice(lru_.end(), lru_, lru_.begin());
-                s = lru_.front();
-            }
-            if (owner_[s] >= 0) slot_of_[owner_[s]] = -1;
-            owner_[s] = key;
-            slot_of_[key] = s;
-            int r = stage_next_++ % STAGE;
-            ck_cuda(cudaEventSynchronize(stage_ev_[r]), "stage");
-            uint8_t* dst = stage_ + uint64_t(r) * SLOT;
-            const uint64_t sz[4] = {W1B, S1B, W2B, S2B};
-            for (int i = 0; i < 4; ++i) std::memcpy(dst, m.src[ids_h_[p]][i], sz[i]), dst += sz[i];
-            ck_cuda(cudaMemcpyAsync(pool_ + uint64_t(s) * SLOT, stage_ + uint64_t(r) * SLOT, SLOT,
-                                    cudaMemcpyHostToDevice, st_),
-                    "expert copy");
-            ck_cuda(cudaEventRecord(stage_ev_[r], st_), "event");
-            ++stats_.expert_loads;
-        }
-        stamp_[s] = call_;
-        lru_.splice(lru_.end(), lru_, lru_pos_[s]);
-        slots_h_[p] = pool_ + uint64_t(s) * SLOT;
-    }
-}
-
-void Engine::mixer_gdp(const Block& b, int T) {
-    const GdpW& g = gdp_[b.gdp];
-    mv(g.proj, xn_, E, proj_, GPROJ, T, st_);
-    gdp_conv(proj_, gdp_hist_ + uint64_t(b.gdp) * 3 * GCONV, g.conv, conv_, T, st_);
-    gdp_step(conv_, proj_, g.a_log, g.dt_bias, gdp_S_ + uint64_t(b.gdp) * GH * GK * GV, ao_, T, st_);
-    gdp_gate_norm(ao_, proj_, g.o_norm, og_, T, st_);
-    mv(g.wo, og_, GO, u_, E, T, st_);
-}
-
-void Engine::mixer_attn(const Block& b, int T) {
-    const AttnW& a = attn_[b.attn];
-    const AttnCache& c = cache_[b.attn];
-    mv(a.x8, xn_, E, ax_, AXR, T, st_);
-    mv(a.xb, xn_, E, ax_ + AQ + AKV, AXR, T, st_);
-    layernorm(xn_, E, a.qn_w, a.qn_b, xq_, E, E, T, IEPS, st_);
-    mv(a.qb, xq_, E, qi_, IH * ID, T, st_);
-    index_query(qi_, ax_, wi_, T, st_);
-    attn_store(ax_, a.kn_w, a.kn_b, c, pos_, T, st_);
-    if (pos_ + T > TOPK) {
-        index_scores(qi_, wi_, c, pos_, T, scores_, o_.ctx, st_);
-        topk(scores_, o_.ctx, pos_, T, sel_, st_);
-    }
-    attn(ax_, c, sel_, pos_, T, ao_, st_);
-    mv(a.wo, ao_, AQ, u_, E, T, st_);
-}
-
-void Engine::moe(const Block& b, int T) {
-    const MoeW& m = moe_[b.moe_i];
-    const BlockW& w = bw_[&b - blocks_.data()];
-    read_rms(Rin_, m.sc_read, m.sc_norm, rx_, T, st_);
-    read_rms(R_, w.ffn_read, w.ffn_norm, xn_, T, st_);
-    mv(m.rx, rx_, E, rl_, RX, T, st_);
-    route(rl_, RX, m.bias, ids_, wts_, T, st_);
-    const int P = T * K;
-    ck_cuda(cudaMemcpyAsync(ids_h_, ids_, P * 4, cudaMemcpyDeviceToHost, st_), "ids");
-    ck_cuda(cudaStreamSynchronize(st_), "route");
-    ensure_experts(b.moe_i, P);
-    ck_cuda(cudaMemcpyAsync(slots_d_, slots_h_, P * sizeof(void*), cudaMemcpyHostToDevice, st_), "slots");
-    expert_up(slots_d_, rl_ + NE, RX, h_, P, st_);
-    expert_down(slots_d_, h_, y_, P, st_);
-    moe_sum(y_, wts_, acc_, T, st_);
-    rms(acc_, LAT, m.lat_norm, accn_, LAT, LAT, 1, T, EPS, st_);
-    mv(m.up, accn_, LAT, u_, E, T, st_);
-    mv(m.sh1, xn_, E, sh_, SH, T, st_);
-    sqrelu(sh_, SH, SH, T, st_);
-    mv(m.sh2, sh_, SH, u2_, E, T, st_);
-    add(u_, E, u2_, E, E, T, st_);
-    write(R_, u_, w.ffn_write, w.ffn_retain, T, st_);
-}
-
-void Engine::dense(const Block& b, int T) {
-    const DenseW& d = dense_[b.dense_i];
-    const BlockW& w = bw_[&b - blocks_.data()];
-    read_rms(R_, w.ffn_read, w.ffn_norm, xn_, T, st_);
-    mv(d.w1, xn_, E, ff_, FD, T, st_);
-    sqrelu(ff_, FD, FD, T, st_);
-    mv(d.w2, ff_, FD, u_, E, T, st_);
-    write(R_, u_, w.ffn_write, w.ffn_retain, T, st_);
-}
-
-void Engine::forward(const int32_t* tokens, int T) {
-    for (int t = 0; t < T; ++t) {
-        if (tokens[t] < 0 || tokens[t] >= V) throw std::runtime_error("token id out of range");
-        std::memcpy(emb_h_ + uint64_t(t) * E, emb_ + uint64_t(tokens[t]) * E, E * 2);
-    }
-    ck_cuda(cudaMemcpyAsync(emb_d_, emb_h_, uint64_t(T) * E * 2, cudaMemcpyHostToDevice, st_), "embed");
-    embed(emb_d_, T, R_, st_);
-    for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-        const Block& b = blocks_[bi];
-        const BlockW& w = bw_[bi];
-        if (b.mixer != Mixer::None) {
-            if (b.moe)
-                ck_cuda(cudaMemcpyAsync(Rin_, R_, uint64_t(T) * WR * E * 4, cudaMemcpyDeviceToDevice, st_), "Rin");
-            read_rms(R_, w.mix_read, w.mix_norm, xn_, T, st_);
-            if (b.mixer == Mixer::Gdp)
-                mixer_gdp(b, T);
-            else
-                mixer_attn(b, T);
-            write(R_, u_, w.mix_write, w.mix_retain, T, st_);
-        }
-        if (b.moe) moe(b, T);
-        if (b.dense) dense(b, T);
-    }
-    read_rms(R_ + uint64_t(T - 1) * WR * E, readout_, final_norm_, xn_, 1, st_);
-    mv(out_, xn_, E, logits_, V, 1, st_);
-    argmax(logits_, V, next_, st_);
-}
-
-int Engine::feed(const int32_t* tokens, int n, float* logits) {
-    if (n <= 0) throw std::runtime_error("feed: no tokens");
-    if (pos_ + n > o_.ctx) throw std::runtime_error("feed: context full");
-    for (auto it = snaps_.begin(); it != snaps_.end();) {
-        auto next = std::next(it);
-        if (it->second.pos > pos_) drop_snap(it);
-        it = next;
-    }
-    for (int i = 0; i < n; i += o_.chunk) {
-        int T = n - i < o_.chunk ? n - i : o_.chunk;
-        forward(tokens + i, T);
-        pos_ += T;
-    }
-    int next = 0;
-    ck_cuda(cudaMemcpyAsync(&next, next_, 4, cudaMemcpyDeviceToHost, st_), "next");
-    if (logits) ck_cuda(cudaMemcpyAsync(logits, logits_, uint64_t(V) * 4, cudaMemcpyDeviceToHost, st_), "logits");
-    ck_cuda(cudaStreamSynchronize(st_), "feed");
-    return next;
 }
 
 }  // namespace m5

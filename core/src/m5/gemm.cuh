@@ -1,0 +1,41 @@
+// gemm.cuh - tensor-core matmuls for prompt reading (see gemm.cu).
+#pragma once
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace m5 {
+
+enum class WFmt : uint8_t { BF16, FP8, MXFP4 };
+enum class Epi : uint8_t { F32, SqReluBF16, F32Rows };
+
+/// A weight matrix [rows][cols]: BF16; FP8 E4M3 codes with the exponent of a power-of-two scale per 32 (s); or an
+/// expert record's MXFP4 codes [rows][cols/2] followed by its E8M0 scales [rows][cols/32].
+struct GemmW {
+    WFmt fmt;
+    int rows, cols;
+    const void* w;
+    const int8_t* s;
+};
+
+/// One block column of a grouped matmul: an expert's record and the tokens [tok0, end) of the order it multiplies
+/// (each tile at most 64 of them).
+struct GemmTile {
+    const void* w;
+    int tok0, end;
+};
+
+/// Activations as two BF16 planes, each [T][cols]: the rounding of each value, then the rest (split_bf16).
+/// Y[t][r] = sum_c W[r][c] X[t][c] for t < T (X split rows of xs, Y fp32 rows of ys)
+void gemm(const GemmW& w, const uint16_t* X, int xs, int T, float* Y, int ys, cudaStream_t st);
+/// H[i] = sqrelu(W1 . lat[token_of[i]]) for each tile's order positions i (W1 of its expert): lat split [T][768], H
+/// split rows of 4096 with planes hplane apart
+void gemm_experts_up(const uint16_t* lat, int T, const int* token_of, const GemmTile* tiles, int ntiles, uint16_t* H,
+                     uint64_t hplane, cudaStream_t st);
+/// Y[pair_of[i]] = W2 . H[i] (fp32 rows of 768), for each tile's order positions i (W2 of its expert)
+void gemm_experts_down(const uint16_t* H, uint64_t hplane, const int* pair_of, const GemmTile* tiles, int ntiles,
+                       float* Y, cudaStream_t st);
+/// T rows of `cols` floats (rows of xs) split into two contiguous BF16 planes
+void split_bf16(const float* x, int xs, uint16_t* y, int cols, int T, cudaStream_t st);
+
+}  // namespace m5
