@@ -42,7 +42,8 @@ int guard(char* err, size_t len, F f) {
 struct q4_engine {
     std::unique_ptr<m5::Engine> e;
     bool profile = false;  // M5_PROFILE: each prompt read's time by kind of block, and decoding's, to stderr
-    int drafts = 0;        // M5_DRAFT: drafts a decode round makes with the MTP block (0: none)
+    int drafts = 0;        // M5_DRAFT: the most drafts a decode round makes with the MTP block (0: none)
+    float draft_p = 0.5f;  // M5_DRAFT_P: the drafter's probability a draft needs to be verified
     std::vector<float> vlog;
     uint64_t drafted_tokens = 0, kept_tokens = 0;
     // decoding since the last report (M5_PROFILE): tokens, time, and the counters at its start
@@ -94,14 +95,25 @@ struct q4_engine {
     }
     // the token drawn from the logits of the last token read
     int32_t draw(const q4_sampling& s) { return q4::draw(dist(logits.data(), s), rng); }
-    // a round with drafts: the MTP block's most likely tokens after the pending one, read with it in one pass; each
-    // kept with the model's own probability of it (else the token drawn in its place ends the round), and after all of
-    // them one drawn: out gets the kept drafts and the new pending token, their count returned (as without drafts in
-    // distribution)
+    // a round with drafts: the MTP block's most likely tokens after the pending one, up to `drafts` of them while
+    // each is likely enough under the drafter (draft_p), read with it in one pass; each kept with the model's own
+    // probability of it (else the token drawn in its place ends the round), and after all of them one drawn: out gets
+    // the kept drafts and the new pending token, their count returned (as without drafts in distribution). No draft
+    // likely enough: a plain step
     int drafted(const q4_sampling& s, int32_t* out) {
         int32_t t[m5::Engine::VMAX] = {pending};
-        for (int i = 0; i < drafts; ++i) t[i + 1] = e->draft(t[i], i);
-        const int T = drafts + 1;
+        int n = 0;
+        for (float p = 1.f; n < drafts; ++n) {
+            const int32_t d = e->draft(t[n], n, &p);
+            if (p < draft_p) break;
+            t[n + 1] = d;
+        }
+        if (n == 0) {
+            e->feed(&pending, 1, logits.data());
+            out[0] = draw(s);
+            return 1;
+        }
+        const int T = n + 1;
         vlog.resize(size_t(T) * m5::geo::V);
         e->verify(t, T, vlog.data());
         int kept = 1, i = 0;
@@ -113,7 +125,7 @@ struct q4_engine {
         if (next < 0) next = q4::draw(dist(vlog.data() + size_t(T - 1) * m5::geo::V, s), rng);
         e->accept(kept);
         out[kept - 1] = next;
-        drafted_tokens += drafts, kept_tokens += kept - 1;
+        drafted_tokens += n, kept_tokens += kept - 1;
         return kept;
     }
 };
@@ -140,6 +152,8 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         E->ctx = o->max_ctx;
         // M5_DRAFT=N (1 to 3): N drafts a decode round from the MTP block, verified in one pass
         if (const char* d = std::getenv("M5_DRAFT")) E->drafts = std::clamp(std::atoi(d), 0, m5::Engine::VMAX - 1);
+        // M5_DRAFT_P: the drafter's probability a draft needs to be verified (lower ones end the round's drafts)
+        if (const char* d = std::getenv("M5_DRAFT_P")) E->draft_p = float(std::atof(d));
         mo.mtp = E->drafts > 0;  // the block and its buffers only when it drafts (its VRAM is the expert cache's else)
         E->profile = mo.profile;
         E->span = mo.span;

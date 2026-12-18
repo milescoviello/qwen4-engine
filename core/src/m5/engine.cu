@@ -435,6 +435,7 @@ void Engine::alloc_state() {
     sel_ = static_cast<int*>(dalloc(M * TOPK * 4));
     ids_ = static_cast<int*>(dalloc(S * K * 4));
     next_ = static_cast<int*>(dalloc(4));
+    next_p_ = f(1);
     pos_d_ = static_cast<int*>(dalloc(8));
     ck_cuda(cudaMallocHost(&pos_h_, 4), "pinned");
     xb_ = static_cast<uint16_t*>(dalloc(std::max(S * SH, M * FD) * 4));

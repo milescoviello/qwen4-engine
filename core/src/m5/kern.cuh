@@ -96,5 +96,7 @@ void to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t rows, int cols, cuda
 void to_q4(const uint16_t* w, uint8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st);
 /// index of the largest of n values (the lowest index on ties)
 void argmax(const float* x, int n, int* out, cudaStream_t st);
+/// argmax, and the probability softmax gives that index (p, device)
+void top_prob(const float* x, int n, int* out, float* p, cudaStream_t st);
 
 }  // namespace m5

@@ -97,7 +97,7 @@ public:
     static constexpr int VMAX = 4;  // tokens a verification reads: the pending one and up to 3 drafts
     /// a draft: the MTP block's most likely token after `tok` (step 0: tok is the pending token, at the position the
     /// session is at; step i: tok is draft i - 1)
-    int draft(int32_t tok, int step);
+    int draft(int32_t tok, int step, float* p = nullptr);  // p: the draft's probability under the drafter
     /// a verification: tokens [pending, drafts...] (2 to VMAX) read in one pass; each one's next-token logits to
     /// logits (host, T rows of V); then accept(k): the first k of them stay read (the rest as if never read)
     void verify(const int32_t* tokens, int T, float* logits);
@@ -241,6 +241,7 @@ private:
     float* jit_ = nullptr;
     float *xm_, *um_, *proj_, *conv_, *og_, *ax_, *xq_, *qi_, *wi_, *ao_, *ff_, *scores_, *h_, *logits_;
     int *sel_, *ids_, *next_, *tok_d_, *pair_d_;
+    float* next_p_ = nullptr;  // a draft's probability under the drafter
     uint16_t *xb_, *latb_, *hb_, *emb_d_, *emb_h_ = nullptr;
     uint16_t* wide_ = nullptr;  // a 12.5-bit matrix back in BF16, for a prompt's matmul
     uint64_t wide_bytes_ = 0;   // the largest 12.5-bit matrix in BF16

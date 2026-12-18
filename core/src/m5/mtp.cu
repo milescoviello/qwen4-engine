@@ -78,17 +78,20 @@ void Engine::mtp_after(int T) {
     mtp_wait_ = pos_ + T - 1;
 }
 
-int Engine::draft(int32_t tok, int step) {
+int Engine::draft(int32_t tok, int step, float* p) {
     if (!drafting_ || mtp_wait_ != pos_ - 1 || step < 0 || step + 1 >= VMAX)
         throw std::runtime_error("draft: no draft to make here (drafting off, or no hidden waiting)");
     if (tok < 0 || tok >= V) throw std::runtime_error("draft: token id out of range");
     std::memcpy(emb_h_, emb_ + uint64_t(tok) * E, E * 2);
     ck(cudaMemcpyAsync(emb_d_, emb_h_, E * 2, cudaMemcpyHostToDevice, st_), "embed");
     mtp_draft(emb_d_, step == 0 ? mtp_h_ : mtp_o_, pos_ - 1 + step, mtp_o_, mtp_logits_);
-    argmax(mtp_logits_, V, next_, st_);
+    top_prob(mtp_logits_, V, next_, next_p_, st_);
     int top = -1;
+    float prob = 0.f;
     ck(cudaMemcpyAsync(&top, next_, 4, cudaMemcpyDeviceToHost, st_), "draft");
+    ck(cudaMemcpyAsync(&prob, next_p_, 4, cudaMemcpyDeviceToHost, st_), "draft");
     ck(cudaStreamSynchronize(st_), "draft");
+    if (p) *p = prob;
     return top;
 }
 
