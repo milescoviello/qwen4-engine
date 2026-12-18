@@ -5,17 +5,17 @@ rules as written, never from what you remember of them, and never drop one.** Wr
 commits, issues, PRs) as if it is public: no personal names, home paths, private hosts, tokens or local setup details.
 Paths and machine settings come from environment variables or arguments.
 
-Decode engine for local models on the RTX 5090 Laptop GPU (sm_120, 24 GB, 862 GB/s measured). Current focus: Mistral
-5 Nano (an uncensored checkpoint, safetensors; `core/src/m5/`, #245) in one session, served to Claude Code: the best
-quality possible, 200 tok/s decode and 10,000 tok/s prompt reading, a 1M window whose cache grows as it is used. The
-Qwen4-35B-A3B engine (an uncensored fine-tune, IQ4_NL or IQ4_XS GGUF, up to four sessions a step) is paused; its goals
-stay below. Its plan and byte budget: [DESIGN.md](DESIGN.md).
+Decode engine for local models on the RTX 5090 Laptop GPU (sm_120, 24 GB, 862 GB/s measured). Current focus: the
+Qwen4-35B-A3B engine (an uncensored fine-tune, IQ4_NL or IQ4_XS GGUF, up to four sessions a step), the model served to
+Claude Code, and its caching first: a conversation, a restart or a new conversation that starts like an earlier one is
+not read again. Its plan and byte budget: [DESIGN.md](DESIGN.md). Mistral 5 Nano (an uncensored checkpoint,
+safetensors; `core/src/m5/`, #245) is paused, its work kept; its goals stay below.
 
 ## The owner's requirements (hard rules)
 
 These come from the owner and override any other rule or measurement here. A change that breaks one is not merged.
 
-- Mistral 5 Nano (current focus): the best quality possible; 200 tok/s decode, counted as tokens a second in real
+- Mistral 5 Nano (paused): the best quality possible; 200 tok/s decode, counted as tokens a second in real
   interactive agent sessions (drafted tokens included); 10,000 tok/s prompt reading; one session, a 1M window whose
   cache grows as it is used (taking room from the expert cache). Prompt math stays as exact as today: no
   lower-precision activations. No lower-precision weights serve, whatever a benchmark shows: the weights stay at their
@@ -23,8 +23,8 @@ These come from the owner and override any other rule or measurement here. A cha
   distribution, is not held behind the hard benchmark: the fastest measured number of drafts serves.
 - Real use is long interactive Claude Code sessions (many turns, tool calls, a growing context, compaction): real-use
   checks replay or drive those, not one-shot prompts.
-- Qwen4 (paused): 600 tok/s in one session with a 1M window, at full quality and deep context; 1000 tok/s in all for
-  four sessions of at least 262k each.
+- Qwen4 (current focus): 600 tok/s in one session with a 1M window, at full quality and deep context; 1000 tok/s in all
+  for four sessions of at least 262k each; 20,000 tok/s cold prompt reading.
 - Performance is useful work per second. A reply that loops, runs on to max_tokens, or makes the engine read a
   conversation again counts against speed; a change that is faster but loops more or answers worse is not faster.
   Speed reports include the loop rate, the replies cut at max_tokens and the time spent reading context again.
