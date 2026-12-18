@@ -523,6 +523,7 @@ impl Sched {
     }
     // session j's conversation (PARK_MIN tokens or more, with checkpoints) to a file before it is written over
     fn park_session(&mut self, j: usize) {
+        self.pin_start(j);
         let s = &self.s[j];
         let Some(store) = self.park.as_mut() else { return };
         if s.history.len() < PARK_MIN || s.ckpts.is_empty() || s.job.is_some() {
@@ -548,6 +549,34 @@ impl Sched {
             ),
             Err(e) => {
                 eprintln!("q4serve: parking session {j}: {e}");
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    // session j's start (its tools and system prompt, to the checkpoint where its conversation begins) to the pinned file,
+    // unless that start is pinned already: a new conversation that starts the same way reads only its own messages
+    fn pin_start(&mut self, j: usize) {
+        let s = &self.s[j];
+        if s.job.is_some() {
+            return;
+        }
+        let Some(&(at, id)) = s.ckpts.iter().find(|c| c.1 >= MARK && c.0 == s.body) else {
+            return;
+        };
+        let start = s.history[..at].to_vec();
+        let Some(store) = self.park.as_mut() else { return };
+        if at < SHARE_MIN || store.pinned() == Some(&start[..]) || !store.room(park_bytes(at, 1)) {
+            return;
+        }
+        let path = store.pin_path();
+        let r = self
+            .e
+            .park(j, &[id], &path)
+            .and_then(|_| store.pin(path.clone(), vec![at], vec![id], start));
+        match r {
+            Ok(()) => eprintln!("q4serve: the start of session {j}'s conversation ({at} tokens) pinned"),
+            Err(e) => {
+                eprintln!("q4serve: pinning session {j}'s start: {e}");
                 let _ = std::fs::remove_file(&path);
             }
         }
