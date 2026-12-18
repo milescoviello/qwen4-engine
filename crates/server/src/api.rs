@@ -34,16 +34,15 @@ fn text_of(v: &Value) -> String {
     }
 }
 
-/// effort: output_config.effort (Claude Code sends low, medium, high or max), off when thinking is disabled; the
-/// template takes off, low, high and xhigh
+/// effort: output_config.effort (Claude Code sends low, medium, high or max); off when thinking is disabled, or left out
+/// by a client that states an effort (Claude Code's side requests, such as the session title); the template takes off,
+/// low, high and xhigh
 fn effort(body: &Value) -> Effort {
-    if body["thinking"]["type"] == "disabled" {
+    let stated = body["output_config"]["effort"].as_str();
+    if body["thinking"]["type"] == "disabled" || (stated.is_some() && body["thinking"].is_null()) {
         return Effort::Off;
     }
-    match body["output_config"]["effort"]
-        .as_str()
-        .or_else(|| body["reasoning_effort"].as_str())
-    {
+    match stated.or_else(|| body["reasoning_effort"].as_str()) {
         Some("low") => Effort::Low,
         Some("max") | Some("xhigh") => Effort::XHigh,
         Some("off") | Some("none") => Effort::Off,
@@ -140,4 +139,34 @@ pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
         stream: body["stream"].as_bool().unwrap_or(false),
         model: body["model"].as_str().unwrap_or("").to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn effort_follows_the_client() {
+        // Claude Code's turns ask for thinking; its title request states an effort but no thinking
+        assert_eq!(
+            effort(&json!({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}})),
+            Effort::High
+        );
+        assert_eq!(
+            effort(&json!({"output_config": {"effort": "high", "format": {}}})),
+            Effort::Off
+        );
+        assert_eq!(
+            effort(&json!({"thinking": {"type": "disabled"}, "output_config": {"effort": "max"}})),
+            Effort::Off
+        );
+        // a client that says nothing gets the default; reasoning_effort alone keeps its level
+        assert_eq!(effort(&json!({})), Effort::High);
+        assert_eq!(effort(&json!({"reasoning_effort": "low"})), Effort::Low);
+        assert_eq!(
+            effort(&json!({"thinking": {"type": "enabled"}, "output_config": {"effort": "max"}})),
+            Effort::XHigh
+        );
+    }
 }
