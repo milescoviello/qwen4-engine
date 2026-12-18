@@ -11,7 +11,9 @@
 //! (where the last prompt's reply opens, so the same prompt again, or a new message after a reply cut off, reads only
 //! what follows; where that prompt's last message and the one before it start, so a request that changes them, as a
 //! client does to mark a reply it interrupted, reads only those messages again; and the end of its last reply) and
-//! marks where a prompt's second and third messages start (after the tools, after the system prompt).
+//! marks where a prompt's second and third messages start (after the tools, after the system prompt), and, in a
+//! conversation's first prompt, where it parts from the most alike of the last conversations' first prompts (past the
+//! client's context, before the user's words). A conversation's start (its marks) is pinned to a file when it parks.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
@@ -159,6 +161,12 @@ pub struct Stats {
 // faster than a copy)
 const MARK: i32 = 5;
 const SHARE_MIN: usize = 2048;
+// a conversation's first prompt keeps a checkpoint where it parts from the most alike of the last STARTS first prompts
+// (the client's context before the user's words), LEARN_MIN tokens or more past its system prompt; BACK tokens short
+// of there, so a third prompt that splits its next word differently still has it
+const STARTS: usize = 8;
+const LEARN_MIN: usize = 1024;
+const BACK: usize = 2;
 // a conversation of this many tokens or more is parked to a file rather than lost (reading it back takes a second or
 // two, reading it again from the prompt minutes); one parked costs a sixteenth of its tokens when a job writes over it
 const PARK_MIN: usize = 8192;
@@ -252,6 +260,27 @@ fn body(prompt: &[i32], marks: &[usize]) -> usize {
     }
 }
 
+// a conversation's first prompt: one message after its body, then the reply's opening (at `opens`)
+fn first_prompt(prompt: &[i32], body: usize, opens: usize, open: i32) -> bool {
+    body > 0 && prompt[body..opens].iter().filter(|&&t| t == open).count() <= 1
+}
+
+// a conversation's first prompt with a system prompt of SHARE_MIN tokens or more (its tools and instructions): one
+// learned_mark compares later ones with; a side request (a short system prompt, no tools: a session title) is not
+fn conversation_start(prompt: &[i32], body: usize, opens: usize, open: i32) -> bool {
+    body >= SHARE_MIN && first_prompt(prompt, body, opens, open)
+}
+
+// where a conversation's first prompt parts from the most alike of `starts`, BACK tokens short: a checkpoint there
+// lets the next conversation read only its own words
+fn learned_mark(prompt: &[i32], body: usize, opens: usize, open: i32, starts: &[Vec<i32>]) -> Option<usize> {
+    if !first_prompt(prompt, body, opens, open) {
+        return None;
+    }
+    let at = starts.iter().map(|s| common(prompt, s)).max()?.saturating_sub(BACK);
+    (at >= body + LEARN_MIN && at < opens).then_some(at)
+}
+
 struct Sched {
     e: Engine,
     feed: usize, // prompt tokens a session reads between two rounds (the engine's prompt chunk)
@@ -270,6 +299,7 @@ struct Sched {
     hot: Vec<bool>,
     hot_for: Duration,
     park: Option<Store>,
+    starts: Vec<Vec<i32>>, // the last conversations' first prompts, newest first (learned_mark)
     // the system RAM the sessions leave available, and a cell's pinned host bytes (Sched::budget)
     ram_free: u64,
     cell: u64,
@@ -553,26 +583,29 @@ impl Sched {
             }
         }
     }
-    // session j's start (its tools and system prompt, to the checkpoint where its conversation begins) to the pinned file,
-    // unless that start is pinned already: a new conversation that starts the same way reads only its own messages
+    // session j's start (its tools, its system prompt and the client's context its first prompt shared with recent
+    // ones: its mark checkpoints, one where its conversation begins) to the pinned file, unless a pinned start covers
+    // it: a new conversation that starts the same way reads only its own words
     fn pin_start(&mut self, j: usize) {
         let s = &self.s[j];
-        if s.job.is_some() {
+        if s.job.is_some() || !s.ckpts.iter().any(|c| c.1 >= MARK && c.0 == s.body) {
             return;
         }
-        let Some(&(at, id)) = s.ckpts.iter().find(|c| c.1 >= MARK && c.0 == s.body) else {
-            return;
-        };
-        let start = s.history[..at].to_vec();
+        let mut pins: Vec<(usize, i32)> = s.ckpts.iter().copied().filter(|c| c.1 >= MARK).collect();
+        pins.sort_unstable();
+        let at = pins.last().map_or(0, |c| c.0);
+        let (start, body) = (s.history[..at].to_vec(), s.body);
         let Some(store) = self.park.as_mut() else { return };
-        if at < SHARE_MIN || store.pinned() == Some(&start[..]) || !store.room(park_bytes(at, 1)) {
+        let covered = store.covers(&start);
+        if at < SHARE_MIN || covered || !store.room(park_bytes(at, pins.len())) {
             return;
         }
-        let path = store.pin_path();
+        let (stops, ids): (Vec<usize>, Vec<i32>) = pins.into_iter().unzip();
+        let path = store.pin_path(&start, body);
         let r = self
             .e
-            .park(j, &[id], &path)
-            .and_then(|_| store.pin(path.clone(), vec![at], vec![id], start));
+            .park(j, &ids, &path)
+            .and_then(|_| store.pin(path.clone(), stops, ids, start));
         match r {
             Ok(()) => eprintln!("q4serve: the start of session {j}'s conversation ({at} tokens) pinned"),
             Err(e) => {
@@ -691,15 +724,28 @@ impl Sched {
                     again,
                     evicted,
                 });
-                let marks = marks(&job.prompt, self.t.open);
+                let mut marks = marks(&job.prompt, self.t.open);
                 let opens = (1..n).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(n - 1);
+                let body_at = body(&job.prompt, &marks);
                 let lasts = (1..opens).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(0);
                 let prevs = (1..lasts).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(0);
                 let ends = (lasts..opens)
                     .rev()
                     .find(|&k| job.prompt[k] == self.t.eos)
                     .unwrap_or(lasts);
-                (s.client, s.body, s.back, s.tool) = (job.client.clone(), body(&job.prompt, &marks), false, false);
+                (s.client, s.body, s.back, s.tool) = (job.client.clone(), body_at, false, false);
+                let learned = learned_mark(&job.prompt, body_at, opens, self.t.open, &self.starts);
+                if conversation_start(&job.prompt, body_at, opens, self.t.open) {
+                    self.starts.retain(|x| x[..] != job.prompt[..opens]);
+                    self.starts.insert(0, job.prompt[..opens].to_vec());
+                    self.starts.truncate(STARTS);
+                }
+                if let Some(at) = learned.filter(|&at| at > pos && !marks.contains(&at)) {
+                    eprintln!("q4serve: session {i}: a checkpoint at {at}, where recent conversations part");
+                    marks.push(at);
+                    marks.sort_unstable();
+                }
+                let s = &mut self.s[i];
                 s.job = Some(Active {
                     job,
                     marks,
@@ -975,6 +1021,7 @@ pub fn run(
         hot: vec![false; n],
         hot_for,
         park,
+        starts: Vec::new(),
         ram_free,
         cell,
     };
@@ -1174,7 +1221,7 @@ fn chunk_end(fed: usize, feed: usize, n: usize, marks: [usize; 4]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{align, chunk_end, ram_budget, Turns};
+    use super::{align, body, chunk_end, conversation_start, learned_mark, marks, ram_budget, Turns, BACK};
     use std::time::Duration;
 
     // while a session writes, a prompt chunk is followed by rounds for its share of the time; with none writing,
@@ -1239,5 +1286,54 @@ mod tests {
         assert_eq!(chunk_end(4999, 512, 5000, [100, 200, 4000, 4990]), 5000);
         assert_eq!(chunk_end(21, 8192, 233_884, [0, 0, 21, 21]), 8213);
         assert_eq!(chunk_end(229_397, 8192, 233_884, [0, 0, 21, 21]), 233_883);
+    }
+
+    // a first prompt: tools, a system prompt, then the user's message (the client's context, then the words) and the
+    // reply's opening; 1 opens a message, 9 / 8 / 7 the roles
+    fn first(context: usize, words: &[i32]) -> Vec<i32> {
+        let mut p = vec![1, 9];
+        p.extend(vec![20; 3000]);
+        p.extend([1, 9]);
+        p.extend(vec![21; 500]);
+        p.extend([1, 8]);
+        p.extend(vec![22; context]);
+        p.extend(words);
+        p.extend([1, 7]);
+        p
+    }
+
+    fn mark_of(p: &[i32], starts: &[Vec<i32>]) -> Option<usize> {
+        let opens = (1..p.len()).rev().find(|&k| p[k] == 1).unwrap();
+        learned_mark(p, body(p, &marks(p, 1)), opens, 1, starts)
+    }
+
+    #[test]
+    fn a_first_prompt_learns_where_conversations_part() {
+        let (a, b) = (first(4000, &[30, 31]), first(4000, &[40, 41, 42]));
+        assert_eq!(body(&b, &marks(&b, 1)), 3504);
+        assert_eq!(
+            mark_of(&b, std::slice::from_ref(&a)),
+            Some(3504 + 2 + 4000 - BACK),
+            "short of the user's words"
+        );
+        assert_eq!(mark_of(&b, &[]), None, "nothing to learn from");
+        let (c, d) = (first(500, &[30]), first(500, &[40]));
+        assert_eq!(mark_of(&d, &[c]), None, "too little past the system prompt");
+        let mut later = b.clone();
+        later.extend([50, 51, 1, 8, 52, 1, 7]);
+        assert_eq!(
+            mark_of(&later, std::slice::from_ref(&a)),
+            None,
+            "not a conversation's first prompt"
+        );
+        let starts = |p: &[i32]| {
+            let opens = (1..p.len()).rev().find(|&k| p[k] == 1).unwrap();
+            conversation_start(p, body(p, &marks(p, 1)), opens, 1)
+        };
+        let side = vec![1, 9, 21, 21, 1, 8, 30, 31, 1, 7];
+        assert!(
+            starts(&a) && !starts(&later) && !starts(&side),
+            "a start; a later prompt; a side request"
+        );
     }
 }
