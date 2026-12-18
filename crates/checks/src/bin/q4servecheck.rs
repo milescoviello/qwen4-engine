@@ -11,7 +11,9 @@
 //! the total; past the hot window only the session in use keeps VRAM. Then two sessions of 16384 cells: a third long
 //! conversation parks one of the first two to a file, which its next turn reads back, and after a stop a new server
 //! reads a conversation back from its file. Then one session: a client's side request after its turn ended parks the
-//! conversation, whose next turn comes back from its file.
+//! conversation, whose next turn comes back from its file; and two new conversations whose first message starts with
+//! the same long context leave a checkpoint where they part, pinned at a stop, so a third after the restart reads only
+//! its own words.
 //!   q4servecheck Q4SERVE   (with Q4_MODEL, Q4_DF2 and Q4_DF2_VOCAB set)
 
 use std::io::{BufRead, BufReader};
@@ -689,6 +691,40 @@ fn run_side(binary: &str, env: &[(&str, &str)]) {
     srv.stop();
 }
 
+// three clients' first messages: the same long context (a client's files and memory), then words of their own
+fn run_learned(binary: &str, env: &[(&str, &str)]) {
+    let first = |who: &str, words: &str| {
+        let mut r = greedy(&format!("{}{words}", "lantern ".repeat(9000)), 16);
+        r["system"] = json!("You are an agent.");
+        r["metadata"] = json!({"user_id": who});
+        r
+    };
+    let mut srv = Server::start(binary, env);
+    for (who, words) in [("g", "Name a color."), ("h", "Name a fruit.")] {
+        let (st, a) = srv.post("/v1/messages", &first(who, words));
+        check(&format!("client {who}'s first message"), st == 200, || a.to_string());
+    }
+    let logged = |srv: &Server, what: &str| srv.log.lock().unwrap().iter().any(|l| l.contains(what));
+    check(
+        "the second conversation keeps a checkpoint where the two part",
+        logged(&srv, "where recent conversations part"),
+        || srv.log.lock().unwrap().join("\n"),
+    );
+    srv.term();
+    check("at the stop, that start is pinned", logged(&srv, "pinned"), || {
+        srv.log.lock().unwrap().join("\n")
+    });
+    let mut srv = Server::start(binary, env);
+    let (st, a) = srv.post("/v1/messages", &first("i", "Name a tree."));
+    let cached = a["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "after the restart, a third conversation reads only its own words",
+        st == 200 && cached + 32 >= read(&a),
+        || a["usage"].to_string(),
+    );
+    srv.stop();
+}
+
 // a free-disk floor the disk cannot keep: a third long conversation parks nothing, and the log says why
 fn run_park_floor(binary: &str, env: &[(&str, &str)]) {
     let mut srv = Server::start(binary, env);
@@ -754,6 +790,16 @@ fn main() {
     );
     let _ = std::fs::remove_dir_all(park);
     run_side(
+        &binary,
+        &[
+            ("Q4_SESSIONS", "1"),
+            ("Q4_CTX", "16384"),
+            ("Q4_PARK", park),
+            ("Q4_PARK_FREE_GB", "0"),
+        ],
+    );
+    let _ = std::fs::remove_dir_all(park);
+    run_learned(
         &binary,
         &[
             ("Q4_SESSIONS", "1"),
