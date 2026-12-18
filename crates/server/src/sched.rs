@@ -588,14 +588,14 @@ impl Sched {
         let mut pins: Vec<(usize, i32)> = s.ckpts.iter().copied().filter(|c| c.1 >= MARK).collect();
         pins.sort_unstable();
         let at = pins.last().map_or(0, |c| c.0);
-        let start = s.history[..at].to_vec();
+        let (start, body) = (s.history[..at].to_vec(), s.body);
         let Some(store) = self.park.as_mut() else { return };
-        let covered = store.pinned().is_some_and(|p| p.starts_with(&start));
+        let covered = store.covers(&start);
         if at < SHARE_MIN || covered || !store.room(park_bytes(at, pins.len())) {
             return;
         }
         let (stops, ids): (Vec<usize>, Vec<i32>) = pins.into_iter().unzip();
-        let path = store.pin_path();
+        let path = store.pin_path(&start, body);
         let r = self
             .e
             .park(j, &ids, &path)
