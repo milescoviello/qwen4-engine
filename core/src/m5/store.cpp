@@ -49,7 +49,7 @@ int Store::Lru::pick(uint64_t step, const std::vector<int>& busy, Score score) c
     int64_t bs = INT64_MAX;
     for (auto it = order.begin(); it != order.end() && seen < 32; ++it) {
         int s = *it;
-        if (stamp[s] == step || busy[s]) continue;
+        if (stamp[s] == step || busy[s] != 0) continue;
         if (owner[s] < 0) return s;
         ++seen;
         int64_t v = score(owner[s]);
@@ -269,6 +269,29 @@ void CUDART_CB Store::demoted(void* p) {
     }
     st->done_.notify_all();
     delete a;
+}
+
+void Store::keep_ram(int64_t keep_mib) {
+    while (chunks_.size() > 1) {
+        int64_t avail = mem_available_mib();
+        if (avail < 0 || avail >= keep_mib) return;
+        size_t c = chunks_.size() - 1;
+        int r0 = int(c) * per_chunk_, r1 = std::min(nram_, r0 + per_chunk_);
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            for (int r = r0; r < r1; ++r)
+                if (rbusy_[r] > 0) return;                 // a read or upload still uses it: next time
+            for (int r = r0; r < r1; ++r) rbusy_[r] = -1;  // never picked again
+        }
+        for (int r = r0; r < r1; ++r) {
+            ck(cudaEventSynchronize(rev_[r]), "RAM slot");
+            if (rlru_.owner[r] >= 0) ram_of_[rlru_.owner[r]] = -1;
+            rlru_.owner[r] = -1;
+        }
+        cudaFreeHost(chunks_[c]);
+        chunks_.pop_back();
+        stats_.ram_given_back += r1 - r0;
+    }
 }
 
 void Store::fence(cudaStream_t st) {

@@ -155,6 +155,7 @@ private:
     uint8_t* pool_ = nullptr;
     std::unique_ptr<Store> store_;
     std::vector<uint32_t> uses_;  // tokens routed to each expert
+    double ram_checked_ = 0;      // when the RAM floor was last checked
     std::unique_ptr<CpuExperts> cpu_;
     float *lat_h_ = nullptr, *ycpu_h_ = nullptr;  // pinned: routed latents, the CPU's expert outputs
     cudaEvent_t routed_ = nullptr;                // a decode-sized step's routing is on the host side

@@ -26,7 +26,7 @@ struct Part {
 };
 
 struct StoreStats {
-    uint64_t vram_hits = 0, ram_hits = 0, disk_reads = 0, uploads = 0, demotions = 0;
+    uint64_t vram_hits = 0, ram_hits = 0, disk_reads = 0, uploads = 0, demotions = 0, ram_given_back = 0;
 };
 
 class Store {
@@ -55,6 +55,9 @@ public:
     const uint8_t* bank(int key);
     /// st waits for the uploads queued so far
     void fence(cudaStream_t st);
+    /// while the system has less than keep_mib of RAM available, gives back pinned RAM a GiB chunk at a time (its
+    /// experts dropped from RAM); between steps
+    void keep_ram(int64_t keep_mib);
     /// every read and upload started so far queued, then st waits for the uploads
     void wait(cudaStream_t st);
     int resident_slots() const { return nres_; }

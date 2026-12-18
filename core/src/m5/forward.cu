@@ -279,6 +279,9 @@ void Engine::forward(const int32_t* tokens, int T) {
 
 int Engine::feed(const int32_t* tokens, int n, float* logits) {
     if (n <= 0) throw std::runtime_error("feed: no tokens");
+    // the system's RAM floor holds whatever else grows: pinned expert RAM given back when it does not
+    double t = now_s();
+    if (t - ram_checked_ > 1.0) store_->keep_ram(o_.ram_keep_mib), ram_checked_ = t;
     if (pos_ + n > o_.ctx) throw std::runtime_error("feed: context full");
     for (auto it = snaps_.begin(); it != snaps_.end();) {
         auto next = std::next(it);
