@@ -462,6 +462,9 @@ void Engine::alloc_state() {
     store_ = std::make_unique<Store>(int(src.size()), std::move(src), pool_, slots - NE, NE, ram, o_.ram_keep_mib,
                                      LOAD_THREADS, uses_.data());
     preload();
+    std::fprintf(stderr,
+                 "m5: %d experts resident in VRAM, %d in pinned RAM, the attention caches mapped for %d positions\n",
+                 store_->resident_slots(), store_->ram_slots(), kv_cap_);
     reset();
 }
 
