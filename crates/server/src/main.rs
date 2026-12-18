@@ -12,7 +12,7 @@
 //! space parking leaves free, 20 GB),
 //! Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
 //! (VRAM left free once loaded, by fewer VRAM cells if needed: the desktop needs room to wake its screens; 500),
-//! Q4_MODEL_NAME, Q4_HOST (the address it listens on, 127.0.0.1; 0.0.0.0 for every interface the firewall lets
+//! Q4_TOP_K, Q4_TOP_P and Q4_MIN_P (the sampling of a request that does not set it: 20, 0.95, 0), Q4_MODEL_NAME, Q4_HOST (the address it listens on, 127.0.0.1; 0.0.0.0 for every interface the firewall lets
 //! through), Q4_CHATS (the panel's chats). The control panel is at /. Logs carry token counts only, never message text.
 //! `q4serve render` reads one request (JSON) on stdin and prints the prompt's token ids as the server would read
 //! them, comma-separated (only Q4_MODEL is needed): the drafter's training prompts come from it.
@@ -56,6 +56,7 @@ struct App {
     log: panel::Log,
     t0: Instant,
     replies: Mutex<replies::Replies>, // Mistral 5: the replies written, for prompts that send them back rewritten
+    sampling: (i32, f32, f32),        // top_k, top_p and min_p for a request that does not set them
 }
 
 // the vocabulary's filler tokens ("Hmm", " hmm": an h and two or more m's) for the loop guard's cap on filler spirals
@@ -166,6 +167,16 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &e),
     };
+    let unset = |k: &str| body.get(k).is_none_or(Value::is_null);
+    if unset("top_k") {
+        req.sampling.top_k = a.sampling.0;
+    }
+    if unset("top_p") {
+        req.sampling.top_p = a.sampling.1;
+    }
+    if unset("min_p") {
+        req.sampling.min_p = a.sampling.2;
+    }
     if a.tok.family == Family::Mistral5 {
         a.replies.lock().unwrap().apply(&mut req.messages);
     }
@@ -530,6 +541,11 @@ async fn main() {
         log: panel::Log::default(),
         t0: Instant::now(),
         replies: Mutex::new(replies::Replies::default()),
+        sampling: (
+            env("Q4_TOP_K", "20").parse::<i32>().unwrap_or(20).clamp(1, 32),
+            env("Q4_TOP_P", "0.95").parse::<f32>().unwrap_or(0.95).clamp(0.01, 1.0),
+            env("Q4_MIN_P", "0").parse::<f32>().unwrap_or(0.0).clamp(0.0, 1.0),
+        ),
     });
     let chats = Router::new()
         .route("/panel/chats", get(panel::list))
