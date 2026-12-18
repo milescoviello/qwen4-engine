@@ -139,6 +139,7 @@ pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
         temperature: body["temperature"].as_f64().unwrap_or(1.0) as f32,
         top_k: body["top_k"].as_i64().unwrap_or(20).clamp(1, 32) as i32,
         top_p: body["top_p"].as_f64().unwrap_or(0.95) as f32,
+        min_p: body["min_p"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32,
         seed,
         think_end: -1,
         think_begin: -1,

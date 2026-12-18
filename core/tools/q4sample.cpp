@@ -3,7 +3,8 @@
 // tokens out with p by a chi-square test; Q4_PERTURB verifies with a q other than the one drawn from, which must fail.
 // The loop guard must cut a candidate that goes on into a cycle's third turn, a run, or an earlier reply's reasoning,
 // and leave one that says a phrase, a stretch or a block again (once more, or straight after itself); it must drop a
-// filler word past two in the reply's last 64 reasoning tokens; Q4_PERTURB skips both, which must fail.
+// filler word past two in the reply's last 64 reasoning tokens; min-p must cut a candidate under its floor and keep
+// the rest's ratios; Q4_PERTURB skips all three, which must fail.
 //   q4sample
 #include <cmath>
 #include <cstdint>
@@ -45,7 +46,7 @@ bool loop_guard(bool perturb) {
     const auto after = [&](const std::vector<int32_t>& text, int32_t on) {
         const float v[3] = {10.0f, 5.5f, 1.0f};
         const int32_t id[3] = {on, 999, 998};
-        const q4::Dist d = q4::top_dist(v, id, 3, 1.0f, 20, 0.95f, perturb ? nullptr : &text, -1);
+        const q4::Dist d = q4::top_dist(v, id, 3, 1.0f, 20, 0.95f, 0.0f, perturb ? nullptr : &text, -1);
         return d.of(on);
     };
     std::vector<int32_t> cycle, phrase, run(40, 5), again, twice, listed;
@@ -91,7 +92,7 @@ bool loop_close(bool perturb) {
         const float v[2] = {10.0f, 1.0f};
         const int32_t id[2] = {500, 501};
         const bool stuck = !perturb && q4::loop_stuck(text, brk);
-        return q4::top_dist(v, id, 2, 1.0f, 20, 0.95f, &text, stuck ? E : -1).of(E) == 1.0;
+        return q4::top_dist(v, id, 2, 1.0f, 20, 0.95f, 0.0f, &text, stuck ? E : -1).of(E) == 1.0;
     };
     q4::Rng r;
     r.seed(7);
@@ -132,7 +133,7 @@ bool filler_cap(bool perturb) {
     const auto dist = [&](const std::vector<int32_t>& text, const int32_t* ids) {
         const float v[2] = {10.0f, 1.0f};
         const bool full = !perturb && q4::filler_full(text, F, 2);
-        return q4::top_dist(v, ids, 2, 1.0f, 20, 0.95f, &text, -1, full ? F : nullptr, full ? 2 : 0);
+        return q4::top_dist(v, ids, 2, 1.0f, 20, 0.95f, 0.0f, &text, -1, full ? F : nullptr, full ? 2 : 0);
     };
     std::vector<int32_t> spiral, once;
     for (int k = 0; k < 100; ++k) spiral.push_back(1000 + k), once.push_back(1000 + k);
@@ -147,6 +148,24 @@ bool filler_cap(bool perturb) {
     const bool ok = ps == 0.0 && po > 0.9 && pe > 0.9 && pf > 0.99;
     std::printf("%-28s spiral %.3f, three %.3f, earlier reply %.3f, only filler %.3f  %s\n", "filler cap", ps, po, pe,
                 pf, ok ? "ok" : "FAIL");
+    return ok;
+}
+
+// min-p: with probabilities 0.6, 0.3, 0.098, 0.002 and min_p 0.005 (a floor of 0.003), the last is no candidate and the
+// rest keep their ratios; min_p 0 leaves all four; Q4_PERTURB drops the floor, which must fail
+bool min_p_cut(bool perturb) {
+    const double pr[4] = {0.6, 0.3, 0.098, 0.002};
+    float v[4];
+    const int32_t id[4] = {10, 11, 12, 13};
+    for (int j = 0; j < 4; ++j) v[j] = (float)std::log(pr[j]);
+    const q4::Dist cut = q4::top_dist(v, id, 4, 1.0f, 20, 1.0f, perturb ? 0.0f : 0.005f, nullptr, -1);
+    const q4::Dist all = q4::top_dist(v, id, 4, 1.0f, 20, 1.0f, 0.0f, nullptr, -1);
+    const double rest = pr[0] + pr[1] + pr[2];
+    const bool ok = cut.ids.size() == 3 && cut.of(13) == 0.0 && std::fabs(cut.of(10) - pr[0] / rest) < 1e-6 &&
+                    std::fabs(cut.of(12) - pr[2] / rest) < 1e-6 && all.ids.size() == 4 &&
+                    std::fabs(all.of(13) - pr[3]) < 1e-6;
+    std::printf("%-28s cut to %zu, %.4f on the last uncut  %s\n", "min-p", cut.ids.size(), all.of(13),
+                ok ? "ok" : "FAIL");
     return ok;
 }
 
@@ -209,6 +228,7 @@ int main() {
     failures += !loop_guard(perturb);
     failures += !loop_close(perturb);
     failures += !filler_cap(perturb);
+    failures += !min_p_cut(perturb);
     std::printf("%s\n", failures ? "FAIL" : "pass");
     return failures != 0;
 }

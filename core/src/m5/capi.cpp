@@ -90,7 +90,7 @@ struct q4_engine {
                           [&](int32_t a, int32_t b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
         float v[TOPN];
         for (int i = 0; i < TOPN; ++i) v[i] = lg[order[i]];
-        return q4::top_dist(v, order.data(), TOPN, s.temperature, s.top_k, s.top_p, nullptr, -1, nullptr, 0);
+        return q4::top_dist(v, order.data(), TOPN, s.temperature, s.top_k, s.top_p, s.min_p, nullptr, -1, nullptr, 0);
     }
     // the token drawn from the logits of the last token read
     int32_t draw(const q4_sampling& s) { return q4::draw(dist(logits.data(), s), rng); }

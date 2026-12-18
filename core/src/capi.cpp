@@ -46,7 +46,7 @@ constexpr float LOOKUP_DOUBT = 0.5f;
 Dist dist(const float* v, const int32_t* id, const q4_sampling& s, const std::vector<int32_t>* guard = nullptr,
           bool stuck = false) {
     const bool full = guard != nullptr && s.n_filler > 0 && q4::filler_full(*guard, s.filler, s.n_filler);
-    return q4::top_dist(v, id, TOPN, s.temperature, s.top_k, s.top_p, guard, stuck ? s.think_end : -1,
+    return q4::top_dist(v, id, TOPN, s.temperature, s.top_k, s.top_p, s.min_p, guard, stuck ? s.think_end : -1,
                         full ? s.filler : nullptr, full ? s.n_filler : 0);
 }
 
