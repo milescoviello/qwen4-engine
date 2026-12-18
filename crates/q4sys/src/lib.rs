@@ -50,6 +50,7 @@ extern "C" {
     fn q4_close(e: *mut RawEngine);
     fn q4_n_vocab(e: *const RawEngine) -> c_int;
     fn q4_max_ctx(e: *const RawEngine) -> c_int;
+    fn q4_prompt_chunk(e: *const RawEngine) -> c_int;
     fn q4_vram_cells(e: *const RawEngine) -> c_int;
     fn q4_session_ctx(e: *const RawEngine, session: c_int, vram: *mut c_int) -> c_int;
     fn q4_cell_host_bytes(e: *const RawEngine) -> i64;
@@ -193,6 +194,11 @@ impl Engine {
     pub fn max_ctx(&self) -> usize {
         // SAFETY: p is a live engine.
         unsafe { q4_max_ctx(self.p) as usize }
+    }
+    /// The prompt tokens one feed should take (what a session reads between two rounds).
+    pub fn prompt_chunk(&self) -> usize {
+        // SAFETY: p is a live engine.
+        unsafe { q4_prompt_chunk(self.p).max(1) as usize }
     }
     /// The K/V cells a session keeps in VRAM (fewer than asked when vram_free_mib needed the room).
     pub fn vram_cells(&self) -> usize {

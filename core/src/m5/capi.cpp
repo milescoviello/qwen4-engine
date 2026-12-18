@@ -39,6 +39,7 @@ int guard(char* err, size_t len, F f) {
 struct q4_engine {
     std::unique_ptr<m5::Engine> e;
     int ctx;
+    int span;  // a forward pass's tokens: each pass reads every routed expert it uses once
     q4::Rng rng;
     bool seeded = false;
     int32_t pending = -1;
@@ -84,6 +85,7 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         if (const char* k = std::getenv("M5_RAM_KEEP_MIB")) mo.ram_keep_mib = std::atoll(k);
         auto* E = new q4_engine;
         E->ctx = o->max_ctx;
+        E->span = mo.span;
         try {
             E->e = std::make_unique<m5::Engine>(mo);
         } catch (...) {
@@ -104,6 +106,9 @@ int q4_n_vocab(const q4_engine*) {
 }
 int q4_max_ctx(const q4_engine* e) {
     return e->ctx;
+}
+int q4_prompt_chunk(const q4_engine* e) {
+    return e->span;
 }
 int q4_vram_cells(const q4_engine* e) {
     return e->ctx;

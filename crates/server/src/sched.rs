@@ -154,10 +154,9 @@ pub struct Stats {
     pub budget: usize,
 }
 
-const FEED: usize = 512; // prompt tokens a session reads between two rounds
-                         // checkpoint ids from MARK on: the starts of a prompt's second and third messages (ids below it near its ends); a
-                         // prompt starts from another session's mark or a parked file when that saves SHARE_MIN tokens or more (fewer read
-                         // faster than a copy)
+// checkpoint ids from MARK on: the starts of a prompt's second and third messages (ids below it near its ends); a
+// prompt starts from another session's mark or a parked file when that saves SHARE_MIN tokens or more (fewer read
+// faster than a copy)
 const MARK: i32 = 5;
 const SHARE_MIN: usize = 2048;
 // a conversation of this many tokens or more is parked to a file rather than lost (reading it back takes a second or
@@ -246,6 +245,7 @@ fn body(prompt: &[i32], marks: &[usize]) -> usize {
 
 struct Sched {
     e: Engine,
+    feed: usize, // prompt tokens a session reads between two rounds (the engine's prompt chunk)
     t: Tokens,
     s: Vec<Session>,
     stats: Arc<Mutex<Stats>>,
@@ -734,16 +734,16 @@ impl Sched {
 
     // one prompt chunk for session i; the chunks stop where the reply opens, for a checkpoint
     fn read(&mut self, i: usize) {
-        let a = self.s[i].job.as_ref().unwrap();
+        let (a, feed) = (self.s[i].job.as_ref().unwrap(), self.feed);
         let (n, opens, lasts, ends, prevs) = (a.job.prompt.len(), a.opens, a.lasts, a.ends, a.prevs);
         let mut end = if a.fed < prevs {
-            (a.fed + FEED).min(prevs)
+            (a.fed + feed).min(prevs)
         } else if a.fed < lasts {
-            (a.fed + FEED).min(lasts)
+            (a.fed + feed).min(lasts)
         } else if a.fed < ends {
-            (a.fed + FEED).min(ends)
+            (a.fed + feed).min(ends)
         } else if a.fed < opens {
-            (a.fed + FEED).min(opens)
+            (a.fed + feed).min(opens)
         } else {
             n
         };
@@ -902,8 +902,10 @@ pub fn run(
     let n = e.sessions();
     let most = e.max_ctx();
     let cell = e.cell_host_bytes();
+    let feed = e.prompt_chunk();
     let mut s = Sched {
         e,
+        feed,
         t,
         s: (0..n).map(|_| Session::default()).collect(),
         stats,

@@ -46,6 +46,9 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t err_len);
 void q4_close(q4_engine* e);
 int q4_n_vocab(const q4_engine* e);
 int q4_max_ctx(const q4_engine* e);
+/* the prompt tokens one q4_feed should take: what a session reads between two rounds (an engine that streams its
+   experts once a call reads a prompt fastest in large calls) */
+int q4_prompt_chunk(const q4_engine* e);
 int q4_vram_cells(const q4_engine* e); /* the K/V cells the first session keeps in VRAM, after vram_free_mib */
 /* session s: the cells it holds, and in *vram how many of them it keeps in VRAM; -1 for no such session */
 int q4_session_ctx(const q4_engine* e, int session, int* vram);
