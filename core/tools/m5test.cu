@@ -125,6 +125,60 @@ static void test_c12(const Checkpoint& c, const std::string& name, int rows, int
     cudaFree(dw), cudaFree(din), cudaFree(dback), cudaFree(dp), cudaFree(bad);
 }
 
+// each token's sums the same bits whether it is multiplied alone or among T (drafts verified in one pass decode as
+// they would one at a time), in every weight format
+static void test_mv_tokens(const Checkpoint& c, const std::string& name, int rows, int cols) {
+    const int T = 5;
+    const Tensor& w = c.get(name + ".weight", DType::BF16, {rows, cols});
+    const Tensor& s = c.get(name + ".qscale_weight", DType::F32, {rows, cols / 32});
+    std::vector<uint16_t> wh(reinterpret_cast<const uint16_t*>(w.data),
+                             reinterpret_cast<const uint16_t*>(w.data) + size_t(rows) * cols);
+    std::vector<float> sh(reinterpret_cast<const float*>(s.data),
+                          reinterpret_cast<const float*>(s.data) + size_t(rows) * cols / 32);
+    std::vector<float> x(size_t(T) * cols);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.37 * i) + 0.1 * std::cos(1.3 * i);
+    uint16_t* dw = dev(wh);
+    float *ds = dev(sh), *dx = dev(x), *dy, *df;
+    uint8_t *d8, *dc;
+    int8_t *de, *dq;
+    int* bad;
+    cudaMalloc(&dy, size_t(T) * rows * 4);
+    cudaMalloc(&d8, size_t(rows) * cols);
+    cudaMalloc(&de, size_t(rows) * cols / 32);
+    cudaMalloc(&dq, size_t(rows) * cols);
+    cudaMalloc(&df, size_t(rows) * cols / 32 * 4);
+    cudaMalloc(&dc, c12_bytes(rows, cols));
+    cudaMalloc(&bad, 4);
+    cudaMemset(bad, 0, 4);
+    to_fp8(dw, ds, d8, de, rows, cols, nullptr);
+    to_q8(dw, dq, df, rows, cols, nullptr);
+    to_c12(dw, dc, rows, cols, bad, nullptr);
+    int h = 0;
+    cudaMemcpy(&h, bad, 4, cudaMemcpyDeviceToHost);
+    Mat ms[4];
+    ms[0].fmt = Fmt::BF16, ms[0].w = dw;
+    ms[1].fmt = Fmt::FP8, ms[1].w = d8, ms[1].s = de;
+    ms[2].fmt = Fmt::Q8, ms[2].w = dq, ms[2].f = df;
+    ms[3].fmt = Fmt::C12, ms[3].w = dc;
+    const char* names[4] = {"bf16", "fp8", "int8", "c12"};
+    // a matrix with a block of more than 16 exponents has no 12.5-bit form (the engine keeps it BF16)
+    if (h) std::printf("%-34s no 12.5-bit form (a block of more than 16 exponents)\n", (name + " c12").c_str());
+    for (int f = 0; f < (h ? 3 : 4); ++f) {
+        Mat& m = ms[f];
+        m.rows = rows, m.cols = cols;
+        std::vector<float> all(size_t(T) * rows), one(all.size());
+        mv(m, dx, cols, dy, rows, T, nullptr);
+        cudaMemcpy(all.data(), dy, all.size() * 4, cudaMemcpyDeviceToHost);
+        for (int t = 0; t < T; ++t) {
+            mv(m, dx + size_t(perturb && t == 2 ? 3 : t) * cols, cols, dy, rows, 1, nullptr);
+            cudaMemcpy(one.data() + size_t(t) * rows, dy, size_t(rows) * 4, cudaMemcpyDeviceToHost);
+        }
+        report_exact(name + " " + names[f] + " T=5 vs alone", differ(all, one));
+    }
+    cudaFree(dw), cudaFree(ds), cudaFree(dx), cudaFree(dy), cudaFree(df), cudaFree(d8), cudaFree(dc), cudaFree(de);
+    cudaFree(dq), cudaFree(bad);
+}
+
 static void test_mv(const Checkpoint& c, const std::string& name, int rows, int cols, int T) {
     const Tensor& w = c.get(name + ".weight", DType::BF16, {rows, cols});
     const Tensor& s = c.get(name + ".qscale_weight", DType::F32, {rows, cols / 32});
@@ -418,6 +472,8 @@ int main(int argc, char** argv) {
         test_grouped(c, 5);
         test_q8(c, "layers.0.attention.wq.weight", GQ, E);
         test_q8(c, "layers.0.attention.wo.weight", E, GO);
+        test_mv_tokens(c, "layers.5.attention.wq", AQ, E);
+        test_mv_tokens(c, "layers.5.shared_experts.w2", E, SH);
         test_c12(c, "layers.0.attention.wq.weight", GQ, E, true);
         test_c12(c, "layers.0.attention.wo.weight", E, GO, true);
         test_c12(c, "layers.5.routed_expert_down_proj.weight", LAT, E, false);

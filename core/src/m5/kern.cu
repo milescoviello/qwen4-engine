@@ -140,77 +140,75 @@ __global__ void mv_c12(const uint8_t* __restrict__ P, int rows, int cols, const 
     store_rows<T>(acc, y, ys, row, lane);
 }
 
-template <int T>
-__global__ void mv_fp8(const uint8_t* __restrict__ W, const int8_t* __restrict__ S, int rows, int cols,
-                       const float* __restrict__ x, int xs, float* __restrict__ y, int ys) {
-    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
-    if (row >= rows) return;
-    const uint4* w = reinterpret_cast<const uint4*>(W + size_t(row) * cols);
-    const int8_t* s = S + size_t(row) * (cols / 32);
-    float acc[T] = {};
-    for (int i = lane; i < cols / 16; i += 32) {
-        uint4 q = __ldg(w + i);
-        float sc = pow2(s[i >> 1]);
-        const uint32_t u[4] = {q.x, q.y, q.z, q.w};
-        float f[16];
+// a 16-weight piece of each row: decoded to fp32 (FP8 times its power-of-two scale, or int8 times its fp32 scale)
+__device__ __forceinline__ void fp8_piece(const uint8_t* __restrict__ W, const int8_t* __restrict__ S, int cols,
+                                          int row, int i, float (&f)[16]) {
+    uint4 q = __ldg(reinterpret_cast<const uint4*>(W + size_t(row) * cols) + i);
+    float sc = pow2(S[size_t(row) * (cols / 32) + (i >> 1)]);
+    const uint32_t u[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float2 lo = fp8x2(uint16_t(u[j] & 0xffff)), hi = fp8x2(uint16_t(u[j] >> 16));
-            f[4 * j] = lo.x * sc, f[4 * j + 1] = lo.y * sc, f[4 * j + 2] = hi.x * sc, f[4 * j + 3] = hi.y * sc;
-        }
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const float4* xp = reinterpret_cast<const float4*>(x + size_t(t) * xs + i * 16);
-            float a = 0.f;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float4 v = __ldg(xp + j);
-                a += f[4 * j] * v.x + f[4 * j + 1] * v.y + f[4 * j + 2] * v.z + f[4 * j + 3] * v.w;
-            }
-            acc[t] += a;
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < T; ++t) {
-        float v = warp_sum(acc[t]);
-        if (lane == 0) y[size_t(t) * ys + row] = v;
+    for (int j = 0; j < 4; ++j) {
+        float2 lo = fp8x2(uint16_t(u[j] & 0xffff)), hi = fp8x2(uint16_t(u[j] >> 16));
+        f[4 * j] = lo.x * sc, f[4 * j + 1] = lo.y * sc, f[4 * j + 2] = hi.x * sc, f[4 * j + 3] = hi.y * sc;
     }
 }
 
-template <int T>
-__global__ void mv_q8(const int8_t* __restrict__ W, const float* __restrict__ S, int rows, int cols,
-                      const float* __restrict__ x, int xs, float* __restrict__ y, int ys) {
-    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
-    if (row >= rows) return;
-    const uint4* w = reinterpret_cast<const uint4*>(W + size_t(row) * cols);
-    const float* s = S + size_t(row) * (cols / 32);
-    float acc[T] = {};
+__device__ __forceinline__ void q8_piece(const int8_t* __restrict__ W, const float* __restrict__ S, int cols, int row,
+                                         int i, float (&f)[16]) {
+    uint4 q = __ldg(reinterpret_cast<const uint4*>(W + size_t(row) * cols) + i);
+    float sc = __ldg(S + size_t(row) * (cols / 32) + (i >> 1));
+    const uint32_t u[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) f[4 * j + b] = float(int8_t(u[j] >> (8 * b))) * sc;
+}
+
+// RW rows a warp, each token's 16 inputs loaded once for all of them (many tokens: the inputs, not the weights, would
+// fill the caches' bandwidth); each row's sums in the same order whatever RW and T
+template <int T, int RW, class Piece>
+__device__ __forceinline__ void mv16(Piece piece, int rows, int cols, const float* __restrict__ x, int xs,
+                                     float* __restrict__ y, int ys) {
+    int row0 = ((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * RW, lane = threadIdx.x & 31;
+    if (row0 >= rows) return;
+    float acc[RW][T] = {};
     for (int i = lane; i < cols / 16; i += 32) {
-        uint4 q = __ldg(w + i);
-        float sc = __ldg(s + (i >> 1));
-        const uint32_t u[4] = {q.x, q.y, q.z, q.w};
-        float f[16];
+        float f[RW][16];
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
-#pragma unroll
-            for (int b = 0; b < 4; ++b) f[4 * j + b] = float(int8_t(u[j] >> (8 * b))) * sc;
+        for (int r = 0; r < RW; ++r)
+            if (row0 + r < rows) piece(row0 + r, i, f[r]);
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             const float4* xp = reinterpret_cast<const float4*>(x + size_t(t) * xs + i * 16);
-            float a = 0.f;
+            float4 v[4];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float4 v = __ldg(xp + j);
-                a += f[4 * j] * v.x + f[4 * j + 1] * v.y + f[4 * j + 2] * v.z + f[4 * j + 3] * v.w;
+            for (int j = 0; j < 4; ++j) v[j] = __ldg(xp + j);
+#pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                float a = 0.f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    a += f[r][4 * j] * v[j].x + f[r][4 * j + 1] * v[j].y + f[r][4 * j + 2] * v[j].z +
+                         f[r][4 * j + 3] * v[j].w;
+                acc[r][t] += a;
             }
-            acc[t] += a;
         }
     }
 #pragma unroll
-    for (int t = 0; t < T; ++t) {
-        float v = warp_sum(acc[t]);
-        if (lane == 0) y[size_t(t) * ys + row] = v;
-    }
+    for (int r = 0; r < RW; ++r)
+        if (row0 + r < rows) store_rows<T>(acc[r], y, ys, row0 + r, lane);
+}
+
+template <int T, int RW>
+__global__ void mv_fp8(const uint8_t* __restrict__ W, const int8_t* __restrict__ S, int rows, int cols,
+                       const float* __restrict__ x, int xs, float* __restrict__ y, int ys) {
+    mv16<T, RW>([&](int row, int i, float (&f)[16]) { fp8_piece(W, S, cols, row, i, f); }, rows, cols, x, xs, y, ys);
+}
+
+template <int T, int RW>
+__global__ void mv_q8(const int8_t* __restrict__ W, const float* __restrict__ S, int rows, int cols,
+                      const float* __restrict__ x, int xs, float* __restrict__ y, int ys) {
+    mv16<T, RW>([&](int row, int i, float (&f)[16]) { q8_piece(W, S, cols, row, i, f); }, rows, cols, x, xs, y, ys);
 }
 
 __global__ void k_to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t blocks) {
@@ -229,12 +227,17 @@ void mv_t(const Mat& m, const float* x, int xs, float* y, int ys, cudaStream_t s
     int blocks = (m.rows + 7) / 8;
     if (m.fmt == Fmt::BF16)
         mv_bf16<T><<<blocks, 256, 0, st>>>(static_cast<const uint16_t*>(m.w), m.rows, m.cols, x, xs, y, ys);
-    else if (m.fmt == Fmt::FP8)
-        mv_fp8<T><<<blocks, 256, 0, st>>>(static_cast<const uint8_t*>(m.w), m.s, m.rows, m.cols, x, xs, y, ys);
     else if (m.fmt == Fmt::C12)
         mv_c12<T><<<blocks, 256, 0, st>>>(static_cast<const uint8_t*>(m.w), m.rows, m.cols, x, xs, y, ys);
-    else
-        mv_q8<T><<<blocks, 256, 0, st>>>(static_cast<const int8_t*>(m.w), m.f, m.rows, m.cols, x, xs, y, ys);
+    else {
+        // one-byte weights: past one token, four rows a warp share each input load
+        constexpr int RW = T == 1 ? 1 : 4;
+        const int b8 = (m.rows + 8 * RW - 1) / (8 * RW);
+        if (m.fmt == Fmt::FP8)
+            mv_fp8<T, RW><<<b8, 256, 0, st>>>(static_cast<const uint8_t*>(m.w), m.s, m.rows, m.cols, x, xs, y, ys);
+        else
+            mv_q8<T, RW><<<b8, 256, 0, st>>>(static_cast<const int8_t*>(m.w), m.f, m.rows, m.cols, x, xs, y, ys);
+    }
 }
 
 __global__ void k_embed(const uint16_t* emb, float* R) {
