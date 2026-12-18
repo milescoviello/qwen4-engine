@@ -213,11 +213,11 @@ private:
     std::vector<int32_t> hist_;  // the tokens read, to the furthest written (past pos_ after a restore)
 
     // workspaces: a span (layer by layer), a mixer chunk, a decode-sized step
-    static constexpr int SCORE_Q = 64;      // index queries scored at a time
-    static constexpr int LOAD_THREADS = 8;  // threads reading experts from the checkpoint into RAM
-    static constexpr int CPU_THREADS = 12;  // routed experts computed on the CPU
-    static constexpr int PMAX = 8192;       // routed (token, expert) pairs one grouped matmul takes
-    static constexpr int PREFETCH_T = 512;  // from this many tokens a span reads the next layer's experts ahead
+    static constexpr int SCORE_Q = 64;       // index queries scored at a time
+    static constexpr int LOAD_THREADS = 16;  // threads reading experts from the checkpoint into RAM (8: 2.5 GiB/s)
+    static constexpr int CPU_THREADS = 12;   // routed experts computed on the CPU
+    static constexpr int PMAX = 8192;        // routed (token, expert) pairs one grouped matmul takes
+    static constexpr int PREFETCH_T = 512;   // from this many tokens a span reads the next layer's experts ahead
     // past this many tokens a 12.5-bit matmul widens its matrix to BF16 first (18528 x 3072: 256 tokens 0.94 ms direct,
     // 1.14 widened; 1024 tokens 4.06 direct, 3.93 widened)
     static constexpr int C12_WIDEN_T = 768;

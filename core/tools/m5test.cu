@@ -521,9 +521,10 @@ static void test_store(const Checkpoint& c) {
         for (int i = 0; i < R; ++i) st.promote(i * STEP);
         settle(st);
         for (int i = 0; i < R; ++i) vram_differ += in_vram(st, i * STEP, a[i]);
-        // the second layer through RAM pushes out the first's copies (what VRAM holds goes first)
+        // the second layer streamed through RAM, as a prompt reads it (each expert in one read, the first layer's in
+        // pieces), pushes out the first's copies (what VRAM holds goes first)
         st.begin_step();
-        for (int e = 0; e < NE; ++e) st.prefetch_ram(NE + e);
+        st.prefetch_layer(NE, 2 * NE);
         for (int e = 0; e < NE; e += STEP) ram_differ += std::memcmp(st.ram(NE + e), b[e / STEP].data(), SLOT) != 0;
         for (int e = 0; e < NE; ++e) st.ram(NE + e);
         // hotter experts of the second layer take the VRAM slots, the first layer's copied down to RAM; then the
