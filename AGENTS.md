@@ -70,7 +70,7 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
 - `oracle/`: llama.cpp reference dumps (`q4oracle`, built against a llama.cpp with qwen4exp support: `LLAMA_CPP_DIR`);
   `m5ref.py`, the exact NumPy reference of Mistral 5 Nano.
 - `core/src/m5/`: Mistral 5 Nano (#245) from its safetensors checkpoint: `m5run` runs it, `m5test` holds its kernels to
-  a CPU reference (`M5_MODEL` in `tools/check.sh`), `m5bench` reports their speed; `capi.cpp` its `q4.h` as `core/build/m5/libq4.so`, which `q4serve`
+  a CPU reference and its expert store's copies to the checkpoint (`M5_MODEL` in `tools/check.sh`), `m5bench` reports their speed; `capi.cpp` its `q4.h` as `core/build/m5/libq4.so`, which `q4serve`
   serves when built with `Q4_LIB_DIR` there and `Q4_MODEL` set to the checkpoint directory (one session, parked to a
   file and back like the Qwen engine's, `park.cpp` and `m5park`; a prompt fed a forward span a call, `q4_prompt_chunk`).
   Its routed experts live in three tiers (`store.hpp`): VRAM, pinned RAM (as much as leaves `M5_RAM_KEEP_MIB`

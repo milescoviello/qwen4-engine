@@ -90,6 +90,7 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
     rbusy_.assign(nram_, -1);
     rev_.resize(nram_);
     waiting_.resize(nram_);
+    copying_.assign(nram_, 0);
     ck(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking), "copy stream");
     for (auto& e : rev_) {
         ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
@@ -162,6 +163,7 @@ int Store::alloc_ram(int key) {
     ram_of_[key] = r;
     rlru_.stamp[r] = step_;
     rready_[r].store(false, std::memory_order_relaxed);
+    copying_[r] = 0;
     return r;
 }
 
@@ -192,12 +194,13 @@ void Store::upload(int r, uint8_t* dst, std::atomic<bool>* flag) {
     if (flag) flag->store(true, std::memory_order_release);
 }
 
-// queue the upload of RAM slot r: now when it is read, else by the worker that finishes its read
+// queue the upload of RAM slot r: now when it is read or the copy stream fills it, else by the worker that finishes
+// its read
 void Store::upload_when_read(int r, uint8_t* dst, std::atomic<bool>* flag, int vslot) {
     ++stats_.uploads;
     {
         std::lock_guard<std::mutex> g(mu_);
-        if (!rready_[r].load(std::memory_order_acquire)) {
+        if (!rready_[r].load(std::memory_order_acquire) && !copying_[r]) {
             ++rbusy_[r];
             if (vslot >= 0) ++vbusy_[vslot];
             waiting_[r].push_back({dst, flag, vslot});
@@ -267,6 +270,7 @@ void Store::demote(int key, int s) {
     vram_of_[key] = -1;
     if (ram_of_[key] >= 0) return;
     int r = alloc_ram(key);
+    copying_[r] = 1;
     ++stats_.demotions;
     ck(cudaMemcpyAsync(ram_ptr(r), vram_ + uint64_t(s) * slot_, slot_, cudaMemcpyDeviceToHost, copy_), "demote");
     ck(cudaEventRecord(rev_[r], copy_), "event");
