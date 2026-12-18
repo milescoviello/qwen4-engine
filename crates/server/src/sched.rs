@@ -216,6 +216,11 @@ const STALE: Duration = Duration::from_secs(600);
 const ACTIVE: Duration = Duration::from_secs(300);
 // tokens a request may cost rather than wait for a busy session that would cost fewer
 const WAIT_OVER: usize = 8192;
+// a conversation whose last reply called a tool keeps its idle session this long from a job that does not go on from it
+// (the client comes back in a moment; a side request such as Claude Code's session title runs once it has not)
+const BACK_HOLD: Duration = Duration::from_secs(30);
+// requests that come in together (Claude Code sends its title request with the turn) are placed together
+const BURST: Duration = Duration::from_millis(50);
 
 /// What a session would give a prompt: the checkpoint it restarts from (tokens not read again), and the cost of the
 /// cached tokens past it that the prompt writes over.
@@ -364,10 +369,15 @@ impl Sched {
         let cost = |f: Fit| n - f.reuse + f.loss;
         let fit = |i: usize| self.fit(i, job, body, &keeps, parked);
         let key = |i: usize| (cost(fit(i)), std::cmp::Reverse(self.e.session_ctx(i).1));
+        // an idle session whose client comes back in a moment is not taken by a job that does not go on from it
+        let held = |i: usize| {
+            let s = &self.s[i];
+            s.back && s.used.elapsed() < BACK_HOLD && self.own(i, &keeps) <= s.body && !self.over(i, job, body, &keeps)
+        };
         let idle = holds
             .iter()
             .copied()
-            .filter(|&i| self.s[i].job.is_none())
+            .filter(|&i| self.s[i].job.is_none() && !held(i))
             .min_by_key(|&i| key(i))?;
         let busy = holds
             .iter()
@@ -378,6 +388,13 @@ impl Sched {
             Some(b) if cost(fit(b)) + WAIT_OVER < cost(fit(idle)) => None,
             _ => Some(idle),
         }
+    }
+
+    // the tokens a job reads from a session's checkpoint or a parked file at best
+    fn reuse(&self, job: &Job) -> usize {
+        let keeps = self.keeps(&job.prompt);
+        let parked = self.park.as_ref().and_then(|p| p.best(&job.prompt)).map_or(0, |b| b.1);
+        (0..self.s.len()).map(|i| self.own(i, &keeps)).fold(parked, usize::max)
     }
 
     fn busy(&self, j: usize) -> bool {
@@ -937,8 +954,25 @@ pub fn run(
         let mut stop = false;
         if queue.is_empty() && s.s.iter().all(|x| x.job.is_none()) {
             match rx.recv() {
+                Ok(Work::Job(j)) => {
+                    queue.push_back(s.aligned(j));
+                    let until = Instant::now() + BURST;
+                    while let Ok(w) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                        match w {
+                            Work::Job(j) => queue.push_back(s.aligned(j)),
+                            Work::Stop => stop = true,
+                        }
+                    }
+                }
+                Ok(Work::Stop) => stop = true,
+                Err(_) => return,
+            }
+        } else if seen == s.ended && waiting == queue.len() && s.s.iter().all(|x| x.job.is_none()) {
+            // jobs held back, nothing running and nothing new: wait for a request or the hold to run out, then look again
+            match rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(Work::Job(j)) => queue.push_back(s.aligned(j)),
                 Ok(Work::Stop) => stop = true,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => seen = u64::MAX,
                 Err(_) => return,
             }
         }
@@ -955,10 +989,16 @@ pub fn run(
             }
             return;
         }
-        // queued jobs in order, each to the session that saves the most reading (or waiting for one); looked at again
-        // only when a job came in or one ended
+        // queued jobs, the one that reads the least first (the earliest of equals), each to the session that saves the
+        // most reading (or waiting for one); looked at again only when a job came in or one ended
         if seen != s.ended || waiting != queue.len() {
-            while let Some(job) = queue.front() {
+            while !queue.is_empty() {
+                let k = (0..queue.len())
+                    .max_by_key(|&k| (s.reuse(&queue[k]), std::cmp::Reverse(k)))
+                    .unwrap();
+                let first = queue.remove(k).unwrap();
+                queue.push_front(first);
+                let job = &queue[0];
                 let Some(i) = s.pick(job) else { break };
                 let plan = match s.total > 0 {
                     false => None,
