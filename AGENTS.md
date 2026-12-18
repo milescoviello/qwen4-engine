@@ -18,8 +18,9 @@ These come from the owner and override any other rule or measurement here. A cha
 - Mistral 5 Nano (current focus): the best quality possible; 200 tok/s decode, counted as tokens a second in real
   interactive agent sessions (drafted tokens included); 10,000 tok/s prompt reading; one session, a 1M window whose
   cache grows as it is used (taking room from the expert cache). Prompt math stays as exact as today: no
-  lower-precision activations. A lower-precision copy of the shipped weights serves only once KL and the hard benchmark
-  show no loss.
+  lower-precision activations. No lower-precision weights serve, whatever a benchmark shows: the weights stay at their
+  shipped precision or a lossless form of it (the 12.5-bit format). MTP drafting, which keeps the model's own
+  distribution, is not held behind the hard benchmark: the fastest measured number of drafts serves.
 - Real use is long interactive Claude Code sessions (many turns, tool calls, a growing context, compaction): real-use
   checks replay or drive those, not one-shot prompts.
 - Qwen4 (paused): 600 tok/s in one session with a 1M window, at full quality and deep context; 1000 tok/s in all for
