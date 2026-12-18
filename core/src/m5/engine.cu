@@ -338,7 +338,11 @@ void Engine::load() {
         mtp_.a = attn_w(p);
         mtp_.m = moe_w(p, false);
     }
+    // the head only ever multiplies a few rows at a time (mv), so it is never widened to BF16 for a prompt's matmul:
+    // the widening buffer is sized by the other matrices (805 MB for the head, the largest)
+    const uint64_t widest = wide_bytes_;
     out_ = upload_q8({bf("output.weight", {V, E})}, E, 4);
+    wide_bytes_ = widest;
     final_norm_ = vec("norm.weight", E);
     readout_ = vec("wide_residual_readout.read_logit", WR);
     emb_ = reinterpret_cast<const uint16_t*>(bf("tok_embeddings.weight", {V, E})->data);
