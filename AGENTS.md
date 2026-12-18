@@ -64,6 +64,9 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
 - `core/src/m5/`: Mistral 5 Nano (#245) from its safetensors checkpoint: `m5run` runs it, `m5test` holds its kernels to
   a CPU reference (`M5_MODEL` in `tools/check.sh`); `capi.cpp` its `q4.h` as `core/build/m5/libq4.so`, which `q4serve`
   serves when built with `Q4_LIB_DIR` there and `Q4_MODEL` set to the checkpoint directory (one session, no parking).
+  Its routed experts live in three tiers (`store.hpp`): VRAM, pinned RAM (up to what leaves `M5_RAM_KEEP_MIB`
+  available, 4096 by default) and the checkpoint; a decoding step's experts that are not in VRAM run on the CPU
+  (`cpuexp.hpp`); `M5_HITS` names the file of hit counts that places them at start.
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
   `core/build/q4rows`); `train/check.py` holds it to the engine's drafter. Its prompts come from `crates/prompts`:
   `q4prompts` (tasks and files), `q4agentprompts` (agent sessions shaped like a captured request) and

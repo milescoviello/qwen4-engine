@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -78,6 +79,9 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         mo.dir = o->model;
         mo.ctx = o->max_ctx;
         if (o->vram_free_mib > 0) mo.vram_keep_mib = o->vram_free_mib;
+        // M5_HITS: the file of expert hit counts that warms the expert tiers at start and is kept up to date
+        if (const char* h = std::getenv("M5_HITS")) mo.hits = h;
+        if (const char* k = std::getenv("M5_RAM_KEEP_MIB")) mo.ram_keep_mib = std::atoll(k);
         auto* E = new q4_engine;
         E->ctx = o->max_ctx;
         try {

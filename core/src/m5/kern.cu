@@ -146,12 +146,61 @@ __global__ void mv_fp8(const uint8_t* __restrict__ W, const int8_t* __restrict__
 }
 
 template <int T>
+__global__ void mv_q8(const int8_t* __restrict__ W, const float* __restrict__ S, int rows, int cols,
+                      const float* __restrict__ x, int xs, float* __restrict__ y, int ys) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const uint4* w = reinterpret_cast<const uint4*>(W + size_t(row) * cols);
+    const float* s = S + size_t(row) * (cols / 32);
+    float acc[T] = {};
+    for (int i = lane; i < cols / 16; i += 32) {
+        uint4 q = __ldg(w + i);
+        float sc = __ldg(s + (i >> 1));
+        const uint32_t u[4] = {q.x, q.y, q.z, q.w};
+        float f[16];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int b = 0; b < 4; ++b) f[4 * j + b] = float(int8_t(u[j] >> (8 * b))) * sc;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float4* xp = reinterpret_cast<const float4*>(x + size_t(t) * xs + i * 16);
+            float a = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float4 v = __ldg(xp + j);
+                a += f[4 * j] * v.x + f[4 * j + 1] * v.y + f[4 * j + 2] * v.z + f[4 * j + 3] * v.w;
+            }
+            acc[t] += a;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float v = warp_sum(acc[t]);
+        if (lane == 0) y[size_t(t) * ys + row] = v;
+    }
+}
+
+__global__ void k_to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t blocks) {
+    int64_t b = int64_t(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (b >= blocks) return;
+    float v = bf(w[b * 32 + lane]);
+    float m = warp_max(fabsf(v));
+    float s = m / 127.f;
+    q[b * 32 + lane] = int8_t(s > 0.f ? __float2int_rn(v / s) : 0);
+    if (lane == 0) sc[b] = s;
+}
+
+template <int T>
 void mv_t(const Mat& m, const float* x, int xs, float* y, int ys, cudaStream_t st) {
     int blocks = (m.rows + 7) / 8;
     if (m.fmt == Fmt::BF16)
         mv_bf16<T><<<blocks, 256, 0, st>>>(static_cast<const uint16_t*>(m.w), m.rows, m.cols, x, xs, y, ys);
-    else
+    else if (m.fmt == Fmt::FP8)
         mv_fp8<T><<<blocks, 256, 0, st>>>(static_cast<const uint8_t*>(m.w), m.s, m.rows, m.cols, x, xs, y, ys);
+    else
+        mv_q8<T><<<blocks, 256, 0, st>>>(static_cast<const int8_t*>(m.w), m.f, m.rows, m.cols, x, xs, y, ys);
 }
 
 __global__ void k_embed(const uint16_t* emb, float* R) {
@@ -540,6 +589,7 @@ __device__ __forceinline__ float fp4_dot32(uint4 q, const float* x) {
 __global__ void k_expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h) {
     int p = blockIdx.x, row = blockIdx.y * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     const uint8_t* e = slots[p];
+    if (!e) return;  // computed elsewhere (on the CPU)
     const float* x = lat + size_t(p / K) * ls;
     float a = 0.f;
     if (lane < LAT / 32) {
@@ -552,6 +602,7 @@ __global__ void k_expert_up(const uint8_t* const* slots, const float* lat, int l
 
 __global__ void k_expert_down(const uint8_t* const* slots, const float* h, float* y) {
     int p = blockIdx.x, row = blockIdx.y * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (!slots[p]) return;
     const uint8_t* e = slots[p] + W1B + S1B;
     const float* x = h + size_t(p) * FE;
     float a = 0.f;
@@ -716,6 +767,10 @@ void to_fp8(const uint16_t* w, const float* qs, uint8_t* out, int8_t* se, int64_
 }
 void bf16_to_f32(const uint16_t* x, float* y, int64_t n, cudaStream_t st) {
     k_bf16_to_f32<<<blocks(n, 256), 256, 0, st>>>(x, y, n);
+}
+void to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st) {
+    int64_t nb = rows * cols / 32;
+    k_to_q8<<<blocks(nb, 8), 256, 0, st>>>(w, q, sc, nb);
 }
 void argmax(const float* x, int n, int* out, cudaStream_t st) {
     k_argmax<<<1, 1024, 0, st>>>(x, n, out);

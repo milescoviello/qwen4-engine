@@ -6,15 +6,16 @@
 
 namespace m5 {
 
-enum class Fmt : uint8_t { BF16, FP8 };
+enum class Fmt : uint8_t { BF16, FP8, Q8 };
 
-/// A dense matrix [rows][cols] on the GPU: BF16, or FP8 E4M3 codes with a power-of-two scale (its exponent) per 32
-/// columns of a row.
+/// A dense matrix [rows][cols] on the GPU: BF16; FP8 E4M3 codes with a power-of-two scale (its exponent, s) per 32
+/// columns of a row; or int8 codes with an fp32 scale (f) per 32 columns of a row.
 struct Mat {
     Fmt fmt = Fmt::BF16;
     int rows = 0, cols = 0;
     const void* w = nullptr;
     const int8_t* s = nullptr;
+    const float* f = nullptr;
 };
 
 constexpr int MV_T = 8;  // tokens one matvec pass multiplies
@@ -79,6 +80,8 @@ void moe_sum(const float* y, const float* wts, float* acc, int T, cudaStream_t s
 /// FP8 E4M3 codes and per-32 exponents of a BF16 matrix with the checkpoint's power-of-two scales [rows][cols/32]
 void to_fp8(const uint16_t* w, const float* qs, uint8_t* out, int8_t* se, int64_t rows, int cols, cudaStream_t st);
 void bf16_to_f32(const uint16_t* x, float* y, int64_t n, cudaStream_t st);
+/// int8 codes and fp32 scales (absmax / 127 per 32 columns of a row) of a BF16 matrix
+void to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st);
 /// index of the largest of n values (the lowest index on ties)
 void argmax(const float* x, int n, int* out, cudaStream_t st);
 

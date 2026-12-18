@@ -1,0 +1,121 @@
+// store.hpp - where the routed experts live: VRAM (a resident set the decoding steps keep, by recent use, and a bank a
+// prompt's layer streams its other experts through), pinned RAM (a cache of the recently used ones, read by the CPU
+// and uploaded to VRAM without a copy), and the checkpoint (read into RAM by worker threads). A key is
+// moe layer * 512 + expert. All calls come from one thread; the workers only fill RAM slots and queue uploads.
+#pragma once
+#include <cuda_runtime.h>
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace m5 {
+
+/// where one of an expert's tensors is in the checkpoint: its shard (open with O_DIRECT), offset and size
+struct Part {
+    int fd;
+    uint64_t off, bytes;
+};
+
+struct StoreStats {
+    uint64_t vram_hits = 0, ram_hits = 0, disk_reads = 0, uploads = 0, demotions = 0;
+};
+
+class Store {
+public:
+    /// src[key] gives where an expert's four tensors are in the checkpoint; the VRAM pool holds `resident` + `bank`
+    /// slots; pinned RAM up to ram_bytes while the system keeps ram_keep_mib available; uses[key] (kept up to date by
+    /// the caller) is how often each expert is routed to, for VRAM evictions
+    Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int resident, int bank, uint64_t ram_bytes,
+          int64_t ram_keep_mib, int threads, const uint32_t* uses);
+    ~Store();
+    Store(const Store&) = delete;
+    Store& operator=(const Store&) = delete;
+
+    /// a new layer step: what it uses is not evicted until the next one
+    void begin_step();
+    /// the expert's resident VRAM slot when its upload is queued, else nullptr
+    const uint8_t* vram(int key);
+    /// the expert in RAM: its read starts if it is not there; the host copy once read (blocks until then)
+    const uint8_t* ram(int key);
+    /// starts reading the expert into RAM if it is in neither RAM nor flight
+    void prefetch_ram(int key);
+    /// the expert into a resident VRAM slot in the background (from RAM, once read), if it is routed to more often than
+    /// the one it would push out; whether it is resident (or on its way) now
+    bool promote(int key);
+    /// a bank slot holding the expert for this step (uploaded from RAM, read from the checkpoint first if needed)
+    const uint8_t* bank(int key);
+    /// st waits for the uploads queued so far
+    void fence(cudaStream_t st);
+    /// every read and upload started so far queued, then st waits for the uploads
+    void wait(cudaStream_t st);
+    int resident_slots() const { return nres_; }
+    int ram_slots() const { return nram_; }
+    const StoreStats& stats() const { return stats_; }
+
+private:
+    struct Lru {
+        std::list<int> order;  // least recent first
+        std::vector<std::list<int>::iterator> pos;
+        std::vector<int> owner;
+        std::vector<uint64_t> stamp;
+        void init(int n);
+        void touch(int s) { order.splice(order.end(), order, pos[s]); }
+        template <class Score>
+        int pick(uint64_t step, const std::vector<int>& busy, Score score) const;
+    };
+    struct Read {
+        int key, ram;
+    };
+
+    // a RAM slot holds the page-aligned stretch of the checkpoint around its expert (read with O_DIRECT); the expert
+    // starts at the slot plus its offset within a page
+    uint8_t* ram_base(int r) const { return chunks_[r / per_chunk_] + uint64_t(r % per_chunk_) * rstride_; }
+    uint8_t* ram_ptr(int r) const { return ram_base(r) + src_[rlru_.owner[r]][0].off % kPage; }
+    static constexpr uint64_t kPage = 4096;
+    int alloc_ram(int key);
+    int ram_slot(int key, bool cold = false);  // the expert's RAM slot, its read started if it is new there
+    void demote(int key, int s);
+    static void CUDART_CB demoted(void* p);
+    void upload(int r, uint8_t* dst, std::atomic<bool>* flag);
+    void upload_when_read(int r, uint8_t* dst, std::atomic<bool>* flag, int vslot);
+    void work();
+
+    std::vector<std::array<Part, 4>> src_;
+    const uint32_t* uses_;
+    uint64_t slot_, rstride_;
+    uint8_t* vram_;
+    int nres_, nbank_, nram_, per_chunk_ = 0, bank_next_ = 0;
+    std::vector<uint8_t*> chunks_;
+    std::vector<int> vram_of_, ram_of_;
+    Lru vlru_, rlru_;
+    std::unique_ptr<std::atomic<bool>[]> vready_, rready_;
+    std::vector<int> rbusy_, vbusy_;  // reads and uploads in flight that use a RAM / resident VRAM slot
+    struct Up {
+        uint8_t* dst;
+        std::atomic<bool>* flag;
+        int vslot;
+    };
+    std::vector<std::vector<Up>> waiting_;  // RAM slot -> uploads to queue once its read is done
+    std::vector<cudaEvent_t> rev_;          // a RAM slot's last upload
+    uint64_t step_ = 1;
+    cudaStream_t copy_ = nullptr;
+    std::vector<std::thread> threads_;
+    std::mutex mu_;
+    std::condition_variable cv_, done_;
+    std::deque<Read> queue_;
+    int pending_ = 0;
+    bool stop_ = false;
+    std::string error_;
+    StoreStats stats_;
+};
+
+}  // namespace m5

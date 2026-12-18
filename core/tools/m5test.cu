@@ -1,5 +1,6 @@
 // m5test - the Mistral 5 kernels against a CPU reference on checkpoint weights: dense matvec (BF16, FP8), routed
 // experts (MXFP4).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <tuple>
 #include <vector>
 
+#include "m5/cpuexp.hpp"
 #include "m5/gemm.cuh"
 #include "m5/geo.hpp"
 #include "m5/kern.cuh"
@@ -224,6 +226,60 @@ static void test_grouped(const Checkpoint& c, int layer) {
     cudaFree(r0), cudaFree(r1), cudaFree(dt), cudaFree(dtok), cudaFree(dpair), cudaFree(dl), cudaFree(dh), cudaFree(dy);
 }
 
+// int8 weights (absmax / 127 per 32 columns): the matvec and the matmul against the CPU on the same codes
+static void test_q8(const Checkpoint& c, const std::string& name, int rows, int cols) {
+    const uint16_t* W = reinterpret_cast<const uint16_t*>(c.get(name, DType::BF16, {rows, cols}).data);
+    std::vector<int8_t> q(size_t(rows) * cols);
+    std::vector<float> sc(size_t(rows) * cols / 32);
+    for (size_t b = 0; b < sc.size(); ++b) {
+        float m = 0.f;
+        for (int i = 0; i < 32; ++i) m = std::max(m, std::fabs(bf(W[b * 32 + i])));
+        sc[b] = m / 127.f;
+        for (int i = 0; i < 32; ++i) q[b * 32 + i] = int8_t(sc[b] > 0 ? std::nearbyint(bf(W[b * 32 + i]) / sc[b]) : 0);
+    }
+    for (int T : {3, 50}) {
+        std::vector<float> x(size_t(T) * cols);
+        std::vector<uint16_t> xb(2 * x.size(), 0);
+        for (size_t i = 0; i < x.size(); ++i) xb[i] = to_bf(float(std::sin(0.37 * i))), x[i] = bf(xb[i]);
+        std::vector<double> ref(size_t(T) * rows);
+        for (int t = 0; t < T; ++t)
+            for (int r = 0; r < rows; ++r) {
+                double a = 0;
+                for (int k = 0; k < cols; ++k)
+                    a += double(q[size_t(r) * cols + k]) * sc[(size_t(r) * cols + k) / 32] * x[size_t(t) * cols + k];
+                ref[size_t(t) * rows + r] = a;
+            }
+        if (perturb) x[0] += 1.f, xb[0] = to_bf(x[0]);
+        std::vector<uint16_t> wh(W, W + size_t(rows) * cols);
+        uint16_t* dw = dev(wh);
+        int8_t* dq;
+        float* ds;
+        cudaMalloc(&dq, q.size());
+        cudaMalloc(&ds, sc.size() * 4);
+        to_q8(dw, dq, ds, rows, cols, nullptr);
+        std::vector<int8_t> qg(q.size());
+        cudaMemcpy(qg.data(), dq, q.size(), cudaMemcpyDeviceToHost);
+        size_t diff = 0;
+        for (size_t i = 0; i < q.size(); ++i) diff += qg[i] != q[i];
+        float *dx = dev(x), *dy;
+        uint16_t* dxb = dev(xb);
+        cudaMalloc(&dy, size_t(T) * rows * 4);
+        std::vector<float> y(size_t(T) * rows);
+        Mat m;
+        m.fmt = Fmt::Q8, m.rows = rows, m.cols = cols, m.w = dq, m.f = ds;
+        if (T <= 8) {
+            mv(m, dx, cols, dy, rows, T, nullptr);
+        } else {
+            GemmW g{WFmt::Q8, rows, cols, dq, nullptr, ds};
+            gemm(g, dxb, cols, T, dy, rows, nullptr);
+        }
+        cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+        std::string what = name + (T <= 8 ? " q8 matvec" : " q8 matmul") + (diff ? " (codes differ)" : "");
+        report(what.c_str(), rel(ref, y) + double(diff), 1e-5);
+        cudaFree(dw), cudaFree(dq), cudaFree(ds), cudaFree(dx), cudaFree(dxb), cudaFree(dy);
+    }
+}
+
 static void test_expert(const Checkpoint& c, int layer, int e) {
     static const float lut[16] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6};
     std::string pre = "layers." + std::to_string(layer) + ".experts." + std::to_string(e);
@@ -270,6 +326,14 @@ static void test_expert(const Checkpoint& c, int layer, int e) {
     cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
     report(("expert " + pre + " up").c_str(), rel(href, h), 1e-5);
     report(("expert " + pre + " down").c_str(), rel(yref, y), 1e-5);
+    std::vector<float> yc(size_t(K) * LAT);
+    std::vector<CpuJob> jobs;
+    for (int p = 0; p < K; ++p)
+        jobs.push_back({{t[0]->data, t[1]->data, t[2]->data, t[3]->data},
+                        x.data() + size_t(p / K) * LAT,
+                        yc.data() + size_t(p) * LAT});
+    CpuExperts(8).run(jobs);
+    report(("cpu expert " + pre).c_str(), rel(yref, yc), 1e-5);
     cudaFree(ds), cudaFree(dp), cudaFree(dx), cudaFree(dh), cudaFree(dy);
 }
 
@@ -289,6 +353,8 @@ int main(int argc, char** argv) {
         test_gemm(c, "layers.5.shared_experts.w2", E, SH, 100);
         test_gemm(c, "layers.12.attention.wq", AQ, E, 70);
         test_grouped(c, 5);
+        test_q8(c, "layers.0.attention.wq.weight", GQ, E);
+        test_q8(c, "layers.0.attention.wo.weight", E, GO);
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "m5test: %s\n", ex.what());
         return 1;

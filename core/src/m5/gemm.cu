@@ -69,6 +69,15 @@ __device__ __forceinline__ void load_w16(const GemmW& w, int r, int k, uint32_t 
                 float2 f = __half22float2(*reinterpret_cast<__half2*>(&hr));
                 o[2 * j + h] = pack(f.x * sc, f.y * sc);
             }
+    } else if constexpr (F == WFmt::Q8) {
+        // the int8 codes as they are (exact in BF16); the scale comes after the tile's sums
+        uint4 q = __ldg(reinterpret_cast<const uint4*>(static_cast<const int8_t*>(w.w) + size_t(r) * w.cols + k));
+        const uint32_t u[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+                o[2 * j + h] = pack(float(int8_t(u[j] >> (16 * h))), float(int8_t(u[j] >> (16 * h + 8))));
     } else {
         // an expert record: codes [rows][cols/2] then E8M0 scales [rows][cols/32]
         const uint8_t* base = static_cast<const uint8_t*>(w.w);
@@ -95,6 +104,7 @@ __global__ void __launch_bounds__(256)
            void* __restrict__ Y, int ys, uint64_t yplane) {
     __shared__ alignas(16) uint16_t sW[BM * LDS];
     __shared__ alignas(16) uint16_t sX[2][BN * LDS];
+    __shared__ float sS[BM];
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wr = warp & 3, wt = warp >> 2;
     int row0 = blockIdx.x * BM, tok0 = blockIdx.y * BN, ntok = T;
     if (tiles) {
@@ -125,7 +135,11 @@ __global__ void __launch_bounds__(256)
             if (xrow >= 0) v = __ldg(reinterpret_cast<const uint4*>(X + h * xplane + size_t(xrow) * xs + k0 + kk));
             *reinterpret_cast<uint4*>(&sX[h][xr * LDS + kk]) = v;
         }
+        if constexpr (F == WFmt::Q8)
+            if (tid < BM) sS[tid] = row0 + tid < w.rows ? w.f[size_t(row0 + tid) * (w.cols / 32) + k0 / 32] : 0.f;
         __syncthreads();
+        float tile[2][4][4] = {};
+        float (&dst)[2][4][4] = F == WFmt::Q8 ? tile : acc;
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
             uint32_t a[2][4], b[4][2];
@@ -140,8 +154,17 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
                 for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
-                    for (int ni = 0; ni < 4; ++ni) mma_bf16(acc[mi][ni], a[mi], b[ni]);
+                    for (int ni = 0; ni < 4; ++ni) mma_bf16(dst[mi][ni], a[mi], b[ni]);
             }
+        }
+        if constexpr (F == WFmt::Q8) {
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        acc[mi][ni][e] += tile[mi][ni][e] * sS[wr * 32 + mi * 16 + (lane >> 2) + (e >> 1) * 8];
         }
         __syncthreads();
     }
@@ -194,6 +217,8 @@ void gemm(const GemmW& w, const uint16_t* X, int xs, int T, float* Y, int ys, cu
         launch<WFmt::BF16, Epi::F32>(w, X, xs, uint64_t(T) * xs, T, nullptr, nullptr, nullptr, 0, 0, Y, ys, 0, st);
     else if (w.fmt == WFmt::FP8)
         launch<WFmt::FP8, Epi::F32>(w, X, xs, uint64_t(T) * xs, T, nullptr, nullptr, nullptr, 0, 0, Y, ys, 0, st);
+    else if (w.fmt == WFmt::Q8)
+        launch<WFmt::Q8, Epi::F32>(w, X, xs, uint64_t(T) * xs, T, nullptr, nullptr, nullptr, 0, 0, Y, ys, 0, st);
     else
         throw std::runtime_error("gemm: MXFP4 weights go through the grouped matmuls");
 }

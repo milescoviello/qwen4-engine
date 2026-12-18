@@ -1,6 +1,7 @@
 // forward.cu - one forward pass over up to a span of tokens, block by block: each mixer in chunks (its recurrent state
 // and attention cells carry from chunk to chunk), each MoE over the whole span (a few tokens: an expert matvec per
 // routed pair; more: the pairs grouped by expert, each expert read once).
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <iterator>
@@ -15,6 +16,10 @@ using namespace geo;
 
 namespace {
 
+double now_s() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 void ck_cuda(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
@@ -24,38 +29,16 @@ void ck_cuda(cudaError_t e, const char* what) {
 void Engine::proj(const Mat& m, const float* x, int xs, float* y, int ys, int T) {
     if (T <= o_.mv_max) return mv(m, x, xs, y, ys, T, st_);
     split_bf16(x, xs, xb_, m.cols, T, st_);
-    gemm(GemmW{m.fmt == Fmt::BF16 ? WFmt::BF16 : WFmt::FP8, m.rows, m.cols, m.w, m.s}, xb_, m.cols, T, y, ys, st_);
-}
-
-// the slot holding expert e of MoE layer moe_i, loaded from the checkpoint when it is not resident (a slot used
-// in the current layer step is never the one evicted)
-const uint8_t* Engine::slot(int moe_i, int e) {
-    int key = moe_i * NE + e;
-    int s = slot_of_[key];
-    ++stats_.expert_uses;
-    if (s < 0) {
-        s = lru_.front();
-        while (stamp_[s] == call_) {
-            lru_.splice(lru_.end(), lru_, lru_.begin());
-            s = lru_.front();
-        }
-        if (owner_[s] >= 0) slot_of_[owner_[s]] = -1;
-        owner_[s] = key;
-        slot_of_[key] = s;
-        loader_->add({{moe_[moe_i].src[e][0], moe_[moe_i].src[e][1], moe_[moe_i].src[e][2], moe_[moe_i].src[e][3]},
-                      pool_ + uint64_t(s) * SLOT});
-        ++stats_.expert_loads;
-    }
-    stamp_[s] = call_;
-    lru_.splice(lru_.end(), lru_, lru_pos_[s]);
-    return pool_ + uint64_t(s) * SLOT;
+    const WFmt f = m.fmt == Fmt::BF16 ? WFmt::BF16 : m.fmt == Fmt::FP8 ? WFmt::FP8 : WFmt::Q8;
+    gemm(GemmW{f, m.rows, m.cols, m.w, m.s, m.f}, xb_, m.cols, T, y, ys, st_);
 }
 
 std::pair<double, std::string> Engine::check_proj(int T) {
     std::vector<std::pair<const Mat*, std::string>> mats;
-    for (size_t i = 0; i < gdp_.size(); ++i)
-        mats.push_back({&gdp_[i].proj, "gdp proj " + std::to_string(i)}),
-            mats.push_back({&gdp_[i].wo, "gdp wo " + std::to_string(i)});
+    for (size_t i = 0; i < gdp_.size(); ++i) {
+        mats.push_back({&gdp_[i].proj, "gdp proj " + std::to_string(i)});
+        mats.push_back({&gdp_[i].wo, "gdp wo " + std::to_string(i)});
+    }
     for (size_t i = 0; i < attn_.size(); ++i)
         for (auto [m, n] : {std::pair<const Mat*, const char*>{&attn_[i].x8, "attn x8 "},
                             {&attn_[i].xb, "attn xb "},
@@ -68,9 +51,10 @@ std::pair<double, std::string> Engine::check_proj(int T) {
                             {&moe_[i].sh1, "moe sh1 "},
                             {&moe_[i].sh2, "moe sh2 "}})
             mats.push_back({m, n + std::to_string(i)});
-    for (size_t i = 0; i < dense_.size(); ++i)
-        mats.push_back({&dense_[i].w1, "dense w1 " + std::to_string(i)}),
-            mats.push_back({&dense_[i].w2, "dense w2 " + std::to_string(i)});
+    for (size_t i = 0; i < dense_.size(); ++i) {
+        mats.push_back({&dense_[i].w1, "dense w1 " + std::to_string(i)});
+        mats.push_back({&dense_[i].w2, "dense w2 " + std::to_string(i)});
+    }
     std::pair<double, std::string> worst{0.0, ""};
     for (auto& [m, name] : mats) {
         std::vector<float> x(size_t(T) * m->cols);
@@ -121,12 +105,40 @@ void Engine::mixer_attn(const Block& b, int pos, int T) {
     proj(a.wo, ao_, AQ, um_, E, T);
 }
 
-// a few tokens: each routed pair an expert matvec
+// a decode-sized step's routing, from the residual before the mixer: on the host side while the mixer runs
+void Engine::route_early(const Block& b, int T) {
+    const MoeW& m = moe_[b.moe_i];
+    proj(m.rx, rx_, E, rl_, RX, T);
+    route(rl_, RX, m.bias, ids_, wts_, T, st_);
+    ck_cuda(cudaMemcpyAsync(ids_h_, ids_, uint64_t(T) * K * 4, cudaMemcpyDeviceToHost, st_), "ids");
+    ck_cuda(cudaMemcpy2DAsync(lat_h_, LAT * 4, rl_ + NE, RX * 4, LAT * 4, T, cudaMemcpyDeviceToHost, st_), "latents");
+    ck_cuda(cudaEventRecord(routed_, st_), "event");
+}
+
+// a few tokens: the routed pairs whose experts are in VRAM an expert matvec each on the GPU, the others on the CPU
+// from RAM (read from the checkpoint first when they are not there), each then promoted to VRAM in the background
 void Engine::moe_pairs(const Block& b, int T) {
     const int P = T * K;
-    ++call_;
-    for (int p = 0; p < P; ++p) slots_h_[p] = slot(b.moe_i, ids_h_[p]);
-    loader_->wait(st_);
+    store_->begin_step();
+    jobs_.clear();
+    miss_.clear();
+    for (int p = 0; p < P; ++p) {
+        slots_h_[p] = store_->vram(b.moe_i * NE + ids_h_[p]);
+        if (!slots_h_[p]) miss_.push_back(p);
+    }
+    store_->fence(st_);
+    for (int p : miss_) store_->prefetch_ram(b.moe_i * NE + ids_h_[p]);
+    for (int p : miss_) store_->promote(b.moe_i * NE + ids_h_[p]);
+    double t0 = now_s();
+    for (int p : miss_) {
+        const uint8_t* r = store_->ram(b.moe_i * NE + ids_h_[p]);
+        jobs_.push_back({{r, r + W1B, r + W1B + S1B, r + W1B + S1B + W2B},
+                         lat_h_ + uint64_t(p / K) * LAT,
+                         ycpu_h_ + jobs_.size() * LAT});
+    }
+    stats_.t_ram += now_s() - t0;
+    stats_.expert_uses += P;
+    stats_.cpu_experts += miss_.size();
     ck_cuda(cudaMemcpyAsync(slots_d_, slots_h_, P * sizeof(void*), cudaMemcpyHostToDevice, st_), "slots");
     expert_up(slots_d_, rl_ + NE, RX, h_, P, st_);
     expert_down(slots_d_, h_, y_, P, st_);
@@ -145,7 +157,8 @@ void Engine::moe_grouped(const Block& b, int T) {
         int i = fill[ids_h_[p]]++;
         tok_h_[i] = p / K, pair_h_[i] = p;
     }
-    ++call_;
+    store_->begin_step();
+    stats_.expert_uses += P;
     struct Batch {
         int base, tile0, ntiles;
     };
@@ -153,7 +166,8 @@ void Engine::moe_grouped(const Block& b, int T) {
     int nt = 0;
     for (int e = 0; e < NE; ++e) {
         if (count[e] == 0) continue;
-        const uint8_t* w = slot(b.moe_i, e);
+        const uint8_t* w = store_->vram(b.moe_i * NE + e);
+        if (!w) w = store_->bank(b.moe_i * NE + e);
         if (batches.empty() || start[e + 1] - batches.back().base > PMAX) batches.push_back({start[e], nt, 0});
         Batch& bt = batches.back();
         for (int t0 = start[e]; t0 < start[e + 1]; t0 += 64) {
@@ -161,7 +175,7 @@ void Engine::moe_grouped(const Block& b, int T) {
             ++bt.ntiles;
         }
     }
-    loader_->wait(st_);
+    store_->wait(st_);
     ck_cuda(cudaMemcpyAsync(tok_d_, tok_h_, P * 4, cudaMemcpyHostToDevice, st_), "order");
     ck_cuda(cudaMemcpyAsync(pair_d_, pair_h_, P * 4, cudaMemcpyHostToDevice, st_), "order");
     ck_cuda(cudaMemcpyAsync(tiles_d_, tiles_h_, nt * sizeof(GemmTile), cudaMemcpyHostToDevice, st_), "tiles");
@@ -177,20 +191,40 @@ void Engine::moe(const Block& b, int T) {
     const MoeW& m = moe_[b.moe_i];
     const BlockW& w = bw_[&b - blocks_.data()];
     read_rms(R_, w.ffn_read, w.ffn_norm, xn_, T, st_);
-    proj(m.rx, rx_, E, rl_, RX, T);
-    route(rl_, RX, m.bias, ids_, wts_, T, st_);
-    ck_cuda(cudaMemcpyAsync(ids_h_, ids_, uint64_t(T) * K * 4, cudaMemcpyDeviceToHost, st_), "ids");
-    ck_cuda(cudaStreamSynchronize(st_), "route");
-    if (T <= o_.chunk)
+    const bool small = T <= o_.chunk;
+    if (small) {
+        double t0 = now_s();
+        ck_cuda(cudaEventSynchronize(routed_), "route");
+        stats_.t_route += now_s() - t0;
+    } else {
+        proj(m.rx, rx_, E, rl_, RX, T);
+        route(rl_, RX, m.bias, ids_, wts_, T, st_);
+        ck_cuda(cudaMemcpyAsync(ids_h_, ids_, uint64_t(T) * K * 4, cudaMemcpyDeviceToHost, st_), "ids");
+        ck_cuda(cudaStreamSynchronize(st_), "route");
+    }
+    // decoding's routing is what places the experts in the tiers (a prompt streams through the bank)
+    if (small)
+        for (int p = 0; p < T * K; ++p) ++uses_[b.moe_i * NE + ids_h_[p]];
+    if (small)
         moe_pairs(b, T);
     else
         moe_grouped(b, T);
-    moe_sum(y_, wts_, acc_, T, st_);
-    rms(acc_, LAT, m.lat_norm, accn_, LAT, LAT, 1, T, EPS, st_);
-    proj(m.up, accn_, LAT, u_, E, T);
+    // the shared expert on the GPU while the CPU computes the routed experts that are not in VRAM
     proj(m.sh1, xn_, E, sh_, SH, T);
     sqrelu(sh_, SH, SH, T, st_);
     proj(m.sh2, sh_, SH, u2_, E, T);
+    if (small) {
+        double t0 = now_s();
+        cpu_->run(jobs_);
+        stats_.t_cpu += now_s() - t0;
+        for (size_t j = 0; j < miss_.size(); ++j)
+            ck_cuda(
+                cudaMemcpyAsync(y_ + uint64_t(miss_[j]) * LAT, ycpu_h_ + j * LAT, LAT * 4, cudaMemcpyHostToDevice, st_),
+                "cpu experts");
+    }
+    moe_sum(y_, wts_, acc_, T, st_);
+    rms(acc_, LAT, m.lat_norm, accn_, LAT, LAT, 1, T, EPS, st_);
+    proj(m.up, accn_, LAT, u_, E, T);
     add(u_, E, u2_, E, E, T, st_);
     write(R_, u_, w.ffn_write, w.ffn_retain, T, st_);
 }
@@ -223,6 +257,7 @@ void Engine::forward(const int32_t* tokens, int T) {
         if (b.mixer != Mixer::None) {
             // the routed experts read the residual from before the mixer
             if (b.moe) read_rms(R_, moe_[b.moe_i].sc_read, moe_[b.moe_i].sc_norm, rx_, T, st_);
+            if (b.moe && T <= o_.chunk) route_early(b, T);
             for (int c0 = 0; c0 < T; c0 += o_.mix) {
                 int n = T - c0 < o_.mix ? T - c0 : o_.mix;
                 float* R = R_ + uint64_t(c0) * WR * E;

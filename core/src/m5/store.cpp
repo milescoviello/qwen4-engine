@@ -1,0 +1,339 @@
+#include "store.hpp"
+
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+
+#include "geo.hpp"
+
+namespace m5 {
+
+using namespace geo;
+
+namespace {
+
+int64_t mem_available_mib() {
+    std::ifstream f("/proc/meminfo");
+    std::string k, unit;
+    int64_t v;
+    while (f >> k >> v >> unit)
+        if (k == "MemAvailable:") return v / 1024;
+    return -1;
+}
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+constexpr uint64_t kChunk = 1ull << 30;  // pinned RAM is allocated a GiB at a time
+
+}  // namespace
+
+void Store::Lru::init(int n) {
+    order.clear();
+    pos.resize(n);
+    for (int s = 0; s < n; ++s) pos[s] = order.insert(order.end(), s);
+    owner.assign(n, -1);
+    stamp.assign(n, 0);
+}
+
+// the least recently used slot that this step does not use and nothing in flight refers to (moved to the back)
+// a free slot, else among the 32 least recently used slots that this step does not use and nothing in flight refers
+// to, the one with the lowest score; -1 when every slot is taken
+template <class Score>
+int Store::Lru::pick(uint64_t step, const std::vector<int>& busy, Score score) const {
+    int best = -1, seen = 0;
+    int64_t bs = INT64_MAX;
+    for (auto it = order.begin(); it != order.end() && seen < 32; ++it) {
+        int s = *it;
+        if (stamp[s] == step || busy[s]) continue;
+        if (owner[s] < 0) return s;
+        ++seen;
+        int64_t v = score(owner[s]);
+        if (v < bs) bs = v, best = s;
+    }
+    return best;
+}
+
+Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int resident, int bank, uint64_t ram_bytes,
+             int64_t ram_keep_mib, int threads, const uint32_t* uses)
+    : src_(std::move(src)),
+      uses_(uses),
+      slot_(SLOT),
+      rstride_((SLOT + 2 * kPage + kPage - 1) / kPage * kPage),
+      vram_(vram),
+      nres_(resident),
+      nbank_(bank),
+      vram_of_(keys, -1),
+      ram_of_(keys, -1) {
+    for (auto& p : src_)
+        for (int i = 0; i < 3; ++i)
+            if (p[i].fd != p[i + 1].fd || p[i].off + p[i].bytes != p[i + 1].off)
+                throw std::runtime_error("an expert's tensors are not contiguous in the checkpoint");
+    per_chunk_ = int(kChunk / rstride_);
+    uint64_t want = ram_bytes / rstride_;
+    // a chunk at a time, while the system keeps ram_keep_mib available after it
+    for (uint64_t have = 0; have < want; have += per_chunk_) {
+        int64_t avail = mem_available_mib();
+        if (avail < 0 || avail - int64_t(kChunk >> 20) < ram_keep_mib) break;
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, kChunk, cudaHostAllocDefault) != cudaSuccess) break;
+        chunks_.push_back(static_cast<uint8_t*>(p));
+    }
+    cudaGetLastError();
+    nram_ = int(std::min<uint64_t>(want, uint64_t(chunks_.size()) * per_chunk_));
+    if (nram_ < NE) throw std::runtime_error("pinned RAM for the expert cache: less than one layer's experts");
+    vlru_.init(nres_);
+    rlru_.init(nram_);
+    vready_ = std::make_unique<std::atomic<bool>[]>(nres_);
+    for (int i = 0; i < nres_; ++i) vready_[i] = false;
+    vbusy_.assign(nres_, 0);
+    rready_ = std::make_unique<std::atomic<bool>[]>(nram_);
+    for (int i = 0; i < nram_; ++i) rready_[i] = false;
+    rbusy_.assign(nram_, 0);
+    rev_.resize(nram_);
+    waiting_.resize(nram_);
+    ck(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking), "copy stream");
+    for (auto& e : rev_) {
+        ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
+        ck(cudaEventRecord(e, copy_), "event");
+    }
+    for (int i = 0; i < threads; ++i) threads_.emplace_back([this] { work(); });
+}
+
+Store::~Store() {
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    done_.notify_all();
+    for (auto& t : threads_) t.join();
+    cudaStreamSynchronize(copy_);
+    for (auto e : rev_) cudaEventDestroy(e);
+    for (uint8_t* c : chunks_) cudaFreeHost(c);
+    cudaStreamDestroy(copy_);
+}
+
+void Store::begin_step() {
+    ++step_;
+    bank_next_ = 0;
+}
+
+const uint8_t* Store::vram(int key) {
+    int s = vram_of_[key];
+    if (s < 0 || !vready_[s].load(std::memory_order_acquire)) return nullptr;
+    vlru_.stamp[s] = step_;
+    vlru_.touch(s);
+    ++stats_.vram_hits;
+    return vram_ + uint64_t(s) * slot_;
+}
+
+// a RAM slot for the expert (the least recently used one nothing in flight refers to), marked busy and not read
+int Store::alloc_ram(int key) {
+    int r;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        r = rlru_.pick(step_, rbusy_, [&](int k) { return vram_of_[k] >= 0 ? int64_t(-1) : int64_t(uses_[k]); });
+        if (r >= 0) rlru_.touch(r);
+        if (r < 0) throw std::runtime_error("expert store: every RAM slot is in use");
+        rbusy_[r] = 1;
+    }
+    if (rlru_.owner[r] >= 0) ram_of_[rlru_.owner[r]] = -1;
+    ck(cudaEventSynchronize(rev_[r]), "RAM slot");
+    rlru_.owner[r] = key;
+    ram_of_[key] = r;
+    rlru_.stamp[r] = step_;
+    rready_[r].store(false, std::memory_order_relaxed);
+    return r;
+}
+
+// cold: a prompt's one pass over the expert, which goes to the cold end of the RAM order (a prompt's scan over every
+// expert would otherwise push out the ones decoding keeps coming back to)
+int Store::ram_slot(int key, bool cold) {
+    int r = ram_of_[key];
+    if (r >= 0) {
+        rlru_.stamp[r] = step_;
+        if (!cold) rlru_.touch(r);
+        return r;
+    }
+    r = alloc_ram(key);
+    if (cold) rlru_.order.splice(rlru_.order.begin(), rlru_.order, rlru_.pos[r]);
+    ++stats_.disk_reads;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        queue_.push_back({key, r});
+        ++pending_;
+    }
+    cv_.notify_one();
+    return r;
+}
+
+void Store::upload(int r, uint8_t* dst, std::atomic<bool>* flag) {
+    ck(cudaMemcpyAsync(dst, ram_ptr(r), slot_, cudaMemcpyHostToDevice, copy_), "upload");
+    ck(cudaEventRecord(rev_[r], copy_), "event");
+    if (flag) flag->store(true, std::memory_order_release);
+}
+
+// queue the upload of RAM slot r: now when it is read, else by the worker that finishes its read
+void Store::upload_when_read(int r, uint8_t* dst, std::atomic<bool>* flag, int vslot) {
+    ++stats_.uploads;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (!rready_[r].load(std::memory_order_acquire)) {
+            ++rbusy_[r];
+            if (vslot >= 0) ++vbusy_[vslot];
+            waiting_[r].push_back({dst, flag, vslot});
+            ++pending_;
+            return;
+        }
+    }
+    upload(r, dst, flag);
+}
+
+const uint8_t* Store::ram(int key) {
+    int r = ram_slot(key);
+    if (rready_[r].load(std::memory_order_acquire)) {
+        ++stats_.ram_hits;
+    } else {
+        std::unique_lock<std::mutex> g(mu_);
+        done_.wait(g, [&] { return rready_[r].load(std::memory_order_acquire) || !error_.empty(); });
+        if (!error_.empty()) throw std::runtime_error("expert reads: " + error_);
+    }
+    return ram_ptr(r);
+}
+
+void Store::prefetch_ram(int key) {
+    ram_slot(key);
+}
+
+bool Store::promote(int key) {
+    int s = vram_of_[key];
+    if (s >= 0) {
+        vlru_.stamp[s] = step_;
+        vlru_.touch(s);
+        return true;
+    }
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        s = vlru_.pick(step_, vbusy_, [&](int k) { return int64_t(uses_[k]); });
+    }
+    if (s < 0) throw std::runtime_error("expert store: every resident VRAM slot is in use");
+    // admitted only when it is routed to more often than the expert it would push out
+    if (vlru_.owner[s] >= 0 && uses_[key] <= uses_[vlru_.owner[s]]) return false;
+    vlru_.touch(s);
+    if (vlru_.owner[s] >= 0) demote(vlru_.owner[s], s);
+    vlru_.owner[s] = key;
+    vram_of_[key] = s;
+    vlru_.stamp[s] = step_;
+    vready_[s].store(false, std::memory_order_relaxed);
+    upload_when_read(ram_slot(key), vram_ + uint64_t(s) * slot_, &vready_[s], s);
+    return true;
+}
+
+const uint8_t* Store::bank(int key) {
+    if (bank_next_ >= nbank_) throw std::runtime_error("expert store: more experts in a step than bank slots");
+    uint8_t* dst = vram_ + uint64_t(nres_ + bank_next_++) * slot_;
+    upload_when_read(ram_slot(key, true), dst, nullptr, -1);
+    return dst;
+}
+
+// the expert leaving resident VRAM slot s goes to RAM (copied down on the copy stream, before anything is uploaded
+// into s), unless RAM has it
+void Store::demote(int key, int s) {
+    vram_of_[key] = -1;
+    if (ram_of_[key] >= 0) return;
+    int r = alloc_ram(key);
+    ++stats_.demotions;
+    ck(cudaMemcpyAsync(ram_ptr(r), vram_ + uint64_t(s) * slot_, slot_, cudaMemcpyDeviceToHost, copy_), "demote");
+    ck(cudaEventRecord(rev_[r], copy_), "event");
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        ++pending_;
+    }
+    auto* arg = new std::pair<Store*, int>(this, r);
+    ck(cudaLaunchHostFunc(copy_, &Store::demoted, arg), "demote");
+}
+
+void CUDART_CB Store::demoted(void* p) {
+    auto* a = static_cast<std::pair<Store*, int>*>(p);
+    Store* st = a->first;
+    {
+        std::lock_guard<std::mutex> g(st->mu_);
+        st->rready_[a->second].store(true, std::memory_order_release);
+        --st->rbusy_[a->second];
+        --st->pending_;
+    }
+    st->done_.notify_all();
+    delete a;
+}
+
+void Store::fence(cudaStream_t st) {
+    cudaEvent_t e;
+    ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
+    ck(cudaEventRecord(e, copy_), "event");
+    ck(cudaStreamWaitEvent(st, e, 0), "wait");
+    cudaEventDestroy(e);
+}
+
+void Store::wait(cudaStream_t st) {
+    {
+        std::unique_lock<std::mutex> g(mu_);
+        done_.wait(g, [&] { return pending_ == 0 || !error_.empty(); });
+        if (!error_.empty()) throw std::runtime_error("expert loads: " + error_);
+    }
+    fence(st);
+}
+
+void Store::work() {
+    for (;;) {
+        Read j;
+        {
+            std::unique_lock<std::mutex> g(mu_);
+            cv_.wait(g, [&] { return stop_ || !queue_.empty(); });
+            if (stop_) return;
+            j = queue_.front();
+            queue_.pop_front();
+        }
+        std::string err;
+        std::vector<Up> ups;
+        try {
+            // the expert's pages in one direct read into the slot
+            const Part& p = src_[j.key][0];
+            // the read is page-aligned at both ends; past the end of the file it stops short, which is fine once the
+            // expert's own bytes are in
+            uint64_t a = p.off / kPage * kPage, e = (p.off + slot_ + kPage - 1) / kPage * kPage,
+                     need = p.off + slot_ - a;
+            for (uint64_t done = 0; done < need;) {
+                ssize_t n = pread(p.fd, ram_base(j.ram) + done, e - a - done, off_t(a + done));
+                if (n <= 0)
+                    throw std::runtime_error(std::string("reading an expert from the checkpoint failed: ") +
+                                             (n < 0 ? std::strerror(errno) : "end of file"));
+                done += uint64_t(n);
+            }
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                rready_[j.ram].store(true, std::memory_order_release);
+                ups.swap(waiting_[j.ram]);
+            }
+            for (const Up& u : ups) upload(j.ram, u.dst, u.flag);
+        } catch (const std::exception& x) {
+            err = x.what();
+        }
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            if (!err.empty()) ups.swap(waiting_[j.ram]);  // the uploads waiting for a failed read are dropped
+            rbusy_[j.ram] -= 1 + int(ups.size());
+            for (const Up& u : ups)
+                if (u.vslot >= 0) --vbusy_[u.vslot];
+            if (!err.empty() && error_.empty()) error_ = err;
+            pending_ -= 1 + int(ups.size());
+        }
+        done_.notify_all();
+    }
+}
+
+}  // namespace m5

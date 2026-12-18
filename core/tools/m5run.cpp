@@ -28,8 +28,9 @@ static std::vector<int32_t> parse_ids(const std::string& s) {
 
 int main(int argc, char** argv) {
     m5::Options o;
-    std::string ids, ids_file, logits_file, force;
+    std::string ids, ids_file, logits_file, force, hits_file;
     bool stepwise = false, check = false;
+    int repeat = 1;
     int n = 16;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -60,12 +61,20 @@ int main(int argc, char** argv) {
             force = next();
         else if (a == "--bf16")
             o.bf16_all = true;
+        else if (a == "--q8")
+            o.q8 = true;
         else if (a == "--stepwise")
             stepwise = true;
         else if (a == "--mv-max")
             o.mv_max = std::atoi(next().c_str());
         else if (a == "--jitter")
             o.jitter = float(std::atof(next().c_str()));
+        else if (a == "--repeat")
+            repeat = std::atoi(next().c_str());
+        else if (a == "--hits-db")
+            o.hits = next();
+        else if (a == "--hits")
+            hits_file = next();
         else if (a == "--check-proj")
             check = true;
         else if (a == "--mix")
@@ -93,48 +102,66 @@ int main(int argc, char** argv) {
         double t0 = now();
         m5::Engine e(o);
         double t1 = now();
-        std::fprintf(stderr, "loaded in %.1f s, %d expert slots\n", t1 - t0, e.expert_slots());
+        std::fprintf(stderr, "loaded in %.1f s, %d resident VRAM expert slots, %d pinned RAM slots\n", t1 - t0,
+                     e.expert_slots(), e.ram_slots());
         if (check) {
             auto w = e.check_proj(37);
             std::printf("matvec vs matmul: worst rel diff %.3e in %s\n", w.first, w.second.c_str());
             return 0;
         }
         std::vector<float> logits(logits_file.empty() ? 0 : m5::geo::V);
-        float* lp = logits_file.empty() ? nullptr : logits.data();
-        int tok = 0;
-        if (stepwise)
-            for (size_t i = 0; i < prompt.size(); ++i)
-                tok = e.feed(&prompt[i], 1, i + 1 == prompt.size() ? lp : nullptr);
-        else
-            tok = e.feed(prompt.data(), int(prompt.size()), lp);
-        double t2 = now();
-        if (!logits_file.empty()) {
-            std::ofstream f(logits_file, std::ios::binary);
-            f.write(reinterpret_cast<const char*>(logits.data()), logits.size() * 4);
-        }
-        auto s0 = e.stats();
-        std::printf("%d", tok);
-        std::fflush(stdout);
-        std::vector<int32_t> forced = parse_ids(force);
-        if (!forced.empty()) n = int(forced.size()) + 1;
-        std::ofstream lf;
-        if (!forced.empty() && !logits_file.empty()) lf.open(logits_file + ".steps", std::ios::binary);
-        for (int i = 1; i < n; ++i) {
-            if (!forced.empty()) tok = forced[i - 1];
-            tok = e.feed(&tok, 1, lf.is_open() ? logits.data() : nullptr);
-            if (lf.is_open()) lf.write(reinterpret_cast<const char*>(logits.data()), logits.size() * 4);
-            std::printf(",%d", tok);
+        for (int rep = 0; rep < repeat; ++rep) {
+            if (rep) e.reset(), t1 = now();
+            float* lp = logits_file.empty() ? nullptr : logits.data();
+            int tok = 0;
+            if (stepwise)
+                for (size_t i = 0; i < prompt.size(); ++i)
+                    tok = e.feed(&prompt[i], 1, i + 1 == prompt.size() ? lp : nullptr);
+            else
+                tok = e.feed(prompt.data(), int(prompt.size()), lp);
+            double t2 = now();
+            if (!logits_file.empty()) {
+                std::ofstream f(logits_file, std::ios::binary);
+                f.write(reinterpret_cast<const char*>(logits.data()), logits.size() * 4);
+            }
+            auto s0 = e.stats();
+            const m5::StoreStats p0 = e.store_stats();
+            std::printf("%d", tok);
             std::fflush(stdout);
+            std::vector<int32_t> forced = parse_ids(force);
+            if (!forced.empty()) n = int(forced.size()) + 1;
+            std::ofstream lf;
+            if (!forced.empty() && !logits_file.empty()) lf.open(logits_file + ".steps", std::ios::binary);
+            for (int i = 1; i < n; ++i) {
+                if (!forced.empty()) tok = forced[i - 1];
+                tok = e.feed(&tok, 1, lf.is_open() ? logits.data() : nullptr);
+                if (lf.is_open()) lf.write(reinterpret_cast<const char*>(logits.data()), logits.size() * 4);
+                std::printf(",%d", tok);
+                std::fflush(stdout);
+            }
+            double t3 = now();
+            auto s1 = e.stats();
+            std::printf("\n");
+            if (!hits_file.empty()) {
+                std::ofstream f(hits_file, std::ios::binary);
+                f.write(reinterpret_cast<const char*>(e.expert_uses().data()), e.expert_uses().size() * 4);
+            }
+            std::fprintf(stderr, "prompt %zu tokens in %.2f s (%.1f tok/s); decode %d tokens in %.2f s (%.2f tok/s)\n",
+                         prompt.size(), t2 - t1, prompt.size() / (t2 - t1), n - 1, t3 - t2, (n - 1) / (t3 - t2));
+            std::fprintf(stderr, "decode: %.2f s waiting for routing, %.2f s for RAM reads, %.2f s CPU experts\n",
+                         s1.t_route - s0.t_route, s1.t_ram - s0.t_ram, s1.t_cpu - s0.t_cpu);
+            m5::StoreStats ss = e.store_stats();
+            ss.vram_hits -= p0.vram_hits, ss.ram_hits -= p0.ram_hits, ss.disk_reads -= p0.disk_reads;
+            ss.uploads -= p0.uploads, ss.demotions -= p0.demotions;
+            std::fprintf(
+                stderr,
+                "decode experts on the CPU: %llu of %llu; store: %llu VRAM hits, %llu RAM hits, %llu disk reads, "
+                "%llu uploads, %llu demoted\n",
+                (unsigned long long)(s1.cpu_experts - s0.cpu_experts),
+                (unsigned long long)(s1.expert_uses - s0.expert_uses), (unsigned long long)ss.vram_hits,
+                (unsigned long long)ss.ram_hits, (unsigned long long)ss.disk_reads, (unsigned long long)ss.uploads,
+                (unsigned long long)ss.demotions);
         }
-        double t3 = now();
-        auto s1 = e.stats();
-        std::printf("\n");
-        std::fprintf(stderr, "prompt %zu tokens in %.2f s (%.1f tok/s); decode %d tokens in %.2f s (%.2f tok/s)\n",
-                     prompt.size(), t2 - t1, prompt.size() / (t2 - t1), n - 1, t3 - t2, (n - 1) / (t3 - t2));
-        std::fprintf(stderr, "experts: prompt %llu uses %llu loads; decode %llu uses %llu loads\n",
-                     (unsigned long long)s0.expert_uses, (unsigned long long)s0.expert_loads,
-                     (unsigned long long)(s1.expert_uses - s0.expert_uses),
-                     (unsigned long long)(s1.expert_loads - s0.expert_loads));
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "m5run: %s\n", ex.what());
         return 1;

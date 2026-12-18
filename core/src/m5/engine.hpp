@@ -10,11 +10,12 @@
 #include <string>
 #include <vector>
 
+#include "cpuexp.hpp"
 #include "gemm.cuh"
 #include "geo.hpp"
 #include "kern.cuh"
-#include "loader.hpp"
 #include "st.hpp"
+#include "store.hpp"
 
 namespace m5 {
 
@@ -22,16 +23,21 @@ struct Options {
     std::string dir;               // checkpoint directory (params.json, consolidated safetensors)
     int ctx = 32768;               // positions one session holds
     int64_t vram_keep_mib = 2560;  // VRAM left free after the expert cache
+    int64_t ram_keep_mib = 4096;   // system RAM left available after the pinned expert cache
+    std::string hits;              // file of how often each expert is routed to (read at start, written back), or ""
     int chunk = 64;                // the most tokens decode-sized steps take (routed experts one token at a time)
     int mix = 512;                 // tokens a mixer chunk takes
     int span = 8192;               // tokens a forward pass takes, layer by layer (a layer's experts read once a span)
     int mv_max = 8;                // up to this many tokens a projection is a matvec, past it a tensor-core matmul
-    float jitter = 0;       // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
-    bool bf16_all = false;  // keep the projections that ship FP8 scales in BF16 too
+    float jitter = 0;  // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
+    bool bf16_all = false;
+    bool q8 = false;  // the large BF16 projections (GDP in and out, the output head) as int8 with a scale per 32  //
+                      // keep the projections that ship FP8 scales in BF16 too
 };
 
 struct Stats {
-    uint64_t expert_uses = 0, expert_loads = 0;
+    uint64_t expert_uses = 0, cpu_experts = 0;
+    double t_route = 0, t_ram = 0, t_cpu = 0;  // decode steps: waiting for routing, for RAM reads, CPU experts (s)
 };
 
 class Engine {
@@ -53,8 +59,12 @@ public:
     /// every projection of the model as a matvec and as a tensor-core matmul on the same T tokens: the largest relative
     /// difference, with the matrix it was in
     std::pair<double, std::string> check_proj(int T);
-    int expert_slots() const { return nslots_; }
+    int expert_slots() const { return store_->resident_slots(); }
+    int ram_slots() const { return store_->ram_slots(); }
+    const StoreStats& store_stats() const { return store_->stats(); }
     const Stats& stats() const { return stats_; }
+    /// tokens routed to each expert since load, [moe layer][512]
+    const std::vector<uint32_t>& expert_uses() const { return uses_; }
 
 private:
     struct GdpW {
@@ -69,6 +79,7 @@ private:
         Mat rx, up, sh1, sh2;
         float *bias, *lat_norm, *sc_norm, *sc_read;
         const uint8_t* src[geo::NE][4];
+        Part part[geo::NE][4];
     };
     struct DenseW {
         Mat w1, w2;
@@ -80,6 +91,7 @@ private:
 
     void load();
     Mat upload_bf16(const std::vector<const Tensor*>& parts, int cols);
+    Mat upload_q8(const std::vector<const Tensor*>& parts, int cols);  // BF16 parts, int8 when o_.q8
     Mat upload_fp8(const std::vector<std::pair<const Tensor*, const Tensor*>>& parts, int cols);
     float* upload_f32(const Tensor& t);
     void upload_f32_to(float* d, const Tensor& t);
@@ -87,14 +99,16 @@ private:
     void h2d(void* dst, const void* src, uint64_t bytes);
     void alloc_state();
     void proj(const Mat& m, const float* x, int xs, float* y, int ys, int T);
-    const uint8_t* slot(int moe_i, int e);
     void mixer_gdp(const Block& b, int T);
     void mixer_attn(const Block& b, int pos, int T);
     void moe(const Block& b, int T);
+    void route_early(const Block& b, int T);
     void moe_pairs(const Block& b, int T);
     void moe_grouped(const Block& b, int T);
     void dense(const Block& b, int T);
     void forward(const int32_t* tokens, int T);
+    void preload();
+    void save_hits() const;
 
     Options o_;
     std::unique_ptr<Checkpoint> ck_;
@@ -122,9 +136,10 @@ private:
     int pos_ = 0;
 
     // workspaces: a span (layer by layer), a mixer chunk, a decode-sized step
-    static constexpr int SCORE_Q = 64;                  // index queries scored at a time
-    static constexpr int LOAD_THREADS = 8, STAGE = 64;  // expert loader: copying threads, pinned staging slots
-    static constexpr int PMAX = 8192;                   // routed (token, expert) pairs one grouped matmul takes
+    static constexpr int SCORE_Q = 64;      // index queries scored at a time
+    static constexpr int LOAD_THREADS = 8;  // threads reading experts from the checkpoint into RAM
+    static constexpr int CPU_THREADS = 12;  // routed experts computed on the CPU
+    static constexpr int PMAX = 8192;       // routed (token, expert) pairs one grouped matmul takes
     float *R_, *rx_, *xn_, *u_, *u2_, *sh_, *rl_, *acc_, *accn_, *wts_, *y_;
     float* jit_ = nullptr;
     float *xm_, *um_, *proj_, *conv_, *og_, *ax_, *xq_, *qi_, *wi_, *ao_, *ff_, *scores_, *h_, *logits_;
@@ -136,16 +151,15 @@ private:
     const uint8_t** slots_h_ = nullptr;
     const uint8_t** slots_d_;
 
-    // routed expert cache
+    // routed experts: VRAM resident set + prompt bank, pinned RAM, the checkpoint
     uint8_t* pool_ = nullptr;
-    int nslots_ = 0;
-    std::vector<int> slot_of_;     // moe_i * NE + e -> slot, -1 when not resident
-    std::vector<int> owner_;       // slot -> moe_i * NE + e, -1 when free
-    std::vector<uint64_t> stamp_;  // slot -> the last layer step that used it (not evicted within it)
-    uint64_t call_ = 0;
-    std::list<int> lru_;  // slots, least recently used first
-    std::vector<std::list<int>::iterator> lru_pos_;
-    std::unique_ptr<Loader> loader_;
+    std::unique_ptr<Store> store_;
+    std::vector<uint32_t> uses_;  // tokens routed to each expert
+    std::unique_ptr<CpuExperts> cpu_;
+    float *lat_h_ = nullptr, *ycpu_h_ = nullptr;  // pinned: routed latents, the CPU's expert outputs
+    cudaEvent_t routed_ = nullptr;                // a decode-sized step's routing is on the host side
+    std::vector<CpuJob> jobs_;
+    std::vector<int> miss_;  // the routed pairs the CPU computes in the current step
     Stats stats_;
 };
 

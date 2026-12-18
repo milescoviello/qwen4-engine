@@ -14,6 +14,9 @@ struct Tensor {
     std::vector<int64_t> shape;
     const uint8_t* data;
     uint64_t bytes;
+    int fd;        // its shard, open for pread
+    int dfd;       // the same shard open with O_DIRECT
+    uint64_t off;  // where it starts in that file
     int64_t numel() const {
         int64_t n = 1;
         for (int64_t d : shape) n *= d;
@@ -37,6 +40,7 @@ private:
     struct Map {
         void* base;
         uint64_t size;
+        int fd, dfd;
     };
     std::string dir_;
     std::vector<Map> maps_;

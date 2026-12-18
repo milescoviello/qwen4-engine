@@ -1,6 +1,9 @@
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <vector>
 
@@ -12,6 +15,17 @@ namespace m5 {
 using namespace geo;
 
 namespace {
+
+// MemAvailable of /proc/meminfo in MiB, -1 when it cannot be read
+int64_t mem_available_mib() {
+    std::ifstream f("/proc/meminfo");
+    std::string k;
+    int64_t v;
+    std::string unit;
+    while (f >> k >> v >> unit)
+        if (k == "MemAvailable:") return v / 1024;
+    return -1;
+}
 
 void ck_cuda(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -113,6 +127,29 @@ Mat Engine::upload_bf16(const std::vector<const Tensor*>& parts, int cols) {
     return m;
 }
 
+Mat Engine::upload_q8(const std::vector<const Tensor*>& parts, int cols) {
+    if (!o_.q8) return upload_bf16(parts, cols);
+    Mat m;
+    m.fmt = Fmt::Q8;
+    m.cols = cols;
+    for (auto* t : parts) m.rows += int(t->shape[0]);
+    auto* q = static_cast<int8_t*>(dalloc(uint64_t(m.rows) * cols));
+    auto* f = static_cast<float*>(dalloc(uint64_t(m.rows) * cols / 32 * 4));
+    uint64_t row = 0;
+    for (auto* t : parts) {
+        void* tw = nullptr;
+        ck_cuda(cudaMalloc(&tw, t->bytes), "cudaMalloc");
+        h2d(tw, t->data, t->bytes);
+        to_q8(static_cast<const uint16_t*>(tw), q + row * cols, f + row * cols / 32, t->shape[0], cols, st_);
+        ck_cuda(cudaStreamSynchronize(st_), "to_q8");
+        cudaFree(tw);
+        row += uint64_t(t->shape[0]);
+    }
+    m.w = q;
+    m.f = f;
+    return m;
+}
+
 Mat Engine::upload_fp8(const std::vector<std::pair<const Tensor*, const Tensor*>>& parts, int cols) {
     if (o_.bf16_all) {
         std::vector<const Tensor*> w;
@@ -158,8 +195,13 @@ Engine::Engine(const Options& o) : o_(o) {
 
 Engine::~Engine() {
     if (st_) cudaStreamSynchronize(st_);
+    if (store_) save_hits();
     while (!snaps_.empty()) drop_snap(snaps_.begin());
-    loader_.reset();
+    store_.reset();
+    cpu_.reset();
+    for (void* p : {(void*)lat_h_, (void*)ycpu_h_})
+        if (p) cudaFreeHost(p);
+    if (routed_) cudaEventDestroy(routed_);
     for (void* p : {(void*)emb_h_, (void*)ids_h_, (void*)slots_h_, (void*)tok_h_, (void*)pair_h_, (void*)tiles_h_})
         if (p) cudaFreeHost(p);
     for (void* p : allocs_) cudaFree(p);
@@ -198,7 +240,7 @@ void Engine::load() {
                  bf(L(k, "attention.wv.weight"), {GVD, E}), bf(L(k, "attention.wo_gate.weight"), {GO, E}),
                  bf(L(k, "attention.w_beta.weight"), {GH * NHH, E}), bf(L(k, "attention.w_decay.weight"), {GH, E})},
                 E);
-            g.wo = upload_bf16({bf(L(k, "attention.wo.weight"), {E, GO})}, GO);
+            g.wo = upload_q8({bf(L(k, "attention.wo.weight"), {E, GO})}, GO);
             g.conv = static_cast<float*>(dalloc(uint64_t(GCONV) * CK * 4));
             uint64_t off = 0;
             for (auto [name, rows] : {std::pair<const char*, int>{"attention.q_conv1d.weight", GQ},
@@ -240,10 +282,12 @@ void Engine::load() {
             m.sc_read = vec(L(k, "shortcut_moe_reader.read_logit"), WR);
             for (int e = 0; e < NE; ++e) {
                 std::string pre = L(k, "experts.") + std::to_string(e);
-                m.src[e][0] = c.get(pre + ".w1.weight", DType::U8, {FE, LAT / 2}).data;
-                m.src[e][1] = c.get(pre + ".w1.weight_scale", DType::U8, {FE, LAT / 32}).data;
-                m.src[e][2] = c.get(pre + ".w2.weight", DType::U8, {LAT, FE / 2}).data;
-                m.src[e][3] = c.get(pre + ".w2.weight_scale", DType::U8, {LAT, FE / 32}).data;
+                const Tensor* t[4] = {&c.get(pre + ".w1.weight", DType::U8, {FE, LAT / 2}),
+                                      &c.get(pre + ".w1.weight_scale", DType::U8, {FE, LAT / 32}),
+                                      &c.get(pre + ".w2.weight", DType::U8, {LAT, FE / 2}),
+                                      &c.get(pre + ".w2.weight_scale", DType::U8, {LAT, FE / 32})};
+                for (int i = 0; i < 4; ++i)
+                    m.src[e][i] = t[i]->data, m.part[e][i] = {t[i]->dfd, t[i]->off, t[i]->bytes};
             }
             moe_.push_back(m);
         }
@@ -254,7 +298,7 @@ void Engine::load() {
             dense_.push_back(d);
         }
     }
-    out_ = upload_bf16({bf("output.weight", {V, E})}, E);
+    out_ = upload_q8({bf("output.weight", {V, E})}, E);
     final_norm_ = vec("norm.weight", E);
     readout_ = vec("wide_residual_readout.read_logit", WR);
     emb_ = reinterpret_cast<const uint16_t*>(bf("tok_embeddings.weight", {V, E})->data);
@@ -327,18 +371,27 @@ void Engine::alloc_state() {
     ck_cuda(cudaMallocHost(&tok_h_, S * K * 4), "pinned");
     ck_cuda(cudaMallocHost(&pair_h_, S * K * 4), "pinned");
     ck_cuda(cudaMallocHost(&tiles_h_, maxtiles * sizeof(GemmTile)), "pinned");
-    loader_ = std::make_unique<Loader>(LOAD_THREADS, STAGE);
+    cpu_ = std::make_unique<CpuExperts>(CPU_THREADS);
+    ck_cuda(cudaMallocHost(&lat_h_, TD * LAT * 4), "pinned");
+    ck_cuda(cudaMallocHost(&ycpu_h_, TD * K * LAT * 4), "pinned");
+    ck_cuda(cudaEventCreateWithFlags(&routed_, cudaEventDisableTiming), "event");
     size_t freeb = 0, total = 0;
     ck_cuda(cudaMemGetInfo(&freeb, &total), "cudaMemGetInfo");
     int64_t room = int64_t(freeb) - o_.vram_keep_mib * (1 << 20);
-    nslots_ = room > 0 ? int(room / int64_t(SLOT)) : 0;
-    if (nslots_ < NE) throw std::runtime_error("not enough VRAM for the routed expert cache (one layer's 512 experts)");
-    pool_ = static_cast<uint8_t*>(dalloc(uint64_t(nslots_) * SLOT));
-    slot_of_.assign(moe_.size() * NE, -1);
-    owner_.assign(nslots_, -1);
-    stamp_.assign(nslots_, 0);
-    lru_pos_.resize(nslots_);
-    for (int s = 0; s < nslots_; ++s) lru_pos_[s] = lru_.insert(lru_.end(), s);
+    int slots = room > 0 ? int(room / int64_t(SLOT)) : 0;
+    if (slots < 2 * NE) throw std::runtime_error("not enough VRAM for the routed experts (a bank and a resident set)");
+    pool_ = static_cast<uint8_t*>(dalloc(uint64_t(slots) * SLOT));
+    std::vector<std::array<Part, 4>> src;
+    for (const MoeW& m : moe_)
+        for (int e = 0; e < NE; ++e) src.push_back({m.part[e][0], m.part[e][1], m.part[e][2], m.part[e][3]});
+    int64_t avail = mem_available_mib();
+    if (avail < 0) throw std::runtime_error("cannot read the available RAM (/proc/meminfo)");
+    uint64_t ram = avail > o_.ram_keep_mib ? uint64_t(avail - o_.ram_keep_mib) << 20 : 0;
+    ram = std::min<uint64_t>(ram, uint64_t(src.size()) * SLOT);
+    uses_.assign(moe_.size() * NE, 0);
+    store_ = std::make_unique<Store>(int(src.size()), std::move(src), pool_, slots - NE, NE, ram, o_.ram_keep_mib,
+                                     LOAD_THREADS, uses_.data());
+    preload();
     reset();
 }
 
@@ -376,10 +429,47 @@ void Engine::restore(int id) {
     pos_ = it->second.pos;
 }
 
+// the hit counts of earlier runs (o_.hits): each layer's most routed-to experts into resident VRAM, the next ones into
+// pinned RAM, least used first so the most used are the most recent
+void Engine::preload() {
+    if (o_.hits.empty()) return;
+    std::ifstream f(o_.hits, std::ios::binary);
+    if (!f) return;
+    std::vector<uint32_t> h(uses_.size());
+    if (!f.read(reinterpret_cast<char*>(h.data()), h.size() * 4) || f.peek() != EOF)
+        throw std::runtime_error(o_.hits + ": not this model's hit counts");
+    uses_ = h;
+    const int n = int(moe_.size()), nv = store_->resident_slots() / n, nr = (store_->ram_slots() - NE) / n;
+    for (int m = 0; m < n; ++m) {
+        std::vector<int> e(NE);
+        for (int i = 0; i < NE; ++i) e[i] = i;
+        std::sort(e.begin(), e.end(), [&](int a, int b) { return h[m * NE + a] > h[m * NE + b]; });
+        store_->begin_step();
+        for (int i = std::min(NE, nv + nr) - 1; i >= nv; --i)
+            if (h[m * NE + e[i]] > 0) store_->prefetch_ram(m * NE + e[i]);
+        for (int i = std::min(NE, nv) - 1; i >= 0; --i)
+            if (h[m * NE + e[i]] > 0) store_->promote(m * NE + e[i]);
+        store_->wait(st_);  // a layer's reads done before the next layer's take slots
+    }
+    ck_cuda(cudaStreamSynchronize(st_), "preload");
+}
+
+// the hit counts back to o_.hits (through a temporary file, renamed over it)
+void Engine::save_hits() const {
+    if (o_.hits.empty()) return;
+    std::string tmp = o_.hits + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f.write(reinterpret_cast<const char*>(uses_.data()), uses_.size() * 4)) return;
+    }
+    std::rename(tmp.c_str(), o_.hits.c_str());
+}
+
 void Engine::reset() {
     ck_cuda(cudaMemsetAsync(gdp_S_, 0, gdp_.size() * GH * GK * GV * 4, st_), "memset");
     ck_cuda(cudaMemsetAsync(gdp_hist_, 0, gdp_.size() * 3 * GCONV * 4, st_), "memset");
     ck_cuda(cudaStreamSynchronize(st_), "reset");
+    save_hits();
     pos_ = 0;
     while (!snaps_.empty()) drop_snap(snaps_.begin());
 }

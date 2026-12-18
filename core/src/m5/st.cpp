@@ -47,9 +47,17 @@ Checkpoint::Checkpoint(const std::string& dir) : dir_(dir) {
         fstat(fd, &sb);
         uint64_t size = static_cast<uint64_t>(sb.st_size);
         void* base = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
-        close(fd);
-        if (base == MAP_FAILED) throw std::runtime_error("cannot map " + path);
-        maps_.push_back({base, size});
+        if (base == MAP_FAILED) {
+            close(fd);
+            throw std::runtime_error("cannot map " + path);
+        }
+        int dfd = open(path.c_str(), O_RDONLY | O_DIRECT);
+        if (dfd < 0) {
+            munmap(base, size);
+            close(fd);
+            throw std::runtime_error("cannot open " + path + " for direct reads");
+        }
+        maps_.push_back({base, size, fd, dfd});
         const uint8_t* p = static_cast<const uint8_t*>(base);
         uint64_t hlen;
         std::memcpy(&hlen, p, 8);
@@ -66,13 +74,16 @@ Checkpoint::Checkpoint(const std::string& dir) : dir_(dir) {
                 throw std::runtime_error("bad extent for " + kv.first);
             t.data = data + a;
             t.bytes = b - a;
+            t.fd = fd;
+            t.dfd = maps_.back().dfd;
+            t.off = 8 + hlen + a;
             tensors_[kv.first] = t;
         }
     }
 }
 
 Checkpoint::~Checkpoint() {
-    for (auto& m : maps_) munmap(m.base, m.size);
+    for (auto& m : maps_) munmap(m.base, m.size), close(m.fd), close(m.dfd);
 }
 
 const Tensor& Checkpoint::get(const std::string& name, DType dtype, const std::vector<int64_t>& shape) const {

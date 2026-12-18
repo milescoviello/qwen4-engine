@@ -6,16 +6,18 @@
 
 namespace m5 {
 
-enum class WFmt : uint8_t { BF16, FP8, MXFP4 };
+enum class WFmt : uint8_t { BF16, FP8, MXFP4, Q8 };
 enum class Epi : uint8_t { F32, SqReluBF16, F32Rows };
 
-/// A weight matrix [rows][cols]: BF16; FP8 E4M3 codes with the exponent of a power-of-two scale per 32 (s); or an
-/// expert record's MXFP4 codes [rows][cols/2] followed by its E8M0 scales [rows][cols/32].
+/// A weight matrix [rows][cols]: BF16; FP8 E4M3 codes with the exponent of a power-of-two scale per 32 (s); int8 codes
+/// with an fp32 scale per 32 (f), applied to each 32-column tile's sums; or an expert record's MXFP4 codes
+/// [rows][cols/2] followed by its E8M0 scales [rows][cols/32].
 struct GemmW {
     WFmt fmt;
     int rows, cols;
     const void* w;
     const int8_t* s;
+    const float* f = nullptr;  // Q8: the fp32 scale per 32 columns of a row
 };
 
 /// One block column of a grouped matmul: an expert's record and the tokens [tok0, end) of the order it multiplies
