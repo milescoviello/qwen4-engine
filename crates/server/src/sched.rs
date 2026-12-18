@@ -624,7 +624,13 @@ impl Sched {
                 })
             }),
             (None, Some((p, at))) => match r {
-                Ok(_) => self.unpark(i, p, at, &job.prompt),
+                // a file that cannot be read (an older format, damaged): the prompt is read from its start
+                Ok(_) => self.unpark(i, p, at, &job.prompt).or_else(|e| {
+                    eprintln!("q4serve: session {i}: a parked file could not be read ({e}); reading the prompt");
+                    self.s[i].ckpts.clear();
+                    self.s[i].history.clear();
+                    self.e.reset(i).map(|_| 0)
+                }),
                 Err(e) => {
                     if let Some(store) = self.park.as_mut() {
                         store.back(p);
