@@ -582,6 +582,7 @@ void Engine::kv_fit(int need) {
     int res = store_->resident_slots();
     if (cap > kv_cap_) {
         // the fewest resident slots given back whose granules cover what the caches map more
+        res_at_[kv_cap_] = res;
         const uint64_t more = kv_bytes(cap) - kv_bytes(kv_cap_);
         while (res >= NE && pool_bytes(store_->resident_slots()) - pool_bytes(res) < more) --res;
         for (;;) {
@@ -592,12 +593,19 @@ void Engine::kv_fit(int need) {
             res -= 64;  // the device had less to give than the granules freed
         }
     } else {
-        // the most resident slots back whose granules fit in what the caches gave up
+        // back to the slots the pool had at this size before it grew (the same granules), else the most whose
+        // granules fit in what the caches gave up
         const uint64_t freed = kv_bytes(kv_cap_) - kv_bytes(cap);
         map(cap);
         const int was = res;
-        while (res < pool_res_ && pool_bytes(res + 1) - pool_bytes(was) <= freed) ++res;
-        if (res > was && pool_mem_->resize(pool_bytes(res))) store_->set_resident(res);
+        const auto before = res_at_.find(cap);
+        if (before != res_at_.end() && before->second > was && pool_mem_->resize(pool_bytes(before->second))) {
+            store_->set_resident(before->second);
+        } else {
+            while (res < pool_res_ && pool_bytes(res + 1) - pool_bytes(was) <= freed) ++res;
+            if (res > was && pool_mem_->resize(pool_bytes(res))) store_->set_resident(res);
+        }
+        res_at_.erase(res_at_.upper_bound(cap), res_at_.end());
     }
     std::fprintf(stderr, "m5: attention caches hold %d positions, %d experts resident in VRAM\n", cap,
                  store_->resident_slots());
