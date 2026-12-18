@@ -638,7 +638,7 @@ __device__ __forceinline__ float fp4_dot32(uint4 q, const float* x) {
 
 // A routed expert for a few tokens: its input in shared memory, each 32-value piece 33 floats apart (lanes reading
 // different pieces fall in different banks).
-constexpr int UP_ROWS = 128, DN_ROWS = 32;
+constexpr int UP_ROWS = 32, DN_ROWS = 8;
 
 // w1 rows: 8 lanes a row (3 of its 24 pieces each), 4 rows a warp, UP_ROWS rows a block
 __global__ void __launch_bounds__(256) k_expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h) {
