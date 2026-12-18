@@ -763,6 +763,10 @@ impl Sched {
             (a.fed + feed).min(ends)
         } else if a.fed < opens {
             (a.fed + feed).min(opens)
+        } else if a.fed + 1 < n {
+            // the prompt short of its last token, for a checkpoint: where the same prompt again, or one that goes on
+            // after an interrupted reply, starts from
+            n - 1
         } else {
             n
         };
@@ -794,7 +798,7 @@ impl Sched {
                     if let Some(stop) = self.emit(i, &[next]) {
                         self.finish(i, Ok(stop));
                     }
-                } else if end == opens || end == ends || end == lasts || end == prevs {
+                } else if end == opens || end == ends || end == lasts || end == prevs || end + 1 == n {
                     if let Err(e) = self.save(i) {
                         self.finish(i, Err(e));
                     }
