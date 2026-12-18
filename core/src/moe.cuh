@@ -79,7 +79,7 @@ struct MoeScratch {
 
 /// The MoE phase of a prompt chunk of up to kMaxChunk tokens: each expert reads its weights once for the tokens routed
 /// to it (in slots of up to kSlot), the shared expert for all of them.
-constexpr int kMaxChunk = 512, kSlot = 32;
+constexpr int kMaxChunk = 2048, kSlot = 32;
 constexpr int kMaxChunkSlots = kMaxChunk * kTopK / kSlot + kExperts + kMaxChunk / kSlot;
 struct MoeChunk {
     uint2* xh;      // the chunk's tokens as fp16 windows (prep_h)

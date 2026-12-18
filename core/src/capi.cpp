@@ -158,7 +158,7 @@ int q4_max_ctx(const q4_engine* e) {
     return e->max_ctx;
 }
 int q4_prompt_chunk(const q4_engine*) {
-    return 512;
+    return q4::Engine::kChunk;
 }
 int q4_vram_cells(const q4_engine* e) {
     return e->e.vram_cells();

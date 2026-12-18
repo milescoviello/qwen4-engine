@@ -87,7 +87,7 @@ public:
     /// once for the tokens routed to it). Afterwards argmax/topn give the chunk's last 16 rows (the last is its last
     /// token's) and chunk_taps() the taps of all its rows ([n][taps][2048]).
     void prefill_chunk(int slot, const int32_t* tokens, int n);
-    static constexpr int kChunk = 512, kMinChunk = 128;
+    static constexpr int kChunk = 2048, kMinChunk = 128;
     /// The chunk to read of `left` prompt tokens: up to kChunk, a multiple of 64; 0 below kMinChunk (16-token steps
     /// are as fast there: a chunk reads most experts whatever its size).
     static constexpr int chunk_size(size_t left) {
