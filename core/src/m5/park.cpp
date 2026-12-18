@@ -1,6 +1,7 @@
 // park.cpp - a session's checkpoints to a file and back, for the server to park a conversation when another prompt
 // needs the session or the server stops: the tokens to the furthest checkpoint, each checkpoint's recurrent state, and
-// the attention cells to there (they are positional: every checkpoint's cells are a prefix of them).
+// the attention cells to there (they are positional: every checkpoint's cells are a prefix of them), the MTP block's
+// too when it is loaded.
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -13,11 +14,11 @@ using namespace geo;
 
 namespace {
 
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;
 
 struct Head {
     char magic[4];
-    uint32_t version, gdp_layers, attn_layers;
+    uint32_t version, gdp_layers, attn_layers;  // attention layers whose cells follow (the MTP block's last)
     uint64_t state_floats;
     int32_t checkpoints, cells;
 };
@@ -76,7 +77,10 @@ void Engine::park(const std::vector<int>& ids, const std::vector<int32_t>& pendi
     if (P > int(hist_.size())) throw std::runtime_error("park: the session was read back before a checkpoint");
     ck(cudaStreamSynchronize(st_), "park");
     const uint64_t sb = gdp_.size() * GH * GK * GV, hb = gdp_.size() * 3 * GCONV;
-    Head h{{'M', '5', 'P', 'K'}, kVersion, uint32_t(gdp_.size()), uint32_t(cache_.size()), sb + hb,
+    std::vector<const AttnCache*> caches;
+    for (const AttnCache& c : cache_) caches.push_back(&c);
+    if (o_.mtp) caches.push_back(&mtp_cache_);
+    Head h{{'M', '5', 'P', 'K'}, kVersion, uint32_t(gdp_.size()), uint32_t(caches.size()), sb + hb,
            int32_t(ids.size()),  P};
     File f(path, "wb");
     f.put(&h, sizeof h);
@@ -88,8 +92,8 @@ void Engine::park(const std::vector<int>& ids, const std::vector<int32_t>& pendi
         f.put(c->hist, hb * 4);
     }
     std::vector<uint8_t> tmp;
-    for (const AttnCache& c : cache_)
-        each_array(c, P, [&](const void* d, uint64_t n) {
+    for (const AttnCache* c : caches)
+        each_array(*c, P, [&](const void* d, uint64_t n) {
             tmp.resize(n);
             ck(cudaMemcpy(tmp.data(), d, n, cudaMemcpyDeviceToHost), "park");
             f.put(tmp.data(), n);
@@ -102,9 +106,11 @@ Engine::Unparked Engine::unpark(const std::string& path, int upto, const std::ve
     Head h{};
     f.get(&h, sizeof h);
     const uint64_t sb = gdp_.size() * GH * GK * GV, hb = gdp_.size() * 3 * GCONV;
+    // the model's attention layers, and the MTP block's when it was loaded (read here only if it is)
+    const bool with_mtp = h.attn_layers == cache_.size() + 1;
     if (std::memcmp(h.magic, "M5PK", 4) != 0 || h.version != kVersion || h.gdp_layers != gdp_.size() ||
-        h.attn_layers != cache_.size() || h.state_floats != sb + hb || h.checkpoints < 1 || h.checkpoints > 64 ||
-        h.cells < 0)
+        (h.attn_layers != cache_.size() && !with_mtp) || h.state_floats != sb + hb || h.checkpoints < 1 ||
+        h.checkpoints > 64 || h.cells < 0)
         throw std::runtime_error("unpark: " + path + " is not a session parked by this model");
     if (!ids.empty() && int(ids.size()) != h.checkpoints)
         throw std::runtime_error("unpark: " + path + " holds " + std::to_string(h.checkpoints) + " checkpoints");
@@ -143,13 +149,17 @@ Engine::Unparked Engine::unpark(const std::string& path, int upto, const std::ve
             cudaFreeHost(s.S), cudaFreeHost(s.hist);
     }
     std::vector<uint8_t> tmp;
-    for (const AttnCache& c : cache_) {
+    std::vector<const AttnCache*> caches;
+    for (const AttnCache& c : cache_) caches.push_back(&c);
+    if (with_mtp) caches.push_back(o_.mtp ? &mtp_cache_ : nullptr);
+    for (const AttnCache* c : caches) {
         std::vector<std::pair<void*, uint64_t>> parts;
-        each_array(c, h.cells, [&](const void* d, uint64_t n) { parts.push_back({const_cast<void*>(d), n}); });
+        each_array(c ? *c : cache_[0], h.cells,
+                   [&](const void* d, uint64_t n) { parts.push_back({const_cast<void*>(d), n}); });
         for (auto [d, n] : parts) {
             tmp.resize(n);
             f.get(tmp.data(), n);
-            ck(cudaMemcpy(d, tmp.data(), n, cudaMemcpyHostToDevice), "unpark");
+            if (c) ck(cudaMemcpy(d, tmp.data(), n, cudaMemcpyHostToDevice), "unpark");
         }
     }
     pos_ = P;
