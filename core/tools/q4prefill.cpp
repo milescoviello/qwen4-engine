@@ -56,6 +56,9 @@ double kl_row(const float* r, const float* a, int V) {
     return kl;
 }
 
+extern "C" cudaError_t cudaProfilerStart();
+extern "C" cudaError_t cudaProfilerStop();
+
 // the first n tokens of p (chunked or in steps), the last 16 of them by forward: their logits [16][V]
 std::vector<float> last_logits(q4::Engine& e, const std::vector<int32_t>& p, size_t n, bool chunked) {
     e.reset();
@@ -80,8 +83,12 @@ Result run(q4::Engine& e, const std::vector<int32_t>& p, bool chunked, int n) {
     cudaDeviceSynchronize();
     const auto t0 = std::chrono::steady_clock::now();
     size_t i = 0;
-    if (chunked)
+    if (chunked) {
+        cudaProfilerStart();  // a trace's range: the timed chunked read only
         for (int C; (C = q4::Engine::chunk_size(p.size() - i)) > 0; i += C) e.prefill_chunk(0, p.data() + i, C);
+        cudaDeviceSynchronize();
+        cudaProfilerStop();
+    }
     int last = 0;
     for (; i < p.size(); i += last) {
         last = (int)std::min<size_t>(16, p.size() - i);

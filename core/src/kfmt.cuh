@@ -183,6 +183,7 @@ namespace hgemm {
 // that row's header
 struct HQ5 {
     static constexpr bool kMin = true, kGroup16 = false;
+    using I8 = i8::Q5Fmt;
     template <int NT>
     using Slab = q5k::Slab<NT>;
     template <int NT>
@@ -209,6 +210,7 @@ struct HQ5 {
 // Q6_K for the fp16 chunk matmul: row lane >> 2's codes less 32 of 32-block ib, a scale per row and 16-step
 struct HQ6 {
     static constexpr bool kMin = false, kGroup16 = true;
+    using I8 = i8::Q6Fmt;
     template <int NT>
     using Slab = q6k::Slab<NT>;
     template <int NT>

@@ -89,6 +89,7 @@ struct MoeChunk {
     int *mat, *ntok, *tok, *pair;  // per slot its expert, tokens, their chunk indices and output rows (kSlot)
     int* count;                    // [2]: the slots, and those before the shared expert's
     float* out;                    // [token][9][kHidden]: each (token, expert) pair's output, the shared expert last
+    QAct q{};                      // with Q4_CHUNK_INT8: the chunk's tokens as int8 (quantize_chunk) for the experts
 };
 MoeChunk moe_chunk_alloc();
 void moe_chunk_free(MoeChunk& s);
@@ -103,7 +104,7 @@ void moe_forward(const MoeWeights& w, const float* x, int T, MoeScratch& s, floa
 /// The experts of a chunk's slots (mat, ntok, tok; count[0] of max_slots, the shared expert's from count[1]) on its
 /// fp16 windows, on the fp16 tensor cores: out[pair[slot][pos]].
 void experts_chunk(const MoeWeights& w, const uint2* xh, const int* mat, const int* count, const int* ntok,
-                   const int* tok, const int* pair, int max_slots, float* out, cudaStream_t st);
+                   const int* tok, const int* pair, int max_slots, float* out, const QAct* q, cudaStream_t st);
 /// y[t] from the experts' outputs the last moe_forward left in s.
 void moe_combine(const MoeScratch& s, int T, float* y, cudaStream_t st);
 

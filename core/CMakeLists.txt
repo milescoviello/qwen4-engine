@@ -7,7 +7,7 @@ set(CMAKE_CUDA_ARCHITECTURES 120)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
-add_library(q4core STATIC src/gguf.cpp src/rows.cpp src/ref.cu src/mmv.cu src/moe.cu src/expert.cu src/mmh.cu src/mmb.cu src/mq5.cu src/mq6.cu src/ops.cu src/qsa.cu src/engine.cu src/hcmix.cu src/df2pack.cpp src/df2.cu)
+add_library(q4core STATIC src/gguf.cpp src/rows.cpp src/ref.cu src/mmv.cu src/moe.cu src/expert.cu src/mmh.cu src/mmq.cu src/mmb.cu src/mq5.cu src/mq6.cu src/ops.cu src/qsa.cu src/engine.cu src/hcmix.cu src/df2pack.cpp src/df2.cu)
 target_include_directories(q4core PUBLIC src include)
 set_target_properties(q4core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # the C interface for the server

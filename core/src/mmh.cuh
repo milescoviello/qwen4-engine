@@ -60,6 +60,7 @@ constexpr uint32_t kOnesH2 = 0x3C003C00u;
 // 16+4c..16+4c+3), scale the 32-block scales of rows 2c and 2c + 1 (lane (n, c)'s accumulator rows)
 struct HIq4 {
     static constexpr bool kMin = false, kGroup16 = false;
+    using I8 = i8::Iq4Fmt;  // the same tiles for the int8 tensor cores
     template <int NT>
     using Slab = i8::Iq4Fmt::Slab<NT>;
     template <int NT>
@@ -85,6 +86,7 @@ struct HIq4 {
 // IQ4_NL: as HIq4 with fp16 block scales
 struct HIq4Nl {
     static constexpr bool kMin = false, kGroup16 = false;
+    using I8 = i8::Iq4NlFmt;
     template <int NT>
     using Slab = i8::Iq4NlFmt::Slab<NT>;
     template <int NT>
@@ -111,6 +113,7 @@ struct HIq4Nl {
 // Q8_0: as HIq4Nl with the codes stored as they are
 struct HQ8 {
     static constexpr bool kMin = false, kGroup16 = false;
+    using I8 = i8::Q8Fmt;
     template <int NT>
     using Slab = i8::Q8Fmt::Slab<NT>;
     template <int NT>
