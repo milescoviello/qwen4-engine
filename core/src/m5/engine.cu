@@ -219,8 +219,10 @@ Engine::~Engine() {
     watch_cv_.notify_all();
     if (watch_.joinable()) watch_.join();
     if (st_) cudaStreamSynchronize(st_);
-    for (auto e : pre_) cudaGraphExecDestroy(e);
-    for (auto e : post_) cudaGraphExecDestroy(e);
+    for (auto& g : pre_)
+        for (auto e : g) cudaGraphExecDestroy(e);
+    for (auto& g : post_)
+        for (auto e : g) cudaGraphExecDestroy(e);
     if (store_) save_hits();
     while (!snaps_.empty()) drop_snap(snaps_.begin());
     store_.reset();

@@ -168,7 +168,7 @@ private:
     void seg_pre(int i);
     void seg_post(int i);
     void capture(std::vector<cudaGraphExec_t>& out, int n, void (Engine::*seg)(int));
-    void decode_token(int32_t tok);
+    void decode_tokens(const int32_t* toks, int T);
     void moe_grouped(const Block& b, int T);
     void dense(const Block& b, int T);
     void forward(const int32_t* tokens, int T);
@@ -244,11 +244,13 @@ private:
     std::condition_variable watch_cv_;
     bool watch_stop_ = false;
     std::thread watch_;
-    int* pos_d_ = nullptr;                     // device: the position the attention kernels start at (and a second one)
-    int* pos_h_ = nullptr;                     // pinned: the decoding position a captured graph copies to pos_d_
-    bool capturing_ = false;                   // a decoding graph is being captured
-    std::vector<size_t> moe_blocks_;           // the blocks with an MoE
-    std::vector<cudaGraphExec_t> pre_, post_;  // a decoding step's graphs (seg_pre, seg_post)
+    int* pos_d_ = nullptr;            // device: the position the attention kernels start at (and a second one)
+    int* pos_h_ = nullptr;            // pinned: the decoding position a captured graph copies to pos_d_
+    bool capturing_ = false;          // a decoding graph is being captured
+    std::vector<size_t> moe_blocks_;  // the blocks with an MoE
+    // a decoding step's graphs (seg_pre, seg_post) by its token count: 1, or a verification's
+    std::vector<cudaGraphExec_t> pre_[VMAX + 1], post_[VMAX + 1];
+    int gt_ = 1;  // the token count of the decoding step captured or run
     std::unique_ptr<CpuExperts> cpu_;
     float *lat_h_ = nullptr, *ycpu_h_ = nullptr;  // pinned: routed latents, the CPU's expert outputs
     cudaEvent_t routed_ = nullptr;                // a decode-sized step's routing is on the host side

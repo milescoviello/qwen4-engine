@@ -355,14 +355,14 @@ void Engine::plain_block(size_t bi) {
     const Block& b = blocks_[bi];
     const BlockW& w = bw_[bi];
     if (b.mixer != Mixer::None) {
-        read_rms(R_, w.mix_read, w.mix_norm, xm_, 1, st_);
+        read_rms(R_, w.mix_read, w.mix_norm, xm_, gt_, st_);
         if (b.mixer == Mixer::Gdp)
-            mixer_gdp(b, 1);
+            mixer_gdp(b, gt_);
         else
-            mixer_attn(b, pos_, 1);
-        write(R_, um_, w.mix_write, w.mix_retain, 1, st_);
+            mixer_attn(b, pos_, gt_);
+        write(R_, um_, w.mix_write, w.mix_retain, gt_, st_);
     }
-    if (b.dense) dense(b, 1);
+    if (b.dense) dense(b, gt_);
 }
 
 // decoding graph i: the MoE block before (its tail), the blocks between, and MoE block i up to its routing (the routed_
@@ -373,10 +373,10 @@ void Engine::seg_pre(int i) {
     size_t from = 0;
     if (i == 0) {
         ck_cuda(cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, st_), "position");
-        ck_cuda(cudaMemcpyAsync(emb_d_, emb_h_, E * 2, cudaMemcpyHostToDevice, st_), "embed");
-        embed(emb_d_, 1, R_, st_);
+        ck_cuda(cudaMemcpyAsync(emb_d_, emb_h_, uint64_t(gt_) * E * 2, cudaMemcpyHostToDevice, st_), "embed");
+        embed(emb_d_, gt_, R_, st_);
     } else {
-        moe_tail(blocks_[moe_blocks_[i - 1]], 1);
+        moe_tail(blocks_[moe_blocks_[i - 1]], gt_);
         from = moe_blocks_[i - 1] + 1;
     }
     size_t to = i < n ? moe_blocks_[i] : blocks_.size();
@@ -384,27 +384,29 @@ void Engine::seg_pre(int i) {
     if (i < n) {
         const Block& b = blocks_[to];
         const BlockW& w = bw_[to];
-        read_rms(R_, moe_[b.moe_i].sc_read, moe_[b.moe_i].sc_norm, rx_, 1, st_);
-        route_early(b, 1);
-        read_rms(R_, w.mix_read, w.mix_norm, xm_, 1, st_);
+        read_rms(R_, moe_[b.moe_i].sc_read, moe_[b.moe_i].sc_norm, rx_, gt_, st_);
+        route_early(b, gt_);
+        read_rms(R_, w.mix_read, w.mix_norm, xm_, gt_, st_);
         if (b.mixer == Mixer::Gdp)
-            mixer_gdp(b, 1);
+            mixer_gdp(b, gt_);
         else
-            mixer_attn(b, pos_, 1);
-        write(R_, um_, w.mix_write, w.mix_retain, 1, st_);
+            mixer_attn(b, pos_, gt_);
+        write(R_, um_, w.mix_write, w.mix_retain, gt_, st_);
     } else {
-        read_rms(R_, readout_, final_norm_, xn_, 1, st_);
-        mv(out_, xn_, E, logits_, V, 1, st_);
+        // every token's hidden (the MTP block's cells, a verification's logits of each)
+        read_rms(R_, readout_, final_norm_, xn_, gt_, st_);
+        mv(out_, xn_ + uint64_t(gt_ - 1) * E, E, logits_, V, 1, st_);
         argmax(logits_, V, next_, st_);
+        if (gt_ > 1) mv(out_, xn_, E, vlogits_, V, gt_, st_);
     }
 }
 
 // decoding graph after MoE block i's routing: its experts in VRAM and its shared expert
 void Engine::seg_post(int i) {
     const Block& b = blocks_[moe_blocks_[i]];
-    read_rms(R_, bw_[moe_blocks_[i]].ffn_read, bw_[moe_blocks_[i]].ffn_norm, xn_, 1, st_);
-    experts_gpu(1);
-    shared_expert(moe_[b.moe_i], 1);
+    read_rms(R_, bw_[moe_blocks_[i]].ffn_read, bw_[moe_blocks_[i]].ffn_norm, xn_, gt_, st_);
+    experts_gpu(gt_);
+    shared_expert(moe_[b.moe_i], gt_);
 }
 
 void Engine::capture(std::vector<cudaGraphExec_t>& out, int n, void (Engine::*seg)(int)) {
@@ -422,18 +424,24 @@ void Engine::capture(std::vector<cudaGraphExec_t>& out, int n, void (Engine::*se
     }
 }
 
-// one token in captured graphs: two per MoE block around the host's expert decisions, and the last one
-void Engine::decode_token(int32_t tok) {
-    if (tok < 0 || tok >= V) throw std::runtime_error("token id out of range");
+// T tokens (one, or a verification's) in captured graphs: two per MoE block around the host's expert decisions, and the
+// last one; a set of graphs per T, captured when first needed
+void Engine::decode_tokens(const int32_t* toks, int T) {
+    for (int t = 0; t < T; ++t)
+        if (toks[t] < 0 || toks[t] >= V) throw std::runtime_error("token id out of range");
     for (const AttnCache& c : cache_)
-        if (pos_ + 1 > c.cap) throw std::runtime_error("attention cache full");
-    if (pre_.empty()) {
+        if (pos_ + T > c.cap) throw std::runtime_error("attention cache full");
+    if (moe_blocks_.empty())
         for (size_t bi = 0; bi < blocks_.size(); ++bi)
             if (blocks_[bi].moe) moe_blocks_.push_back(bi);
-        capture(pre_, int(moe_blocks_.size()) + 1, &Engine::seg_pre);
-        capture(post_, int(moe_blocks_.size()), &Engine::seg_post);
+    gt_ = T;
+    auto& pre = pre_[T];
+    auto& post = post_[T];
+    if (pre.empty()) {
+        capture(pre, int(moe_blocks_.size()) + 1, &Engine::seg_pre);
+        capture(post, int(moe_blocks_.size()), &Engine::seg_post);
     }
-    std::memcpy(emb_h_, emb_ + uint64_t(tok) * E, E * 2);
+    for (int t = 0; t < T; ++t) std::memcpy(emb_h_ + uint64_t(t) * E, emb_ + uint64_t(toks[t]) * E, E * 2);
     *pos_h_ = pos_;
     std::vector<cudaEvent_t> ev;
     auto mark = [&] {
@@ -446,15 +454,15 @@ void Engine::decode_token(int32_t tok) {
     for (size_t i = 0; i < moe_blocks_.size(); ++i) {
         const Block& b = blocks_[moe_blocks_[i]];
         mark();
-        ck_cuda(cudaGraphLaunch(pre_[i], st_), "graph");
+        ck_cuda(cudaGraphLaunch(pre[i], st_), "graph");
         mark();
         double t0 = now_s();
         ck_cuda(cudaEventSynchronize(routed_), "route");
         stats_.t_route += now_s() - t0;
-        for (int p = 0; p < K; ++p) ++uses_[b.moe_i * NE + ids_h_[p]];
-        moe_pairs(b.moe_i, 1);
+        for (int p = 0; p < T * K; ++p) ++uses_[b.moe_i * NE + ids_h_[p]];
+        moe_pairs(b.moe_i, T);
         mark();
-        ck_cuda(cudaGraphLaunch(post_[i], st_), "graph");
+        ck_cuda(cudaGraphLaunch(post[i], st_), "graph");
         mark();
         t0 = now_s();
         cpu_->run(jobs_);
@@ -462,13 +470,9 @@ void Engine::decode_token(int32_t tok) {
         upload_cpu();
     }
     mark();
-    ck_cuda(cudaGraphLaunch(pre_.back(), st_), "graph");
+    ck_cuda(cudaGraphLaunch(pre.back(), st_), "graph");
     mark();
-    if (drafting_) {
-        if (mtp_wait_ == pos_ - 1) mtp_rows(emb_d_, mtp_h_, E, pos_ - 1, 1);
-        ck_cuda(cudaMemcpyAsync(mtp_h_, xn_, E * 4, cudaMemcpyDeviceToDevice, st_), "mtp hidden");
-        mtp_wait_ = pos_;
-    }
+    if (drafting_) mtp_after(T);
     if (o_.profile) {
         ck_cuda(cudaStreamSynchronize(st_), "profile");
         // per MoE block: [pre start, pre end, post start, post end]; then the final graph
@@ -519,9 +523,9 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
     }
     hist_.resize(pos_);
     hist_.insert(hist_.end(), tokens, tokens + n);
-    if (n == 1 && o_.graphs) {
-        decode_token(tokens[0]);
-        pos_ += 1;
+    if (o_.graphs && (n == 1 || (n == verifying_ && n <= VMAX))) {
+        decode_tokens(tokens, n);
+        pos_ += n;
     } else {
         for (int i = 0; i < n; i += o_.span) {
             int T = n - i < o_.span ? n - i : o_.span;
