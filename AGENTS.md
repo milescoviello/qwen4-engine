@@ -76,7 +76,8 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   Its routed experts live in three tiers (`store.hpp`): VRAM, pinned RAM (as much as leaves `M5_RAM_KEEP_MIB`
   available, 4096 by default: given back within a second when the system needs it, taken back while idle) and the
   checkpoint; a decoding step's experts that are not in VRAM run on the CPU
-  (`cpuexp.hpp`); `M5_HITS` names the file of hit counts that places them at start. Its BF16 projections are kept in
+  (`cpuexp.hpp`); `M5_HITS` names the file of hit counts that places them at start; `M5_PROFILE=1` reports where each
+  prompt read's time went. Its BF16 projections are kept in
   12.5 bits a weight and decoded exactly (`c12.cuh`; `m5run --no-c12` keeps BF16).
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
   `core/build/q4rows`); `train/check.py` holds it to the engine's drafter. Its prompts come from `crates/prompts`:
