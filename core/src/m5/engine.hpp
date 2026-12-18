@@ -35,8 +35,9 @@ struct Options {
     int chunk = 64;                // the most tokens decode-sized steps take (routed experts one token at a time)
     int mix = 512;                 // tokens a mixer chunk takes
     int span = 8192;               // tokens a forward pass takes, layer by layer (a layer's experts read once a span)
-    int mv_max = 8;                // up to this many tokens a projection is a matvec, past it a tensor-core matmul
-    float jitter = 0;       // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
+    bool act8 = false;  // a prompt's matmuls take each activation's BF16 rounding alone (8 bits), not the exact split
+    int mv_max = 8;     // up to this many tokens a projection is a matvec, past it a tensor-core matmul
+    float jitter = 0;   // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
     bool bf16_all = false;  // keep the projections that ship FP8 scales in BF16 too
     bool graphs = true;     // single-token steps in captured CUDA graphs
     bool profile = false;   // diagnostic: time each kind of block (the stream synchronized around each)
@@ -158,6 +159,7 @@ private:
     void h2d(void* dst, const void* src, uint64_t bytes);
     void alloc_state();
     void proj(const Mat& m, const float* x, int xs, float* y, int ys, int T);
+    int planes() const { return o_.act8 ? 1 : 2; }  // activation planes a prompt's matmuls multiply
     double sync_now();
     void mixer_gdp(const Block& b, int T);
     void mixer_attn(const Block& b, int pos, int T);

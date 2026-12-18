@@ -9,6 +9,7 @@
 #include <cuda_fp8.h>
 
 #include <stdexcept>
+#include <type_traits>
 
 #include "c12.cuh"
 #include "gemm.cuh"
@@ -20,7 +21,7 @@ using namespace geo;
 
 namespace {
 
-constexpr int BM = 128, BN = 64, BK = 32, LDS = BK + 8;
+constexpr int BM = 128, BK = 32, LDS = BK + 8;
 
 __device__ __forceinline__ uint32_t smem(const void* p) {
     return uint32_t(__cvta_generic_to_shared(p));
@@ -108,14 +109,16 @@ __device__ __forceinline__ void load_w16(const GemmW& w, int r, int k, uint32_t 
     }
 }
 
-// block tile: BM weight rows x BN tokens; 8 warps, 4 along the rows (32 each) by 2 along the tokens (32 each)
+// block tile: BM weight rows x BN = 16 NT tokens; 8 warps, 4 along the rows (32 each) by 2 along the tokens (8 NT
+// each): NT 4 for 64-token tiles (the grouped experts' tiles), 8 for 128 (each weight read half as often)
 // x_of: the X row of each token (none: the token's own); y_of: the Y row of each token (none: its own)
-template <WFmt F, Epi EP>
+template <WFmt F, Epi EP, int NT, int PL>
 __global__ void __launch_bounds__(256)
     k_gemm(GemmW w, const uint16_t* __restrict__ X, int xs, int T, const int* __restrict__ x_of,
            const int* __restrict__ y_of, const GemmTile* __restrict__ tiles, uint64_t woff, uint64_t xplane,
            void* __restrict__ Y, int ys, uint64_t yplane) {
     __shared__ alignas(16) uint16_t sW[BM * LDS];
+    constexpr int BN = 16 * NT, XR = BN / 64;  // tokens a tile, X rows a thread loads
     __shared__ alignas(16) uint16_t sX[2][BN * LDS];
     __shared__ float sS[BM];
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wr = warp & 3, wt = warp >> 2;
@@ -124,9 +127,14 @@ __global__ void __launch_bounds__(256)
         GemmTile g = tiles[blockIdx.y];
         w.w = static_cast<const uint8_t*>(g.w) + woff, tok0 = g.tok0, ntok = g.end;
     }
-    float acc[2][4][4] = {};
-    // the X row each thread loads (a token of this tile), -1 past the tile
-    int xr = tid >> 2, xt = tok0 + xr, xrow = xt < ntok ? (x_of ? x_of[xt] : xt) : -1;
+    float acc[2][NT][4] = {};
+    // the X rows each thread loads (tokens of this tile), -1 past the tile
+    int xrow[XR];
+#pragma unroll
+    for (int i = 0; i < XR; ++i) {
+        const int xt = tok0 + (tid >> 2) + 64 * i;
+        xrow[i] = xt < ntok ? (x_of ? x_of[xt] : xt) : -1;
+    }
     for (int k0 = 0; k0 < w.cols; k0 += BK) {
         {
             int r = tid >> 1, kk = (tid & 1) * 16, gr = row0 + r;
@@ -142,39 +150,42 @@ __global__ void __launch_bounds__(256)
             d[1] = make_uint4(o[4], o[5], o[6], o[7]);
         }
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            int kk = (tid & 3) * 8;
-            uint4 v = make_uint4(0, 0, 0, 0);
-            if (xrow >= 0) v = __ldg(reinterpret_cast<const uint4*>(X + h * xplane + size_t(xrow) * xs + k0 + kk));
-            *reinterpret_cast<uint4*>(&sX[h][xr * LDS + kk]) = v;
-        }
+        for (int h = 0; h < PL; ++h)
+#pragma unroll
+            for (int i = 0; i < XR; ++i) {
+                const int kk = (tid & 3) * 8;
+                uint4 v = make_uint4(0, 0, 0, 0);
+                if (xrow[i] >= 0)
+                    v = __ldg(reinterpret_cast<const uint4*>(X + h * xplane + size_t(xrow[i]) * xs + k0 + kk));
+                *reinterpret_cast<uint4*>(&sX[h][((tid >> 2) + 64 * i) * LDS + kk]) = v;
+            }
         if constexpr (F == WFmt::Q8)
             if (tid < BM) sS[tid] = row0 + tid < w.rows ? w.f[size_t(row0 + tid) * (w.cols / 32) + k0 / 32] : 0.f;
         __syncthreads();
-        float tile[2][4][4] = {};
-        float (&dst)[2][4][4] = F == WFmt::Q8 ? tile : acc;
+        float tile[2][NT][4] = {};
+        float (&dst)[2][NT][4] = F == WFmt::Q8 ? tile : acc;
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
-            uint32_t a[2][4], b[4][2];
+            uint32_t a[2][4], b[NT][2];
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi)
                 ldsm4(a[mi], &sW[(wr * 32 + mi * 16 + (lane & 15)) * LDS + ks + (lane >> 4) * 8]);
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
+            for (int h = 0; h < PL; ++h) {
 #pragma unroll
-                for (int ni = 0; ni < 4; ++ni)
-                    ldsm2(b[ni], &sX[h][(wt * 32 + ni * 8 + (lane & 7)) * LDS + ks + ((lane >> 3) & 1) * 8]);
+                for (int ni = 0; ni < NT; ++ni)
+                    ldsm2(b[ni], &sX[h][(wt * 8 * NT + ni * 8 + (lane & 7)) * LDS + ks + ((lane >> 3) & 1) * 8]);
 #pragma unroll
                 for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
-                    for (int ni = 0; ni < 4; ++ni) mma_bf16(dst[mi][ni], a[mi], b[ni]);
+                    for (int ni = 0; ni < NT; ++ni) mma_bf16(dst[mi][ni], a[mi], b[ni]);
             }
         }
         if constexpr (F == WFmt::Q8) {
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
-                for (int ni = 0; ni < 4; ++ni)
+                for (int ni = 0; ni < NT; ++ni)
 #pragma unroll
                     for (int e = 0; e < 4; ++e)
                         acc[mi][ni][e] += tile[mi][ni][e] * sS[wr * 32 + mi * 16 + (lane >> 2) + (e >> 1) * 8];
@@ -184,11 +195,11 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
-        for (int ni = 0; ni < 4; ++ni)
+        for (int ni = 0; ni < NT; ++ni)
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 int r = row0 + wr * 32 + mi * 16 + (lane >> 2) + (e >> 1) * 8;
-                int t = tok0 + wt * 32 + ni * 8 + (lane & 3) * 2 + (e & 1);
+                int t = tok0 + wt * 8 * NT + ni * 8 + (lane & 3) * 2 + (e & 1);
                 if (r >= w.rows || t >= ntok) continue;
                 float v = acc[mi][ni][e];
                 if constexpr (EP == Epi::SqReluBF16) {
@@ -215,11 +226,25 @@ __global__ void k_split(const float* x, int xs, uint16_t* y, int cols, int total
     y[size_t(total) + i] = *reinterpret_cast<uint16_t*>(&lo);
 }
 
+// the grouped experts' tiles hold 64 tokens; a dense matmul of more than 64 takes 128 a block
 template <WFmt F, Epi EP>
 void launch(const GemmW& w, const uint16_t* X, int xs, uint64_t xplane, int T, const int* x_of, const int* y_of,
             const GemmTile* tiles, int ntiles, uint64_t woff, void* Y, int ys, uint64_t yplane, cudaStream_t st) {
-    dim3 grid((w.rows + BM - 1) / BM, tiles ? ntiles : (T + BN - 1) / BN);
-    k_gemm<F, EP><<<grid, 256, 0, st>>>(w, X, xs, T, x_of, y_of, tiles, woff, xplane, Y, ys, yplane);
+    const int rb = (w.rows + BM - 1) / BM;
+    auto go = [&](auto nt, auto pl) {
+        constexpr int NT = decltype(nt)::value, BN = 16 * NT;
+        k_gemm<F, EP, NT, decltype(pl)::value><<<dim3(rb, tiles ? ntiles : (T + BN - 1) / BN), 256, 0, st>>>(
+            w, X, xs, T, x_of, y_of, tiles, woff, xplane, Y, ys, yplane);
+    };
+    using N4 = std::integral_constant<int, 4>;
+    using N8 = std::integral_constant<int, 8>;
+    using P1 = std::integral_constant<int, 1>;
+    using P2 = std::integral_constant<int, 2>;
+    const bool wide = !tiles && T > 64;
+    if (w.planes == 1)
+        wide ? go(N8{}, P1{}) : go(N4{}, P1{});
+    else
+        wide ? go(N8{}, P2{}) : go(N4{}, P2{});
 }
 
 }  // namespace
@@ -240,15 +265,15 @@ void gemm(const GemmW& w, const uint16_t* X, int xs, int T, float* Y, int ys, cu
 }
 
 void gemm_experts_up(const uint16_t* lat, int T, const int* token_of, const GemmTile* tiles, int ntiles, uint16_t* H,
-                     uint64_t hplane, cudaStream_t st) {
-    GemmW w{WFmt::MXFP4, FE, LAT, nullptr, nullptr};
+                     uint64_t hplane, cudaStream_t st, int planes) {
+    GemmW w{WFmt::MXFP4, FE, LAT, nullptr, nullptr, nullptr, planes};
     launch<WFmt::MXFP4, Epi::SqReluBF16>(w, lat, LAT, uint64_t(T) * LAT, 0, token_of, nullptr, tiles, ntiles, 0, H, FE,
                                          hplane, st);
 }
 
 void gemm_experts_down(const uint16_t* H, uint64_t hplane, const int* pair_of, const GemmTile* tiles, int ntiles,
-                       float* Y, cudaStream_t st) {
-    GemmW w{WFmt::MXFP4, LAT, FE, nullptr, nullptr};
+                       float* Y, cudaStream_t st, int planes) {
+    GemmW w{WFmt::MXFP4, LAT, FE, nullptr, nullptr, nullptr, planes};
     launch<WFmt::MXFP4, Epi::F32Rows>(w, H, FE, hplane, 0, nullptr, pair_of, tiles, ntiles, W1B + S1B, Y, LAT, 0, st);
 }
 

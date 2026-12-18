@@ -148,6 +148,8 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         // M5_Q8: the BF16 projections as int8 with a scale per 32 (Options::q8 bits: 1 GDP q k v gate, 2 GDP out, 4 the
         // output head)
         if (const char* q = std::getenv("M5_Q8")) mo.q8 = std::atoi(q);
+        // M5_ACT8=1: a prompt's matmuls take each activation's BF16 rounding alone (8 bits), not the exact split
+        if (const char* a = std::getenv("M5_ACT8")) mo.act8 = std::strcmp(a, "0") != 0;
         // M5_PROFILE=1: every prompt read reports where its time went (the blocks synchronized, a little slower)
         const char* pf = std::getenv("M5_PROFILE");
         mo.profile = pf != nullptr && std::strcmp(pf, "0") != 0;

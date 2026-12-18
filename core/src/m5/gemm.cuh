@@ -18,6 +18,7 @@ struct GemmW {
     const void* w;
     const int8_t* s;
     const float* f = nullptr;  // Q8: the fp32 scale per 32 columns of a row
+    int planes = 2;            // activation planes multiplied: 2 the exact split (rounding and rest), 1 the rounding
 };
 
 /// One block column of a grouped matmul: an expert's record and the tokens [tok0, end) of the order it multiplies
@@ -33,10 +34,10 @@ void gemm(const GemmW& w, const uint16_t* X, int xs, int T, float* Y, int ys, cu
 /// H[i] = sqrelu(W1 . lat[token_of[i]]) for each tile's order positions i (W1 of its expert): lat split [T][768], H
 /// split rows of 4096 with planes hplane apart
 void gemm_experts_up(const uint16_t* lat, int T, const int* token_of, const GemmTile* tiles, int ntiles, uint16_t* H,
-                     uint64_t hplane, cudaStream_t st);
+                     uint64_t hplane, cudaStream_t st, int planes = 2);
 /// Y[pair_of[i]] = W2 . H[i] (fp32 rows of 768), for each tile's order positions i (W2 of its expert)
 void gemm_experts_down(const uint16_t* H, uint64_t hplane, const int* pair_of, const GemmTile* tiles, int ntiles,
-                       float* Y, cudaStream_t st);
+                       float* Y, cudaStream_t st, int planes = 2);
 /// T rows of `cols` floats (rows of xs) split into two contiguous BF16 planes
 void split_bf16(const float* x, int xs, uint16_t* y, int cols, int T, cudaStream_t st);
 

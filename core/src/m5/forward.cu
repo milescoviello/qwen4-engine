@@ -38,13 +38,13 @@ void Engine::proj(const Mat& m, const float* x, int xs, float* y, int ys, int T)
     // many tokens: decoding the 12.5 bits once beats decoding them in every token tile (a tile of 64 tokens each)
     if (m.fmt == Fmt::C12 && T > C12_WIDEN_T) {
         c12_to_bf16(static_cast<const uint8_t*>(m.w), wide_, m.rows, m.cols, st_);
-        return gemm(GemmW{WFmt::BF16, m.rows, m.cols, wide_, nullptr}, xb_, m.cols, T, y, ys, st_);
+        return gemm(GemmW{WFmt::BF16, m.rows, m.cols, wide_, nullptr, nullptr, planes()}, xb_, m.cols, T, y, ys, st_);
     }
     const WFmt f = m.fmt == Fmt::BF16  ? WFmt::BF16
                    : m.fmt == Fmt::FP8 ? WFmt::FP8
                    : m.fmt == Fmt::C12 ? WFmt::C12
                                        : WFmt::Q8;
-    gemm(GemmW{f, m.rows, m.cols, m.w, m.s, m.f}, xb_, m.cols, T, y, ys, st_);
+    gemm(GemmW{f, m.rows, m.cols, m.w, m.s, m.f, planes()}, xb_, m.cols, T, y, ys, st_);
 }
 
 std::pair<double, std::string> Engine::check_proj(int T) {
@@ -260,8 +260,8 @@ void Engine::moe_grouped(const Block& b, int T) {
     split_bf16(rl_ + NE, RX, latb_, LAT, T, st_);
     const uint64_t hplane = uint64_t(PMAX) * FE;
     for (const Batch& bt : batches) {
-        gemm_experts_up(latb_, T, tok_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, hb_, hplane, st_);
-        gemm_experts_down(hb_, hplane, pair_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, y_, st_);
+        gemm_experts_up(latb_, T, tok_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, hb_, hplane, st_, planes());
+        gemm_experts_down(hb_, hplane, pair_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, y_, st_, planes());
     }
 }
 

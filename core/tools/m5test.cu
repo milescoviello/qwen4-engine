@@ -264,6 +264,10 @@ static void test_gemm(const Checkpoint& c, const std::string& name, int rows, in
     gemm(GemmW{WFmt::BF16, rows, cols, dw, nullptr}, dx, cols, T, dy, rows, nullptr);
     cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
     report((name + " gemm bf16 T=" + std::to_string(T)).c_str(), rel(ref, y), 1e-5);
+    // one activation plane (M5_ACT8): the inputs are BF16 already, so the same sums
+    gemm(GemmW{WFmt::BF16, rows, cols, dw, nullptr, nullptr, 1}, dx, cols, T, dy, rows, nullptr);
+    cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+    report((name + " gemm bf16 one plane T=" + std::to_string(T)).c_str(), rel(ref, y), 1e-5);
     uint8_t* d8;
     int8_t* de;
     cudaMalloc(&d8, size_t(rows) * cols);
