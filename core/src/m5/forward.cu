@@ -50,7 +50,8 @@ void Engine::proj(const Mat& m, const float* x, int xs, float* y, int ys, int T)
 std::pair<double, std::string> Engine::check_proj(int T) {
     std::vector<std::pair<const Mat*, std::string>> mats;
     for (size_t i = 0; i < gdp_.size(); ++i) {
-        mats.push_back({&gdp_[i].proj, "gdp proj " + std::to_string(i)});
+        for (const auto& [m, first] : gdp_[i].proj)
+            mats.push_back({&m, "gdp proj " + std::to_string(i) + " from row " + std::to_string(first)});
         mats.push_back({&gdp_[i].pbd, "gdp beta decay " + std::to_string(i)});
         mats.push_back({&gdp_[i].wo, "gdp wo " + std::to_string(i)});
     }
@@ -94,7 +95,7 @@ std::pair<double, std::string> Engine::check_proj(int T) {
 
 void Engine::mixer_gdp(const Block& b, int T) {
     const GdpW& g = gdp_[b.gdp];
-    proj(g.proj, xm_, E, proj_, GPROJ, T);
+    for (const auto& [m, first] : g.proj) proj(m, xm_, E, proj_ + first, GPROJ, T);
     proj(g.pbd, xm_, E, proj_ + GCONV + GO, GPROJ, T);
     // a verification keeps the state after each of its tokens (the first k stay)
     float* sh = verifying_ ? vsnap_h_ + uint64_t(b.gdp) * (VMAX - 1) * 3 * GCONV : nullptr;
