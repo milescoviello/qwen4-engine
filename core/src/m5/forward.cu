@@ -162,11 +162,20 @@ void Engine::moe_pairs(int layer, int T) {
     for (int p : miss_) store_->prefetch_ram(layer * NE + ids_h_[p]);
     for (int p : miss_) store_->promote(layer * NE + ids_h_[p]);
     double t0 = now_s();
-    for (int p : miss_) {
-        const uint8_t* r = store_->ram(layer * NE + ids_h_[p]);
-        jobs_.push_back({{r, r + W1B, r + W1B + S1B, r + W1B + S1B + W2B},
-                         lat_h_ + uint64_t(p / K) * LAT,
-                         ycpu_h_ + jobs_.size() * LAT});
+    // the missing pairs by expert, up to CpuJob::MAX tokens a job (its weights read once for them all)
+    std::vector<int> keys;
+    for (size_t j = 0; j < miss_.size(); ++j) {
+        const int p = miss_[j], key = layer * NE + ids_h_[p];
+        size_t k = 0;
+        while (k < jobs_.size() && (keys[k] != key || jobs_[k].n == CpuJob::MAX)) ++k;
+        if (k == jobs_.size()) {
+            const uint8_t* r = store_->ram(key);
+            jobs_.push_back({{r, r + W1B, r + W1B + S1B, r + W1B + S1B + W2B}, 0, {}, {}});
+            keys.push_back(key);
+        }
+        CpuJob& job = jobs_[k];
+        job.lat[job.n] = lat_h_ + uint64_t(p / K) * LAT;
+        job.y[job.n++] = ycpu_h_ + j * LAT;
     }
     stats_.t_ram += now_s() - t0;
     stats_.expert_uses += P;

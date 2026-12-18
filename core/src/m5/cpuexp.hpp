@@ -12,10 +12,13 @@
 
 namespace m5 {
 
+/// one expert for up to MAX tokens (its weights read once for all of them)
 struct CpuJob {
+    static constexpr int MAX = 4;
     const uint8_t* src[4];  // w1 codes, w1 scales, w2 codes, w2 scales
-    const float* lat;       // the token's latent, 768
-    float* y;               // W2 . sqrelu(W1 . lat), 768
+    int n = 0;              // tokens
+    const float* lat[MAX];  // each token's latent, 768
+    float* y[MAX];          // W2 . sqrelu(W1 . lat), 768
 };
 
 class CpuExperts {

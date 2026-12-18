@@ -444,11 +444,14 @@ static void test_expert(const Checkpoint& c, int layer, int e) {
     report(("expert " + pre + " up").c_str(), rel(href, h), 1e-5);
     report(("expert " + pre + " down").c_str(), rel(yref, y), 1e-5);
     std::vector<float> yc(size_t(K) * LAT);
-    std::vector<CpuJob> jobs;
-    for (int p = 0; p < K; ++p)
-        jobs.push_back({{t[0]->data, t[1]->data, t[2]->data, t[3]->data},
-                        x.data() + size_t(p / K) * LAT,
-                        yc.data() + size_t(p) * LAT});
+    std::vector<CpuJob> jobs;  // the K pairs as jobs of up to CpuJob::MAX tokens (one decode of each row for all)
+    for (int p = 0; p < K; ++p) {
+        if (jobs.empty() || jobs.back().n == CpuJob::MAX)
+            jobs.push_back({{t[0]->data, t[1]->data, t[2]->data, t[3]->data}, 0, {}, {}});
+        CpuJob& j = jobs.back();
+        j.lat[j.n] = x.data() + size_t(p / K) * LAT;
+        j.y[j.n++] = yc.data() + size_t(p) * LAT;
+    }
     CpuExperts(8).run(jobs);
     report(("cpu expert " + pre).c_str(), rel(yref, yc), 1e-5);
     cudaFree(ds), cudaFree(dp), cudaFree(dx), cudaFree(dh), cudaFree(dy);

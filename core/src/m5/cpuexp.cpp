@@ -28,27 +28,52 @@ float hsum(__m256 v) {
     return _mm_cvtss_f32(a);
 }
 
-// sum over a row of `cols` MXFP4 weights (16-byte blocks of 32, codes 2j | 2j+1 << 4) times x
-float row_dot(const uint8_t* codes, const uint8_t* scales, const float* x, int cols) {
+// sums over a row of `cols` MXFP4 weights (16-byte blocks of 32, codes 2j | 2j+1 << 4) times each of N vectors x[t]:
+// the row decoded once, each token's sum in the same order as alone (N fixed: the sums stay in registers)
+template <int N>
+void row_dots_n(const uint8_t* codes, const uint8_t* scales, const float* const* x, int cols, float* out) {
     // twice each E2M1 value (so they are integers), its sign in bit 3
     const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     const __m128i lo4 = _mm_set1_epi8(0x0f);
-    __m256 acc = _mm256_setzero_ps();
+    __m256 acc[N];
+#pragma GCC unroll 4
+    for (int t = 0; t < N; ++t) acc[t] = _mm256_setzero_ps();
     for (int b = 0; b < cols / 32; ++b) {
         __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + b * 16));
         __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, lo4));                     // elements 2j
         __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), lo4));  // elements 2j + 1
         __m128i a = _mm_unpacklo_epi8(lo, hi), c = _mm_unpackhi_epi8(lo, hi);          // in element order
-        const float* xb = x + b * 32;
-        __m256 s = _mm256_setzero_ps();
-        s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(a)), _mm256_loadu_ps(xb), s);
-        s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(a, 8))), _mm256_loadu_ps(xb + 8), s);
-        s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c)), _mm256_loadu_ps(xb + 16), s);
-        s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(c, 8))), _mm256_loadu_ps(xb + 24),
-                            s);
-        acc = _mm256_fmadd_ps(s, _mm256_set1_ps(0.5f * e8m0(scales[b])), acc);
+        const __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(a)),
+                     w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(a, 8))),
+                     w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c)),
+                     w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(c, 8)));
+        const __m256 sc = _mm256_set1_ps(0.5f * e8m0(scales[b]));
+#pragma GCC unroll 4
+        for (int t = 0; t < N; ++t) {
+            const float* xb = x[t] + b * 32;
+            __m256 s = _mm256_setzero_ps();
+            s = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xb), s);
+            s = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xb + 8), s);
+            s = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xb + 16), s);
+            s = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xb + 24), s);
+            acc[t] = _mm256_fmadd_ps(s, sc, acc[t]);
+        }
     }
-    return hsum(acc);
+#pragma GCC unroll 4
+    for (int t = 0; t < N; ++t) out[t] = hsum(acc[t]);
+}
+
+void row_dots(const uint8_t* codes, const uint8_t* scales, const float* const* x, int n, int cols, float* out) {
+    switch (n) {
+        case 1:
+            return row_dots_n<1>(codes, scales, x, cols, out);
+        case 2:
+            return row_dots_n<2>(codes, scales, x, cols, out);
+        case 3:
+            return row_dots_n<3>(codes, scales, x, cols, out);
+        default:
+            return row_dots_n<4>(codes, scales, x, cols, out);
+    }
 }
 
 }  // namespace
@@ -74,15 +99,21 @@ void CpuExperts::part() {
     const int total = int(jobs_->size()) * rows;
     for (int c = next_.fetch_add(chunk); c < total; c = next_.fetch_add(chunk)) {
         const CpuJob& job = (*jobs_)[c / rows];
-        float* h = h_.data() + size_t(c / rows) * FE;
+        float* h = h_.data() + size_t(c / rows) * CpuJob::MAX * FE;  // each token's up rows, FE apart
+        const float* hs[CpuJob::MAX];
+        for (int t = 0; t < job.n; ++t) hs[t] = h + size_t(t) * FE;
+        float v[CpuJob::MAX];
         for (int r = c % rows; r < c % rows + chunk; ++r) {
             if (phase == 0) {
-                float v =
-                    row_dot(job.src[0] + size_t(r) * (LAT / 2), job.src[1] + size_t(r) * (LAT / 32), job.lat, LAT);
-                v = CLAMP * std::tanh(v / CLAMP);
-                h[r] = v > 0.f ? v * v : 0.f;
+                row_dots(job.src[0] + size_t(r) * (LAT / 2), job.src[1] + size_t(r) * (LAT / 32), job.lat, job.n, LAT,
+                         v);
+                for (int t = 0; t < job.n; ++t) {
+                    const float u = CLAMP * std::tanh(v[t] / CLAMP);
+                    h[size_t(t) * FE + r] = u > 0.f ? u * u : 0.f;
+                }
             } else {
-                job.y[r] = row_dot(job.src[2] + size_t(r) * (FE / 2), job.src[3] + size_t(r) * (FE / 32), h, FE);
+                row_dots(job.src[2] + size_t(r) * (FE / 2), job.src[3] + size_t(r) * (FE / 32), hs, job.n, FE, v);
+                for (int t = 0; t < job.n; ++t) job.y[t][r] = v[t];
             }
         }
     }
@@ -111,7 +142,7 @@ void CpuExperts::work() {
 void CpuExperts::run(const std::vector<CpuJob>& jobs) {
     if (jobs.empty()) return;
     jobs_ = &jobs;
-    if (h_.size() < jobs.size() * FE) h_.resize(jobs.size() * FE);
+    if (h_.size() < jobs.size() * CpuJob::MAX * FE) h_.resize(jobs.size() * CpuJob::MAX * FE);
     for (int phase = 0; phase < 2; ++phase) {
         phase_.store(phase, std::memory_order_relaxed);
         next_.store(0, std::memory_order_relaxed);
