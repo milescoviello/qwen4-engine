@@ -527,6 +527,7 @@ void Engine::preload() {
         store_->wait(st_);  // a layer's reads done before the next layer's take slots
     }
     ck_cuda(cudaStreamSynchronize(st_), "preload");
+    store_->seed_heat();
 }
 
 // the hit counts back to o_.hits (through a temporary file, renamed over it)

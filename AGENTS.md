@@ -77,7 +77,7 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   available, 4096 by default: given back within a second when the system needs it, taken back while idle) and the
   checkpoint; a decoding step's experts that are not in VRAM run on the CPU
   (`cpuexp.hpp`, an expert's tokens of a step together); `M5_HITS` names the file of hit counts that places them at
-  start; `M5_PROFILE=1` reports where each prompt read's and decoding's time went. Its BF16 projections are kept in 12.5 bits a weight
+  start, and a decaying count of the session's own routes moves them after; `M5_PROFILE=1` reports where each prompt read's and decoding's time went. Its BF16 projections are kept in 12.5 bits a weight
   and decoded exactly (`c12.cuh`; `m5run --no-c12` keeps BF16). Its MTP block drafts tokens (`mtp.cu`): `M5_DRAFT=N`
   makes N drafts a decoding round, verified in one pass and each kept with the model's own probability (off by
   default); `m5draft` holds drafted greedy decoding to plain greedy decoding.

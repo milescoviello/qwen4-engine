@@ -281,7 +281,7 @@ void Engine::moe(const Block& b, int T) {
     }
     // decoding's routing is what places the experts in the tiers (a prompt streams through the bank)
     if (small)
-        for (int p = 0; p < T * K; ++p) ++uses_[b.moe_i * NE + ids_h_[p]];
+        for (int p = 0; p < T * K; ++p) ++uses_[b.moe_i * NE + ids_h_[p]], store_->hit(b.moe_i * NE + ids_h_[p]);
     if (small) {
         moe_pairs(b.moe_i, T);
         experts_gpu(T);
@@ -468,7 +468,7 @@ void Engine::decode_tokens(const int32_t* toks, int T) {
         double t0 = now_s();
         ck_cuda(cudaEventSynchronize(routed_), "route");
         stats_.t_route += now_s() - t0;
-        for (int p = 0; p < T * K; ++p) ++uses_[b.moe_i * NE + ids_h_[p]];
+        for (int p = 0; p < T * K; ++p) ++uses_[b.moe_i * NE + ids_h_[p]], store_->hit(b.moe_i * NE + ids_h_[p]);
         moe_pairs(b.moe_i, T);
         mark();
         ck_cuda(cudaGraphLaunch(post[i], st_), "graph");
@@ -532,6 +532,7 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
     }
     hist_.resize(pos_);
     hist_.insert(hist_.end(), tokens, tokens + n);
+    if (n <= o_.chunk) store_->tick(n);  // the experts' heat counts decoding-sized steps (a prompt streams through)
     if (o_.graphs && (n == 1 || (n == verifying_ && n <= VMAX))) {
         decode_tokens(tokens, n);
         pos_ += n;

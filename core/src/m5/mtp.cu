@@ -52,7 +52,7 @@ void Engine::mtp_draft(const uint16_t* emb, const float* h, int pos, float* h_ou
     ck(cudaMemcpyAsync(lat_h_, rl_ + NE, LAT * 4, cudaMemcpyDeviceToHost, st_), "latents");
     ck(cudaStreamSynchronize(st_), "route");
     const int layer = int(moe_.size());
-    for (int p = 0; p < K; ++p) ++uses_[layer * NE + ids_h_[p]];
+    for (int p = 0; p < K; ++p) ++uses_[layer * NE + ids_h_[p]], store_->hit(layer * NE + ids_h_[p]);
     moe_pairs(layer, 1);
     experts_gpu(1);
     rms(um_, E, mtp_.ffn_norm, xn_, E, E, 1, 1, EPS, st_);

@@ -3,9 +3,11 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 
 #include "geo.hpp"
@@ -46,13 +48,14 @@ void Store::Lru::init(int n) {
 template <class Score>
 int Store::Lru::pick(uint64_t step, const std::vector<int>& busy, Score score) const {
     int best = -1, seen = 0;
-    int64_t bs = INT64_MAX;
+    using V = decltype(score(0));
+    V bs = std::numeric_limits<V>::max();
     for (auto it = order.begin(); it != order.end() && seen < 32; ++it) {
         int s = *it;
         if (stamp[s] == step || busy[s] != 0) continue;
         if (owner[s] < 0) return s;
         ++seen;
-        int64_t v = score(owner[s]);
+        V v = score(owner[s]);
         if (v < bs) bs = v, best = s;
     }
     return best;
@@ -68,7 +71,8 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
       nres_(resident),
       nbank_(bank),
       vram_of_(keys, -1),
-      ram_of_(keys, -1) {
+      ram_of_(keys, -1),
+      heat_(keys, 0.0) {
     for (auto& p : src_)
         for (int i = 0; i < 3; ++i)
             if (p[i].fd != p[i + 1].fd || p[i].off + p[i].bytes != p[i + 1].off)
@@ -115,6 +119,19 @@ Store::~Store() {
     cudaStreamDestroy(copy_);
 }
 
+void Store::tick(int n) {
+    gain_ *= std::exp2(double(n) / HALF_LIFE);
+    if (gain_ < 1e100) return;
+    for (double& h : heat_) h /= gain_;
+    gain_ = 1;
+}
+
+void Store::seed_heat() {
+    uint32_t top = 1;
+    for (size_t k = 0; k < heat_.size(); ++k) top = std::max(top, uses_[k]);
+    for (size_t k = 0; k < heat_.size(); ++k) heat_[k] = gain_ * uses_[k] / top;
+}
+
 void Store::begin_step() {
     ++step_;
     bank_next_ = 0;
@@ -134,7 +151,7 @@ int Store::alloc_ram(int key) {
     int r;
     {
         std::lock_guard<std::mutex> g(mu_);
-        r = rlru_.pick(step_, rbusy_, [&](int k) { return vram_of_[k] >= 0 ? int64_t(-1) : int64_t(uses_[k]); });
+        r = rlru_.pick(step_, rbusy_, [&](int k) { return vram_of_[k] >= 0 ? -1.0 : heat_[k]; });
         if (r >= 0) rlru_.touch(r);
         if (r < 0) throw std::runtime_error("expert store: every RAM slot is in use");
         rbusy_[r] = 1;
@@ -222,11 +239,11 @@ bool Store::promote(int key) {
     }
     {
         std::lock_guard<std::mutex> g(mu_);
-        s = vlru_.pick(step_, vbusy_, [&](int k) { return int64_t(uses_[k]); });
+        s = vlru_.pick(step_, vbusy_, [&](int k) { return heat_[k]; });
     }
     if (s < 0) throw std::runtime_error("expert store: every resident VRAM slot is in use");
-    // admitted only when it is routed to more often than the expert it would push out
-    if (vlru_.owner[s] >= 0 && uses_[key] <= uses_[vlru_.owner[s]]) return false;
+    const int old = vlru_.owner[s];
+    if (old >= 0 && (heat_[key] < 2 * gain_ || heat_[key] <= 1.15 * heat_[old])) return false;
     vlru_.touch(s);
     if (vlru_.owner[s] >= 0) demote(vlru_.owner[s], s);
     vlru_.owner[s] = key;
