@@ -1,8 +1,8 @@
 # AGENTS.md
 
-**Reread this file often and never drop a rule from it.** Write everything (code, comments, docs, commits, issues,
-PRs) as if it is public: no personal names, home paths, private hosts, tokens or local setup details. Paths and
-machine settings come from environment variables or arguments.
+**Reread this whole file often, in full rather than from what you remember of it, and never drop a rule from it.** Write
+everything (code, comments, docs, commits, issues, PRs) as if it is public: no personal names, home paths, private
+hosts, tokens or local setup details. Paths and machine settings come from environment variables or arguments.
 
 Decode engine for Qwen4-35B-A3B (an uncensored fine-tune, IQ4_NL or IQ4_XS GGUF) on the RTX 5090 Laptop GPU (sm_120, 24
 GB, 862 GB/s measured), one session or up to four batched in a step. Goals: 600 tok/s on the code benchmark and on real
