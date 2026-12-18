@@ -41,10 +41,28 @@ int guard(char* err, size_t len, F f) {
 
 struct q4_engine {
     std::unique_ptr<m5::Engine> e;
-    bool profile = false;  // M5_PROFILE: each prompt read's time by kind of block, to stderr
+    bool profile = false;  // M5_PROFILE: each prompt read's time by kind of block, and decoding's, to stderr
     int drafts = 0;        // M5_DRAFT: drafts a decode round makes with the MTP block (0: none)
     std::vector<float> vlog;
     uint64_t drafted_tokens = 0, kept_tokens = 0;
+    // decoding since the last report (M5_PROFILE): tokens, time, and the counters at its start
+    int dec_n = 0;
+    double dec_s = 0;
+    m5::Stats dec_a{};
+    m5::StoreStats dec_sa{};
+    void decode_report() {
+        if (!profile || dec_n == 0) return;
+        const m5::Stats& b = e->stats();
+        const m5::StoreStats& sb = e->store_stats();
+        std::fprintf(stderr,
+                     "m5: decoded %d tokens in %.2f s (%.1f tok/s): waiting for routing %.2f s, RAM reads %.2f s, CPU "
+                     "experts %.2f s; %llu of %llu experts on the CPU, %llu disk reads\n",
+                     dec_n, dec_s, dec_n / dec_s, b.t_route - dec_a.t_route, b.t_ram - dec_a.t_ram,
+                     b.t_cpu - dec_a.t_cpu, (unsigned long long)(b.cpu_experts - dec_a.cpu_experts),
+                     (unsigned long long)(b.expert_uses - dec_a.expert_uses),
+                     (unsigned long long)(sb.disk_reads - dec_sa.disk_reads));
+        dec_n = 0, dec_s = 0;
+    }
     int ctx;
     int span;  // a forward pass's tokens: each pass reads every routed expert it uses once
     q4::Rng rng;
@@ -190,6 +208,7 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
         if (n < 1 || tokens == nullptr || s == nullptr || next == nullptr)
             throw std::runtime_error("q4_feed: tokens, a sampler and next are needed");
         E->sampler(*s);
+        E->decode_report();
         const m5::Stats a = E->e->stats();
         const m5::StoreStats sa = E->e->store_stats();
         const auto t0 = std::chrono::steady_clock::now();
@@ -218,15 +237,21 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
         E->check(sessions[0]);
         if (E->pending < 0) throw std::runtime_error("q4_decode: the session has no pending token (q4_feed first)");
         E->sampler(s[0]);
+        if (E->profile && E->dec_n == 0) E->dec_a = E->e->stats(), E->dec_sa = E->e->store_stats();
+        const auto t0 = std::chrono::steady_clock::now();
         if (E->drafts > 0 && E->e->position() + m5::Engine::VMAX <= E->ctx) {
             nout[0] = E->drafted(s[0], out);
             E->pending = out[nout[0] - 1];
-            return;
+        } else {
+            E->e->feed(&E->pending, 1, E->logits.data());
+            E->pending = E->draw(s[0]);
+            out[0] = E->pending;
+            nout[0] = 1;
         }
-        E->e->feed(&E->pending, 1, E->logits.data());
-        E->pending = E->draw(s[0]);
-        out[0] = E->pending;
-        nout[0] = 1;
+        if (E->profile) {
+            E->dec_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if ((E->dec_n += nout[0]) >= 256) E->decode_report();
+        }
     });
 }
 
