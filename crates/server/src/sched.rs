@@ -175,6 +175,7 @@ struct Active {
     ends: usize,       // where that message's text ends (before its end token): what a client appends to it goes on
     prevs: usize,      // where the message before that starts
     fed: usize,
+    feeds: usize, // engine calls the prompt took so far
     pending: Option<i32>,
     called: bool, // the reply calls a tool
     generated: usize,
@@ -646,6 +647,7 @@ impl Sched {
                     ends,
                     prevs,
                     fed: pos,
+                    feeds: 0,
                     pending: None,
                     writing: None,
                     called: false,
@@ -758,7 +760,8 @@ impl Sched {
             Ok(next) => {
                 self.s[i].history.extend_from_slice(&chunk);
                 self.read += chunk.len() as u64;
-                self.s[i].job.as_mut().unwrap().fed = end;
+                let a = self.s[i].job.as_mut().unwrap();
+                (a.fed, a.feeds) = (end, a.feeds + 1);
                 if let Some(k) = mark.filter(|_| end < n) {
                     if let Err(e) = self.save_as(i, Some(MARK + k as i32)) {
                         self.finish(i, Err(e));
@@ -767,6 +770,7 @@ impl Sched {
                 }
                 if end == n {
                     let a = self.s[i].job.as_mut().unwrap();
+                    eprintln!("q4serve: session {i} read its prompt in {} calls", a.feeds);
                     a.pending = Some(next);
                     a.writing = Some(Instant::now());
                     a.t0 = Instant::now();
