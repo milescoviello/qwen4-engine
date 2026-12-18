@@ -81,7 +81,8 @@ public:
     bool has_checkpoint(int id) const { return snaps_.count(id) > 0; }
     /// the tokens the session has read, to its position
     const std::vector<int32_t>& history() const { return hist_; }
-    /// a hash of the session's state (recurrent states, attention cells and tokens to its position), for tests
+    /// a hash of the session's state (recurrent states, attention cells, the MTP block's too, and tokens to its
+    /// position), for tests
     uint64_t state_hash();
     /// the MTP block on a prompt (n <= span): how often its first draft at each position from `from` is the token that
     /// follows (mtp.cu)

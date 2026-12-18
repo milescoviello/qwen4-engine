@@ -177,6 +177,7 @@ uint64_t Engine::state_hash() {
     mix(gdp_S_, gdp_.size() * GH * GK * GV * 4);
     mix(gdp_hist_, gdp_.size() * 3 * GCONV * 4);
     for (const AttnCache& c : cache_) each_array(c, pos_, mix);
+    if (o_.mtp) each_array(mtp_cache_, pos_, mix);
     for (int i = 0; i < pos_ && i < int(hist_.size()); ++i) x = (x ^ uint32_t(hist_[i])) * 1099511628211ull;
     return x;
 }
