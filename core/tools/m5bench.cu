@@ -1,10 +1,11 @@
 // m5bench - the Mistral 5 kernels' speed on this card: decode matvecs (GB/s, % of 862) and prompt matmuls (TFLOPS),
-// on checkpoint-sized random weights.
+// on checkpoint-sized random weights (four copies of each matrix, taken in turn, so that L2 holds none of them).
 #include <chrono>
 #include <cstdio>
 #include <tuple>
 #include <vector>
 
+#include "m5/c12.cuh"
 #include "m5/gemm.cuh"
 #include "m5/geo.hpp"
 #include "m5/kern.cuh"
@@ -27,39 +28,71 @@ static double timed(F f, int reps) {
 }
 
 int main() {
-    const int R = GPROJ, C = E, T = 2048;
-    void *w, *x, *y, *xs;
-    int8_t* s;
-    float* f;
-    cudaMalloc(&w, size_t(R) * C * 2);
-    cudaMalloc(&s, size_t(R) * C / 32);
-    cudaMalloc(&f, size_t(R) * C / 32 * 4);
+    const int R = GPROJ, C = E, T = 2048, COPIES = 4;
+    void *w[COPIES], *x, *y, *xs;
+    int8_t* s[COPIES];
+    float* f[COPIES];
+    for (int i = 0; i < COPIES; ++i) {
+        cudaMalloc(&w[i], size_t(R) * C * 2);
+        cudaMalloc(&s[i], size_t(R) * C / 32);
+        cudaMalloc(&f[i], size_t(R) * C / 32 * 4);
+        cudaMemset(w[i], 0x11, size_t(R) * C * 2);
+        cudaMemset(s[i], 0, size_t(R) * C / 32);
+        cudaMemset(f[i], 0, size_t(R) * C / 32 * 4);
+    }
     cudaMalloc(&x, size_t(T) * C * 4);
     cudaMalloc(&xs, size_t(T) * C * 4);
     cudaMalloc(&y, size_t(T) * R * 4);
-    cudaMemset(w, 0x11, size_t(R) * C * 2);
-    cudaMemset(s, 0, size_t(R) * C / 32);
-    cudaMemset(f, 0, size_t(R) * C / 32 * 4);
     cudaMemset(x, 0, size_t(T) * C * 4);
     cudaMemset(xs, 0, size_t(T) * C * 4);
     for (auto [fmt, name, bytes] : {std::tuple<Fmt, const char*, double>{Fmt::BF16, "bf16", 2.0},
+                                    {Fmt::C12, "c12", 1.5625},
                                     {Fmt::FP8, "fp8", 1.03125},
                                     {Fmt::Q8, "int8", 1.125}}) {
-        Mat m;
-        m.fmt = fmt, m.rows = R, m.cols = C, m.w = w, m.s = s, m.f = f;
+        const Fmt mf = fmt;
         for (int t : {1, 4}) {
-            double sec = timed([&] { mv(m, static_cast<float*>(x), C, static_cast<float*>(y), R, t, nullptr); }, 50);
+            int it = 0;
+            double sec = timed(
+                [&] {
+                    Mat m;
+                    const int i = it++ % COPIES;
+                    m.fmt = mf, m.rows = R, m.cols = C, m.w = w[i], m.s = s[i], m.f = f[i];
+                    mv(m, static_cast<float*>(x), C, static_cast<float*>(y), R, t, nullptr);
+                },
+                48);
             double gbs = R * double(C) * bytes / sec / 1e9;
             std::printf("matvec %-4s %5d x %d, T=%d: %7.1f us  %6.1f GB/s  %5.1f%% of 862\n", name, R, C, t, sec * 1e6,
                         gbs, 100 * gbs / 862);
         }
     }
-    for (auto [fmt, name] :
-         {std::pair<WFmt, const char*>{WFmt::BF16, "bf16"}, {WFmt::FP8, "fp8"}, {WFmt::Q8, "int8"}}) {
-        GemmW g{fmt, R, C, w, s, f};
+    for (auto [fmt, name] : {std::pair<WFmt, const char*>{WFmt::BF16, "bf16"},
+                             {WFmt::C12, "c12"},
+                             {WFmt::FP8, "fp8"},
+                             {WFmt::Q8, "int8"}}) {
+        GemmW g{fmt, R, C, w[0], s[0], f[0]};
         double sec = timed([&] { gemm(g, static_cast<uint16_t*>(xs), C, T, static_cast<float*>(y), R, nullptr); }, 5);
         std::printf("matmul %-4s %5d x %d, T=%d: %7.2f ms  %6.1f TFLOPS (split activations: 2 MMAs per product)\n",
                     name, R, C, T, sec * 1e3, 2.0 * R * C * T * 2 / sec / 1e12);
+    }
+    // a 12.5-bit matrix widened to BF16 (a prompt's matmul past C12_WIDEN_T tokens), against its matmul at that size
+    {
+        int it = 0;
+        double sec = timed(
+            [&] {
+                const int i = it++ % COPIES;
+                c12_to_bf16(static_cast<const uint8_t*>(w[i]), static_cast<uint16_t*>(w[(i + 1) % COPIES]), R, C,
+                            nullptr);
+            },
+            20);
+        std::printf("c12 to bf16 %5d x %d: %7.1f us  %6.1f GB/s  %5.1f%% of 862\n", R, C, sec * 1e6,
+                    R * double(C) * 3.5625 / sec / 1e9, 100 * R * double(C) * 3.5625 / sec / 1e9 / 862);
+        for (int t : {256, 1024})
+            for (auto [fmt, name] : {std::pair<WFmt, const char*>{WFmt::BF16, "bf16"}, {WFmt::C12, "c12"}}) {
+                GemmW g{fmt, R, C, w[0], nullptr};
+                double ms =
+                    timed([&] { gemm(g, static_cast<uint16_t*>(xs), C, t, static_cast<float*>(y), R, nullptr); }, 10);
+                std::printf("matmul %-4s %5d x %d, T=%d: %7.1f us\n", name, R, C, t, ms * 1e6);
+            }
     }
     // routed experts for one token: 10 slots of a pool too big for L2
     {

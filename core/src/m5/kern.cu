@@ -6,6 +6,7 @@
 #include <cub/block/block_scan.cuh>
 #include <stdexcept>
 
+#include "c12.cuh"
 #include "geo.hpp"
 #include "kern.cuh"
 
@@ -79,6 +80,31 @@ __device__ __forceinline__ uint8_t to_e4m3(float v) {
     return static_cast<uint8_t>(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
 }
 
+// eight BF16 weights (four pairs, the first in the low half) times columns 8i .. 8i+7 of each token, into acc
+template <int T>
+__device__ __forceinline__ void dot8(const uint32_t (&u)[4], const float* __restrict__ x, int xs, int i,
+                                     float (&acc)[T]) {
+    float f[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        f[2 * j] = __uint_as_float(u[j] << 16), f[2 * j + 1] = __uint_as_float(u[j] & 0xffff0000u);
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float4* xp = reinterpret_cast<const float4*>(x + size_t(t) * xs + i * 8);
+        float4 a = __ldg(xp), b = __ldg(xp + 1);
+        acc[t] += f[0] * a.x + f[1] * a.y + f[2] * a.z + f[3] * a.w + f[4] * b.x + f[5] * b.y + f[6] * b.z + f[7] * b.w;
+    }
+}
+
+template <int T>
+__device__ __forceinline__ void store_rows(float (&acc)[T], float* __restrict__ y, int ys, int row, int lane) {
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float v = warp_sum(acc[t]);
+        if (lane == 0) y[size_t(t) * ys + row] = v;
+    }
+}
+
 template <int T>
 __global__ void mv_bf16(const uint16_t* __restrict__ W, int rows, int cols, const float* __restrict__ x, int xs,
                         float* __restrict__ y, int ys) {
@@ -89,23 +115,29 @@ __global__ void mv_bf16(const uint16_t* __restrict__ W, int rows, int cols, cons
     for (int i = lane; i < cols / 8; i += 32) {
         uint4 q = __ldg(w + i);
         const uint32_t u[4] = {q.x, q.y, q.z, q.w};
-        float f[8];
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-            f[2 * j] = __uint_as_float(u[j] << 16), f[2 * j + 1] = __uint_as_float(u[j] & 0xffff0000u);
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const float4* xp = reinterpret_cast<const float4*>(x + size_t(t) * xs + i * 8);
-            float4 a = __ldg(xp), b = __ldg(xp + 1);
-            acc[t] +=
-                f[0] * a.x + f[1] * a.y + f[2] * a.z + f[3] * a.w + f[4] * b.x + f[5] * b.y + f[6] * b.z + f[7] * b.w;
-        }
+        dot8<T>(u, x, xs, i, acc);
     }
-#pragma unroll
-    for (int t = 0; t < T; ++t) {
-        float v = warp_sum(acc[t]);
-        if (lane == 0) y[size_t(t) * ys + row] = v;
+    store_rows<T>(acc, y, ys, row, lane);
+}
+
+// the same sums as mv_bf16, in the same order, from the 12.5-bit planes: a warp step is one block of 256 (its table
+// read once for the warp)
+template <int T>
+__global__ void mv_c12(const uint8_t* __restrict__ P, int rows, int cols, const float* __restrict__ x, int xs,
+                       float* __restrict__ y, int ys) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const uint64_t n = uint64_t(rows) * cols;
+    const uint2* b = reinterpret_cast<const uint2*>(P + uint64_t(row) * cols);
+    const uint32_t* nb = reinterpret_cast<const uint32_t*>(P + n + uint64_t(row) * cols / 2);
+    const uint4* tb = reinterpret_cast<const uint4*>(P + n + n / 2 + uint64_t(row) * cols / 16);
+    float acc[T] = {};
+    for (int i = lane; i < cols / 8; i += 32) {
+        uint32_t u[4];
+        c12_decode8(__ldg(b + i), __ldg(nb + i), __ldg(tb + (i >> 5)), u);
+        dot8<T>(u, x, xs, i, acc);
     }
+    store_rows<T>(acc, y, ys, row, lane);
 }
 
 template <int T>
@@ -199,6 +231,8 @@ void mv_t(const Mat& m, const float* x, int xs, float* y, int ys, cudaStream_t s
         mv_bf16<T><<<blocks, 256, 0, st>>>(static_cast<const uint16_t*>(m.w), m.rows, m.cols, x, xs, y, ys);
     else if (m.fmt == Fmt::FP8)
         mv_fp8<T><<<blocks, 256, 0, st>>>(static_cast<const uint8_t*>(m.w), m.s, m.rows, m.cols, x, xs, y, ys);
+    else if (m.fmt == Fmt::C12)
+        mv_c12<T><<<blocks, 256, 0, st>>>(static_cast<const uint8_t*>(m.w), m.rows, m.cols, x, xs, y, ys);
     else
         mv_q8<T><<<blocks, 256, 0, st>>>(static_cast<const int8_t*>(m.w), m.f, m.rows, m.cols, x, xs, y, ys);
 }

@@ -67,6 +67,8 @@ int main(int argc, char** argv) {
             o.profile = true;
         else if (a == "--q8")
             o.q8 = std::atoi(next().c_str());
+        else if (a == "--no-c12")
+            o.c12 = false;
         else if (a == "--stepwise")
             stepwise = true;
         else if (a == "--mv-max")
@@ -86,8 +88,8 @@ int main(int argc, char** argv) {
         else {
             std::fprintf(stderr,
                          "usage: m5run --model DIR (--ids 1,2,3 | --ids-file F) [-n N] [--ctx N] [--chunk N] "
-                         "[--keep-mib N] [--logits OUT.f32] [--force IDS] [--bf16] [--q8 MASK] [--stepwise] [--mv-max "
-                         "N] [--mix N]\n");
+                         "[--keep-mib N] [--logits OUT.f32] [--force IDS] [--bf16] [--q8 MASK] [--no-c12] [--stepwise] "
+                         "[--mv-max N] [--mix N]\n");
             return 2;
         }
     }

@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "c12.cuh"
 #include "engine.hpp"
 
 namespace m5 {
@@ -34,7 +35,15 @@ double Engine::sync_now() {
 void Engine::proj(const Mat& m, const float* x, int xs, float* y, int ys, int T) {
     if (T <= o_.mv_max) return mv(m, x, xs, y, ys, T, st_);
     split_bf16(x, xs, xb_, m.cols, T, st_);
-    const WFmt f = m.fmt == Fmt::BF16 ? WFmt::BF16 : m.fmt == Fmt::FP8 ? WFmt::FP8 : WFmt::Q8;
+    // many tokens: decoding the 12.5 bits once beats decoding them in every token tile (a tile of 64 tokens each)
+    if (m.fmt == Fmt::C12 && T > C12_WIDEN_T) {
+        c12_to_bf16(static_cast<const uint8_t*>(m.w), wide_, m.rows, m.cols, st_);
+        return gemm(GemmW{WFmt::BF16, m.rows, m.cols, wide_, nullptr}, xb_, m.cols, T, y, ys, st_);
+    }
+    const WFmt f = m.fmt == Fmt::BF16  ? WFmt::BF16
+                   : m.fmt == Fmt::FP8 ? WFmt::FP8
+                   : m.fmt == Fmt::C12 ? WFmt::C12
+                                       : WFmt::Q8;
     gemm(GemmW{f, m.rows, m.cols, m.w, m.s, m.f}, xb_, m.cols, T, y, ys, st_);
 }
 

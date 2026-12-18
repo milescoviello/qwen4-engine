@@ -1,14 +1,16 @@
 // m5test - the Mistral 5 kernels against a CPU reference on checkpoint weights: dense matvec (BF16, FP8), routed
-// experts (MXFP4).
+// experts (MXFP4); the 12.5-bit BF16 format against BF16 itself, bit for bit.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
 
+#include "m5/c12.cuh"
 #include "m5/cpuexp.hpp"
 #include "m5/gemm.cuh"
 #include "m5/geo.hpp"
@@ -55,6 +57,74 @@ static void report(const char* what, double e, double tol) {
     if (e > tol) ++fails;
 }
 
+static uint16_t to_bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFF + ((u >> 16) & 1);
+    return uint16_t(u >> 16);
+}
+
+static void report_exact(const std::string& what, uint64_t differ) {
+    std::printf("%-34s %llu differ %s\n", what.c_str(), (unsigned long long)differ, differ == 0 ? "ok" : "FAIL");
+    if (differ) ++fails;
+}
+
+template <class T>
+static uint64_t differ(const std::vector<T>& a, const std::vector<T>& b) {
+    uint64_t n = 0;
+    for (size_t i = 0; i < a.size(); ++i) n += std::memcmp(&a[i], &b[i], sizeof(T)) != 0;
+    return n;
+}
+
+// the 12.5-bit format: back to the same BF16 bits, and the matvec and matmul give the BF16 kernels' sums bit for bit
+static void test_c12(const Checkpoint& c, const std::string& name, int rows, int cols, bool sums) {
+    const Tensor& w = c.get(name, DType::BF16, {rows, cols});
+    const uint16_t* W = reinterpret_cast<const uint16_t*>(w.data);
+    std::vector<uint16_t> wh(W, W + size_t(rows) * cols), in(wh);
+    if (perturb) in[1] ^= 1;
+    uint16_t *dw = dev(wh), *din = dev(in), *dback;
+    uint8_t* dp;
+    int* bad;
+    cudaMalloc(&dp, c12_bytes(rows, cols));
+    cudaMalloc(&dback, wh.size() * 2);
+    cudaMalloc(&bad, 4);
+    cudaMemset(bad, 0, 4);
+    to_c12(din, dp, rows, cols, bad, nullptr);
+    c12_to_bf16(dp, dback, rows, cols, nullptr);
+    int h = 0;
+    std::vector<uint16_t> back(wh.size());
+    cudaMemcpy(&h, bad, 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(back.data(), dback, back.size() * 2, cudaMemcpyDeviceToHost);
+    if (h) throw std::runtime_error(name + ": a block with more than 16 exponents");
+    report_exact(name + " c12 round trip", differ(wh, back));
+    if (sums) {
+        const int T = 5, TG = 70;
+        std::vector<float> x(size_t(TG) * cols);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.37 * i) + 0.1 * std::cos(1.3 * i);
+        std::vector<uint16_t> xb(2 * x.size());
+        for (size_t i = 0; i < x.size(); ++i) xb[i] = to_bf(x[i]), xb[x.size() + i] = to_bf(x[i] - bf(to_bf(x[i])));
+        float *dx = dev(x), *dy;
+        uint16_t* dxb = dev(xb);
+        cudaMalloc(&dy, size_t(TG) * rows * 4);
+        std::vector<float> yb(size_t(T) * rows), yc(yb.size()), gb(size_t(TG) * rows), gc(gb.size());
+        Mat m;
+        m.fmt = Fmt::BF16, m.rows = rows, m.cols = cols, m.w = dw;
+        mv(m, dx, cols, dy, rows, T, nullptr);
+        cudaMemcpy(yb.data(), dy, yb.size() * 4, cudaMemcpyDeviceToHost);
+        gemm(GemmW{WFmt::BF16, rows, cols, dw, nullptr}, dxb, cols, TG, dy, rows, nullptr);
+        cudaMemcpy(gb.data(), dy, gb.size() * 4, cudaMemcpyDeviceToHost);
+        m.fmt = Fmt::C12, m.w = dp;
+        mv(m, dx, cols, dy, rows, T, nullptr);
+        cudaMemcpy(yc.data(), dy, yc.size() * 4, cudaMemcpyDeviceToHost);
+        gemm(GemmW{WFmt::C12, rows, cols, dp, nullptr}, dxb, cols, TG, dy, rows, nullptr);
+        cudaMemcpy(gc.data(), dy, gc.size() * 4, cudaMemcpyDeviceToHost);
+        report_exact(name + " c12 matvec T=5", differ(yb, yc));
+        report_exact(name + " c12 matmul T=70", differ(gb, gc));
+        cudaFree(dx), cudaFree(dy), cudaFree(dxb);
+    }
+    cudaFree(dw), cudaFree(din), cudaFree(dback), cudaFree(dp), cudaFree(bad);
+}
+
 static void test_mv(const Checkpoint& c, const std::string& name, int rows, int cols, int T) {
     const Tensor& w = c.get(name + ".weight", DType::BF16, {rows, cols});
     const Tensor& s = c.get(name + ".qscale_weight", DType::F32, {rows, cols / 32});
@@ -98,13 +168,6 @@ static void test_mv(const Checkpoint& c, const std::string& name, int rows, int 
     report((name + " fp8 vs fp8 ref").c_str(), rel(ref8, y), 1e-5);
     report((name + " fp8 vs bf16 ref").c_str(), rel(ref, y), 5e-2);
     cudaFree(dx), cudaFree(dy), cudaFree(dw), cudaFree(ds), cudaFree(d8), cudaFree(de);
-}
-
-static uint16_t to_bf(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    u += 0x7FFF + ((u >> 16) & 1);
-    return uint16_t(u >> 16);
 }
 
 // the tensor-core matmul over T tokens against the CPU (BF16 inputs, fp64 sums), BF16 and FP8 weights
@@ -355,6 +418,10 @@ int main(int argc, char** argv) {
         test_grouped(c, 5);
         test_q8(c, "layers.0.attention.wq.weight", GQ, E);
         test_q8(c, "layers.0.attention.wo.weight", E, GO);
+        test_c12(c, "layers.0.attention.wq.weight", GQ, E, true);
+        test_c12(c, "layers.0.attention.wo.weight", E, GO, true);
+        test_c12(c, "layers.5.routed_expert_down_proj.weight", LAT, E, false);
+        test_c12(c, "output.weight", V, E, false);
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "m5test: %s\n", ex.what());
         return 1;

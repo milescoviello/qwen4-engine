@@ -39,6 +39,7 @@ struct Options {
     // BF16 projections as int8 with a scale per 32, bits: 1 GDP q k v gate, 2 GDP out, 4 the output head (the head's
     // int8 moves the logits by KL 2e-5, below a 1e-7 nudge of the embedding)
     int q8 = 4;
+    bool c12 = true;  // the other BF16 projections in 12.5 bits a weight, decoded exactly (c12.cuh)
 };
 
 struct Stats {
@@ -162,11 +163,16 @@ private:
     static constexpr int CPU_THREADS = 12;  // routed experts computed on the CPU
     static constexpr int PMAX = 8192;       // routed (token, expert) pairs one grouped matmul takes
     static constexpr int PREFETCH_T = 512;  // from this many tokens a span reads the next layer's experts ahead
+    // past this many tokens a 12.5-bit matmul widens its matrix to BF16 first (18528 x 3072: 256 tokens 0.94 ms direct,
+    // 1.14 widened; 1024 tokens 4.06 direct, 3.93 widened)
+    static constexpr int C12_WIDEN_T = 768;
     float *R_, *rx_, *xn_, *u_, *u2_, *sh_, *rl_, *acc_, *accn_, *wts_, *y_;
     float* jit_ = nullptr;
     float *xm_, *um_, *proj_, *conv_, *og_, *ax_, *xq_, *qi_, *wi_, *ao_, *ff_, *scores_, *h_, *logits_;
     int *sel_, *ids_, *next_, *tok_d_, *pair_d_;
     uint16_t *xb_, *latb_, *hb_, *emb_d_, *emb_h_ = nullptr;
+    uint16_t* wide_ = nullptr;  // a 12.5-bit matrix back in BF16, for a prompt's matmul
+    uint64_t wide_bytes_ = 0;   // the largest 12.5-bit matrix in BF16
     GemmTile* tiles_d_;
     int *ids_h_ = nullptr, *tok_h_ = nullptr, *pair_h_ = nullptr;
     GemmTile* tiles_h_ = nullptr;

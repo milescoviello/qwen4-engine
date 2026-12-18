@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "c12.cuh"
 #include "engine.hpp"
 #include "json.hpp"
 
@@ -106,13 +107,40 @@ Mat Engine::upload_bf16(const std::vector<const Tensor*>& parts, int cols) {
     m.fmt = Fmt::BF16;
     m.cols = cols;
     for (auto* t : parts) m.rows += int(t->shape[0]);
-    auto* d = static_cast<uint8_t*>(dalloc(uint64_t(m.rows) * cols * 2));
+    const bool c12 = o_.c12 && cols % 256 == 0;
+    uint8_t* d = nullptr;
+    if (c12)
+        ck_cuda(cudaMalloc(&d, uint64_t(m.rows) * cols * 2), "cudaMalloc");
+    else
+        d = static_cast<uint8_t*>(dalloc(uint64_t(m.rows) * cols * 2));
     uint64_t off = 0;
     for (auto* t : parts) {
         h2d(d + off, t->data, t->bytes);
         off += t->bytes;
     }
     m.w = d;
+    if (!c12) return m;
+    // 12.5 bits when every block of 256 has at most 16 distinct exponents, else BF16 as it ships
+    uint8_t* p = nullptr;
+    ck_cuda(cudaMalloc(&p, c12_bytes(m.rows, cols) + 4), "cudaMalloc");
+    int* bad = reinterpret_cast<int*>(p + c12_bytes(m.rows, cols));
+    ck_cuda(cudaMemsetAsync(bad, 0, 4, st_), "memset");
+    to_c12(reinterpret_cast<const uint16_t*>(d), p, m.rows, cols, bad, st_);
+    int h = 0;
+    ck_cuda(cudaMemcpyAsync(&h, bad, 4, cudaMemcpyDeviceToHost, st_), "to_c12");
+    ck_cuda(cudaStreamSynchronize(st_), "to_c12");
+    if (h) {
+        std::fprintf(stderr, "m5: a %d x %d matrix stays BF16 (more than 16 exponents in a block of 256)\n", m.rows,
+                     cols);
+        cudaFree(p);
+        allocs_.push_back(d);
+        return m;
+    }
+    cudaFree(d);
+    allocs_.push_back(p);
+    wide_bytes_ = std::max(wide_bytes_, uint64_t(m.rows) * cols * 2);
+    m.fmt = Fmt::C12;
+    m.w = p;
     return m;
 }
 
@@ -358,6 +386,7 @@ void Engine::alloc_state() {
     pos_d_ = static_cast<int*>(dalloc(8));
     ck_cuda(cudaMallocHost(&pos_h_, 4), "pinned");
     xb_ = static_cast<uint16_t*>(dalloc(std::max(S * SH, M * FD) * 4));
+    if (wide_bytes_) wide_ = static_cast<uint16_t*>(dalloc(wide_bytes_));
     latb_ = static_cast<uint16_t*>(dalloc(S * LAT * 4));
     hb_ = static_cast<uint16_t*>(dalloc(uint64_t(PMAX) * FE * 4));
     emb_d_ = static_cast<uint16_t*>(dalloc(S * E * 2));

@@ -6,10 +6,10 @@
 
 namespace m5 {
 
-enum class Fmt : uint8_t { BF16, FP8, Q8 };
+enum class Fmt : uint8_t { BF16, FP8, Q8, C12 };
 
 /// A dense matrix [rows][cols] on the GPU: BF16; FP8 E4M3 codes with a power-of-two scale (its exponent, s) per 32
-/// columns of a row; or int8 codes with an fp32 scale (f) per 32 columns of a row.
+/// columns of a row; int8 codes with an fp32 scale (f) per 32 columns of a row; or BF16 in 12.5 bits (c12.cuh).
 struct Mat {
     Fmt fmt = Fmt::BF16;
     int rows = 0, cols = 0;

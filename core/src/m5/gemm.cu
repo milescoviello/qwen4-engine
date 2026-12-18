@@ -1,5 +1,6 @@
 // Tensor-core matmuls for prompt reading: Y[t][r] = sum_c W[r][c] X[t][c] over many tokens, the weights as the MMA's A
-// operand (BF16, FP8 with a power-of-two scale per 32, or MXFP4 experts, all made BF16 exactly in shared memory) and
+// operand (BF16, BF16 in 12.5 bits, FP8 with a power-of-two scale per 32, int8, or MXFP4 experts, all made BF16
+// exactly in shared memory) and
 // the tokens as B, each activation split into two BF16 (its rounding and the rest), both multiplied: the sums keep
 // about 16 bits of each activation, as the fp32 matvecs of decoding do (one BF16 rounding moves this model's logits
 // visibly). Grouped: each group is one expert's slot and the tokens routed to it.
@@ -9,6 +10,7 @@
 
 #include <stdexcept>
 
+#include "c12.cuh"
 #include "gemm.cuh"
 #include "geo.hpp"
 
@@ -69,6 +71,17 @@ __device__ __forceinline__ void load_w16(const GemmW& w, int r, int k, uint32_t 
                 float2 f = __half22float2(*reinterpret_cast<__half2*>(&hr));
                 o[2 * j + h] = pack(f.x * sc, f.y * sc);
             }
+    } else if constexpr (F == WFmt::C12) {
+        const uint8_t* p = static_cast<const uint8_t*>(w.w);
+        const uint64_t n = uint64_t(w.rows) * w.cols, at = uint64_t(r) * w.cols + k;
+        const uint4 b = __ldg(reinterpret_cast<const uint4*>(p + at));
+        const uint2 nb = __ldg(reinterpret_cast<const uint2*>(p + n + at / 2));
+        const uint4 tb = __ldg(reinterpret_cast<const uint4*>(p + n + n / 2 + at / 256 * 16));
+        uint32_t u[4];
+        c12_decode8(make_uint2(b.x, b.y), nb.x, tb, u);
+        o[0] = u[0], o[1] = u[1], o[2] = u[2], o[3] = u[3];
+        c12_decode8(make_uint2(b.z, b.w), nb.y, tb, u);
+        o[4] = u[0], o[5] = u[1], o[6] = u[2], o[7] = u[3];
     } else if constexpr (F == WFmt::Q8) {
         // the int8 codes as they are (exact in BF16); the scale comes after the tile's sums
         uint4 q = __ldg(reinterpret_cast<const uint4*>(static_cast<const int8_t*>(w.w) + size_t(r) * w.cols + k));
@@ -213,12 +226,15 @@ void launch(const GemmW& w, const uint16_t* X, int xs, uint64_t xplane, int T, c
 
 void gemm(const GemmW& w, const uint16_t* X, int xs, int T, float* Y, int ys, cudaStream_t st) {
     if (w.cols % BK != 0 || xs % 8 != 0) throw std::runtime_error("gemm: columns must be a multiple of 32");
+    if (w.fmt == WFmt::C12 && w.cols % 256 != 0) throw std::runtime_error("gemm: 12.5-bit columns, a multiple of 256");
     if (w.fmt == WFmt::BF16)
         launch<WFmt::BF16, Epi::F32>(w, X, xs, uint64_t(T) * xs, T, nullptr, nullptr, nullptr, 0, 0, Y, ys, 0, st);
     else if (w.fmt == WFmt::FP8)
         launch<WFmt::FP8, Epi::F32>(w, X, xs, uint64_t(T) * xs, T, nullptr, nullptr, nullptr, 0, 0, Y, ys, 0, st);
     else if (w.fmt == WFmt::Q8)
         launch<WFmt::Q8, Epi::F32>(w, X, xs, uint64_t(T) * xs, T, nullptr, nullptr, nullptr, 0, 0, Y, ys, 0, st);
+    else if (w.fmt == WFmt::C12)
+        launch<WFmt::C12, Epi::F32>(w, X, xs, uint64_t(T) * xs, T, nullptr, nullptr, nullptr, 0, 0, Y, ys, 0, st);
     else
         throw std::runtime_error("gemm: MXFP4 weights go through the grouped matmuls");
 }

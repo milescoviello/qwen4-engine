@@ -6,12 +6,12 @@
 
 namespace m5 {
 
-enum class WFmt : uint8_t { BF16, FP8, MXFP4, Q8 };
+enum class WFmt : uint8_t { BF16, FP8, MXFP4, Q8, C12 };
 enum class Epi : uint8_t { F32, SqReluBF16, F32Rows };
 
 /// A weight matrix [rows][cols]: BF16; FP8 E4M3 codes with the exponent of a power-of-two scale per 32 (s); int8 codes
-/// with an fp32 scale per 32 (f), applied to each 32-column tile's sums; or an expert record's MXFP4 codes
-/// [rows][cols/2] followed by its E8M0 scales [rows][cols/32].
+/// with an fp32 scale per 32 (f), applied to each 32-column tile's sums; an expert record's MXFP4 codes [rows][cols/2]
+/// followed by its E8M0 scales [rows][cols/32]; or BF16 in 12.5 bits (c12.cuh).
 struct GemmW {
     WFmt fmt;
     int rows, cols;
