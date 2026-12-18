@@ -265,6 +265,12 @@ fn first_prompt(prompt: &[i32], body: usize, opens: usize, open: i32) -> bool {
     body > 0 && prompt[body..opens].iter().filter(|&&t| t == open).count() <= 1
 }
 
+// a conversation's first prompt with a system prompt of SHARE_MIN tokens or more (its tools and instructions): one
+// learned_mark compares later ones with; a side request (a short system prompt, no tools: a session title) is not
+fn conversation_start(prompt: &[i32], body: usize, opens: usize, open: i32) -> bool {
+    body >= SHARE_MIN && first_prompt(prompt, body, opens, open)
+}
+
 // where a conversation's first prompt parts from the most alike of `starts`, BACK tokens short: a checkpoint there
 // lets the next conversation read only its own words
 fn learned_mark(prompt: &[i32], body: usize, opens: usize, open: i32, starts: &[Vec<i32>]) -> Option<usize> {
@@ -729,7 +735,7 @@ impl Sched {
                     .unwrap_or(lasts);
                 (s.client, s.body, s.back, s.tool) = (job.client.clone(), body_at, false, false);
                 let learned = learned_mark(&job.prompt, body_at, opens, self.t.open, &self.starts);
-                if first_prompt(&job.prompt, body_at, opens, self.t.open) {
+                if conversation_start(&job.prompt, body_at, opens, self.t.open) {
                     self.starts.retain(|x| x[..] != job.prompt[..opens]);
                     self.starts.insert(0, job.prompt[..opens].to_vec());
                     self.starts.truncate(STARTS);
@@ -1215,7 +1221,7 @@ fn chunk_end(fed: usize, feed: usize, n: usize, marks: [usize; 4]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{align, body, chunk_end, learned_mark, marks, ram_budget, Turns, BACK};
+    use super::{align, body, chunk_end, conversation_start, learned_mark, marks, ram_budget, Turns, BACK};
     use std::time::Duration;
 
     // while a session writes, a prompt chunk is followed by rounds for its share of the time; with none writing,
@@ -1315,6 +1321,19 @@ mod tests {
         assert_eq!(mark_of(&d, &[c]), None, "too little past the system prompt");
         let mut later = b.clone();
         later.extend([50, 51, 1, 8, 52, 1, 7]);
-        assert_eq!(mark_of(&later, &[a]), None, "not a conversation's first prompt");
+        assert_eq!(
+            mark_of(&later, std::slice::from_ref(&a)),
+            None,
+            "not a conversation's first prompt"
+        );
+        let starts = |p: &[i32]| {
+            let opens = (1..p.len()).rev().find(|&k| p[k] == 1).unwrap();
+            conversation_start(p, body(p, &marks(p, 1)), opens, 1)
+        };
+        let side = vec![1, 9, 21, 21, 1, 8, 30, 31, 1, 7];
+        assert!(
+            starts(&a) && !starts(&later) && !starts(&side),
+            "a start; a later prompt; a side request"
+        );
     }
 }
