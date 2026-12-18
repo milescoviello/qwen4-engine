@@ -10,7 +10,8 @@
 //! older one's cells; a prompt past its fair share gets the API's prompt-too-long error; the sizes never add up past
 //! the total; past the hot window only the session in use keeps VRAM. Then two sessions of 16384 cells: a third long
 //! conversation parks one of the first two to a file, which its next turn reads back, and after a stop a new server
-//! reads a conversation back from its file.
+//! reads a conversation back from its file. Then one session: a client's side request after its turn ended parks the
+//! conversation, whose next turn comes back from its file.
 //!   q4servecheck Q4SERVE   (with Q4_MODEL, Q4_DF2 and Q4_DF2_VOCAB set)
 
 use std::io::{BufRead, BufReader};
@@ -655,6 +656,39 @@ fn run_park(binary: &str, env: &[(&str, &str)]) {
     srv.stop();
 }
 
+// one session: a long conversation ends its turn and a short side request of the same client (another system prompt,
+// as Claude Code's session title) takes the session; the conversation parks first, so its next turn comes back from
+// its file
+fn run_side(binary: &str, env: &[(&str, &str)]) {
+    let mut srv = Server::start(binary, env);
+    let r = conv("f", "harbor ", 9000);
+    let (st, a) = srv.post("/v1/messages", &r);
+    check(
+        "client f's long conversation ends its turn",
+        st == 200 && a["stop_reason"] == "end_turn",
+        || a.to_string(),
+    );
+    let mut side = greedy("Name a color.", 16);
+    side["system"] = json!("Write a short title for the conversation.");
+    side["metadata"] = json!({"user_id": "f"});
+    let (st, sa) = srv.post("/v1/messages", &side);
+    check("client f's side request", st == 200, || sa.to_string());
+    let logged = srv.log.lock().unwrap().iter().any(|l| l.contains("parked ("));
+    check(
+        "the conversation parks before the side request writes over it",
+        logged,
+        || srv.log.lock().unwrap().join("\n"),
+    );
+    let (st, t) = srv.post("/v1/messages", &turn(&r, &a, "Again."));
+    let cached = t["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "after the side request, its next turn comes back from its file",
+        st == 200 && cached + OPENING >= read(&a),
+        || t["usage"].to_string(),
+    );
+    srv.stop();
+}
+
 // a free-disk floor the disk cannot keep: a third long conversation parks nothing, and the log says why
 fn run_park_floor(binary: &str, env: &[(&str, &str)]) {
     let mut srv = Server::start(binary, env);
@@ -713,6 +747,16 @@ fn main() {
         &binary,
         &[
             ("Q4_SESSIONS", "2"),
+            ("Q4_CTX", "16384"),
+            ("Q4_PARK", park),
+            ("Q4_PARK_FREE_GB", "0"),
+        ],
+    );
+    let _ = std::fs::remove_dir_all(park);
+    run_side(
+        &binary,
+        &[
+            ("Q4_SESSIONS", "1"),
             ("Q4_CTX", "16384"),
             ("Q4_PARK", park),
             ("Q4_PARK_FREE_GB", "0"),
