@@ -242,6 +242,42 @@ void Engine::load() {
         return std::make_pair(bf(n + ".weight", {r, cols}), f32(n + ".qscale_weight", {r, cols / 32}));
     };
     auto vec = [&](const std::string& n, int64_t len) { return upload_f32(*bf(n, {len})); };
+    // a sparse attention layer's and an MoE's weights under a name prefix (a layer of the model, or the MTP block's)
+    auto attn_w = [&](const std::string& p) {
+        AttnW a;
+        a.x8 = upload_fp8(
+            {fp8(p + "attention.wq", AQ, E), fp8(p + "attention.wk", AD, E), fp8(p + "attention.wv", AD, E)}, E);
+        a.xb = upload_bf16(
+            {bf(p + "attention.indexer.wk.weight", {ID, E}), bf(p + "attention.indexer.weights_proj.weight", {IH, E})},
+            E);
+        a.qb = upload_fp8({fp8(p + "attention.indexer.wq_b", IH * ID, E)}, E);
+        a.wo = upload_fp8({fp8(p + "attention.wo", E, AQ)}, AQ);
+        a.qn_w = vec(p + "attention.indexer.q_input_norm.weight", E);
+        a.qn_b = vec(p + "attention.indexer.q_input_norm.bias", E);
+        a.kn_w = vec(p + "attention.indexer.k_norm.weight", ID);
+        a.kn_b = vec(p + "attention.indexer.k_norm.bias", ID);
+        return a;
+    };
+    auto moe_w = [&](const std::string& p, bool reader) {
+        MoeW m;
+        m.rx = upload_bf16({bf(p + "gate.weight", {NE, E}), bf(p + "routed_expert_down_proj.weight", {LAT, E})}, E);
+        m.up = upload_bf16({bf(p + "routed_expert_up_proj.weight", {E, LAT})}, LAT);
+        m.sh1 = upload_fp8({fp8(p + "shared_experts.w1", SH, E)}, E);
+        m.sh2 = upload_fp8({fp8(p + "shared_experts.w2", E, SH)}, SH);
+        m.bias = upload_f32(*f32(p + "router_biases", {NE}));
+        m.lat_norm = vec(p + "routed_expert_norm.weight", LAT);
+        m.sc_norm = vec(p + "shortcut_moe_pre_norm.weight", E);
+        m.sc_read = reader ? vec(p + "shortcut_moe_reader.read_logit", WR) : nullptr;
+        for (int e = 0; e < NE; ++e) {
+            std::string pre = p + "experts." + std::to_string(e);
+            const Tensor* t[4] = {&c.get(pre + ".w1.weight", DType::U8, {FE, LAT / 2}),
+                                  &c.get(pre + ".w1.weight_scale", DType::U8, {FE, LAT / 32}),
+                                  &c.get(pre + ".w2.weight", DType::U8, {LAT, FE / 2}),
+                                  &c.get(pre + ".w2.weight_scale", DType::U8, {LAT, FE / 32})};
+            for (int i = 0; i < 4; ++i) m.src[e][i] = t[i]->data, m.part[e][i] = {t[i]->dfd, t[i]->off, t[i]->bytes};
+        }
+        return m;
+    };
     bw_.resize(blocks_.size());
     for (size_t bi = 0; bi < blocks_.size(); ++bi) {
         const Block& b = blocks_[bi];
@@ -281,49 +317,27 @@ void Engine::load() {
             g.dt_bias = vec(L(k, "attention.decay.dt_bias"), GH);
             gdp_.push_back(g);
         } else if (b.mixer == Mixer::Attn) {
-            AttnW a;
-            a.x8 = upload_fp8(
-                {fp8(L(k, "attention.wq"), AQ, E), fp8(L(k, "attention.wk"), AD, E), fp8(L(k, "attention.wv"), AD, E)},
-                E);
-            a.xb = upload_bf16({bf(L(k, "attention.indexer.wk.weight"), {ID, E}),
-                                bf(L(k, "attention.indexer.weights_proj.weight"), {IH, E})},
-                               E);
-            a.qb = upload_fp8({fp8(L(k, "attention.indexer.wq_b"), IH * ID, E)}, E);
-            a.wo = upload_fp8({fp8(L(k, "attention.wo"), E, AQ)}, AQ);
-            a.qn_w = vec(L(k, "attention.indexer.q_input_norm.weight"), E);
-            a.qn_b = vec(L(k, "attention.indexer.q_input_norm.bias"), E);
-            a.kn_w = vec(L(k, "attention.indexer.k_norm.weight"), ID);
-            a.kn_b = vec(L(k, "attention.indexer.k_norm.bias"), ID);
-            attn_.push_back(a);
+            attn_.push_back(attn_w(L(k, "")));
         }
-        if (b.moe) {
-            MoeW m;
-            m.rx = upload_bf16({bf(L(k, "gate.weight"), {NE, E}), bf(L(k, "routed_expert_down_proj.weight"), {LAT, E})},
-                               E);
-            m.up = upload_bf16({bf(L(k, "routed_expert_up_proj.weight"), {E, LAT})}, LAT);
-            m.sh1 = upload_fp8({fp8(L(k, "shared_experts.w1"), SH, E)}, E);
-            m.sh2 = upload_fp8({fp8(L(k, "shared_experts.w2"), E, SH)}, SH);
-            m.bias = upload_f32(*f32(L(k, "router_biases"), {NE}));
-            m.lat_norm = vec(L(k, "routed_expert_norm.weight"), LAT);
-            m.sc_norm = vec(L(k, "shortcut_moe_pre_norm.weight"), E);
-            m.sc_read = vec(L(k, "shortcut_moe_reader.read_logit"), WR);
-            for (int e = 0; e < NE; ++e) {
-                std::string pre = L(k, "experts.") + std::to_string(e);
-                const Tensor* t[4] = {&c.get(pre + ".w1.weight", DType::U8, {FE, LAT / 2}),
-                                      &c.get(pre + ".w1.weight_scale", DType::U8, {FE, LAT / 32}),
-                                      &c.get(pre + ".w2.weight", DType::U8, {LAT, FE / 2}),
-                                      &c.get(pre + ".w2.weight_scale", DType::U8, {LAT, FE / 32})};
-                for (int i = 0; i < 4; ++i)
-                    m.src[e][i] = t[i]->data, m.part[e][i] = {t[i]->dfd, t[i]->off, t[i]->bytes};
-            }
-            moe_.push_back(m);
-        }
+        if (b.moe) moe_.push_back(moe_w(L(k, ""), true));
         if (b.dense) {
             DenseW d;
             d.w1 = upload_fp8({fp8(L(k, "ffn.ffn.w1"), FD, E)}, E);
             d.w2 = upload_fp8({fp8(L(k, "ffn.ffn.w2"), E, FD)}, FD);
             dense_.push_back(d);
         }
+    }
+    if (o_.mtp) {
+        // the MTP block: [embedding, hidden] through one linear, a sparse attention layer and an MoE (mtp.cu)
+        const std::string p = "mtp_layers.0.";
+        mtp_.lin = upload_fp8({fp8("mtp_linear", E, 2 * E)}, 2 * E);
+        mtp_.norm_e = vec("mtp_norm_e.weight", E);
+        mtp_.norm_h = vec("mtp_norm_h.weight", E);
+        mtp_.norm = vec("mtp_norm.weight", E);
+        mtp_.attn_norm = vec(p + "attention_norm.weight", E);
+        mtp_.ffn_norm = vec(p + "ffn_norm.weight", E);
+        mtp_.a = attn_w(p);
+        mtp_.m = moe_w(p, false);
     }
     out_ = upload_q8({bf("output.weight", {V, E})}, E, 4);
     final_norm_ = vec("norm.weight", E);
@@ -347,6 +361,24 @@ void Engine::alloc_state() {
         c.vs = f(uint64_t(C) * 2);
         c.iks = f(C);
         cache_.push_back(c);
+    }
+    if (o_.mtp) {
+        mtp_e_ = f(uint64_t(o_.mix) * E);
+        mtp_pair_ = f(uint64_t(o_.mix) * 2 * E);
+        mtp_u_ = f(uint64_t(o_.mix) * E);
+        mtp_h_ = f(E);
+        mtp_o_ = f(E);
+        mtp_logits_ = f(V);
+        vsnap_S_ = f(uint64_t(gdp_.size()) * (VMAX - 1) * GH * GK * GV);
+        vsnap_h_ = f(uint64_t(gdp_.size()) * (VMAX - 1) * 3 * GCONV);
+        vlogits_ = f(uint64_t(VMAX) * V);
+        mtp_cache_.cap = C;
+        mtp_cache_.k = static_cast<uint8_t*>(dalloc(uint64_t(C) * AD));
+        mtp_cache_.v = static_cast<uint8_t*>(dalloc(uint64_t(C) * AD));
+        mtp_cache_.ik = static_cast<uint8_t*>(dalloc(uint64_t(C) * ID));
+        mtp_cache_.ks = f(uint64_t(C) * 2);
+        mtp_cache_.vs = f(uint64_t(C) * 2);
+        mtp_cache_.iks = f(C);
     }
     const uint64_t S = o_.span, M = o_.mix, TD = o_.chunk;
     R_ = f(S * WR * E);
@@ -414,12 +446,15 @@ void Engine::alloc_state() {
     std::vector<std::array<Part, 4>> src;
     for (const MoeW& m : moe_)
         for (int e = 0; e < NE; ++e) src.push_back({m.part[e][0], m.part[e][1], m.part[e][2], m.part[e][3]});
+    if (o_.mtp)
+        for (int e = 0; e < NE; ++e)
+            src.push_back({mtp_.m.part[e][0], mtp_.m.part[e][1], mtp_.m.part[e][2], mtp_.m.part[e][3]});
     // room for as much pinned RAM as the system could ever spare; the store pins what is spare now, then follows
     int64_t ram_mib = meminfo_mib("MemTotal");
     if (ram_mib < 0) throw std::runtime_error("cannot read the RAM size (/proc/meminfo)");
     uint64_t ram = ram_mib > o_.ram_keep_mib ? uint64_t(ram_mib - o_.ram_keep_mib) << 20 : 0;
     ram = std::min<uint64_t>(ram, uint64_t(src.size()) * SLOT);
-    uses_.assign(moe_.size() * NE, 0);
+    uses_.assign(src.size(), 0);
     store_ = std::make_unique<Store>(int(src.size()), std::move(src), pool_, slots - NE, NE, ram, o_.ram_keep_mib,
                                      LOAD_THREADS, uses_.data());
     preload();
@@ -458,6 +493,7 @@ void Engine::restore(int id) {
     ck_cuda(cudaMemcpyAsync(gdp_hist_, it->second.hist, hb, cudaMemcpyHostToDevice, st_), "restore");
     ck_cuda(cudaStreamSynchronize(st_), "restore");
     pos_ = it->second.pos;
+    mtp_wait_ = -2;  // the MTP block's hidden at the position before is not kept
 }
 
 // the hit counts of earlier runs (o_.hits): each layer's most routed-to experts into resident VRAM, the next ones into
@@ -466,11 +502,15 @@ void Engine::preload() {
     if (o_.hits.empty()) return;
     std::ifstream f(o_.hits, std::ios::binary);
     if (!f) return;
-    std::vector<uint32_t> h(uses_.size());
-    if (!f.read(reinterpret_cast<char*>(h.data()), h.size() * 4) || f.peek() != EOF)
+    std::vector<uint32_t> h(uses_.size(), 0);
+    f.seekg(0, std::ios::end);
+    const uint64_t bytes = uint64_t(f.tellg());
+    f.seekg(0);
+    // a file from before the MTP block's experts were counted holds the model's layers alone
+    if ((bytes != h.size() * 4 && bytes != moe_.size() * NE * 4) || !f.read(reinterpret_cast<char*>(h.data()), bytes))
         throw std::runtime_error(o_.hits + ": not this model's hit counts");
     uses_ = h;
-    const int n = int(moe_.size()), nv = store_->resident_slots() / n, nr = (store_->ram_slots() - NE) / n;
+    const int n = int(uses_.size() / NE), nv = store_->resident_slots() / n, nr = (store_->ram_slots() - NE) / n;
     for (int m = 0; m < n; ++m) {
         std::vector<int> e(NE);
         for (int i = 0; i < NE; ++i) e[i] = i;
@@ -502,6 +542,7 @@ void Engine::reset() {
     ck_cuda(cudaStreamSynchronize(st_), "reset");
     save_hits();
     pos_ = 0;
+    mtp_wait_ = -2;
     hist_.clear();
     while (!snaps_.empty()) drop_snap(snaps_.begin());
 }

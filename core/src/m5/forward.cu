@@ -96,8 +96,11 @@ void Engine::mixer_gdp(const Block& b, int T) {
     const GdpW& g = gdp_[b.gdp];
     proj(g.proj, xm_, E, proj_, GPROJ, T);
     proj(g.pbd, xm_, E, proj_ + GCONV + GO, GPROJ, T);
-    gdp_conv(proj_, gdp_hist_ + uint64_t(b.gdp) * 3 * GCONV, g.conv, conv_, T, st_);
-    gdp_step(conv_, proj_, g.a_log, g.dt_bias, gdp_S_ + uint64_t(b.gdp) * GH * GK * GV, ao_, T, st_);
+    // a verification keeps the state after each of its tokens (the first k stay)
+    float* sh = verifying_ ? vsnap_h_ + uint64_t(b.gdp) * (VMAX - 1) * 3 * GCONV : nullptr;
+    float* ss = verifying_ ? vsnap_S_ + uint64_t(b.gdp) * (VMAX - 1) * GH * GK * GV : nullptr;
+    gdp_conv(proj_, gdp_hist_ + uint64_t(b.gdp) * 3 * GCONV, g.conv, conv_, T, st_, sh);
+    gdp_step(conv_, proj_, g.a_log, g.dt_bias, gdp_S_ + uint64_t(b.gdp) * GH * GK * GV, ao_, T, st_, ss);
     gdp_gate_norm(ao_, proj_, g.o_norm, og_, T, st_);
     proj(g.wo, og_, GO, um_, E, T);
 }
@@ -105,8 +108,11 @@ void Engine::mixer_gdp(const Block& b, int T) {
 // pos: the chunk's first position; in a captured decoding graph the position comes from pos_h_ (copied at its start),
 // and every key the context may hold is scored (the kernels see which they need)
 void Engine::mixer_attn(const Block& b, int pos, int T) {
-    const AttnW& a = attn_[b.attn];
-    const AttnCache& c = cache_[b.attn];
+    attn_layer(attn_[b.attn], cache_[b.attn], pos, T, true);
+}
+
+// a sparse attention layer on xm_ (T tokens from pos): their cells into c, and with `attend` its output to um_
+void Engine::attn_layer(const AttnW& a, const AttnCache& c, int pos, int T, bool attend) {
     if (!capturing_) set_int(pos_d_, pos, st_);
     const int pos_max = capturing_ ? o_.ctx - T : pos;
     proj(a.x8, xm_, E, ax_, AXR, T);
@@ -115,6 +121,7 @@ void Engine::mixer_attn(const Block& b, int pos, int T) {
     proj(a.qb, xq_, E, qi_, IH * ID, T);
     index_query(qi_, ax_, wi_, T, st_);
     attn_store(ax_, a.kn_w, a.kn_b, c, pos_d_, pos_max, T, st_);
+    if (!attend) return;
     for (int s0 = 0; s0 < T; s0 += SCORE_Q) {
         int n = T - s0 < SCORE_Q ? T - s0 : SCORE_Q;
         if (!capturing_ && pos + s0 + n <= TOPK) continue;
@@ -142,21 +149,21 @@ void Engine::route_early(const Block& b, int T) {
 
 // a few tokens: the routed pairs whose experts are in VRAM an expert matvec each on the GPU, the others on the CPU
 // from RAM (read from the checkpoint first when they are not there), each then promoted to VRAM in the background
-void Engine::moe_pairs(const Block& b, int T) {
+void Engine::moe_pairs(int layer, int T) {
     const int P = T * K;
     store_->begin_step();
     jobs_.clear();
     miss_.clear();
     for (int p = 0; p < P; ++p) {
-        slots_h_[p] = store_->vram(b.moe_i * NE + ids_h_[p]);
+        slots_h_[p] = store_->vram(layer * NE + ids_h_[p]);
         if (!slots_h_[p]) miss_.push_back(p);
     }
     store_->fence(st_);
-    for (int p : miss_) store_->prefetch_ram(b.moe_i * NE + ids_h_[p]);
-    for (int p : miss_) store_->promote(b.moe_i * NE + ids_h_[p]);
+    for (int p : miss_) store_->prefetch_ram(layer * NE + ids_h_[p]);
+    for (int p : miss_) store_->promote(layer * NE + ids_h_[p]);
     double t0 = now_s();
     for (int p : miss_) {
-        const uint8_t* r = store_->ram(b.moe_i * NE + ids_h_[p]);
+        const uint8_t* r = store_->ram(layer * NE + ids_h_[p]);
         jobs_.push_back({{r, r + W1B, r + W1B + S1B, r + W1B + S1B + W2B},
                          lat_h_ + uint64_t(p / K) * LAT,
                          ycpu_h_ + jobs_.size() * LAT});
@@ -267,7 +274,7 @@ void Engine::moe(const Block& b, int T) {
     if (small)
         for (int p = 0; p < T * K; ++p) ++uses_[b.moe_i * NE + ids_h_[p]];
     if (small) {
-        moe_pairs(b, T);
+        moe_pairs(b.moe_i, T);
         experts_gpu(T);
     } else {
         moe_grouped(b, T);
@@ -330,8 +337,16 @@ void Engine::forward(const int32_t* tokens, int T) {
         if (b.dense) dense(b, T);
         if (o_.profile) (b.moe ? stats_.t_moe : stats_.t_dense) += sync_now() - t0;
     }
-    read_rms(R_ + uint64_t(T - 1) * WR * E, readout_, final_norm_, xn_, 1, st_);
-    mv(out_, xn_, E, logits_, V, 1, st_);
+    const float* last = xn_;
+    if (drafting_) {
+        read_rms(R_, readout_, final_norm_, xn_, T, st_);  // every token's hidden, for the MTP block's cells
+        mtp_after(T);
+        last = xn_ + uint64_t(T - 1) * E;
+        if (verifying_) mv(out_, xn_, E, vlogits_, V, T, st_);
+    } else {
+        read_rms(R_ + uint64_t(T - 1) * WR * E, readout_, final_norm_, xn_, 1, st_);
+    }
+    mv(out_, last, E, logits_, V, 1, st_);
     argmax(logits_, V, next_, st_);
 }
 
@@ -437,7 +452,7 @@ void Engine::decode_token(int32_t tok) {
         ck_cuda(cudaEventSynchronize(routed_), "route");
         stats_.t_route += now_s() - t0;
         for (int p = 0; p < K; ++p) ++uses_[b.moe_i * NE + ids_h_[p]];
-        moe_pairs(b, 1);
+        moe_pairs(b.moe_i, 1);
         mark();
         ck_cuda(cudaGraphLaunch(post_[i], st_), "graph");
         mark();
@@ -449,6 +464,11 @@ void Engine::decode_token(int32_t tok) {
     mark();
     ck_cuda(cudaGraphLaunch(pre_.back(), st_), "graph");
     mark();
+    if (drafting_) {
+        if (mtp_wait_ == pos_ - 1) mtp_rows(emb_d_, mtp_h_, E, pos_ - 1, 1);
+        ck_cuda(cudaMemcpyAsync(mtp_h_, xn_, E * 4, cudaMemcpyDeviceToDevice, st_), "mtp hidden");
+        mtp_wait_ = pos_;
+    }
     if (o_.profile) {
         ck_cuda(cudaStreamSynchronize(st_), "profile");
         // per MoE block: [pre start, pre end, post start, post end]; then the final graph

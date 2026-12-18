@@ -1,0 +1,158 @@
+// mtp.cu - the MTP block, which drafts tokens: the embedding of the next token and the model's hidden state (each
+// normalized) through one linear to a single residual stream, a sparse attention layer with cells of its own, and an
+// MoE whose routed experts read the residual from before the attention and whose shared expert reads it after. Its
+// output, normalized, gives the draft's logits through the model's head and is the hidden of the next draft. Cell row p
+// holds the hidden at p with the token at p + 1.
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+
+#include "engine.hpp"
+
+namespace m5 {
+
+using namespace geo;
+
+namespace {
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+}  // namespace
+
+// mtp_u_ = the block's residual for n pairs: embeddings (BF16 rows) and hiddens (rows of hs floats)
+void Engine::mtp_in(const uint16_t* emb, const float* h, int hs, int n) {
+    bf16_to_f32(emb, mtp_e_, uint64_t(n) * E, st_);
+    rms(mtp_e_, E, mtp_.norm_e, mtp_pair_, 2 * E, E, 1, n, EPS, st_);
+    rms(h, hs, mtp_.norm_h, mtp_pair_ + E, 2 * E, E, 1, n, EPS, st_);
+    proj(mtp_.lin, mtp_pair_, 2 * E, mtp_u_, E, n);
+}
+
+void Engine::mtp_rows(const uint16_t* emb, const float* h, int hs, int pos, int n) {
+    for (int c0 = 0; c0 < n; c0 += o_.mix) {
+        const int k = std::min(o_.mix, n - c0);
+        mtp_in(emb + uint64_t(c0) * E, h + uint64_t(c0) * hs, hs, k);
+        rms(mtp_u_, E, mtp_.attn_norm, xm_, E, E, 1, k, EPS, st_);
+        attn_layer(mtp_.a, mtp_cache_, pos + c0, k, false);
+    }
+}
+
+void Engine::mtp_draft(const uint16_t* emb, const float* h, int pos, float* h_out, float* logits) {
+    const MoeW& m = mtp_.m;
+    mtp_in(emb, h, E, 1);
+    rms(mtp_u_, E, mtp_.attn_norm, xm_, E, E, 1, 1, EPS, st_);
+    attn_layer(mtp_.a, mtp_cache_, pos, 1, true);
+    add(um_, E, mtp_u_, E, E, 1, st_);  // the residual after the attention
+    // the routed experts on the residual from before it: picked on the host side, the ones not in VRAM on the CPU
+    rms(mtp_u_, E, m.sc_norm, rx_, E, E, 1, 1, EPS, st_);
+    proj(m.rx, rx_, E, rl_, RX, 1);
+    route(rl_, RX, m.bias, ids_, wts_, 1, st_);
+    ck(cudaMemcpyAsync(ids_h_, ids_, K * 4, cudaMemcpyDeviceToHost, st_), "ids");
+    ck(cudaMemcpyAsync(lat_h_, rl_ + NE, LAT * 4, cudaMemcpyDeviceToHost, st_), "latents");
+    ck(cudaStreamSynchronize(st_), "route");
+    const int layer = int(moe_.size());
+    for (int p = 0; p < K; ++p) ++uses_[layer * NE + ids_h_[p]];
+    moe_pairs(layer, 1);
+    experts_gpu(1);
+    rms(um_, E, mtp_.ffn_norm, xn_, E, E, 1, 1, EPS, st_);
+    shared_expert(m, 1);
+    cpu_->run(jobs_);
+    upload_cpu();
+    moe_sum(y_, wts_, acc_, 1, st_);
+    rms(acc_, LAT, m.lat_norm, accn_, LAT, LAT, 1, 1, EPS, st_);
+    proj(m.up, accn_, LAT, u_, E, 1);
+    add(u_, E, u2_, E, E, 1, st_);
+    add(u_, E, um_, E, E, 1, st_);
+    rms(u_, E, mtp_.norm, h_out, E, E, 1, 1, EPS, st_);
+    mv(out_, h_out, E, logits, V, 1, st_);
+}
+
+// after a forward pass of T tokens from pos_ (their hiddens in xn_, their embeddings in emb_d_): the cell row that
+// waited for this pass's first token, the rows of all but its last token, whose hidden then waits
+void Engine::mtp_after(int T) {
+    if (mtp_wait_ == pos_ - 1) mtp_rows(emb_d_, mtp_h_, E, pos_ - 1, 1);
+    if (T > 1) mtp_rows(emb_d_ + E, xn_, E, pos_, T - 1);
+    ck(cudaMemcpyAsync(mtp_h_, xn_ + uint64_t(T - 1) * E, E * 4, cudaMemcpyDeviceToDevice, st_), "mtp hidden");
+    mtp_wait_ = pos_ + T - 1;
+}
+
+int Engine::draft(int32_t tok, int step) {
+    if (!drafting_ || mtp_wait_ != pos_ - 1 || step < 0 || step + 1 >= VMAX)
+        throw std::runtime_error("draft: no draft to make here (drafting off, or no hidden waiting)");
+    if (tok < 0 || tok >= V) throw std::runtime_error("draft: token id out of range");
+    std::memcpy(emb_h_, emb_ + uint64_t(tok) * E, E * 2);
+    ck(cudaMemcpyAsync(emb_d_, emb_h_, E * 2, cudaMemcpyHostToDevice, st_), "embed");
+    mtp_draft(emb_d_, step == 0 ? mtp_h_ : mtp_o_, pos_ - 1 + step, mtp_o_, mtp_logits_);
+    argmax(mtp_logits_, V, next_, st_);
+    int top = -1;
+    ck(cudaMemcpyAsync(&top, next_, 4, cudaMemcpyDeviceToHost, st_), "draft");
+    ck(cudaStreamSynchronize(st_), "draft");
+    return top;
+}
+
+void Engine::verify(const int32_t* tokens, int T, float* logits) {
+    if (!drafting_ || T < 2 || T > VMAX) throw std::runtime_error("verify: 2 to VMAX tokens, with drafting on");
+    verifying_ = T;
+    try {
+        feed(tokens, T);
+    } catch (...) {
+        verifying_ = 0;
+        throw;
+    }
+    verifying_ = 0;
+    ck(cudaMemcpyAsync(logits, vlogits_, uint64_t(T) * V * 4, cudaMemcpyDeviceToHost, st_), "logits");
+    ck(cudaStreamSynchronize(st_), "verify");
+    vread_ = T;
+}
+
+void Engine::accept(int k) {
+    const int T = vread_;
+    if (T < 2 || k < 1 || k > T) throw std::runtime_error("accept: 1 to T tokens of the last verification");
+    vread_ = 0;
+    if (k == T) return;
+    // the GDP layers as after token k - 1, the position back to there, its hidden waiting for the next token
+    const uint64_t ns = uint64_t(GH) * GK * GV, nh = 3ull * GCONV;
+    for (size_t l = 0; l < gdp_.size(); ++l) {
+        ck(cudaMemcpyAsync(gdp_S_ + l * ns, vsnap_S_ + (l * (VMAX - 1) + k - 1) * ns, ns * 4, cudaMemcpyDeviceToDevice,
+                           st_),
+           "accept");
+        ck(cudaMemcpyAsync(gdp_hist_ + l * nh, vsnap_h_ + (l * (VMAX - 1) + k - 1) * nh, nh * 4,
+                           cudaMemcpyDeviceToDevice, st_),
+           "accept");
+    }
+    pos_ -= T - k;
+    hist_.resize(pos_);
+    ck(cudaMemcpyAsync(mtp_h_, xn_ + uint64_t(k - 1) * E, E * 4, cudaMemcpyDeviceToDevice, st_), "mtp hidden");
+    mtp_wait_ = pos_ - 1;
+    ck(cudaStreamSynchronize(st_), "accept");
+}
+
+double Engine::mtp_agreement(const int32_t* tokens, int n, int from) {
+    if (!o_.mtp) throw std::runtime_error("mtp_agreement: the MTP block is not loaded");
+    if (n > o_.span || from < 0 || from + 2 >= n) throw std::runtime_error("mtp_agreement: from < n - 2, n <= span");
+    reset();
+    drafting_ = true;
+    feed(tokens, n);
+    // the prompt's hiddens from `from` on, kept apart from xn_ (a draft uses it)
+    float* hid = nullptr;
+    ck(cudaMalloc(&hid, uint64_t(n - from) * E * 4), "cudaMalloc");
+    ck(cudaMemcpyAsync(hid, xn_ + uint64_t(from) * E, uint64_t(n - from) * E * 4, cudaMemcpyDeviceToDevice, st_),
+       "hid");
+    int same = 0;
+    for (int p = from; p + 2 < n; ++p) {
+        std::memcpy(emb_h_, emb_ + uint64_t(tokens[p + 1]) * E, E * 2);
+        ck(cudaMemcpyAsync(emb_d_, emb_h_, E * 2, cudaMemcpyHostToDevice, st_), "embed");
+        mtp_draft(emb_d_, hid + uint64_t(p - from) * E, p, mtp_o_, mtp_logits_);
+        argmax(mtp_logits_, V, next_, st_);
+        int top = -1;
+        ck(cudaMemcpyAsync(&top, next_, 4, cudaMemcpyDeviceToHost, st_), "draft");
+        ck(cudaStreamSynchronize(st_), "draft");
+        same += top == tokens[p + 2];
+    }
+    cudaFree(hid);
+    drafting_ = false;
+    return double(same) / (n - 2 - from);
+}
+
+}  // namespace m5
