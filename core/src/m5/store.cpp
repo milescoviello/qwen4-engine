@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -13,16 +14,15 @@ namespace m5 {
 
 using namespace geo;
 
-namespace {
-
-int64_t mem_available_mib() {
+int64_t meminfo_mib(const char* field) {
     std::ifstream f("/proc/meminfo");
-    std::string k, unit;
-    int64_t v;
-    while (f >> k >> v >> unit)
-        if (k == "MemAvailable:") return v / 1024;
+    std::string line, want = std::string(field) + ":";
+    while (std::getline(f, line))
+        if (line.compare(0, want.size(), want) == 0) return std::atoll(line.c_str() + want.size()) / 1024;
     return -1;
 }
+
+namespace {
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -74,18 +74,8 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
             if (p[i].fd != p[i + 1].fd || p[i].off + p[i].bytes != p[i + 1].off)
                 throw std::runtime_error("an expert's tensors are not contiguous in the checkpoint");
     per_chunk_ = int(kChunk / rstride_);
-    uint64_t want = ram_bytes / rstride_;
-    // a chunk at a time, while the system keeps ram_keep_mib available after it
-    for (uint64_t have = 0; have < want; have += per_chunk_) {
-        int64_t avail = mem_available_mib();
-        if (avail < 0 || avail - int64_t(kChunk >> 20) < ram_keep_mib) break;
-        void* p = nullptr;
-        if (cudaHostAlloc(&p, kChunk, cudaHostAllocDefault) != cudaSuccess) break;
-        chunks_.push_back(static_cast<uint8_t*>(p));
-    }
-    cudaGetLastError();
-    nram_ = int(std::min<uint64_t>(want, uint64_t(chunks_.size()) * per_chunk_));
-    if (nram_ < NE) throw std::runtime_error("pinned RAM for the expert cache: less than one layer's experts");
+    nram_ = int(ram_bytes / rstride_);
+    chunks_.assign((nram_ + per_chunk_ - 1) / per_chunk_, nullptr);
     vlru_.init(nres_);
     rlru_.init(nram_);
     vready_ = std::make_unique<std::atomic<bool>[]>(nres_);
@@ -93,7 +83,7 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
     vbusy_.assign(nres_, 0);
     rready_ = std::make_unique<std::atomic<bool>[]>(nram_);
     for (int i = 0; i < nram_; ++i) rready_[i] = false;
-    rbusy_.assign(nram_, 0);
+    rbusy_.assign(nram_, -1);
     rev_.resize(nram_);
     waiting_.resize(nram_);
     ck(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking), "copy stream");
@@ -101,6 +91,12 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
         ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
         ck(cudaEventRecord(e, copy_), "event");
     }
+    // a chunk at a time, while the system keeps ram_keep_mib available after it
+    for (size_t c = 0; c < chunks_.size(); ++c) {
+        int64_t avail = meminfo_mib("MemAvailable");
+        if (avail < 0 || avail - int64_t(kChunk >> 20) < ram_keep_mib || !add_chunk(int(c))) break;
+    }
+    if (live_ < NE) throw std::runtime_error("pinned RAM for the expert cache: less than one layer's experts");
     for (int i = 0; i < threads; ++i) threads_.emplace_back([this] { work(); });
 }
 
@@ -114,7 +110,8 @@ Store::~Store() {
     for (auto& t : threads_) t.join();
     cudaStreamSynchronize(copy_);
     for (auto e : rev_) cudaEventDestroy(e);
-    for (uint8_t* c : chunks_) cudaFreeHost(c);
+    for (uint8_t* c : chunks_)
+        if (c) cudaFreeHost(c);
     cudaStreamDestroy(copy_);
 }
 
@@ -277,27 +274,67 @@ void CUDART_CB Store::demoted(void* p) {
     delete a;
 }
 
-void Store::keep_ram(int64_t keep_mib) {
-    while (chunks_.size() > 1) {
-        int64_t avail = mem_available_mib();
-        if (avail < 0 || avail >= keep_mib) return;
-        size_t c = chunks_.size() - 1;
-        int r0 = int(c) * per_chunk_, r1 = std::min(nram_, r0 + per_chunk_);
-        {
-            std::lock_guard<std::mutex> g(mu_);
-            for (int r = r0; r < r1; ++r)
-                if (rbusy_[r] > 0) return;                 // a read or upload still uses it: next time
-            for (int r = r0; r < r1; ++r) rbusy_[r] = -1;  // never picked again
-        }
+bool Store::add_chunk(int c) {
+    void* p = nullptr;
+    if (cudaHostAlloc(&p, kChunk, cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    chunks_[c] = static_cast<uint8_t*>(p);
+    int r0 = c * per_chunk_, r1 = std::min(nram_, r0 + per_chunk_);
+    std::lock_guard<std::mutex> g(mu_);
+    for (int r = r0; r < r1; ++r) {
+        rlru_.owner[r] = -1;
+        rlru_.stamp[r] = 0;
+        rready_[r].store(false, std::memory_order_relaxed);
+        rbusy_[r] = 0;
+        rlru_.order.splice(rlru_.order.begin(), rlru_.order, rlru_.pos[r]);  // free slots are picked first
+    }
+    live_ += r1 - r0;
+    return true;
+}
+
+bool Store::drop_chunk(int c) {
+    int r0 = c * per_chunk_, r1 = std::min(nram_, r0 + per_chunk_);
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        for (int r = r0; r < r1; ++r)
+            if (rbusy_[r] > 0) return false;
+        for (int r = r0; r < r1; ++r) rbusy_[r] = -1;  // never picked again
+    }
+    for (int r = r0; r < r1; ++r) ck(cudaEventSynchronize(rev_[r]), "RAM slot");
+    {
+        std::lock_guard<std::mutex> g(mu_);
         for (int r = r0; r < r1; ++r) {
-            ck(cudaEventSynchronize(rev_[r]), "RAM slot");
             if (rlru_.owner[r] >= 0) ram_of_[rlru_.owner[r]] = -1;
             rlru_.owner[r] = -1;
+            rlru_.order.splice(rlru_.order.end(), rlru_.order, rlru_.pos[r]);  // out of the way of the picks
         }
-        cudaFreeHost(chunks_[c]);
-        chunks_.pop_back();
-        stats_.ram_given_back += r1 - r0;
     }
+    cudaFreeHost(chunks_[c]);
+    chunks_[c] = nullptr;
+    live_ -= r1 - r0;
+    stats_.ram_given_back += r1 - r0;
+    return true;
+}
+
+void Store::keep_ram(int64_t keep_mib, bool grow) {
+    const int64_t chunk_mib = int64_t(kChunk >> 20);
+    int64_t avail = meminfo_mib("MemAvailable");
+    if (avail < 0) return;
+    while (avail < keep_mib) {
+        int c = int(chunks_.size()) - 1;
+        while (c >= 0 && chunks_[c] == nullptr) --c;
+        if (c < 0 || live_ - (std::min(nram_, (c + 1) * per_chunk_) - c * per_chunk_) < NE) return;
+        if (!drop_chunk(c)) return;  // still in use: next time
+        avail = meminfo_mib("MemAvailable");
+    }
+    if (!grow || avail < keep_mib + 2 * chunk_mib) return;
+    for (size_t c = 0; c < chunks_.size(); ++c)
+        if (chunks_[c] == nullptr) {
+            add_chunk(int(c));
+            return;
+        }
 }
 
 void Store::fence(cudaStream_t st) {

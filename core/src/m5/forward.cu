@@ -457,11 +457,31 @@ void Engine::decode_token(int32_t tok) {
     }
 }
 
+// once a second while no call runs: the RAM floor kept, and pinned RAM taken back after two idle seconds
+void Engine::watch() {
+    std::unique_lock<std::mutex> w(watch_mu_);
+    while (!watch_cv_.wait_for(w, std::chrono::seconds(1), [this] { return watch_stop_; })) {
+        std::unique_lock<std::mutex> run(run_mu_, std::try_to_lock);
+        if (!run.owns_lock()) continue;
+        try {
+            store_->keep_ram(o_.ram_keep_mib, now_s() - idle_since_ > 2.0);
+        } catch (const std::exception& x) {
+            std::fprintf(stderr, "m5: RAM floor: %s\n", x.what());
+        }
+    }
+}
+
 int Engine::feed(const int32_t* tokens, int n, float* logits) {
+    std::lock_guard<std::mutex> run(run_mu_);
+    struct Idle {
+        double& since;
+        ~Idle() { since = now_s(); }
+    } idle{idle_since_};
     if (n <= 0) throw std::runtime_error("feed: no tokens");
-    // the system's RAM floor holds whatever else grows: pinned expert RAM given back when it does not
+    // the system's RAM floor holds whatever else grows: pinned expert RAM given back when it does not (between calls
+    // the watcher does it)
     double t = now_s();
-    if (t - ram_checked_ > 1.0) store_->keep_ram(o_.ram_keep_mib), ram_checked_ = t;
+    if (t - ram_checked_ > 1.0) store_->keep_ram(o_.ram_keep_mib, false), ram_checked_ = t;
     if (pos_ + n > o_.ctx) throw std::runtime_error("feed: context full");
     for (auto it = snaps_.begin(); it != snaps_.end();) {
         auto next = std::next(it);

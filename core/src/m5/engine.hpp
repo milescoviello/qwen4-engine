@@ -3,11 +3,14 @@
 #pragma once
 #include <cuda_runtime.h>
 
+#include <condition_variable>
 #include <cstdint>
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "cpuexp.hpp"
@@ -126,6 +129,7 @@ private:
     void forward(const int32_t* tokens, int T);
     void preload();
     void save_hits() const;
+    void watch();  // the RAM floor between calls
 
     Options o_;
     std::unique_ptr<Checkpoint> ck_;
@@ -172,8 +176,14 @@ private:
     // routed experts: VRAM resident set + prompt bank, pinned RAM, the checkpoint
     uint8_t* pool_ = nullptr;
     std::unique_ptr<Store> store_;
-    std::vector<uint32_t> uses_;               // tokens routed to each expert
-    double ram_checked_ = 0;                   // when the RAM floor was last checked
+    std::vector<uint32_t> uses_;  // tokens routed to each expert
+    double ram_checked_ = 0;      // when the RAM floor was last checked
+    double idle_since_ = 0;       // when the last call ended
+    std::mutex run_mu_;           // held by a call (feed), or by the watcher
+    std::mutex watch_mu_;
+    std::condition_variable watch_cv_;
+    bool watch_stop_ = false;
+    std::thread watch_;
     int* pos_d_ = nullptr;                     // device: the position the attention kernels start at (and a second one)
     int* pos_h_ = nullptr;                     // pinned: the decoding position a captured graph copies to pos_d_
     bool capturing_ = false;                   // a decoding graph is being captured

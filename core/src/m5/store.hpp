@@ -25,6 +25,9 @@ struct Part {
     uint64_t off, bytes;
 };
 
+/// a /proc/meminfo field ("MemAvailable", "MemTotal") in MiB, -1 when it cannot be read
+int64_t meminfo_mib(const char* field);
+
 struct StoreStats {
     uint64_t vram_hits = 0, ram_hits = 0, disk_reads = 0, uploads = 0, demotions = 0, ram_given_back = 0;
 };
@@ -32,8 +35,8 @@ struct StoreStats {
 class Store {
 public:
     /// src[key] gives where an expert's four tensors are in the checkpoint; the VRAM pool holds `resident` + `bank`
-    /// slots; pinned RAM up to ram_bytes while the system keeps ram_keep_mib available; uses[key] (kept up to date by
-    /// the caller) is how often each expert is routed to, for VRAM evictions
+    /// slots; pinned RAM up to ram_bytes, as much of it at the start as leaves the system ram_keep_mib available;
+    /// uses[key] (kept up to date by the caller) is how often each expert is routed to, for VRAM evictions
     Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int resident, int bank, uint64_t ram_bytes,
           int64_t ram_keep_mib, int threads, const uint32_t* uses);
     ~Store();
@@ -59,12 +62,13 @@ public:
     /// st waits for the uploads queued so far
     void fence(cudaStream_t st);
     /// while the system has less than keep_mib of RAM available, gives back pinned RAM a GiB chunk at a time (its
-    /// experts dropped from RAM); between steps
-    void keep_ram(int64_t keep_mib);
+    /// experts dropped from RAM); with grow, takes a chunk back when two more than the floor are available. Between
+    /// steps, never while another call runs
+    void keep_ram(int64_t keep_mib, bool grow);
     /// every upload asked for so far queued (the reads they need done; other reads may go on), then st waits for them
     void wait(cudaStream_t st);
     int resident_slots() const { return nres_; }
-    int ram_slots() const { return nram_; }
+    int ram_slots() const { return live_.load(std::memory_order_relaxed); }
     const StoreStats& stats() const { return stats_; }
 
 private:
@@ -88,6 +92,8 @@ private:
     uint8_t* ram_ptr(int r) const { return ram_base(r) + src_[rlru_.owner[r]][0].off % kPage; }
     static constexpr uint64_t kPage = 4096;
     int alloc_ram(int key);
+    bool add_chunk(int c);                     // pins RAM chunk c and frees its slots; false when it cannot be pinned
+    bool drop_chunk(int c);                    // gives chunk c back; false when a read or upload still uses it
     int ram_slot(int key, bool cold = false);  // the expert's RAM slot, its read started if it is new there
     void demote(int key, int s);
     static void CUDART_CB demoted(void* p);
@@ -99,12 +105,14 @@ private:
     const uint32_t* uses_;
     uint64_t slot_, rstride_;
     uint8_t* vram_;
-    int nres_, nbank_, nram_, per_chunk_ = 0, bank_next_ = 0;
-    std::vector<uint8_t*> chunks_;
+    int nres_, nbank_, nram_, per_chunk_ = 0, bank_next_ = 0;  // nram_: RAM slots there is room for
+    std::vector<uint8_t*> chunks_;                             // a GiB of RAM slots each, nullptr when given back
+    std::atomic<int> live_{0};                                 // RAM slots in pinned chunks
     std::vector<int> vram_of_, ram_of_;
     Lru vlru_, rlru_;
     std::unique_ptr<std::atomic<bool>[]> vready_, rready_;
-    std::vector<int> rbusy_, vbusy_;  // reads and uploads in flight that use a RAM / resident VRAM slot
+    std::vector<int> rbusy_,
+        vbusy_;  // reads and uploads in flight that use a RAM / resident VRAM slot (-1: not pinned)
     struct Up {
         uint8_t* dst;
         std::atomic<bool>* flag;

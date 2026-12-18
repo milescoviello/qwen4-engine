@@ -16,17 +16,6 @@ using namespace geo;
 
 namespace {
 
-// MemAvailable of /proc/meminfo in MiB, -1 when it cannot be read
-int64_t mem_available_mib() {
-    std::ifstream f("/proc/meminfo");
-    std::string k;
-    int64_t v;
-    std::string unit;
-    while (f >> k >> v >> unit)
-        if (k == "MemAvailable:") return v / 1024;
-    return -1;
-}
-
 void ck_cuda(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
@@ -191,9 +180,16 @@ Engine::Engine(const Options& o) : o_(o) {
     blocks_ = blocks_of(p.at("hybrid_layer_pattern").str);
     load();
     alloc_state();
+    watch_ = std::thread([this] { watch(); });
 }
 
 Engine::~Engine() {
+    {
+        std::lock_guard<std::mutex> g(watch_mu_);
+        watch_stop_ = true;
+    }
+    watch_cv_.notify_all();
+    if (watch_.joinable()) watch_.join();
     if (st_) cudaStreamSynchronize(st_);
     for (auto e : pre_) cudaGraphExecDestroy(e);
     for (auto e : post_) cudaGraphExecDestroy(e);
@@ -389,9 +385,10 @@ void Engine::alloc_state() {
     std::vector<std::array<Part, 4>> src;
     for (const MoeW& m : moe_)
         for (int e = 0; e < NE; ++e) src.push_back({m.part[e][0], m.part[e][1], m.part[e][2], m.part[e][3]});
-    int64_t avail = mem_available_mib();
-    if (avail < 0) throw std::runtime_error("cannot read the available RAM (/proc/meminfo)");
-    uint64_t ram = avail > o_.ram_keep_mib ? uint64_t(avail - o_.ram_keep_mib) << 20 : 0;
+    // room for as much pinned RAM as the system could ever spare; the store pins what is spare now, then follows
+    int64_t ram_mib = meminfo_mib("MemTotal");
+    if (ram_mib < 0) throw std::runtime_error("cannot read the RAM size (/proc/meminfo)");
+    uint64_t ram = ram_mib > o_.ram_keep_mib ? uint64_t(ram_mib - o_.ram_keep_mib) << 20 : 0;
     ram = std::min<uint64_t>(ram, uint64_t(src.size()) * SLOT);
     uses_.assign(moe_.size() * NE, 0);
     store_ = std::make_unique<Store>(int(src.size()), std::move(src), pool_, slots - NE, NE, ram, o_.ram_keep_mib,
