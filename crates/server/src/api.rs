@@ -50,9 +50,27 @@ fn effort(body: &Value) -> Effort {
     }
 }
 
+/// Claude Code's billing metadata, first in its system prompt: a hash that differs between sessions and kinds of
+/// request, so rendered it would make every session's prompt part at its first line
+const BILLING: &str = "x-anthropic-billing-header:";
+
+/// the system prompt without the client's billing metadata
+fn system_of(v: &Value) -> String {
+    match v {
+        Value::Array(a) => text_of(&Value::Array(
+            a.iter()
+                .filter(|b| !b["text"].as_str().is_some_and(|t| t.starts_with(BILLING)))
+                .cloned()
+                .collect(),
+        )),
+        Value::String(s) if s.starts_with(BILLING) => s.split_once('\n').map_or("", |x| x.1).to_string(),
+        _ => text_of(v),
+    }
+}
+
 pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
     let mut messages = Vec::new();
-    let system = text_of(&body["system"]);
+    let system = system_of(&body["system"]);
     if !system.is_empty() {
         messages.push(Message::new(Role::System, system));
     }
@@ -145,6 +163,18 @@ pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn billing_metadata_is_left_out() {
+        let b = "x-anthropic-billing-header: cc_version=2.1.349.e5f; cc_entrypoint=cli;";
+        let blocks = json!([{"type": "text", "text": b}, {"type": "text", "text": "You are an agent."}]);
+        assert_eq!(system_of(&blocks), "You are an agent.");
+        assert_eq!(
+            system_of(&json!(format!("{b}\nYou are an agent."))),
+            "You are an agent."
+        );
+        assert_eq!(system_of(&json!("You are an agent.")), "You are an agent.");
+    }
 
     #[test]
     fn effort_follows_the_client() {
