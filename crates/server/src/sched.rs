@@ -219,8 +219,9 @@ const WAIT_OVER: usize = 8192;
 // a conversation whose last reply called a tool keeps its idle session this long from a job that does not go on from it
 // (the client comes back in a moment; a side request such as Claude Code's session title runs once it has not)
 const BACK_HOLD: Duration = Duration::from_secs(30);
-// requests that come in together (Claude Code sends its title request with the turn) are placed together
-const BURST: Duration = Duration::from_millis(50);
+// a request that reads everything waits this long for another before it is placed (Claude Code sends its title request
+// just before the turn); one that goes on from a held or parked conversation starts at once
+const BURST: Duration = Duration::from_millis(300);
 
 /// What a session would give a prompt: the checkpoint it restarts from (tokens not read again), and the cost of the
 /// cached tokens past it that the prompt writes over.
@@ -959,11 +960,24 @@ pub fn run(
         if queue.is_empty() && s.s.iter().all(|x| x.job.is_none()) {
             match rx.recv() {
                 Ok(Work::Job(j)) => {
-                    queue.push_back(s.aligned(j));
-                    let until = Instant::now() + BURST;
+                    let j = s.aligned(j);
+                    let until = Instant::now()
+                        + if s.reuse(&j) >= SHARE_MIN {
+                            Duration::ZERO
+                        } else {
+                            BURST
+                        };
+                    queue.push_back(j);
                     while let Ok(w) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                         match w {
-                            Work::Job(j) => queue.push_back(s.aligned(j)),
+                            Work::Job(j) => {
+                                let j = s.aligned(j);
+                                let goes_on = s.reuse(&j) >= SHARE_MIN;
+                                queue.push_back(j);
+                                if goes_on {
+                                    break;
+                                }
+                            }
                             Work::Stop => stop = true,
                         }
                     }
