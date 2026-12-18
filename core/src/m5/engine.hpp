@@ -238,6 +238,7 @@ private:
     std::vector<std::pair<std::unique_ptr<Vmem>, uint64_t>> kv_mem_;  // each array and its bytes a position
     std::unique_ptr<Vmem> pool_mem_;
     int kv_cap_ = 0, pool_res_ = 0;  // positions the caches hold; resident slots the pool was made with
+    std::map<int, int> res_at_;      // resident slots the pool had at each cache size it grew from
     uint64_t kv_bytes(int cap) const;
     void kv_fit(int need);
     void drop_graphs();
