@@ -42,6 +42,7 @@ std::pair<double, std::string> Engine::check_proj(int T) {
     std::vector<std::pair<const Mat*, std::string>> mats;
     for (size_t i = 0; i < gdp_.size(); ++i) {
         mats.push_back({&gdp_[i].proj, "gdp proj " + std::to_string(i)});
+        mats.push_back({&gdp_[i].pbd, "gdp beta decay " + std::to_string(i)});
         mats.push_back({&gdp_[i].wo, "gdp wo " + std::to_string(i)});
     }
     for (size_t i = 0; i < attn_.size(); ++i)
@@ -85,6 +86,7 @@ std::pair<double, std::string> Engine::check_proj(int T) {
 void Engine::mixer_gdp(const Block& b, int T) {
     const GdpW& g = gdp_[b.gdp];
     proj(g.proj, xm_, E, proj_, GPROJ, T);
+    proj(g.pbd, xm_, E, proj_ + GCONV + GO, GPROJ, T);
     gdp_conv(proj_, gdp_hist_ + uint64_t(b.gdp) * 3 * GCONV, g.conv, conv_, T, st_);
     gdp_step(conv_, proj_, g.a_log, g.dt_bias, gdp_S_ + uint64_t(b.gdp) * GH * GK * GV, ao_, T, st_);
     gdp_gate_norm(ao_, proj_, g.o_norm, og_, T, st_);

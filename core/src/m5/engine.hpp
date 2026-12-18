@@ -29,12 +29,13 @@ struct Options {
     int mix = 512;                 // tokens a mixer chunk takes
     int span = 8192;               // tokens a forward pass takes, layer by layer (a layer's experts read once a span)
     int mv_max = 8;                // up to this many tokens a projection is a matvec, past it a tensor-core matmul
-    float jitter = 0;  // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
-    bool bf16_all = false;
-    bool graphs = true;    // single-token steps in captured CUDA graphs
-    bool profile = false;  // diagnostic: time each kind of block (the stream synchronized around each)
-    bool q8 = false;  // the large BF16 projections (GDP in and out, the output head) as int8 with a scale per 32  //
-                      // keep the projections that ship FP8 scales in BF16 too
+    float jitter = 0;       // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
+    bool bf16_all = false;  // keep the projections that ship FP8 scales in BF16 too
+    bool graphs = true;     // single-token steps in captured CUDA graphs
+    bool profile = false;   // diagnostic: time each kind of block (the stream synchronized around each)
+    // BF16 projections as int8 with a scale per 32, bits: 1 GDP q k v gate, 2 GDP out, 4 the output head (the head's
+    // int8 moves the logits by KL 2e-5, below a 1e-7 nudge of the embedding)
+    int q8 = 4;
 };
 
 struct Stats {
@@ -74,7 +75,7 @@ public:
 
 private:
     struct GdpW {
-        Mat proj, wo;
+        Mat proj, pbd, wo;  // q k v gate | beta decay (BF16: they set how fast the state decays) | out
         float *conv, *o_norm, *a_log, *dt_bias;
     };
     struct AttnW {
@@ -97,7 +98,7 @@ private:
 
     void load();
     Mat upload_bf16(const std::vector<const Tensor*>& parts, int cols);
-    Mat upload_q8(const std::vector<const Tensor*>& parts, int cols);  // BF16 parts, int8 when o_.q8
+    Mat upload_q8(const std::vector<const Tensor*>& parts, int cols, int bit);  // BF16 parts, int8 when o_.q8 & bit
     Mat upload_fp8(const std::vector<std::pair<const Tensor*, const Tensor*>>& parts, int cols);
     float* upload_f32(const Tensor& t);
     void upload_f32_to(float* d, const Tensor& t);

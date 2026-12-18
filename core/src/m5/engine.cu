@@ -127,8 +127,8 @@ Mat Engine::upload_bf16(const std::vector<const Tensor*>& parts, int cols) {
     return m;
 }
 
-Mat Engine::upload_q8(const std::vector<const Tensor*>& parts, int cols) {
-    if (!o_.q8) return upload_bf16(parts, cols);
+Mat Engine::upload_q8(const std::vector<const Tensor*>& parts, int cols, int bit) {
+    if (!(o_.q8 & bit)) return upload_bf16(parts, cols);
     Mat m;
     m.fmt = Fmt::Q8;
     m.cols = cols;
@@ -237,12 +237,13 @@ void Engine::load() {
         }
         if (b.mixer == Mixer::Gdp) {
             GdpW g;
-            g.proj = upload_bf16(
-                {bf(L(k, "attention.wq.weight"), {GQ, E}), bf(L(k, "attention.wk.weight"), {GKD, E}),
-                 bf(L(k, "attention.wv.weight"), {GVD, E}), bf(L(k, "attention.wo_gate.weight"), {GO, E}),
-                 bf(L(k, "attention.w_beta.weight"), {GH * NHH, E}), bf(L(k, "attention.w_decay.weight"), {GH, E})},
-                E);
-            g.wo = upload_q8({bf(L(k, "attention.wo.weight"), {E, GO})}, GO);
+            g.proj =
+                upload_q8({bf(L(k, "attention.wq.weight"), {GQ, E}), bf(L(k, "attention.wk.weight"), {GKD, E}),
+                           bf(L(k, "attention.wv.weight"), {GVD, E}), bf(L(k, "attention.wo_gate.weight"), {GO, E})},
+                          E, 1);
+            g.pbd = upload_bf16(
+                {bf(L(k, "attention.w_beta.weight"), {GH * NHH, E}), bf(L(k, "attention.w_decay.weight"), {GH, E})}, E);
+            g.wo = upload_q8({bf(L(k, "attention.wo.weight"), {E, GO})}, GO, 2);
             g.conv = static_cast<float*>(dalloc(uint64_t(GCONV) * CK * 4));
             uint64_t off = 0;
             for (auto [name, rows] : {std::pair<const char*, int>{"attention.q_conv1d.weight", GQ},
@@ -300,7 +301,7 @@ void Engine::load() {
             dense_.push_back(d);
         }
     }
-    out_ = upload_q8({bf("output.weight", {V, E})}, E);
+    out_ = upload_q8({bf("output.weight", {V, E})}, E, 4);
     final_norm_ = vec("norm.weight", E);
     readout_ = vec("wide_residual_readout.read_logit", WR);
     emb_ = reinterpret_cast<const uint16_t*>(bf("tok_embeddings.weight", {V, E})->data);
