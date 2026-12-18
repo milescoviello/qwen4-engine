@@ -54,6 +54,9 @@ struct Stats {
     double t_gdp = 0, t_attn = 0, t_moe = 0, t_dense = 0;  // with o.profile: each kind of block, synchronized (s)
     double g_pre = 0, g_post = 0,
            g_gap = 0;  // with o.profile, decoding graphs: GPU time before / after routing, between
+    // decoding: a block's routed pairs that had a guess, those the guess named, and the checkpoint reads guesses
+    // started
+    uint64_t guess_pairs = 0, guessed = 0, guess_reads = 0;
 };
 
 class Engine {
@@ -159,6 +162,8 @@ private:
     void attn_layer(const AttnW& a, const AttnCache& c, int pos, int T, bool attend);
     void moe(const Block& b, int T);
     void route_early(const Block& b, int T);
+    void route_next(const Block& b, int T);
+    void guess_next(int layer, int T);
     // the MTP block (mtp.cu): its residual for n pairs, its cell rows from pos, one draft (hidden and logits out), and
     // the rows a forward pass of T tokens makes
     void mtp_in(const uint16_t* emb, const float* h, int hs, int n);
@@ -269,6 +274,11 @@ private:
     std::unique_ptr<CpuExperts> cpu_;
     float *lat_h_ = nullptr, *ycpu_h_ = nullptr;  // pinned: routed latents, the CPU's expert outputs
     cudaEvent_t routed_ = nullptr;                // a decode-sized step's routing is on the host side
+    // a decoding step's guess at the next MoE block's routing, on the host side after guessed_
+    float *rxn_ = nullptr, *rln_ = nullptr, *wtsn_ = nullptr;
+    int *idsn_ = nullptr, *idsn_h_ = nullptr;
+    cudaEvent_t guessed_ = nullptr;
+    std::vector<int> guess_;  // the guess for the block about to run (empty: none)
     std::vector<CpuJob> jobs_;
     std::vector<int> miss_;  // the routed pairs the CPU computes in the current step
     Stats stats_;

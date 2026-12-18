@@ -227,6 +227,8 @@ Engine::~Engine() {
     for (void* p : {(void*)lat_h_, (void*)ycpu_h_, (void*)pos_h_})
         if (p) cudaFreeHost(p);
     if (routed_) cudaEventDestroy(routed_);
+    if (guessed_) cudaEventDestroy(guessed_);
+    if (idsn_h_) cudaFreeHost(idsn_h_);
     for (void* p : {(void*)emb_h_, (void*)ids_h_, (void*)slots_h_, (void*)tok_h_, (void*)pair_h_, (void*)tiles_h_})
         if (p) cudaFreeHost(p);
     for (void* p : allocs_) cudaFree(p);
@@ -438,6 +440,12 @@ void Engine::alloc_state() {
     ck_cuda(cudaMallocHost(&lat_h_, TD * LAT * 4), "pinned");
     ck_cuda(cudaMallocHost(&ycpu_h_, TD * K * LAT * 4), "pinned");
     ck_cuda(cudaEventCreateWithFlags(&routed_, cudaEventDisableTiming), "event");
+    rxn_ = f(VMAX * E);
+    rln_ = f(VMAX * RX);
+    wtsn_ = f(VMAX * K);
+    idsn_ = static_cast<int*>(dalloc(VMAX * K * 4));
+    ck_cuda(cudaMallocHost(&idsn_h_, VMAX * K * 4), "pinned");
+    ck_cuda(cudaEventCreateWithFlags(&guessed_, cudaEventDisableTiming), "event");
     size_t freeb = 0, total = 0;
     ck_cuda(cudaMemGetInfo(&freeb, &total), "cudaMemGetInfo");
     int64_t room = int64_t(freeb) - o_.vram_keep_mib * (1 << 20);

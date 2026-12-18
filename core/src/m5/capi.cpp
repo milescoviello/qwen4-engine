@@ -56,11 +56,15 @@ struct q4_engine {
         const m5::StoreStats& sb = e->store_stats();
         std::fprintf(stderr,
                      "m5: decoded %d tokens in %.2f s (%.1f tok/s): waiting for routing %.2f s, RAM reads %.2f s, CPU "
-                     "experts %.2f s; %llu of %llu experts on the CPU, %llu disk reads\n",
+                     "experts %.2f s; %llu of %llu experts on the CPU, %llu disk reads; the next block's guess named "
+                     "%.0f%% of its experts and started %llu reads\n",
                      dec_n, dec_s, dec_n / dec_s, b.t_route - dec_a.t_route, b.t_ram - dec_a.t_ram,
                      b.t_cpu - dec_a.t_cpu, (unsigned long long)(b.cpu_experts - dec_a.cpu_experts),
                      (unsigned long long)(b.expert_uses - dec_a.expert_uses),
-                     (unsigned long long)(sb.disk_reads - dec_sa.disk_reads));
+                     (unsigned long long)(sb.disk_reads - dec_sa.disk_reads),
+                     100.0 * double(b.guessed - dec_a.guessed) /
+                         double(std::max<uint64_t>(1, b.guess_pairs - dec_a.guess_pairs)),
+                     (unsigned long long)(b.guess_reads - dec_a.guess_reads));
         dec_n = 0, dec_s = 0;
     }
     int ctx;

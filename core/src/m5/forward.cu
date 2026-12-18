@@ -1,6 +1,7 @@
 // forward.cu - one forward pass over up to a span of tokens, block by block: each mixer in chunks (its recurrent state
 // and attention cells carry from chunk to chunk), each MoE over the whole span (a few tokens: an expert matvec per
 // routed pair; more: the pairs grouped by expert, each expert read once).
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -147,6 +148,29 @@ void Engine::route_early(const Block& b, int T) {
         "event");
 }
 
+// a guess at the next MoE block's routing from this residual (a block changes it little): its experts that are only in
+// the checkpoint start coming in while this block runs
+void Engine::route_next(const Block& b, int T) {
+    const MoeW& m = moe_[b.moe_i];
+    read_rms(R_, m.sc_read, m.sc_norm, rxn_, T, st_);
+    proj(m.rx, rxn_, E, rln_, RX, T);
+    route(rln_, RX, m.bias, idsn_, wtsn_, T, st_);
+    ck_cuda(cudaMemcpyAsync(idsn_h_, idsn_, uint64_t(T) * K * 4, cudaMemcpyDeviceToHost, st_), "guess");
+    ck_cuda(
+        capturing_ ? cudaEventRecordWithFlags(guessed_, st_, cudaEventRecordExternal) : cudaEventRecord(guessed_, st_),
+        "event");
+}
+
+// the guessed experts of MoE layer `layer` that are in neither VRAM nor RAM start coming in from the checkpoint (to the
+// cold end of RAM: a wrong guess goes first)
+void Engine::guess_next(int layer, int T) {
+    ck_cuda(cudaEventSynchronize(guessed_), "guess");
+    guess_.assign(idsn_h_, idsn_h_ + T * K);
+    const uint64_t reads = store_->stats().disk_reads;
+    for (int id : guess_) store_->prefetch_layer(layer * NE + id, layer * NE + id + 1);
+    stats_.guess_reads += store_->stats().disk_reads - reads;
+}
+
 // a few tokens: the routed pairs whose experts are in VRAM an expert matvec each on the GPU, the others on the CPU
 // from RAM (read from the checkpoint first when they are not there), each then promoted to VRAM in the background
 void Engine::moe_pairs(int layer, int T) {
@@ -159,6 +183,8 @@ void Engine::moe_pairs(int layer, int T) {
         if (!slots_h_[p]) miss_.push_back(p);
     }
     store_->fence(st_);
+    for (int p : miss_)
+        if (store_->in_ram(layer * NE + ids_h_[p])) store_->prefetch_ram(layer * NE + ids_h_[p]);
     for (int p : miss_) store_->prefetch_ram(layer * NE + ids_h_[p]);
     for (int p : miss_) store_->promote(layer * NE + ids_h_[p]);
     double t0 = now_s();
@@ -395,6 +421,7 @@ void Engine::seg_pre(int i) {
         const BlockW& w = bw_[to];
         read_rms(R_, moe_[b.moe_i].sc_read, moe_[b.moe_i].sc_norm, rx_, gt_, st_);
         route_early(b, gt_);
+        if (i + 1 < n) route_next(blocks_[moe_blocks_[i + 1]], gt_);
         read_rms(R_, w.mix_read, w.mix_norm, xm_, gt_, st_);
         if (b.mixer == Mixer::Gdp)
             mixer_gdp(b, gt_);
@@ -468,10 +495,19 @@ void Engine::decode_tokens(const int32_t* toks, int T) {
         ck_cuda(cudaEventSynchronize(routed_), "route");
         stats_.t_route += now_s() - t0;
         for (int p = 0; p < T * K; ++p) ++uses_[b.moe_i * NE + ids_h_[p]], store_->hit(b.moe_i * NE + ids_h_[p]);
+        if (!guess_.empty()) {
+            for (int p = 0; p < T * K; ++p) {
+                const int* g = guess_.data() + p / K * K;
+                stats_.guessed += std::find(g, g + K, ids_h_[p]) != g + K;
+            }
+            stats_.guess_pairs += T * K;
+            guess_.clear();
+        }
         moe_pairs(b.moe_i, T);
         mark();
         ck_cuda(cudaGraphLaunch(post[i], st_), "graph");
         mark();
+        if (i + 1 < moe_blocks_.size()) guess_next(blocks_[moe_blocks_[i + 1]].moe_i, T);
         t0 = now_s();
         cpu_->run(jobs_);
         stats_.t_cpu += now_s() - t0;

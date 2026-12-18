@@ -203,7 +203,8 @@ int Store::ram_slot(int key, bool cold) {
     {
         std::lock_guard<std::mutex> g(mu_);
         const int pieces = cold ? 1 : PIECES;
-        for (int i = 0; i < pieces; ++i) queue_.push_back({key, r, i, pieces});
+        for (int i = 0; i < pieces; ++i)
+            cold ? queue_.push_back({key, r, i, pieces}) : queue_.push_front({key, r, i, pieces});
         left_[r] = pieces;
         failed_[r] = 0;
         ++pending_;

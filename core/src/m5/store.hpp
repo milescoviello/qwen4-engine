@@ -51,6 +51,8 @@ public:
     const uint8_t* ram(int key);
     /// starts reading the expert into RAM if it is in neither RAM nor flight
     void prefetch_ram(int key);
+    /// whether the expert is in RAM or on its way there
+    bool in_ram(int key) const { return ram_of_[key] >= 0; }
     /// starts reading into RAM every expert of keys [k0, k1) that is in neither VRAM nor RAM (a prompt span's next
     /// layer, read while this one computes)
     void prefetch_layer(int k0, int k1);
