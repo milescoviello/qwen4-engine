@@ -22,6 +22,7 @@ mod blocks;
 mod out;
 mod panel;
 mod park;
+mod replies;
 mod sched;
 mod sizes;
 
@@ -54,6 +55,7 @@ struct App {
     model: String,
     log: panel::Log,
     t0: Instant,
+    replies: Mutex<replies::Replies>, // Mistral 5: the replies written, for prompts that send them back rewritten
 }
 
 // the vocabulary's filler tokens ("Hmm", " hmm": an h and two or more m's) for the loop guard's cap on filler spirals
@@ -160,10 +162,13 @@ async fn count_tokens(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Res
 async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Response {
     let s = now_ns();
     let t_start = Instant::now();
-    let req = match api::parse(&body, s) {
+    let mut req = match api::parse(&body, s) {
         Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &e),
     };
+    if a.tok.family == Family::Mistral5 {
+        a.replies.lock().unwrap().apply(&mut req.messages);
+    }
     let prompt = match prompt_of(&a, &req) {
         Ok(p) => p,
         Err(r) => return r,
@@ -235,6 +240,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         let mut looped = false;
         let mut again = 0usize;
         let mut evicted = 0usize;
+        let (mut generated, mut calls) = (Vec::new(), Vec::new()); // the reply's tokens and tool call ids
         let send = |etx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>, name: String, v: Value| {
             let ev = Event::default().event(name).data(v.to_string());
             let etx = etx.clone();
@@ -269,6 +275,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                     t_first.get_or_insert_with(Instant::now);
                     for t in ts {
                         output += 1;
+                        generated.push(t);
                         parser.push(t, &app.tok.token_bytes(t), &mut evs);
                     }
                 }
@@ -277,6 +284,13 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                     (done, ended, rounds, looped) = (Ok(stop), true, r, closed);
                 }
                 sched::Gen::Error(e) | sched::Gen::Refused(e) => (done, ended) = (Err(e), true),
+            }
+            calls.extend(evs.iter().filter_map(|e| match e {
+                out::Ev::Tool(id, ..) => Some(id.clone()),
+                _ => None,
+            }));
+            if matches!(done, Ok(sched::Stop::End)) && app.tok.family == Family::Mistral5 {
+                app.replies.lock().unwrap().add(&calls, std::mem::take(&mut generated));
             }
             for ev in evs {
                 for (name, v) in blocks.sse(ev) {
@@ -515,6 +529,7 @@ async fn main() {
         model: env("Q4_MODEL_NAME", if qwen { "qwen4-35b-a3b" } else { "nemochonk-nano" }),
         log: panel::Log::default(),
         t0: Instant::now(),
+        replies: Mutex::new(replies::Replies::default()),
     });
     let chats = Router::new()
         .route("/panel/chats", get(panel::list))
