@@ -144,6 +144,24 @@ Mat Engine::upload_bf16(const std::vector<const Tensor*>& parts, int cols) {
     return m;
 }
 
+Mat Engine::upload_q4(const Tensor& t, int cols) {
+    Mat m;
+    m.fmt = Fmt::Q4;
+    m.rows = int(t.shape[0]);
+    m.cols = cols;
+    auto* q = static_cast<uint8_t*>(dalloc(uint64_t(m.rows) * cols / 2));
+    auto* f = static_cast<float*>(dalloc(uint64_t(m.rows) * cols / 32 * 4));
+    void* tw = nullptr;
+    ck_cuda(cudaMalloc(&tw, t.bytes), "cudaMalloc");
+    h2d(tw, t.data, t.bytes);
+    to_q4(static_cast<const uint16_t*>(tw), q, f, m.rows, cols, st_);
+    ck_cuda(cudaStreamSynchronize(st_), "to_q4");
+    cudaFree(tw);
+    m.w = q;
+    m.f = f;
+    return m;
+}
+
 Mat Engine::upload_q8(const std::vector<const Tensor*>& parts, int cols, int bit) {
     if (!(o_.q8 & bit)) return upload_bf16(parts, cols);
     Mat m;
@@ -339,6 +357,7 @@ void Engine::load() {
         mtp_.m = moe_w(p, false);
     }
     out_ = upload_q8({bf("output.weight", {V, E})}, E, 4);
+    if (o_.mtp) draft_head_ = upload_q4(*bf("output.weight", {V, E}), E);
     final_norm_ = vec("norm.weight", E);
     readout_ = vec("wide_residual_readout.read_logit", WR);
     emb_ = reinterpret_cast<const uint16_t*>(bf("tok_embeddings.weight", {V, E})->data);

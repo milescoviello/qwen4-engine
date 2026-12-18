@@ -205,6 +205,23 @@ __global__ void mv_fp8(const uint8_t* __restrict__ W, const int8_t* __restrict__
     mv16<T, RW>([&](int row, int i, float (&f)[16]) { fp8_piece(W, S, cols, row, i, f); }, rows, cols, x, xs, y, ys);
 }
 
+__device__ __forceinline__ void q4_piece(const uint8_t* __restrict__ W, const float* __restrict__ S, int cols, int row,
+                                         int i, float (&f)[16]) {
+    uint2 q = __ldg(reinterpret_cast<const uint2*>(W + size_t(row) * (cols / 2)) + i);
+    float sc = __ldg(S + size_t(row) * (cols / 32) + (i >> 1));
+    const uint32_t u[2] = {q.x, q.y};
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+#pragma unroll
+        for (int b = 0; b < 8; ++b) f[8 * j + b] = float(int((u[j] >> (4 * b)) & 15) - 8) * sc;
+}
+
+template <int T, int RW>
+__global__ void mv_q4(const uint8_t* __restrict__ W, const float* __restrict__ S, int rows, int cols,
+                      const float* __restrict__ x, int xs, float* __restrict__ y, int ys) {
+    mv16<T, RW>([&](int row, int i, float (&f)[16]) { q4_piece(W, S, cols, row, i, f); }, rows, cols, x, xs, y, ys);
+}
+
 template <int T, int RW>
 __global__ void mv_q8(const int8_t* __restrict__ W, const float* __restrict__ S, int rows, int cols,
                       const float* __restrict__ x, int xs, float* __restrict__ y, int ys) {
@@ -235,6 +252,8 @@ void mv_t(const Mat& m, const float* x, int xs, float* y, int ys, cudaStream_t s
         const int b8 = (m.rows + 8 * RW - 1) / (8 * RW);
         if (m.fmt == Fmt::FP8)
             mv_fp8<T, RW><<<b8, 256, 0, st>>>(static_cast<const uint8_t*>(m.w), m.s, m.rows, m.cols, x, xs, y, ys);
+        else if (m.fmt == Fmt::Q4)
+            mv_q4<T, RW><<<b8, 256, 0, st>>>(static_cast<const uint8_t*>(m.w), m.f, m.rows, m.cols, x, xs, y, ys);
         else
             mv_q8<T, RW><<<b8, 256, 0, st>>>(static_cast<const int8_t*>(m.w), m.f, m.rows, m.cols, x, xs, y, ys);
     }
@@ -853,6 +872,23 @@ void to_fp8(const uint16_t* w, const float* qs, uint8_t* out, int8_t* se, int64_
 void bf16_to_f32(const uint16_t* x, float* y, int64_t n, cudaStream_t st) {
     k_bf16_to_f32<<<blocks(n, 256), 256, 0, st>>>(x, y, n);
 }
+__global__ void k_to_q4(const uint16_t* w, uint8_t* q, float* sc, int64_t blocks) {
+    int64_t b = int64_t(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (b >= blocks) return;
+    float v = bf(w[b * 32 + lane]);
+    float s = warp_max(fabsf(v)) / 7.f;
+    uint32_t c = uint32_t((s > 0.f ? __float2int_rn(v / s) : 0) + 8);
+    uint32_t hi = __shfl_down_sync(0xffffffffu, c, 1);
+    if ((lane & 1) == 0) q[b * 16 + lane / 2] = uint8_t(c | hi << 4);
+    if (lane == 0) sc[b] = s;
+}
+
+void to_q4(const uint16_t* w, uint8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st) {
+    const int64_t nb = rows * cols / 32;
+    k_to_q4<<<blocks(nb, 8), 256, 0, st>>>(w, q, sc, nb);
+}
+
 void to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st) {
     int64_t nb = rows * cols / 32;
     k_to_q8<<<blocks(nb, 8), 256, 0, st>>>(w, q, sc, nb);

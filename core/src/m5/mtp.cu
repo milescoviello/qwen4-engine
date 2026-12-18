@@ -1,7 +1,8 @@
 // mtp.cu - the MTP block, which drafts tokens: the embedding of the next token and the model's hidden state (each
 // normalized) through one linear to a single residual stream, a sparse attention layer with cells of its own, and an
 // MoE whose routed experts read the residual from before the attention and whose shared expert reads it after. Its
-// output, normalized, gives the draft's logits through the model's head and is the hidden of the next draft. Cell row p
+// output, normalized, gives the draft's logits through a 4-bit copy of the model's head (a draft only proposes: the
+// verification uses the exact head) and is the hidden of the next draft. Cell row p
 // holds the hidden at p with the token at p + 1.
 #include <algorithm>
 #include <cstring>
@@ -65,7 +66,7 @@ void Engine::mtp_draft(const uint16_t* emb, const float* h, int pos, float* h_ou
     add(u_, E, u2_, E, E, 1, st_);
     add(u_, E, um_, E, E, 1, st_);
     rms(u_, E, mtp_.norm, h_out, E, E, 1, 1, EPS, st_);
-    mv(out_, h_out, E, logits, V, 1, st_);
+    mv(draft_head_, h_out, E, logits, V, 1, st_);
 }
 
 // after a forward pass of T tokens from pos_ (their hiddens in xn_, their embeddings in emb_d_): the cell row that

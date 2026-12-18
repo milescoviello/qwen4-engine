@@ -146,6 +146,7 @@ private:
     void load();
     Mat upload_bf16(const std::vector<const Tensor*>& parts, int cols);
     Mat upload_q8(const std::vector<const Tensor*>& parts, int cols, int bit);  // BF16 parts, int8 when o_.q8 & bit
+    Mat upload_q4(const Tensor& t, int cols);  // a BF16 matrix in 4 bits (what does not decide the output)
     Mat upload_fp8(const std::vector<std::pair<const Tensor*, const Tensor*>>& parts, int cols);
     float* upload_f32(const Tensor& t);
     void upload_f32_to(float* d, const Tensor& t);
@@ -201,6 +202,7 @@ private:
     float* mtp_logits_ = nullptr;
     std::vector<DenseW> dense_;
     Mat out_;
+    Mat draft_head_;  // with the MTP block: the output head in 4 bits, for drafts only (verification uses out_)
     float *final_norm_ = nullptr, *readout_ = nullptr;
     const uint16_t* emb_ = nullptr;
     std::vector<void*> allocs_;

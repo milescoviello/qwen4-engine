@@ -348,6 +348,61 @@ static void test_grouped(const Checkpoint& c, int layer) {
 }
 
 // int8 weights (absmax / 127 per 32 columns): the matvec and the matmul against the CPU on the same codes
+// the 4-bit format of an MTP draft's head: the GPU's codes and scales equal the reference quantizer's, and its matvec
+// the reference sums over the same 4-bit weights
+static void test_q4(const Checkpoint& c, const std::string& name, int rows, int cols) {
+    const uint16_t* W = reinterpret_cast<const uint16_t*>(c.get(name, DType::BF16, {rows, cols}).data);
+    std::vector<uint8_t> q(size_t(rows) * cols / 2);
+    std::vector<float> sc(size_t(rows) * cols / 32);
+    auto code = [&](size_t i) { return int((q[i / 2] >> (4 * (i & 1))) & 15) - 8; };
+    for (size_t b = 0; b < sc.size(); ++b) {
+        float m = 0.f;
+        for (int i = 0; i < 32; ++i) m = std::max(m, std::fabs(bf(W[b * 32 + i])));
+        sc[b] = m / 7.f;
+        for (int i = 0; i < 32; ++i) {
+            int v = (sc[b] > 0 ? int(std::nearbyint(bf(W[b * 32 + i]) / sc[b])) : 0) + 8;
+            q[(b * 32 + i) / 2] |= uint8_t(v << (4 * (i & 1)));
+        }
+    }
+    std::vector<uint16_t> wh(W, W + size_t(rows) * cols);
+    uint16_t* dw = dev(wh);
+    uint8_t* dq;
+    float* ds;
+    cudaMalloc(&dq, q.size());
+    cudaMalloc(&ds, sc.size() * 4);
+    to_q4(dw, dq, ds, rows, cols, nullptr);
+    std::vector<uint8_t> qg(q.size());
+    std::vector<float> sg(sc.size());
+    cudaMemcpy(qg.data(), dq, q.size(), cudaMemcpyDeviceToHost);
+    cudaMemcpy(sg.data(), ds, sc.size() * 4, cudaMemcpyDeviceToHost);
+    report_exact(name + " q4 codes and scales", differ(qg, q) + differ(sg, sc));
+    for (int T : {1, 3}) {
+        std::vector<float> x(size_t(T) * cols);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = float(std::sin(0.37 * i));
+        std::vector<double> ref(size_t(T) * rows);
+        for (int t = 0; t < T; ++t)
+            for (int r = 0; r < rows; ++r) {
+                double a = 0;
+                for (int k = 0; k < cols; ++k) {
+                    const size_t i = size_t(r) * cols + k;
+                    a += double(code(i)) * sc[i / 32] * x[size_t(t) * cols + k];
+                }
+                ref[size_t(t) * rows + r] = a;
+            }
+        if (perturb) x[0] += 1.f;
+        float *dx = dev(x), *dy;
+        cudaMalloc(&dy, size_t(T) * rows * 4);
+        Mat m;
+        m.fmt = Fmt::Q4, m.rows = rows, m.cols = cols, m.w = dq, m.f = ds;
+        mv(m, dx, cols, dy, rows, T, nullptr);
+        std::vector<float> y(size_t(T) * rows);
+        cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+        report((name + " q4 matvec T=" + std::to_string(T)).c_str(), rel(ref, y), 1e-5);
+        cudaFree(dx), cudaFree(dy);
+    }
+    cudaFree(dw), cudaFree(dq), cudaFree(ds);
+}
+
 static void test_q8(const Checkpoint& c, const std::string& name, int rows, int cols) {
     const uint16_t* W = reinterpret_cast<const uint16_t*>(c.get(name, DType::BF16, {rows, cols}).data);
     std::vector<int8_t> q(size_t(rows) * cols);
@@ -569,6 +624,7 @@ int main(int argc, char** argv) {
         test_grouped(c, 5);
         test_q8(c, "layers.0.attention.wq.weight", GQ, E);
         test_q8(c, "layers.0.attention.wo.weight", E, GO);
+        test_q4(c, "layers.0.attention.wq.weight", GQ, E);
         test_mv_tokens(c, "layers.5.attention.wq", AQ, E);
         test_mv_tokens(c, "layers.5.shared_experts.w2", E, SH);
         test_c12(c, "layers.0.attention.wq.weight", GQ, E, true);
