@@ -771,21 +771,7 @@ impl Sched {
     fn read(&mut self, i: usize) {
         let (a, feed) = (self.s[i].job.as_ref().unwrap(), self.feed);
         let (n, opens, lasts, ends, prevs) = (a.job.prompt.len(), a.opens, a.lasts, a.ends, a.prevs);
-        let mut end = if a.fed < prevs {
-            (a.fed + feed).min(prevs)
-        } else if a.fed < lasts {
-            (a.fed + feed).min(lasts)
-        } else if a.fed < ends {
-            (a.fed + feed).min(ends)
-        } else if a.fed < opens {
-            (a.fed + feed).min(opens)
-        } else if a.fed + 1 < n {
-            // the prompt short of its last token, for a checkpoint: where the same prompt again, or one that goes on
-            // after an interrupted reply, starts from
-            n - 1
-        } else {
-            n
-        };
+        let mut end = chunk_end(a.fed, feed, n, [prevs, lasts, ends, opens]);
         // a feed stops at a mark, for a checkpoint other sessions can start from
         let mark = a.marks.iter().position(|&m| m > a.fed && m <= end);
         if let Some(k) = mark {
@@ -1145,9 +1131,21 @@ pub fn mem_available() -> Option<u64> {
     })
 }
 
+/// Where a prompt chunk read from `fed` ends: at the next of the marks (the previous message, the last one, its end,
+/// where the reply opens) at most `feed` tokens on, then one token short of the prompt's end `n`, for a checkpoint
+/// where the same prompt again, or one that goes on after an interrupted reply, starts from (a chunk at a time too:
+/// the reply's mark may be far before it), then the end.
+fn chunk_end(fed: usize, feed: usize, n: usize, marks: [usize; 4]) -> usize {
+    match marks.iter().find(|&&m| fed < m) {
+        Some(&m) => (fed + feed).min(m),
+        None if fed + 1 < n => (fed + feed).min(n - 1),
+        None => n,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{align, ram_budget, Turns};
+    use super::{align, chunk_end, ram_budget, Turns};
     use std::time::Duration;
 
     // while a session writes, a prompt chunk is followed by rounds for its share of the time; with none writing,
@@ -1199,5 +1197,18 @@ mod tests {
         assert_eq!(align(&[0, 3, 4, 5], &h, &bytes), vec![0, 1, 2, 4, 5]);
         assert_eq!(align(&[0, 3, 5], &h, &bytes), vec![0, 1, 2, 5]);
         assert_eq!(align(&[0, 4, 5], &h, &bytes), vec![0, 4, 5]);
+    }
+
+    // a prompt read a chunk at a time: to each mark in turn, then one short of its end, then the end; never more than a
+    // chunk at once, even when the reply's mark is near the start (a single long message)
+    #[test]
+    fn chunks_stop_at_marks_and_never_pass_the_chunk() {
+        assert_eq!(chunk_end(0, 512, 5000, [100, 200, 4000, 4990]), 100);
+        assert_eq!(chunk_end(200, 512, 5000, [100, 200, 4000, 4990]), 712);
+        assert_eq!(chunk_end(3900, 512, 5000, [100, 200, 4000, 4990]), 4000);
+        assert_eq!(chunk_end(4990, 512, 5000, [100, 200, 4000, 4990]), 4999);
+        assert_eq!(chunk_end(4999, 512, 5000, [100, 200, 4000, 4990]), 5000);
+        assert_eq!(chunk_end(21, 8192, 233_884, [0, 0, 21, 21]), 8213);
+        assert_eq!(chunk_end(229_397, 8192, 233_884, [0, 0, 21, 21]), 233_883);
     }
 }
