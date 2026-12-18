@@ -115,9 +115,11 @@ __global__ void __launch_bounds__(256)
     k_gemm(GemmW w, const uint16_t* __restrict__ X, int xs, int T, const int* __restrict__ x_of,
            const int* __restrict__ y_of, const GemmTile* __restrict__ tiles, uint64_t woff, uint64_t xplane,
            void* __restrict__ Y, int ys, uint64_t yplane) {
-    __shared__ alignas(16) uint16_t sW[BM * LDS];
-    __shared__ alignas(16) uint16_t sX[2][BN * LDS];
-    __shared__ float sS[BM];
+    // two stages: while a k-tile's MMAs run, the next tile's weights (decoded in registers) and tokens come in, so a
+    // tile costs one barrier; every output's MMAs still run one after another along k (the same sums, bit for bit)
+    __shared__ alignas(16) uint16_t sW[2][BM * LDS];
+    __shared__ alignas(16) uint16_t sX[2][2][BN * LDS];
+    __shared__ float sS[2][BM];
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wr = warp & 3, wt = warp >> 2;
     int row0 = blockIdx.x * BM, tok0 = blockIdx.y * BN, ntok = T;
     if (tiles) {
@@ -127,47 +129,56 @@ __global__ void __launch_bounds__(256)
     float acc[2][4][4] = {};
     // the X row each thread loads (a token of this tile), -1 past the tile
     int xr = tid >> 2, xt = tok0 + xr, xrow = xt < ntok ? (x_of ? x_of[xt] : xt) : -1;
-    for (int k0 = 0; k0 < w.cols; k0 += BK) {
-        {
-            int r = tid >> 1, kk = (tid & 1) * 16, gr = row0 + r;
-            uint32_t o[8];
-            if (gr < w.rows) {
-                load_w16<F>(w, gr, k0 + kk, o);
-            } else {
+    const int wrow = tid >> 1, wk = (tid & 1) * 16, xk = (tid & 3) * 8;
+    uint32_t o[8];
+    uint4 v[2];
+    float sv = 0.f;
+    auto load = [&](int k0) {
+        if (row0 + wrow < w.rows) {
+            load_w16<F>(w, row0 + wrow, k0 + wk, o);
+        } else {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) o[j] = 0;
-            }
-            uint4* d = reinterpret_cast<uint4*>(&sW[r * LDS + kk]);
-            d[0] = make_uint4(o[0], o[1], o[2], o[3]);
-            d[1] = make_uint4(o[4], o[5], o[6], o[7]);
+            for (int j = 0; j < 8; ++j) o[j] = 0;
         }
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            int kk = (tid & 3) * 8;
-            uint4 v = make_uint4(0, 0, 0, 0);
-            if (xrow >= 0) v = __ldg(reinterpret_cast<const uint4*>(X + h * xplane + size_t(xrow) * xs + k0 + kk));
-            *reinterpret_cast<uint4*>(&sX[h][xr * LDS + kk]) = v;
-        }
+        for (int h = 0; h < 2; ++h)
+            v[h] = xrow >= 0 ? __ldg(reinterpret_cast<const uint4*>(X + h * xplane + size_t(xrow) * xs + k0 + xk))
+                             : make_uint4(0, 0, 0, 0);
         if constexpr (F == WFmt::Q8)
-            if (tid < BM) sS[tid] = row0 + tid < w.rows ? w.f[size_t(row0 + tid) * (w.cols / 32) + k0 / 32] : 0.f;
-        __syncthreads();
+            if (tid < BM) sv = row0 + tid < w.rows ? w.f[size_t(row0 + tid) * (w.cols / 32) + k0 / 32] : 0.f;
+    };
+    auto store = [&](int b) {
+        uint4* d = reinterpret_cast<uint4*>(&sW[b][wrow * LDS + wk]);
+        d[0] = make_uint4(o[0], o[1], o[2], o[3]);
+        d[1] = make_uint4(o[4], o[5], o[6], o[7]);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) *reinterpret_cast<uint4*>(&sX[b][h][xr * LDS + xk]) = v[h];
+        if constexpr (F == WFmt::Q8)
+            if (tid < BM) sS[b][tid] = sv;
+    };
+    load(0);
+    store(0);
+    __syncthreads();
+    for (int k0 = 0, b = 0; k0 < w.cols; k0 += BK, b ^= 1) {
+        const bool more = k0 + BK < w.cols;
+        if (more) load(k0 + BK);
         float tile[2][4][4] = {};
         float (&dst)[2][4][4] = F == WFmt::Q8 ? tile : acc;
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
-            uint32_t a[2][4], b[4][2];
+            uint32_t a[2][4], bb[4][2];
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi)
-                ldsm4(a[mi], &sW[(wr * 32 + mi * 16 + (lane & 15)) * LDS + ks + (lane >> 4) * 8]);
+                ldsm4(a[mi], &sW[b][(wr * 32 + mi * 16 + (lane & 15)) * LDS + ks + (lane >> 4) * 8]);
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni)
-                    ldsm2(b[ni], &sX[h][(wt * 32 + ni * 8 + (lane & 7)) * LDS + ks + ((lane >> 3) & 1) * 8]);
+                    ldsm2(bb[ni], &sX[b][h][(wt * 32 + ni * 8 + (lane & 7)) * LDS + ks + ((lane >> 3) & 1) * 8]);
 #pragma unroll
                 for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
-                    for (int ni = 0; ni < 4; ++ni) mma_bf16(dst[mi][ni], a[mi], b[ni]);
+                    for (int ni = 0; ni < 4; ++ni) mma_bf16(dst[mi][ni], a[mi], bb[ni]);
             }
         }
         if constexpr (F == WFmt::Q8) {
@@ -177,8 +188,9 @@ __global__ void __launch_bounds__(256)
                 for (int ni = 0; ni < 4; ++ni)
 #pragma unroll
                     for (int e = 0; e < 4; ++e)
-                        acc[mi][ni][e] += tile[mi][ni][e] * sS[wr * 32 + mi * 16 + (lane >> 2) + (e >> 1) * 8];
+                        acc[mi][ni][e] += tile[mi][ni][e] * sS[b][wr * 32 + mi * 16 + (lane >> 2) + (e >> 1) * 8];
         }
+        if (more) store(b ^ 1);
         __syncthreads();
     }
 #pragma unroll
