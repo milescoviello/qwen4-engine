@@ -189,10 +189,11 @@ inline bool filler_full(const std::vector<int32_t>& text, const int32_t* filler,
 }
 
 /// A row's distribution from its n largest logits v (ids id, largest first): greedy (temperature 0) its best token,
-/// else softmax at the temperature over the top_k, cut at top_p; with `guard` (the reasoning so far), under the loop
+/// else softmax at the temperature over the top_k, without those under min_p x the top token's probability, cut at
+/// top_p; with `guard` (the reasoning so far), under the loop
 /// guard, the `drop` tokens (nd of them) no candidates unless nothing else is; `close` (the token that ends the
 /// reasoning, when it is stuck in a loop: loop_stuck) alone, if not -1.
-inline Dist top_dist(const float* v0, const int32_t* id0, int n, float temperature, int top_k, float top_p,
+inline Dist top_dist(const float* v0, const int32_t* id0, int n, float temperature, int top_k, float top_p, float min_p,
                      const std::vector<int32_t>* guard, int32_t close, const int32_t* drop = nullptr, int nd = 0) {
     if (close >= 0) {
         Dist d;
@@ -229,6 +230,7 @@ inline Dist top_dist(const float* v0, const int32_t* id0, int n, float temperatu
     for (int j = 0; j < k; ++j) z += e[j] = std::exp((double)(v[j] - v[0]) / temperature);
     double c = 0.0;
     for (int j = 0; j < k; ++j) {
+        if (j > 0 && e[j] < double(min_p) * e[0]) break;  // min-p: below a floor of the top token's probability
         d.ids.push_back(id[j]);
         d.p.push_back(e[j] / z);
         c += e[j] / z;

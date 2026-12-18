@@ -121,11 +121,11 @@ struct q4_engine {
                           [&](int32_t a, int32_t b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
         float v[TOPN];
         for (int i = 0; i < TOPN; ++i) v[i] = lg[order[i]];
-        return q4::top_dist(v, order.data(), TOPN, s.temperature, s.top_k, s.top_p, nullptr, -1, nullptr, 0);
+        return q4::top_dist(v, order.data(), TOPN, s.temperature, s.top_k, s.top_p, s.min_p, nullptr, -1, nullptr, 0);
     }
     q4::Dist dist_top(int row, const q4_sampling& s) {
         return q4::top_dist(vtop_v.data() + size_t(row) * TOPN, vtop_i.data() + size_t(row) * TOPN, TOPN, s.temperature,
-                            s.top_k, s.top_p, nullptr, -1, nullptr, 0);
+                            s.top_k, s.top_p, s.min_p, nullptr, -1, nullptr, 0);
     }
     int32_t draw(const q4_sampling& s) { return q4::draw(dist(logits.data(), s), rng); }
     // the output distribution is as without drafts: a fixed draft is kept with the model's probability of it, one drawn
@@ -142,7 +142,7 @@ struct q4_engine {
                 float qv[TOPN];
                 int32_t qi[TOPN];
                 e->draft_top(qv, qi);
-                q[n] = q4::top_dist(qv, qi, TOPN, s.temperature, s.top_k, s.top_p, nullptr, -1, nullptr, 0);
+                q[n] = q4::top_dist(qv, qi, TOPN, s.temperature, s.top_k, s.top_p, s.min_p, nullptr, -1, nullptr, 0);
                 d = q4::draw(q[n], rng);
             }
             t[n + 1] = d;

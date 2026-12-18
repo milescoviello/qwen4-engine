@@ -30,6 +30,7 @@ typedef struct {
     float temperature;   /* 0: greedy */
     int top_k;           /* 1 to 32 */
     float top_p;         /* (0, 1] */
+    float min_p;         /* keep tokens with probability >= min_p x the top token's (0: off); Mistral's sampler */
     uint64_t seed;       /* a session's sampler starts from this at q4_reset (and at its first use) */
     int32_t think_end;   /* the token that ends a reply's reasoning: until it, the reasoning is kept from going round a
                             loop of its own text or an earlier reply's reasoning (the loop guard); -1: no guard */

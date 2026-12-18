@@ -3,6 +3,7 @@
 use q4sys::Sampling;
 use q4tok::template::{Effort, Message, Role, ToolCall, IMAGE_MARK};
 use serde_json::{Map, Value};
+use std::sync::LazyLock;
 
 pub struct Request {
     pub messages: Vec<Message>,
@@ -95,12 +96,22 @@ fn system_of(v: &Value) -> String {
     }
 }
 
-/// the request's sampling (temperature, top_k, top_p; the server's defaults where it says nothing)
+static DEFAULTS: LazyLock<(i32, f32, f32)> = LazyLock::new(|| {
+    let var = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
+    (
+        (var("Q4_TOP_K", 20.0) as i32).clamp(1, 32),
+        var("Q4_TOP_P", 0.95).clamp(0.01, 1.0),
+        var("Q4_MIN_P", 0.0).clamp(0.0, 1.0),
+    )
+});
+
 pub fn sampling(body: &Value, seed: u64) -> Sampling {
+    let (top_k, top_p, min_p) = *DEFAULTS;
     Sampling {
         temperature: body["temperature"].as_f64().unwrap_or(1.0) as f32,
-        top_k: body["top_k"].as_i64().unwrap_or(20).clamp(1, 32) as i32,
-        top_p: body["top_p"].as_f64().unwrap_or(0.95) as f32,
+        top_k: body["top_k"].as_i64().map_or(top_k, |k| k.clamp(1, 32) as i32),
+        top_p: body["top_p"].as_f64().map_or(top_p, |p| p as f32),
+        min_p: body["min_p"].as_f64().map_or(min_p, |p| p.clamp(0.0, 1.0) as f32),
         seed,
         think_end: -1,
         think_begin: -1,

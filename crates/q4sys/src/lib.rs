@@ -23,6 +23,8 @@ pub struct Sampling {
     pub temperature: f32,
     pub top_k: c_int,
     pub top_p: f32,
+    /// keep tokens with probability >= min_p x the top token's (0: off)
+    pub min_p: f32,
     pub seed: u64,
     /// the token that ends a reply's reasoning: until it, the reasoning is kept from going round a loop of its own text
     /// or an earlier reply's reasoning (-1: no guard)
