@@ -502,6 +502,7 @@ void Engine::reset() {
     ck_cuda(cudaStreamSynchronize(st_), "reset");
     save_hits();
     pos_ = 0;
+    hist_.clear();
     while (!snaps_.empty()) drop_snap(snaps_.begin());
 }
 

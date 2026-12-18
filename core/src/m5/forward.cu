@@ -497,6 +497,8 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
         if (it->second.pos > pos_) drop_snap(it);
         it = next;
     }
+    hist_.resize(pos_);
+    hist_.insert(hist_.end(), tokens, tokens + n);
     if (n == 1 && o_.graphs) {
         decode_token(tokens[0]);
         pos_ += 1;

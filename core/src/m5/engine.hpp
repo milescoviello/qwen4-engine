@@ -67,6 +67,21 @@ public:
     void save(int id);
     void restore(int id);
     int position() const { return pos_; }
+    /// checkpoints ids (with the token each one's session would read next, `pending`) to the file at path: the tokens
+    /// to the furthest, each one's recurrent state, the attention cells to there (park.cpp)
+    void park(const std::vector<int>& ids, const std::vector<int32_t>& pending, const std::string& path);
+    struct Unparked {
+        int position, which;           // where the session is now: the file's checkpoint `which`
+        std::vector<int32_t> pending;  // each of the file's checkpoints' next token
+    };
+    /// the session as at the file's furthest checkpoint to position upto (its own checkpoints dropped); the file's
+    /// checkpoints to there become the session's again as ids[i] (ids empty: none; -1: leave one out)
+    Unparked unpark(const std::string& path, int upto, const std::vector<int>& ids);
+    bool has_checkpoint(int id) const { return snaps_.count(id) > 0; }
+    /// the tokens the session has read, to its position
+    const std::vector<int32_t>& history() const { return hist_; }
+    /// a hash of the session's state (recurrent states, attention cells and tokens to its position), for tests
+    uint64_t state_hash();
     /// every projection of the model as a matvec and as a tensor-core matmul on the same T tokens: the largest relative
     /// difference, with the matrix it was in
     std::pair<double, std::string> check_proj(int T);
@@ -156,6 +171,7 @@ private:
     void drop_snap(std::map<int, Snap>::iterator it);
     std::vector<AttnCache> cache_;
     int pos_ = 0;
+    std::vector<int32_t> hist_;  // the tokens read, to the furthest written (past pos_ after a restore)
 
     // workspaces: a span (layer by layer), a mixer chunk, a decode-sized step
     static constexpr int SCORE_Q = 64;      // index queries scored at a time

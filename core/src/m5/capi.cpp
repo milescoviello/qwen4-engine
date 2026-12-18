@@ -1,5 +1,5 @@
 // capi.cpp - q4.h for Mistral 5 Nano: one session, no drafter; a checkpoint holds the recurrent state, the attention
-// cells stay where they were written. Sampling as the Qwen engine's (sample.hpp) over the top TOPN logits.
+// cells stay where they were written; a parked session is its checkpoints, tokens and cells in a file (park.cpp). Sampling as the Qwen engine's (sample.hpp) over the top TOPN logits.
 #include <sys/statvfs.h>
 
 #include <algorithm>
@@ -194,13 +194,35 @@ int q4_copy(q4_engine*, int, int, int, char* err, size_t len) {
     set_err(err, len, "Mistral 5: one session, nothing to copy");
     return -1;
 }
-int q4_park(q4_engine*, int, const int*, int, const char*, char* err, size_t len) {
-    set_err(err, len, "Mistral 5: parking is not implemented (Q4_PARK_GB=0)");
-    return -1;
+int q4_park(q4_engine* E, int session, const int* ids, int n, const char* path, char* err, size_t len) {
+    return guard(err, len, [&] {
+        E->check(session);
+        if (path == nullptr || ids == nullptr || n < 1 || n > 8)
+            throw std::runtime_error("q4_park: 1 to 8 checkpoints");
+        std::vector<int> want(ids, ids + n);
+        std::vector<int32_t> pending;
+        for (int id : want) {
+            auto it = E->saved.find(id);
+            if (it == E->saved.end()) throw std::runtime_error("q4_park: no such checkpoint");
+            pending.push_back(it->second);
+        }
+        E->e->park(want, pending, path);
+    });
 }
-int q4_unpark(q4_engine*, int, const char*, int, const int*, int, int*, char* err, size_t len) {
-    set_err(err, len, "Mistral 5: parking is not implemented (Q4_PARK_GB=0)");
-    return -1;
+int q4_unpark(q4_engine* E, int session, const char* path, int upto, const int* ids, int n, int* position, char* err,
+              size_t len) {
+    return guard(err, len, [&] {
+        E->check(session);
+        if (path == nullptr || position == nullptr || n < 0 || (n > 0 && ids == nullptr))
+            throw std::runtime_error("q4_unpark: a path, position and n ids are needed");
+        const std::vector<int> want(ids, ids + n);
+        const m5::Engine::Unparked u = E->e->unpark(path, upto, want);
+        E->saved.clear();
+        for (int i = 0; i < n; ++i)
+            if (want[i] >= 0 && E->e->has_checkpoint(want[i])) E->saved[want[i]] = u.pending[i];
+        E->pending = u.pending[u.which];
+        *position = u.position;
+    });
 }
 int q4_layout(q4_engine*, const int*, const int*, char* err, size_t len) {
     set_err(err, len, "Mistral 5: sessions of a fixed size (Q4_TOTAL_CTX=0)");
