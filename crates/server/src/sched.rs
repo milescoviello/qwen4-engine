@@ -192,6 +192,7 @@ struct Session {
     client: Option<String>,
     body: usize, // where its conversation starts, past the tools and the system prompt
     back: bool,  // its last reply called a tool or was cut off (client gone, max_tokens): the client comes back soon
+    tool: bool,  // its last reply called a tool: the client sends the result in a moment
 }
 
 impl Default for Session {
@@ -204,6 +205,7 @@ impl Default for Session {
             client: None,
             body: 0,
             back: false,
+            tool: false,
         }
     }
 }
@@ -373,7 +375,7 @@ impl Sched {
         // an idle session whose client comes back in a moment is not taken by a job that does not go on from it
         let held = |i: usize| {
             let s = &self.s[i];
-            s.back && s.used.elapsed() < BACK_HOLD && self.own(i, &keeps) <= s.body && !self.over(i, job, body, &keeps)
+            s.tool && s.used.elapsed() < BACK_HOLD && self.own(i, &keeps) <= s.body && !self.over(i, job, body, &keeps)
         };
         let idle = holds
             .iter()
@@ -662,7 +664,7 @@ impl Sched {
                     .rev()
                     .find(|&k| job.prompt[k] == self.t.eos)
                     .unwrap_or(lasts);
-                (s.client, s.body, s.back) = (job.client.clone(), body(&job.prompt, &marks), false);
+                (s.client, s.body, s.back, s.tool) = (job.client.clone(), body(&job.prompt, &marks), false, false);
                 s.job = Some(Active {
                     job,
                     marks,
@@ -691,6 +693,7 @@ impl Sched {
         let Some(a) = self.s[i].job.take() else { return };
         self.s[i].used = Instant::now();
         self.s[i].back = a.called || matches!(why, Ok(Stop::Gone | Stop::MaxTokens));
+        self.s[i].tool = a.called && matches!(why, Ok(Stop::End));
         self.ended += 1;
         let saved = if why.is_ok() { self.save(i) } else { Ok(()) };
         let _ = a.job.tx.send(match (why, saved) {
