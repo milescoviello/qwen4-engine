@@ -76,7 +76,12 @@ public:
     void keep_ram(int64_t keep_mib, bool grow);
     /// every upload asked for so far queued (the reads they need done; other reads may go on), then st waits for them
     void wait(cudaStream_t st);
-    int resident_slots() const { return nres_; }
+    /// resident VRAM slots in use (the pool's bank slots come first, then these)
+    int resident_slots() const { return live_res_; }
+    /// n resident slots in use, at most the pool's. Fewer: the experts past n leave VRAM (copied down to RAM unless it
+    /// holds them; the copy stream must be done before that memory is taken); more: empty slots come back. Between
+    /// steps, after wait()
+    void set_resident(int n);
     int ram_slots() const { return live_.load(std::memory_order_relaxed); }
     const StoreStats& stats() const { return stats_; }
 
@@ -113,6 +118,7 @@ private:
     void upload(int r, uint8_t* dst, std::atomic<bool>* flag);
     void upload_when_read(int r, uint8_t* dst, std::atomic<bool>* flag, int vslot);
     void work();
+    uint8_t* res_ptr(int s) const { return vram_ + uint64_t(nbank_ + s) * slot_; }
     void read_piece(const Read& j);
 
     std::vector<std::array<Part, 4>> src_;
@@ -120,6 +126,7 @@ private:
     uint64_t slot_, rstride_;
     uint8_t* vram_;
     int nres_, nbank_, nram_, per_chunk_ = 0, bank_next_ = 0;  // nram_: RAM slots there is room for
+    int live_res_ = 0;                                         // resident slots in use (nres_: the pool's)
     std::vector<uint8_t*> chunks_;                             // a GiB of RAM slots each, nullptr when given back
     std::atomic<int> live_{0};                                 // RAM slots in pinned chunks
     std::vector<int> vram_of_, ram_of_;

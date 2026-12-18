@@ -114,7 +114,7 @@ void Engine::mixer_attn(const Block& b, int pos, int T) {
 // a sparse attention layer on xm_ (T tokens from pos): their cells into c, and with `attend` its output to um_
 void Engine::attn_layer(const AttnW& a, const AttnCache& c, int pos, int T, bool attend) {
     if (!capturing_) set_int(pos_d_, pos, st_);
-    const int pos_max = capturing_ ? o_.ctx - T : pos;
+    const int pos_max = capturing_ ? kv_cap_ - T : pos;
     proj(a.x8, xm_, E, ax_, AXR, T);
     proj(a.xb, xm_, E, ax_ + AQ + AKV, AXR, T);
     layernorm(xm_, E, a.qn_w, a.qn_b, xq_, E, E, T, IEPS, st_);
@@ -127,8 +127,8 @@ void Engine::attn_layer(const AttnW& a, const AttnCache& c, int pos, int T, bool
         if (!capturing_ && pos + s0 + n <= TOPK) continue;
         if (s0 > 0) set_int(pos_d_ + 1, pos + s0, st_);
         const int* p = s0 > 0 ? pos_d_ + 1 : pos_d_;
-        index_scores(qi_ + uint64_t(s0) * IH * ID, wi_ + s0 * IH, c, p, pos_max + s0, n, scores_, o_.ctx, st_);
-        topk(scores_, o_.ctx, p, n, sel_ + uint64_t(s0) * TOPK, st_);
+        index_scores(qi_ + uint64_t(s0) * IH * ID, wi_ + s0 * IH, c, p, pos_max + s0, n, scores_, kv_cap_, st_);
+        topk(scores_, kv_cap_, p, n, sel_ + uint64_t(s0) * TOPK, st_);
     }
     attn(ax_, c, sel_, pos_d_, T, ao_, st_);
     proj(a.wo, ao_, AQ, um_, E, T);
@@ -438,8 +438,7 @@ void Engine::capture(std::vector<cudaGraphExec_t>& out, int n, void (Engine::*se
 void Engine::decode_tokens(const int32_t* toks, int T) {
     for (int t = 0; t < T; ++t)
         if (toks[t] < 0 || toks[t] >= V) throw std::runtime_error("token id out of range");
-    for (const AttnCache& c : cache_)
-        if (pos_ + T > c.cap) throw std::runtime_error("attention cache full");
+    if (pos_ + T > kv_cap_) throw std::runtime_error("attention cache full");
     if (moe_blocks_.empty())
         for (size_t bi = 0; bi < blocks_.size(); ++bi)
             if (blocks_[bi].moe) moe_blocks_.push_back(bi);
@@ -507,6 +506,11 @@ void Engine::watch() {
         if (!run.owns_lock()) continue;
         try {
             store_->keep_ram(o_.ram_keep_mib, now_s() - idle_since_ > 2.0);
+            if (now_s() - idle_since_ > o_.kv_idle_s) {
+                int need = pos_;  // the checkpoints' positions too: a restore may go back to any of them
+                for (const auto& s : snaps_) need = std::max(need, s.second.pos);
+                kv_fit(need);
+            }
         } catch (const std::exception& x) {
             std::fprintf(stderr, "m5: RAM floor: %s\n", x.what());
         }
@@ -525,6 +529,7 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
     double t = now_s();
     if (t - ram_checked_ > 1.0) store_->keep_ram(o_.ram_keep_mib, false), ram_checked_ = t;
     if (pos_ + n > o_.ctx) throw std::runtime_error("feed: context full");
+    if (pos_ + n > kv_cap_) kv_fit(pos_ + n);
     for (auto it = snaps_.begin(); it != snaps_.end();) {
         auto next = std::next(it);
         if (it->second.pos > pos_) drop_snap(it);
