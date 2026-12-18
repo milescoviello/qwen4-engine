@@ -92,8 +92,12 @@ private:
         int pick(uint64_t step, const std::vector<int>& busy, Score score) const;
     };
     struct Read {
-        int key, ram;
+        int key, ram, piece, pieces;
     };
+    // a decoding step's read is split into PIECES parallel reads: on this disk (behind dm-crypt) one expert comes in
+    // 1.35 ms so, 2.32 ms whole; streamed reads (a prompt's) stay whole, which the disk serves fastest in bulk (5.2
+    // GiB/s with 12 or more in flight, 4.2-4.8 in pieces)
+    static constexpr int PIECES = 4;
 
     // a RAM slot holds the page-aligned stretch of the checkpoint around its expert (read with O_DIRECT); the expert
     // starts at the slot plus its offset within a page
@@ -109,6 +113,7 @@ private:
     void upload(int r, uint8_t* dst, std::atomic<bool>* flag);
     void upload_when_read(int r, uint8_t* dst, std::atomic<bool>* flag, int vslot);
     void work();
+    void read_piece(const Read& j);
 
     std::vector<std::array<Part, 4>> src_;
     const uint32_t* uses_;
@@ -130,6 +135,8 @@ private:
     std::vector<std::vector<Up>> waiting_;  // RAM slot -> uploads to queue once its read is done
     std::vector<uint8_t> copying_;          // RAM slot -> filled by a copy down on the copy stream (an upload queued
                                             // behind it waits for nothing)
+    std::vector<int> left_;                 // RAM slot -> pieces of its read not yet in
+    std::vector<uint8_t> failed_;           // RAM slot -> a piece of its read failed
     std::vector<cudaEvent_t> rev_;          // a RAM slot's last upload
     uint64_t step_ = 1;
     std::vector<double> heat_;  // in units of gain_ (a hit now adds gain_, which doubles every HALF_LIFE tokens)

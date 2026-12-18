@@ -75,7 +75,7 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   file and back like the Qwen engine's, `park.cpp` and `m5park`; a prompt fed a forward span a call, `q4_prompt_chunk`).
   Its routed experts live in three tiers (`store.hpp`): VRAM, pinned RAM (as much as leaves `M5_RAM_KEEP_MIB`
   available, 4096 by default: given back within a second when the system needs it, taken back while idle) and the
-  checkpoint; a decoding step's experts that are not in VRAM run on the CPU
+  checkpoint (16 reader threads; a decoding step's reads in four parallel pieces); a decoding step's experts that are not in VRAM run on the CPU
   (`cpuexp.hpp`, an expert's tokens of a step together); `M5_HITS` names the file of hit counts that places them at
   start, and a decaying count of the session's own routes moves them after; `M5_PROFILE=1` reports where each prompt read's and decoding's time went. Its BF16 projections are kept in 12.5 bits a weight
   and decoded exactly (`c12.cuh`; `m5run --no-c12` keeps BF16). Its MTP block drafts tokens (`mtp.cu`): `M5_DRAFT=N`

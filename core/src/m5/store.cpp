@@ -91,6 +91,8 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
     rev_.resize(nram_);
     waiting_.resize(nram_);
     copying_.assign(nram_, 0);
+    left_.assign(nram_, 0);
+    failed_.assign(nram_, 0);
     ck(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking), "copy stream");
     for (auto& e : rev_) {
         ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
@@ -181,10 +183,13 @@ int Store::ram_slot(int key, bool cold) {
     ++stats_.disk_reads;
     {
         std::lock_guard<std::mutex> g(mu_);
-        queue_.push_back({key, r});
+        const int pieces = cold ? 1 : PIECES;
+        for (int i = 0; i < pieces; ++i) queue_.push_back({key, r, i, pieces});
+        left_[r] = pieces;
+        failed_[r] = 0;
         ++pending_;
     }
-    cv_.notify_one();
+    cv_.notify_all();
     return r;
 }
 
@@ -386,41 +391,58 @@ void Store::work() {
             queue_.pop_front();
         }
         std::string err;
-        std::vector<Up> ups;
         try {
-            // the expert's pages in one direct read into the slot
-            const Part& p = src_[j.key][0];
-            // the read is page-aligned at both ends; past the end of the file it stops short, which is fine once the
-            // expert's own bytes are in
-            uint64_t a = p.off / kPage * kPage, e = (p.off + slot_ + kPage - 1) / kPage * kPage,
-                     need = p.off + slot_ - a;
-            for (uint64_t done = 0; done < need;) {
-                ssize_t n = pread(p.fd, ram_base(j.ram) + done, e - a - done, off_t(a + done));
-                if (n <= 0)
-                    throw std::runtime_error(std::string("reading an expert from the checkpoint failed: ") +
-                                             (n < 0 ? std::strerror(errno) : "end of file"));
-                done += uint64_t(n);
-            }
-            {
-                std::lock_guard<std::mutex> g(mu_);
-                rready_[j.ram].store(true, std::memory_order_release);
-                ups.swap(waiting_[j.ram]);
-            }
-            for (const Up& u : ups) upload(j.ram, u.dst, u.flag);
+            read_piece(j);
         } catch (const std::exception& x) {
             err = x.what();
         }
+        std::vector<Up> ups;
+        bool ok;
         {
             std::lock_guard<std::mutex> g(mu_);
-            if (!err.empty()) ups.swap(waiting_[j.ram]);  // the uploads waiting for a failed read are dropped
+            if (!err.empty()) {
+                failed_[j.ram] = 1;
+                if (error_.empty()) error_ = err;
+            }
+            if (--left_[j.ram] > 0) continue;
+            ok = !failed_[j.ram];
+            if (ok) rready_[j.ram].store(true, std::memory_order_release);
+            ups.swap(waiting_[j.ram]);
+        }
+        // the uploads waiting for a failed read are dropped
+        try {
+            if (ok)
+                for (const Up& u : ups) upload(j.ram, u.dst, u.flag);
+        } catch (const std::exception& x) {
+            std::lock_guard<std::mutex> g(mu_);
+            if (error_.empty()) error_ = x.what();
+        }
+        {
+            std::lock_guard<std::mutex> g(mu_);
             rbusy_[j.ram] -= 1 + int(ups.size());
             for (const Up& u : ups)
                 if (u.vslot >= 0) --vbusy_[u.vslot];
-            if (!err.empty() && error_.empty()) error_ = err;
             pending_ -= 1 + int(ups.size());
             pending_up_ -= int(ups.size());
         }
         done_.notify_all();
+    }
+}
+
+// piece j.piece of j.pieces of the expert's page-aligned stretch, in one direct read into its part of the slot; the
+// stretch's end is page-aligned too, and past the end of the file a read stops short, which is fine once the expert's
+// own bytes are in
+void Store::read_piece(const Read& j) {
+    const Part& p = src_[j.key][0];
+    const uint64_t a = p.off / kPage * kPage, e = (p.off + slot_ + kPage - 1) / kPage * kPage, need = p.off + slot_ - a;
+    const uint64_t per = (need + j.pieces * kPage - 1) / (j.pieces * kPage) * kPage;
+    const uint64_t lo = j.piece * per, hi = std::min(need, lo + per), end = j.piece + 1 == j.pieces ? e - a : lo + per;
+    for (uint64_t done = lo; done < hi;) {
+        ssize_t n = pread(p.fd, ram_base(j.ram) + done, end - done, off_t(a + done));
+        if (n <= 0)
+            throw std::runtime_error(std::string("reading an expert from the checkpoint failed: ") +
+                                     (n < 0 ? std::strerror(errno) : "end of file"));
+        done += uint64_t(n);
     }
 }
 
