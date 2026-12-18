@@ -226,7 +226,7 @@ __global__ void k_split(const float* x, int xs, uint16_t* y, int cols, int total
     y[size_t(total) + i] = *reinterpret_cast<uint16_t*>(&lo);
 }
 
-// the grouped experts' tiles hold 64 tokens; a dense matmul of more than 64 takes 128 a block
+// 64-token tiles (128 measured no faster); one or two activation planes
 template <WFmt F, Epi EP>
 void launch(const GemmW& w, const uint16_t* X, int xs, uint64_t xplane, int T, const int* x_of, const int* y_of,
             const GemmTile* tiles, int ntiles, uint64_t woff, void* Y, int ys, uint64_t yplane, cudaStream_t st) {
@@ -237,14 +237,10 @@ void launch(const GemmW& w, const uint16_t* X, int xs, uint64_t xplane, int T, c
             w, X, xs, T, x_of, y_of, tiles, woff, xplane, Y, ys, yplane);
     };
     using N4 = std::integral_constant<int, 4>;
-    using N8 = std::integral_constant<int, 8>;
-    using P1 = std::integral_constant<int, 1>;
-    using P2 = std::integral_constant<int, 2>;
-    const bool wide = !tiles && T > 64;
     if (w.planes == 1)
-        wide ? go(N8{}, P1{}) : go(N4{}, P1{});
+        go(N4{}, std::integral_constant<int, 1>{});
     else
-        wide ? go(N8{}, P2{}) : go(N4{}, P2{});
+        go(N4{}, std::integral_constant<int, 2>{});
 }
 
 }  // namespace
