@@ -1,10 +1,13 @@
 // capi.cpp - q4.h for Mistral 5 Nano: one session, no drafter; a checkpoint holds the recurrent state, the attention
-// cells stay where they were written; a parked session is its checkpoints, tokens and cells in a file (park.cpp). Sampling as the Qwen engine's (sample.hpp) over the top TOPN logits.
+// cells stay where they were written; a parked session is its checkpoints, tokens and cells in a file (park.cpp).
+// Sampling as the Qwen engine's (sample.hpp) over the top TOPN logits.
 #include <sys/statvfs.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -38,6 +41,7 @@ int guard(char* err, size_t len, F f) {
 
 struct q4_engine {
     std::unique_ptr<m5::Engine> e;
+    bool profile = false;  // M5_PROFILE: each prompt read's time by kind of block, to stderr
     int ctx;
     int span;  // a forward pass's tokens: each pass reads every routed expert it uses once
     q4::Rng rng;
@@ -83,8 +87,12 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         // M5_HITS: the file of expert hit counts that warms the expert tiers at start and is kept up to date
         if (const char* h = std::getenv("M5_HITS")) mo.hits = h;
         if (const char* k = std::getenv("M5_RAM_KEEP_MIB")) mo.ram_keep_mib = std::atoll(k);
+        // M5_PROFILE=1: every prompt read reports where its time went (the blocks synchronized, a little slower)
+        const char* pf = std::getenv("M5_PROFILE");
+        mo.profile = pf != nullptr && std::strcmp(pf, "0") != 0;
         auto* E = new q4_engine;
         E->ctx = o->max_ctx;
+        E->profile = mo.profile;
         E->span = mo.span;
         try {
             E->e = std::make_unique<m5::Engine>(mo);
@@ -153,7 +161,21 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
         if (n < 1 || tokens == nullptr || s == nullptr || next == nullptr)
             throw std::runtime_error("q4_feed: tokens, a sampler and next are needed");
         E->sampler(*s);
+        const m5::Stats a = E->e->stats();
+        const m5::StoreStats sa = E->e->store_stats();
+        const auto t0 = std::chrono::steady_clock::now();
         E->e->feed(tokens, n, E->logits.data());
+        if (E->profile) {
+            const m5::Stats& b = E->e->stats();
+            const m5::StoreStats& sb = E->e->store_stats();
+            std::fprintf(stderr,
+                         "m5: read %d tokens in %.2f s: waiting for streamed experts %.2f s; GDP %.2f, attention %.2f, "
+                         "MoE %.2f, dense %.2f s; %llu disk reads, %llu uploads\n",
+                         n, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                         b.t_bank - a.t_bank, b.t_gdp - a.t_gdp, b.t_attn - a.t_attn, b.t_moe - a.t_moe,
+                         b.t_dense - a.t_dense, (unsigned long long)(sb.disk_reads - sa.disk_reads),
+                         (unsigned long long)(sb.uploads - sa.uploads));
+        }
         E->pending = E->draw(*s);
         *next = E->pending;
     });
