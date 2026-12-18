@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "cpuexp.hpp"
@@ -19,12 +20,15 @@
 #include "kern.cuh"
 #include "st.hpp"
 #include "store.hpp"
+#include "vmem.hpp"
 
 namespace m5 {
 
 struct Options {
     std::string dir;               // checkpoint directory (params.json, consolidated safetensors)
     int ctx = 32768;               // positions one session holds
+    int kv_step = 65536;           // the attention caches grow (and shrink) by this many positions
+    double kv_idle_s = 300;        // idle this long, the caches give back the blocks the session does not use
     int64_t vram_keep_mib = 2560;  // VRAM left free after the expert cache
     int64_t ram_keep_mib = 4096;   // system RAM left available after the pinned expert cache
     std::string hits;              // file of how often each expert is routed to (read at start, written back), or ""
@@ -104,6 +108,8 @@ public:
     int expert_slots() const { return store_->resident_slots(); }
     int ram_slots() const { return store_->ram_slots(); }
     const StoreStats& store_stats() const { return store_->stats(); }
+    /// experts resident in VRAM (fewer while the attention caches hold more positions)
+    int resident_experts() const { return store_->resident_slots(); }
     const Stats& stats() const { return stats_; }
     /// tokens routed to each expert since load, [moe layer][512]
     const std::vector<uint32_t>& expert_uses() const { return uses_; }
@@ -221,6 +227,14 @@ private:
     // past this many tokens a 12.5-bit matmul widens its matrix to BF16 first (18528 x 3072: 256 tokens 0.94 ms direct,
     // 1.14 widened; 1024 tokens 4.06 direct, 3.93 widened)
     static constexpr int C12_WIDEN_T = 768;
+    // the attention caches (and the index scores) grow with the conversation: each array's addresses reserved for
+    // o_.ctx positions, memory mapped for kv_cap_ of them in o_.kv_step blocks, taken from the resident expert slots
+    std::vector<std::pair<std::unique_ptr<Vmem>, uint64_t>> kv_mem_;  // each array and its bytes a position
+    std::unique_ptr<Vmem> pool_mem_;
+    int kv_cap_ = 0, pool_res_ = 0;  // positions the caches hold; resident slots the pool was made with
+    uint64_t kv_bytes(int cap) const;
+    void kv_fit(int need);
+    void drop_graphs();
     float *R_, *rx_, *xn_, *u_, *u2_, *sh_, *rl_, *acc_, *accn_, *wts_, *y_;
     float* jit_ = nullptr;
     float *xm_, *um_, *proj_, *conv_, *og_, *ax_, *xq_, *qi_, *wi_, *ao_, *ff_, *scores_, *h_, *logits_;

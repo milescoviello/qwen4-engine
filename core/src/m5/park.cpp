@@ -122,8 +122,9 @@ Engine::Unparked Engine::unpark(const std::string& path, int upto, const std::ve
         if (pos[i] <= std::min(upto, h.cells) && (k < 0 || pos[i] > pos[k])) k = i;
     if (k < 0) throw std::runtime_error("unpark: no checkpoint of " + path + " to that position");
     const int P = pos[k];
-    if (P > o_.ctx) throw std::runtime_error("unpark: a parked session past the session's cells");
+    if (P > o_.ctx || h.cells > o_.ctx) throw std::runtime_error("unpark: a parked session past the session's cells");
     reset();
+    if (h.cells > kv_cap_) kv_fit(h.cells);
     hist_.resize(h.cells);
     f.get(hist_.data(), uint64_t(h.cells) * 4);
     hist_.resize(P);

@@ -70,6 +70,8 @@ if [ -n "${M5_MODEL:-}" ]; then
     must_fail core/build/m5test "$M5_MODEL"
     must_pass core/build/m5park "$M5_MODEL" "${TMPDIR:-/tmp}/m5park.$$"
     must_fail core/build/m5park "$M5_MODEL" "${TMPDIR:-/tmp}/m5park.$$"
+    must_pass core/build/m5kv "$M5_MODEL" "${TMPDIR:-/tmp}/m5park.$$"
+    must_fail core/build/m5kv "$M5_MODEL" "${TMPDIR:-/tmp}/m5park.$$"
     rm -f "${TMPDIR:-/tmp}/m5park.$$"
     must_pass core/build/m5draft "$M5_MODEL"
     must_fail core/build/m5draft "$M5_MODEL"

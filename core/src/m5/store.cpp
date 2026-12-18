@@ -85,6 +85,7 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
     vready_ = std::make_unique<std::atomic<bool>[]>(nres_);
     for (int i = 0; i < nres_; ++i) vready_[i] = false;
     vbusy_.assign(nres_, 0);
+    live_res_ = nres_;
     rready_ = std::make_unique<std::atomic<bool>[]>(nram_);
     for (int i = 0; i < nram_; ++i) rready_[i] = false;
     rbusy_.assign(nram_, -1);
@@ -135,6 +136,24 @@ void Store::seed_heat() {
     for (size_t k = 0; k < heat_.size(); ++k) heat_[k] = gain_ * uses_[k] / top;
 }
 
+void Store::set_resident(int n) {
+    if (n < 0 || n > nres_) throw std::runtime_error("expert store: resident slots past the pool");
+    for (int s = n; s < live_res_; ++s) {
+        if (vbusy_[s] > 0) throw std::runtime_error("expert store: a resident slot given back while an upload waits");
+        if (vlru_.owner[s] >= 0) demote(vlru_.owner[s], s);
+        vlru_.owner[s] = -1;
+        vready_[s].store(false, std::memory_order_relaxed);
+        vbusy_[s] = -1;  // never picked while it is not there
+    }
+    for (int s = live_res_; s < n; ++s) {
+        vlru_.owner[s] = -1;
+        vlru_.stamp[s] = 0;
+        vbusy_[s] = 0;
+        vlru_.order.splice(vlru_.order.begin(), vlru_.order, vlru_.pos[s]);  // empty slots are picked first
+    }
+    live_res_ = n;
+}
+
 void Store::begin_step() {
     ++step_;
     bank_next_ = 0;
@@ -146,7 +165,7 @@ const uint8_t* Store::vram(int key) {
     vlru_.stamp[s] = step_;
     vlru_.touch(s);
     ++stats_.vram_hits;
-    return vram_ + uint64_t(s) * slot_;
+    return res_ptr(s);
 }
 
 // a RAM slot for the expert (the least recently used one nothing in flight refers to), marked busy and not read
@@ -258,13 +277,13 @@ bool Store::promote(int key) {
     vram_of_[key] = s;
     vlru_.stamp[s] = step_;
     vready_[s].store(false, std::memory_order_relaxed);
-    upload_when_read(ram_slot(key), vram_ + uint64_t(s) * slot_, &vready_[s], s);
+    upload_when_read(ram_slot(key), res_ptr(s), &vready_[s], s);
     return true;
 }
 
 const uint8_t* Store::bank(int key) {
     if (bank_next_ >= nbank_) throw std::runtime_error("expert store: more experts in a step than bank slots");
-    uint8_t* dst = vram_ + uint64_t(nres_ + bank_next_++) * slot_;
+    uint8_t* dst = vram_ + uint64_t(bank_next_++) * slot_;
     upload_when_read(ram_slot(key, true), dst, nullptr, -1);
     return dst;
 }
@@ -277,7 +296,7 @@ void Store::demote(int key, int s) {
     int r = alloc_ram(key);
     copying_[r] = 1;
     ++stats_.demotions;
-    ck(cudaMemcpyAsync(ram_ptr(r), vram_ + uint64_t(s) * slot_, slot_, cudaMemcpyDeviceToHost, copy_), "demote");
+    ck(cudaMemcpyAsync(ram_ptr(r), res_ptr(s), slot_, cudaMemcpyDeviceToHost, copy_), "demote");
     ck(cudaEventRecord(rev_[r], copy_), "event");
     {
         std::lock_guard<std::mutex> g(mu_);

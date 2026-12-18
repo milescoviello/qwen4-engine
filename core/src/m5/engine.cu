@@ -219,10 +219,7 @@ Engine::~Engine() {
     watch_cv_.notify_all();
     if (watch_.joinable()) watch_.join();
     if (st_) cudaStreamSynchronize(st_);
-    for (auto& g : pre_)
-        for (auto e : g) cudaGraphExecDestroy(e);
-    for (auto& g : post_)
-        for (auto e : g) cudaGraphExecDestroy(e);
+    drop_graphs();
     if (store_) save_hits();
     while (!snaps_.empty()) drop_snap(snaps_.begin());
     store_.reset();
@@ -353,17 +350,22 @@ void Engine::alloc_state() {
     auto f = [&](uint64_t n) { return static_cast<float*>(dalloc(n * 4)); };
     gdp_S_ = f(uint64_t(gdp_.size()) * GH * GK * GV);
     gdp_hist_ = f(uint64_t(gdp_.size()) * 3 * GCONV);
-    for (size_t i = 0; i < attn_.size(); ++i) {
+    auto grow = [&](uint64_t per) {
+        kv_mem_.emplace_back(std::make_unique<Vmem>(uint64_t(C) * per), per);
+        return kv_mem_.back().first->ptr();
+    };
+    auto cache = [&] {
         AttnCache c;
         c.cap = C;
-        c.k = static_cast<uint8_t*>(dalloc(uint64_t(C) * AD));
-        c.v = static_cast<uint8_t*>(dalloc(uint64_t(C) * AD));
-        c.ik = static_cast<uint8_t*>(dalloc(uint64_t(C) * ID));
-        c.ks = f(uint64_t(C) * 2);
-        c.vs = f(uint64_t(C) * 2);
-        c.iks = f(C);
-        cache_.push_back(c);
-    }
+        c.k = grow(AD);
+        c.v = grow(AD);
+        c.ik = grow(ID);
+        c.ks = reinterpret_cast<float*>(grow(8));
+        c.vs = reinterpret_cast<float*>(grow(8));
+        c.iks = reinterpret_cast<float*>(grow(4));
+        return c;
+    };
+    for (size_t i = 0; i < attn_.size(); ++i) cache_.push_back(cache());
     if (o_.mtp) {
         mtp_e_ = f(uint64_t(o_.mix) * E);
         mtp_pair_ = f(uint64_t(o_.mix) * 2 * E);
@@ -374,13 +376,7 @@ void Engine::alloc_state() {
         vsnap_S_ = f(uint64_t(gdp_.size()) * (VMAX - 1) * GH * GK * GV);
         vsnap_h_ = f(uint64_t(gdp_.size()) * (VMAX - 1) * 3 * GCONV);
         vlogits_ = f(uint64_t(VMAX) * V);
-        mtp_cache_.cap = C;
-        mtp_cache_.k = static_cast<uint8_t*>(dalloc(uint64_t(C) * AD));
-        mtp_cache_.v = static_cast<uint8_t*>(dalloc(uint64_t(C) * AD));
-        mtp_cache_.ik = static_cast<uint8_t*>(dalloc(uint64_t(C) * ID));
-        mtp_cache_.ks = f(uint64_t(C) * 2);
-        mtp_cache_.vs = f(uint64_t(C) * 2);
-        mtp_cache_.iks = f(C);
+        mtp_cache_ = cache();
     }
     const uint64_t S = o_.span, M = o_.mix, TD = o_.chunk;
     R_ = f(S * WR * E);
@@ -405,7 +401,10 @@ void Engine::alloc_state() {
     wi_ = f(M * IH);
     ao_ = f(M * AQ);
     ff_ = f(M * FD);
-    scores_ = f(uint64_t(SCORE_Q) * C);
+    scores_ = reinterpret_cast<float*>(grow(uint64_t(SCORE_Q) * 4));
+    kv_cap_ = std::min(C, o_.kv_step);
+    for (auto& [m, per] : kv_mem_)
+        if (!m->resize(uint64_t(kv_cap_) * per)) throw std::runtime_error("no VRAM for the attention caches");
     h_ = f(TD * K * FE);
     logits_ = f(V);
     if (o_.jitter != 0) {
@@ -444,7 +443,10 @@ void Engine::alloc_state() {
     int64_t room = int64_t(freeb) - o_.vram_keep_mib * (1 << 20);
     int slots = room > 0 ? int(room / int64_t(SLOT)) : 0;
     if (slots < 2 * NE) throw std::runtime_error("not enough VRAM for the routed experts (a bank and a resident set)");
-    pool_ = static_cast<uint8_t*>(dalloc(uint64_t(slots) * SLOT));
+    pool_mem_ = std::make_unique<Vmem>(uint64_t(slots) * SLOT);
+    if (!pool_mem_->resize(uint64_t(slots) * SLOT)) throw std::runtime_error("no VRAM for the expert pool");
+    pool_ = pool_mem_->ptr();
+    pool_res_ = slots - NE;
     std::vector<std::array<Part, 4>> src;
     for (const MoeW& m : moe_)
         for (int e = 0; e < NE; ++e) src.push_back({m.part[e][0], m.part[e][1], m.part[e][2], m.part[e][3]});
@@ -460,6 +462,9 @@ void Engine::alloc_state() {
     store_ = std::make_unique<Store>(int(src.size()), std::move(src), pool_, slots - NE, NE, ram, o_.ram_keep_mib,
                                      LOAD_THREADS, uses_.data());
     preload();
+    std::fprintf(stderr,
+                 "m5: %d experts resident in VRAM, %d in pinned RAM, the attention caches mapped for %d positions\n",
+                 store_->resident_slots(), store_->ram_slots(), kv_cap_);
     reset();
 }
 
@@ -539,6 +544,65 @@ void Engine::save_hits() const {
         if (!f.write(reinterpret_cast<const char*>(uses_.data()), uses_.size() * 4)) return;
     }
     std::rename(tmp.c_str(), o_.hits.c_str());
+}
+
+void Engine::drop_graphs() {
+    for (auto& g : pre_) {
+        for (auto e : g) cudaGraphExecDestroy(e);
+        g.clear();
+    }
+    for (auto& g : post_) {
+        for (auto e : g) cudaGraphExecDestroy(e);
+        g.clear();
+    }
+}
+
+// the memory the attention caches (and index scores) map for cap positions
+uint64_t Engine::kv_bytes(int cap) const {
+    const uint64_t g = Vmem::granule();
+    uint64_t b = 0;
+    for (const auto& [m, per] : kv_mem_) b += (uint64_t(cap) * per + g - 1) / g * g;
+    return b;
+}
+
+// the caches mapped for `need` positions (whole o_.kv_step blocks, at least one): growing takes the room from the
+// resident expert slots, shrinking gives it back; the decoding graphs are captured again for the new size
+void Engine::kv_fit(int need) {
+    const int cap = std::min(o_.ctx, std::max(o_.kv_step, (need + o_.kv_step - 1) / o_.kv_step * o_.kv_step));
+    if (cap == kv_cap_) return;
+    store_->wait(st_);
+    ck_cuda(cudaStreamSynchronize(st_), "attention cache");
+    auto map = [&](int c) {
+        bool ok = true;
+        for (auto& [m, per] : kv_mem_) ok = m->resize(uint64_t(c) * per) && ok;
+        return ok;
+    };
+    const uint64_t g = Vmem::granule();
+    auto pool_bytes = [&](int r) { return (uint64_t(NE + r) * SLOT + g - 1) / g * g; };
+    int res = store_->resident_slots();
+    if (cap > kv_cap_) {
+        // the fewest resident slots given back whose granules cover what the caches map more
+        const uint64_t more = kv_bytes(cap) - kv_bytes(kv_cap_);
+        while (res >= NE && pool_bytes(store_->resident_slots()) - pool_bytes(res) < more) --res;
+        for (;;) {
+            if (res < NE) throw std::runtime_error("no VRAM for " + std::to_string(cap) + " attention positions");
+            store_->set_resident(res);
+            pool_mem_->resize(pool_bytes(res));
+            if (map(cap)) break;
+            res -= 64;  // the device had less to give than the granules freed
+        }
+    } else {
+        // the most resident slots back whose granules fit in what the caches gave up
+        const uint64_t freed = kv_bytes(kv_cap_) - kv_bytes(cap);
+        map(cap);
+        const int was = res;
+        while (res < pool_res_ && pool_bytes(res + 1) - pool_bytes(was) <= freed) ++res;
+        if (res > was && pool_mem_->resize(pool_bytes(res))) store_->set_resident(res);
+    }
+    std::fprintf(stderr, "m5: attention caches hold %d positions, %d experts resident in VRAM\n", cap,
+                 store_->resident_slots());
+    kv_cap_ = cap;
+    drop_graphs();
 }
 
 void Engine::reset() {
