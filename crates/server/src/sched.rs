@@ -229,9 +229,20 @@ const WAIT_OVER: usize = 8192;
 // a conversation whose last reply called a tool keeps its idle session this long from a job that does not go on from it
 // (the client comes back in a moment; a side request such as Claude Code's session title runs once it has not)
 const BACK_HOLD: Duration = Duration::from_secs(30);
-// a request that reads everything waits this long for another before it is placed (Claude Code sends its title request
-// just before the turn); one that goes on from a held or parked conversation starts at once
+// with one session, a request that reads everything waits this long for another before it is placed (Claude Code sends
+// its title request just before the turn, and the title would take the only session); one that goes on from a held or
+// parked conversation starts at once, and with several sessions every request does (the title runs beside the turn)
 const BURST: Duration = Duration::from_millis(300);
+
+// how long a job waits for company: it goes on when SHARE_MIN tokens or half of its prompt come from a cache (a short
+// conversation's next turn too)
+fn company_wait(sessions: usize, reuse: usize, len: usize) -> Duration {
+    if sessions > 1 || reuse >= SHARE_MIN || 2 * reuse >= len {
+        Duration::ZERO
+    } else {
+        BURST
+    }
+}
 
 /// What a session would give a prompt: the checkpoint it restarts from (tokens not read again), and the cost of the
 /// cached tokens past it that the prompt writes over.
@@ -1038,18 +1049,13 @@ pub fn run(
             match rx.recv() {
                 Ok(Work::Job(j)) => {
                     let j = s.aligned(j);
-                    let until = Instant::now()
-                        + if s.reuse(&j) >= SHARE_MIN {
-                            Duration::ZERO
-                        } else {
-                            BURST
-                        };
+                    let until = Instant::now() + company_wait(n, s.reuse(&j), j.prompt.len());
                     queue.push_back(j);
                     while let Ok(w) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                         match w {
                             Work::Job(j) => {
                                 let j = s.aligned(j);
-                                let goes_on = s.reuse(&j) >= SHARE_MIN;
+                                let goes_on = company_wait(n, s.reuse(&j), j.prompt.len()).is_zero();
                                 queue.push_back(j);
                                 if goes_on {
                                     break;
@@ -1221,7 +1227,9 @@ fn chunk_end(fed: usize, feed: usize, n: usize, marks: [usize; 4]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{align, body, chunk_end, conversation_start, learned_mark, marks, ram_budget, Turns, BACK};
+    use super::{
+        align, body, chunk_end, company_wait, conversation_start, learned_mark, marks, ram_budget, Turns, BACK, BURST,
+    };
     use std::time::Duration;
 
     // while a session writes, a prompt chunk is followed by rounds for its share of the time; with none writing,
@@ -1277,6 +1285,24 @@ mod tests {
 
     // a prompt read a chunk at a time: to each mark in turn, then one short of its end, then the end; never more than a
     // chunk at once, even when the reply's mark is near the start (a single long message)
+    // with one session a request that reads everything waits for company; a short conversation's next turn (most of
+    // its prompt cached) and every request with several sessions start at once
+    #[test]
+    fn only_a_cold_request_with_one_session_waits_for_company() {
+        assert_eq!(company_wait(1, 0, 40_000), BURST);
+        assert_eq!(
+            company_wait(1, 355, 383),
+            Duration::ZERO,
+            "a short conversation goes on"
+        );
+        assert_eq!(company_wait(1, 30_000, 33_000), Duration::ZERO);
+        assert_eq!(
+            company_wait(4, 0, 40_000),
+            Duration::ZERO,
+            "several sessions: the title runs beside the turn"
+        );
+    }
+
     #[test]
     fn chunks_stop_at_marks_and_never_pass_the_chunk() {
         assert_eq!(chunk_end(0, 512, 5000, [100, 200, 4000, 4990]), 100);
