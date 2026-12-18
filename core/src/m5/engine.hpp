@@ -36,9 +36,9 @@ struct Options {
     bool bf16_all = false;  // keep the projections that ship FP8 scales in BF16 too
     bool graphs = true;     // single-token steps in captured CUDA graphs
     bool profile = false;   // diagnostic: time each kind of block (the stream synchronized around each)
-    // BF16 projections as int8 with a scale per 32, bits: 1 GDP q k v gate, 2 GDP out, 4 the output head (the head's
-    // int8 moves the logits by KL 2e-5, below a 1e-7 nudge of the embedding)
-    int q8 = 4;
+    // BF16 projections as int8 with a scale per 32, bits: 1 GDP q k v gate, 2 GDP out, 4 the output head. Off: a
+    // lower-precision copy serves only once KL and the hard benchmark show no loss (the head's int8: KL 2e-5)
+    int q8 = 0;
     bool c12 = true;  // the other BF16 projections in 12.5 bits a weight, decoded exactly (c12.cuh)
 };
 
