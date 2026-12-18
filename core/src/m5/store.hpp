@@ -48,6 +48,9 @@ public:
     const uint8_t* ram(int key);
     /// starts reading the expert into RAM if it is in neither RAM nor flight
     void prefetch_ram(int key);
+    /// starts reading into RAM every expert of keys [k0, k1) that is in neither VRAM nor RAM (a prompt span's next
+    /// layer, read while this one computes)
+    void prefetch_layer(int k0, int k1);
     /// the expert into a resident VRAM slot in the background (from RAM, once read), if it is routed to more often than
     /// the one it would push out; whether it is resident (or on its way) now
     bool promote(int key);
@@ -58,7 +61,7 @@ public:
     /// while the system has less than keep_mib of RAM available, gives back pinned RAM a GiB chunk at a time (its
     /// experts dropped from RAM); between steps
     void keep_ram(int64_t keep_mib);
-    /// every read and upload started so far queued, then st waits for the uploads
+    /// every upload asked for so far queued (the reads they need done; other reads may go on), then st waits for them
     void wait(cudaStream_t st);
     int resident_slots() const { return nres_; }
     int ram_slots() const { return nram_; }
@@ -115,7 +118,7 @@ private:
     std::mutex mu_;
     std::condition_variable cv_, done_;
     std::deque<Read> queue_;
-    int pending_ = 0;
+    int pending_ = 0, pending_up_ = 0;  // jobs in flight; uploads waiting for their read
     bool stop_ = false;
     std::string error_;
     StoreStats stats_;

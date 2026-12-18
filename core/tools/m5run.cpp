@@ -61,6 +61,10 @@ int main(int argc, char** argv) {
             force = next();
         else if (a == "--bf16")
             o.bf16_all = true;
+        else if (a == "--no-graphs")
+            o.graphs = false;
+        else if (a == "--profile")
+            o.profile = true;
         else if (a == "--q8")
             o.q8 = true;
         else if (a == "--stepwise")
@@ -148,6 +152,13 @@ int main(int argc, char** argv) {
             }
             std::fprintf(stderr, "prompt %zu tokens in %.2f s (%.1f tok/s); decode %d tokens in %.2f s (%.2f tok/s)\n",
                          prompt.size(), t2 - t1, prompt.size() / (t2 - t1), n - 1, t3 - t2, (n - 1) / (t3 - t2));
+            std::fprintf(stderr, "prompt: %.2f s waiting for streamed experts\n", s0.t_bank);
+            if (o.profile)
+                std::fprintf(stderr, "decode graphs (GPU): %.2f s before routing, %.2f s after, %.2f s between\n",
+                             s1.g_pre - s0.g_pre, s1.g_post - s0.g_post, s1.g_gap - s0.g_gap);
+            if (o.profile)
+                std::fprintf(stderr, "prompt blocks: GDP %.2f s, attention %.2f s, MoE %.2f s, dense %.2f s\n",
+                             s0.t_gdp, s0.t_attn, s0.t_moe, s0.t_dense);
             std::fprintf(stderr, "decode: %.2f s waiting for routing, %.2f s for RAM reads, %.2f s CPU experts\n",
                          s1.t_route - s0.t_route, s1.t_ram - s0.t_ram, s1.t_cpu - s0.t_cpu);
             m5::StoreStats ss = e.store_stats();

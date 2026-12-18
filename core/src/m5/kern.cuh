@@ -54,16 +54,21 @@ struct AttnCache {
     float *ks, *vs, *iks;
     int cap;
 };
+// The attention kernels read the position of their first token (pos) from device memory (posp), so a captured graph
+// serves every position; pos_max is the largest position a call may be at.
 /// stores the keys, values and index keys of tokens pos .. pos+T-1 (index keys layer-normed first)
-void attn_store(const float* ax, const float* kn_w, const float* kn_b, AttnCache c, int pos, int T, cudaStream_t st);
+void attn_store(const float* ax, const float* kn_w, const float* kn_b, AttnCache c, const int* posp, int pos_max, int T,
+                cudaStream_t st);
 /// index scores of query t against keys 0 .. pos+t: sum_h w[h] relu(q8[h] . k8[j]) ks[j]; qi [T][4][128], wi [T][4]
-void index_scores(const float* qi, const float* wi, AttnCache c, int pos, int T, float* scores, int sstride,
-                  cudaStream_t st);
+/// (nothing for a query with no more than TOPK keys)
+void index_scores(const float* qi, const float* wi, AttnCache c, const int* posp, int pos_max, int T, float* scores,
+                  int sstride, cudaStream_t st);
 /// sel[t][:TOPK] = the TOPK highest scores' key indices of query t (ascending index order), for queries with more
 /// than TOPK keys
-void topk(const float* scores, int sstride, int pos, int T, int* sel, cudaStream_t st);
+void topk(const float* scores, int sstride, const int* posp, int T, int* sel, cudaStream_t st);
 /// o[t][h] = softmax attention of query head h over the selected keys (all keys 0 .. pos+t while that is <= TOPK)
-void attn(const float* ax, AttnCache c, const int* sel, int pos, int T, float* o, cudaStream_t st);
+void attn(const float* ax, AttnCache c, const int* sel, const int* posp, int T, float* o, cudaStream_t st);
+void set_int(int* p, int v, cudaStream_t st);
 /// the index query's per-head E4M3 rounding: qi rounded in place, w[t][h] = proj w[t][h] scale_h / sqrt(512)
 void index_query(float* qi, const float* ax, float* wi, int T, cudaStream_t st);
 

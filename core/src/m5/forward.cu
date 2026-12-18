@@ -26,6 +26,11 @@ void ck_cuda(cudaError_t e, const char* what) {
 
 }  // namespace
 
+double Engine::sync_now() {
+    ck_cuda(cudaStreamSynchronize(st_), "profile");
+    return now_s();
+}
+
 void Engine::proj(const Mat& m, const float* x, int xs, float* y, int ys, int T) {
     if (T <= o_.mv_max) return mv(m, x, xs, y, ys, T, st_);
     split_bf16(x, xs, xb_, m.cols, T, st_);
@@ -86,22 +91,28 @@ void Engine::mixer_gdp(const Block& b, int T) {
     proj(g.wo, og_, GO, um_, E, T);
 }
 
+// pos: the chunk's first position; in a captured decoding graph the position comes from pos_h_ (copied at its start),
+// and every key the context may hold is scored (the kernels see which they need)
 void Engine::mixer_attn(const Block& b, int pos, int T) {
     const AttnW& a = attn_[b.attn];
     const AttnCache& c = cache_[b.attn];
+    if (!capturing_) set_int(pos_d_, pos, st_);
+    const int pos_max = capturing_ ? o_.ctx - T : pos;
     proj(a.x8, xm_, E, ax_, AXR, T);
     proj(a.xb, xm_, E, ax_ + AQ + AKV, AXR, T);
     layernorm(xm_, E, a.qn_w, a.qn_b, xq_, E, E, T, IEPS, st_);
     proj(a.qb, xq_, E, qi_, IH * ID, T);
     index_query(qi_, ax_, wi_, T, st_);
-    attn_store(ax_, a.kn_w, a.kn_b, c, pos, T, st_);
+    attn_store(ax_, a.kn_w, a.kn_b, c, pos_d_, pos_max, T, st_);
     for (int s0 = 0; s0 < T; s0 += SCORE_Q) {
         int n = T - s0 < SCORE_Q ? T - s0 : SCORE_Q;
-        if (pos + s0 + n <= TOPK) continue;
-        index_scores(qi_ + uint64_t(s0) * IH * ID, wi_ + s0 * IH, c, pos + s0, n, scores_, o_.ctx, st_);
-        topk(scores_, o_.ctx, pos + s0, n, sel_ + uint64_t(s0) * TOPK, st_);
+        if (!capturing_ && pos + s0 + n <= TOPK) continue;
+        if (s0 > 0) set_int(pos_d_ + 1, pos + s0, st_);
+        const int* p = s0 > 0 ? pos_d_ + 1 : pos_d_;
+        index_scores(qi_ + uint64_t(s0) * IH * ID, wi_ + s0 * IH, c, p, pos_max + s0, n, scores_, o_.ctx, st_);
+        topk(scores_, o_.ctx, p, n, sel_ + uint64_t(s0) * TOPK, st_);
     }
-    attn(ax_, c, sel_, pos, T, ao_, st_);
+    attn(ax_, c, sel_, pos_d_, T, ao_, st_);
     proj(a.wo, ao_, AQ, um_, E, T);
 }
 
@@ -112,7 +123,10 @@ void Engine::route_early(const Block& b, int T) {
     route(rl_, RX, m.bias, ids_, wts_, T, st_);
     ck_cuda(cudaMemcpyAsync(ids_h_, ids_, uint64_t(T) * K * 4, cudaMemcpyDeviceToHost, st_), "ids");
     ck_cuda(cudaMemcpy2DAsync(lat_h_, LAT * 4, rl_ + NE, RX * 4, LAT * 4, T, cudaMemcpyDeviceToHost, st_), "latents");
-    ck_cuda(cudaEventRecord(routed_, st_), "event");
+    // in a captured graph an external record, so the host can wait on it after each launch
+    ck_cuda(
+        capturing_ ? cudaEventRecordWithFlags(routed_, st_, cudaEventRecordExternal) : cudaEventRecord(routed_, st_),
+        "event");
 }
 
 // a few tokens: the routed pairs whose experts are in VRAM an expert matvec each on the GPU, the others on the CPU
@@ -140,8 +154,38 @@ void Engine::moe_pairs(const Block& b, int T) {
     stats_.expert_uses += P;
     stats_.cpu_experts += miss_.size();
     ck_cuda(cudaMemcpyAsync(slots_d_, slots_h_, P * sizeof(void*), cudaMemcpyHostToDevice, st_), "slots");
-    expert_up(slots_d_, rl_ + NE, RX, h_, P, st_);
-    expert_down(slots_d_, h_, y_, P, st_);
+}
+
+// the routed pairs in VRAM (the others' slots are null: the CPU computes them)
+void Engine::experts_gpu(int T) {
+    expert_up(slots_d_, rl_ + NE, RX, h_, T * K, st_);
+    expert_down(slots_d_, h_, y_, T * K, st_);
+}
+
+// the shared expert on the post-mixer residual
+void Engine::shared_expert(const MoeW& m, int T) {
+    proj(m.sh1, xn_, E, sh_, SH, T);
+    sqrelu(sh_, SH, SH, T, st_);
+    proj(m.sh2, sh_, SH, u2_, E, T);
+}
+
+// the CPU's routed experts up to their rows of y_
+void Engine::upload_cpu() {
+    for (size_t j = 0; j < miss_.size(); ++j)
+        ck_cuda(cudaMemcpyAsync(y_ + uint64_t(miss_[j]) * LAT, ycpu_h_ + j * LAT, LAT * 4, cudaMemcpyHostToDevice, st_),
+                "cpu experts");
+}
+
+// the routed experts' weighted sum through the latent norm and up projection, plus the shared expert, into the
+// residual streams
+void Engine::moe_tail(const Block& b, int T) {
+    const MoeW& m = moe_[b.moe_i];
+    const BlockW& w = bw_[&b - blocks_.data()];
+    moe_sum(y_, wts_, acc_, T, st_);
+    rms(acc_, LAT, m.lat_norm, accn_, LAT, LAT, 1, T, EPS, st_);
+    proj(m.up, accn_, LAT, u_, E, T);
+    add(u_, E, u2_, E, E, T, st_);
+    write(R_, u_, w.ffn_write, w.ffn_retain, T, st_);
 }
 
 // many tokens: the pairs grouped by expert, each expert loaded once and multiplied with all of its tokens
@@ -175,7 +219,13 @@ void Engine::moe_grouped(const Block& b, int T) {
             ++bt.ntiles;
         }
     }
+    // the next MoE layer's experts come in from the checkpoint while this one computes (a span this long routes to
+    // nearly all of them)
+    if (T >= PREFETCH_T && b.moe_i + 1 < int(moe_.size()))
+        store_->prefetch_layer((b.moe_i + 1) * NE, (b.moe_i + 2) * NE);
+    double t0 = now_s();
     store_->wait(st_);
+    stats_.t_bank += now_s() - t0;
     ck_cuda(cudaMemcpyAsync(tok_d_, tok_h_, P * 4, cudaMemcpyHostToDevice, st_), "order");
     ck_cuda(cudaMemcpyAsync(pair_d_, pair_h_, P * 4, cudaMemcpyHostToDevice, st_), "order");
     ck_cuda(cudaMemcpyAsync(tiles_d_, tiles_h_, nt * sizeof(GemmTile), cudaMemcpyHostToDevice, st_), "tiles");
@@ -205,28 +255,21 @@ void Engine::moe(const Block& b, int T) {
     // decoding's routing is what places the experts in the tiers (a prompt streams through the bank)
     if (small)
         for (int p = 0; p < T * K; ++p) ++uses_[b.moe_i * NE + ids_h_[p]];
-    if (small)
+    if (small) {
         moe_pairs(b, T);
-    else
+        experts_gpu(T);
+    } else {
         moe_grouped(b, T);
+    }
     // the shared expert on the GPU while the CPU computes the routed experts that are not in VRAM
-    proj(m.sh1, xn_, E, sh_, SH, T);
-    sqrelu(sh_, SH, SH, T, st_);
-    proj(m.sh2, sh_, SH, u2_, E, T);
+    shared_expert(m, T);
     if (small) {
         double t0 = now_s();
         cpu_->run(jobs_);
         stats_.t_cpu += now_s() - t0;
-        for (size_t j = 0; j < miss_.size(); ++j)
-            ck_cuda(
-                cudaMemcpyAsync(y_ + uint64_t(miss_[j]) * LAT, ycpu_h_ + j * LAT, LAT * 4, cudaMemcpyHostToDevice, st_),
-                "cpu experts");
+        upload_cpu();
     }
-    moe_sum(y_, wts_, acc_, T, st_);
-    rms(acc_, LAT, m.lat_norm, accn_, LAT, LAT, 1, T, EPS, st_);
-    proj(m.up, accn_, LAT, u_, E, T);
-    add(u_, E, u2_, E, E, T, st_);
-    write(R_, u_, w.ffn_write, w.ffn_retain, T, st_);
+    moe_tail(b, T);
 }
 
 void Engine::dense(const Block& b, int T) {
@@ -262,19 +305,154 @@ void Engine::forward(const int32_t* tokens, int T) {
                 int n = T - c0 < o_.mix ? T - c0 : o_.mix;
                 float* R = R_ + uint64_t(c0) * WR * E;
                 read_rms(R, w.mix_read, w.mix_norm, xm_, n, st_);
+                double t0 = o_.profile ? sync_now() : 0;
                 if (b.mixer == Mixer::Gdp)
                     mixer_gdp(b, n);
                 else
                     mixer_attn(b, pos_ + c0, n);
+                if (o_.profile) (b.mixer == Mixer::Gdp ? stats_.t_gdp : stats_.t_attn) += sync_now() - t0;
                 write(R, um_, w.mix_write, w.mix_retain, n, st_);
             }
         }
+        double t0 = o_.profile ? sync_now() : 0;
         if (b.moe) moe(b, T);
         if (b.dense) dense(b, T);
+        if (o_.profile) (b.moe ? stats_.t_moe : stats_.t_dense) += sync_now() - t0;
     }
     read_rms(R_ + uint64_t(T - 1) * WR * E, readout_, final_norm_, xn_, 1, st_);
     mv(out_, xn_, E, logits_, V, 1, st_);
     argmax(logits_, V, next_, st_);
+}
+
+// one block of a decoding step on the GPU alone (no MoE): mixer and dense FFN
+void Engine::plain_block(size_t bi) {
+    const Block& b = blocks_[bi];
+    const BlockW& w = bw_[bi];
+    if (b.mixer != Mixer::None) {
+        read_rms(R_, w.mix_read, w.mix_norm, xm_, 1, st_);
+        if (b.mixer == Mixer::Gdp)
+            mixer_gdp(b, 1);
+        else
+            mixer_attn(b, pos_, 1);
+        write(R_, um_, w.mix_write, w.mix_retain, 1, st_);
+    }
+    if (b.dense) dense(b, 1);
+}
+
+// decoding graph i: the MoE block before (its tail), the blocks between, and MoE block i up to its routing (the routed_
+// event) and through its mixer; the last one ends with the output head. The first starts with the position and the
+// embedding row (copied from pinned memory the host fills before each step).
+void Engine::seg_pre(int i) {
+    const int n = int(moe_blocks_.size());
+    size_t from = 0;
+    if (i == 0) {
+        ck_cuda(cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, st_), "position");
+        ck_cuda(cudaMemcpyAsync(emb_d_, emb_h_, E * 2, cudaMemcpyHostToDevice, st_), "embed");
+        embed(emb_d_, 1, R_, st_);
+    } else {
+        moe_tail(blocks_[moe_blocks_[i - 1]], 1);
+        from = moe_blocks_[i - 1] + 1;
+    }
+    size_t to = i < n ? moe_blocks_[i] : blocks_.size();
+    for (size_t bi = from; bi < to; ++bi) plain_block(bi);
+    if (i < n) {
+        const Block& b = blocks_[to];
+        const BlockW& w = bw_[to];
+        read_rms(R_, moe_[b.moe_i].sc_read, moe_[b.moe_i].sc_norm, rx_, 1, st_);
+        route_early(b, 1);
+        read_rms(R_, w.mix_read, w.mix_norm, xm_, 1, st_);
+        if (b.mixer == Mixer::Gdp)
+            mixer_gdp(b, 1);
+        else
+            mixer_attn(b, pos_, 1);
+        write(R_, um_, w.mix_write, w.mix_retain, 1, st_);
+    } else {
+        read_rms(R_, readout_, final_norm_, xn_, 1, st_);
+        mv(out_, xn_, E, logits_, V, 1, st_);
+        argmax(logits_, V, next_, st_);
+    }
+}
+
+// decoding graph after MoE block i's routing: its experts in VRAM and its shared expert
+void Engine::seg_post(int i) {
+    const Block& b = blocks_[moe_blocks_[i]];
+    read_rms(R_, bw_[moe_blocks_[i]].ffn_read, bw_[moe_blocks_[i]].ffn_norm, xn_, 1, st_);
+    experts_gpu(1);
+    shared_expert(moe_[b.moe_i], 1);
+}
+
+void Engine::capture(std::vector<cudaGraphExec_t>& out, int n, void (Engine::*seg)(int)) {
+    for (int i = 0; i < n; ++i) {
+        cudaGraph_t g;
+        ck_cuda(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal), "capture");
+        capturing_ = true;
+        (this->*seg)(i);
+        capturing_ = false;
+        ck_cuda(cudaStreamEndCapture(st_, &g), "capture");
+        cudaGraphExec_t e;
+        ck_cuda(cudaGraphInstantiate(&e, g, 0), "graph");
+        cudaGraphDestroy(g);
+        out.push_back(e);
+    }
+}
+
+// one token in captured graphs: two per MoE block around the host's expert decisions, and the last one
+void Engine::decode_token(int32_t tok) {
+    if (tok < 0 || tok >= V) throw std::runtime_error("token id out of range");
+    for (const AttnCache& c : cache_)
+        if (pos_ + 1 > c.cap) throw std::runtime_error("attention cache full");
+    if (pre_.empty()) {
+        for (size_t bi = 0; bi < blocks_.size(); ++bi)
+            if (blocks_[bi].moe) moe_blocks_.push_back(bi);
+        capture(pre_, int(moe_blocks_.size()) + 1, &Engine::seg_pre);
+        capture(post_, int(moe_blocks_.size()), &Engine::seg_post);
+    }
+    std::memcpy(emb_h_, emb_ + uint64_t(tok) * E, E * 2);
+    *pos_h_ = pos_;
+    std::vector<cudaEvent_t> ev;
+    auto mark = [&] {
+        if (!o_.profile) return;
+        cudaEvent_t e;
+        ck_cuda(cudaEventCreate(&e), "event");
+        ck_cuda(cudaEventRecord(e, st_), "event");
+        ev.push_back(e);
+    };
+    for (size_t i = 0; i < moe_blocks_.size(); ++i) {
+        const Block& b = blocks_[moe_blocks_[i]];
+        mark();
+        ck_cuda(cudaGraphLaunch(pre_[i], st_), "graph");
+        mark();
+        double t0 = now_s();
+        ck_cuda(cudaEventSynchronize(routed_), "route");
+        stats_.t_route += now_s() - t0;
+        for (int p = 0; p < K; ++p) ++uses_[b.moe_i * NE + ids_h_[p]];
+        moe_pairs(b, 1);
+        mark();
+        ck_cuda(cudaGraphLaunch(post_[i], st_), "graph");
+        mark();
+        t0 = now_s();
+        cpu_->run(jobs_);
+        stats_.t_cpu += now_s() - t0;
+        upload_cpu();
+    }
+    mark();
+    ck_cuda(cudaGraphLaunch(pre_.back(), st_), "graph");
+    mark();
+    if (o_.profile) {
+        ck_cuda(cudaStreamSynchronize(st_), "profile");
+        // per MoE block: [pre start, pre end, post start, post end]; then the final graph
+        for (size_t i = 0; i + 1 < ev.size(); i += 2) {
+            float ms = 0;
+            cudaEventElapsedTime(&ms, ev[i], ev[i + 1]);
+            bool last = i + 2 == ev.size();
+            (last || (i / 2) % 2 == 0 ? stats_.g_pre : stats_.g_post) += ms / 1e3;
+            if (i + 2 < ev.size()) {
+                cudaEventElapsedTime(&ms, ev[i + 1], ev[i + 2]);
+                stats_.g_gap += ms / 1e3;
+            }
+        }
+        for (auto e : ev) cudaEventDestroy(e);
+    }
 }
 
 int Engine::feed(const int32_t* tokens, int n, float* logits) {
@@ -288,10 +466,15 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
         if (it->second.pos > pos_) drop_snap(it);
         it = next;
     }
-    for (int i = 0; i < n; i += o_.span) {
-        int T = n - i < o_.span ? n - i : o_.span;
-        forward(tokens + i, T);
-        pos_ += T;
+    if (n == 1 && o_.graphs) {
+        decode_token(tokens[0]);
+        pos_ += 1;
+    } else {
+        for (int i = 0; i < n; i += o_.span) {
+            int T = n - i < o_.span ? n - i : o_.span;
+            forward(tokens + i, T);
+            pos_ += T;
+        }
     }
     int next = 0;
     ck_cuda(cudaMemcpyAsync(&next, next_, 4, cudaMemcpyDeviceToHost, st_), "next");

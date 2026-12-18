@@ -188,6 +188,7 @@ void Store::upload_when_read(int r, uint8_t* dst, std::atomic<bool>* flag, int v
             if (vslot >= 0) ++vbusy_[vslot];
             waiting_[r].push_back({dst, flag, vslot});
             ++pending_;
+            ++pending_up_;
             return;
         }
     }
@@ -204,6 +205,11 @@ const uint8_t* Store::ram(int key) {
         if (!error_.empty()) throw std::runtime_error("expert reads: " + error_);
     }
     return ram_ptr(r);
+}
+
+void Store::prefetch_layer(int k0, int k1) {
+    for (int k = k0; k < k1; ++k)
+        if (vram_of_[k] < 0 && ram_of_[k] < 0) ram_slot(k, true);
 }
 
 void Store::prefetch_ram(int key) {
@@ -305,7 +311,7 @@ void Store::fence(cudaStream_t st) {
 void Store::wait(cudaStream_t st) {
     {
         std::unique_lock<std::mutex> g(mu_);
-        done_.wait(g, [&] { return pending_ == 0 || !error_.empty(); });
+        done_.wait(g, [&] { return pending_up_ == 0 || !error_.empty(); });
         if (!error_.empty()) throw std::runtime_error("expert loads: " + error_);
     }
     fence(st);
@@ -354,6 +360,7 @@ void Store::work() {
                 if (u.vslot >= 0) --vbusy_[u.vslot];
             if (!err.empty() && error_.empty()) error_ = err;
             pending_ -= 1 + int(ups.size());
+            pending_up_ -= int(ups.size());
         }
         done_.notify_all();
     }

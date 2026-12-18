@@ -31,6 +31,8 @@ struct Options {
     int mv_max = 8;                // up to this many tokens a projection is a matvec, past it a tensor-core matmul
     float jitter = 0;  // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
     bool bf16_all = false;
+    bool graphs = true;    // single-token steps in captured CUDA graphs
+    bool profile = false;  // diagnostic: time each kind of block (the stream synchronized around each)
     bool q8 = false;  // the large BF16 projections (GDP in and out, the output head) as int8 with a scale per 32  //
                       // keep the projections that ship FP8 scales in BF16 too
 };
@@ -38,6 +40,10 @@ struct Options {
 struct Stats {
     uint64_t expert_uses = 0, cpu_experts = 0;
     double t_route = 0, t_ram = 0, t_cpu = 0;  // decode steps: waiting for routing, for RAM reads, CPU experts (s)
+    double t_bank = 0;                         // prompt spans: waiting for the experts a layer streams (s)
+    double t_gdp = 0, t_attn = 0, t_moe = 0, t_dense = 0;  // with o.profile: each kind of block, synchronized (s)
+    double g_pre = 0, g_post = 0,
+           g_gap = 0;  // with o.profile, decoding graphs: GPU time before / after routing, between
 };
 
 class Engine {
@@ -99,11 +105,21 @@ private:
     void h2d(void* dst, const void* src, uint64_t bytes);
     void alloc_state();
     void proj(const Mat& m, const float* x, int xs, float* y, int ys, int T);
+    double sync_now();
     void mixer_gdp(const Block& b, int T);
     void mixer_attn(const Block& b, int pos, int T);
     void moe(const Block& b, int T);
     void route_early(const Block& b, int T);
     void moe_pairs(const Block& b, int T);
+    void experts_gpu(int T);
+    void shared_expert(const MoeW& m, int T);
+    void upload_cpu();
+    void moe_tail(const Block& b, int T);
+    void plain_block(size_t bi);
+    void seg_pre(int i);
+    void seg_post(int i);
+    void capture(std::vector<cudaGraphExec_t>& out, int n, void (Engine::*seg)(int));
+    void decode_token(int32_t tok);
     void moe_grouped(const Block& b, int T);
     void dense(const Block& b, int T);
     void forward(const int32_t* tokens, int T);
@@ -140,6 +156,7 @@ private:
     static constexpr int LOAD_THREADS = 8;  // threads reading experts from the checkpoint into RAM
     static constexpr int CPU_THREADS = 12;  // routed experts computed on the CPU
     static constexpr int PMAX = 8192;       // routed (token, expert) pairs one grouped matmul takes
+    static constexpr int PREFETCH_T = 512;  // from this many tokens a span reads the next layer's experts ahead
     float *R_, *rx_, *xn_, *u_, *u2_, *sh_, *rl_, *acc_, *accn_, *wts_, *y_;
     float* jit_ = nullptr;
     float *xm_, *um_, *proj_, *conv_, *og_, *ax_, *xq_, *qi_, *wi_, *ao_, *ff_, *scores_, *h_, *logits_;
@@ -154,8 +171,13 @@ private:
     // routed experts: VRAM resident set + prompt bank, pinned RAM, the checkpoint
     uint8_t* pool_ = nullptr;
     std::unique_ptr<Store> store_;
-    std::vector<uint32_t> uses_;  // tokens routed to each expert
-    double ram_checked_ = 0;      // when the RAM floor was last checked
+    std::vector<uint32_t> uses_;               // tokens routed to each expert
+    double ram_checked_ = 0;                   // when the RAM floor was last checked
+    int* pos_d_ = nullptr;                     // device: the position the attention kernels start at (and a second one)
+    int* pos_h_ = nullptr;                     // pinned: the decoding position a captured graph copies to pos_d_
+    bool capturing_ = false;                   // a decoding graph is being captured
+    std::vector<size_t> moe_blocks_;           // the blocks with an MoE
+    std::vector<cudaGraphExec_t> pre_, post_;  // a decoding step's graphs (seg_pre, seg_post)
     std::unique_ptr<CpuExperts> cpu_;
     float *lat_h_ = nullptr, *ycpu_h_ = nullptr;  // pinned: routed latents, the CPU's expert outputs
     cudaEvent_t routed_ = nullptr;                // a decode-sized step's routing is on the host side

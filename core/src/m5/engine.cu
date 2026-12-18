@@ -195,11 +195,13 @@ Engine::Engine(const Options& o) : o_(o) {
 
 Engine::~Engine() {
     if (st_) cudaStreamSynchronize(st_);
+    for (auto e : pre_) cudaGraphExecDestroy(e);
+    for (auto e : post_) cudaGraphExecDestroy(e);
     if (store_) save_hits();
     while (!snaps_.empty()) drop_snap(snaps_.begin());
     store_.reset();
     cpu_.reset();
-    for (void* p : {(void*)lat_h_, (void*)ycpu_h_})
+    for (void* p : {(void*)lat_h_, (void*)ycpu_h_, (void*)pos_h_})
         if (p) cudaFreeHost(p);
     if (routed_) cudaEventDestroy(routed_);
     for (void* p : {(void*)emb_h_, (void*)ids_h_, (void*)slots_h_, (void*)tok_h_, (void*)pair_h_, (void*)tiles_h_})
@@ -356,6 +358,8 @@ void Engine::alloc_state() {
     sel_ = static_cast<int*>(dalloc(M * TOPK * 4));
     ids_ = static_cast<int*>(dalloc(S * K * 4));
     next_ = static_cast<int*>(dalloc(4));
+    pos_d_ = static_cast<int*>(dalloc(8));
+    ck_cuda(cudaMallocHost(&pos_h_, 4), "pinned");
     xb_ = static_cast<uint16_t*>(dalloc(std::max(S * SH, M * FD) * 4));
     latb_ = static_cast<uint16_t*>(dalloc(S * LAT * 4));
     hb_ = static_cast<uint16_t*>(dalloc(uint64_t(PMAX) * FE * 4));

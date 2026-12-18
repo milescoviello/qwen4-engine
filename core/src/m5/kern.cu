@@ -371,8 +371,8 @@ __device__ float quant128(const float x[4], uint8_t* codes, int lane) {
     return s;
 }
 
-__global__ void k_attn_store(const float* ax, const float* kn_w, const float* kn_b, AttnCache c, int pos) {
-    int t = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31, p = pos + t;
+__global__ void k_attn_store(const float* ax, const float* kn_w, const float* kn_b, AttnCache c, const int* posp) {
+    int t = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31, p = *posp + t;
     const float* r = ax + size_t(t) * AXR;
     float x[4];
     if (w < 4) {
@@ -409,8 +409,10 @@ __global__ void k_index_query(float* qi, const float* ax, float* wi) {
     if (lane == 0) wi[t * IH + h] = ax[size_t(t) * AXR + AQ + AKV + ID + h] * s * rsqrtf(float(IH * ID));
 }
 
-__global__ void k_index_scores(const float* qi, const float* wi, AttnCache c, int pos, float* scores, int sstride) {
-    int t = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void k_index_scores(const float* qi, const float* wi, AttnCache c, const int* posp, float* scores,
+                               int sstride) {
+    int t = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x, pos = *posp;
+    if (pos + t + 1 <= TOPK) return;  // a query with no more keys than it keeps reads them all
     __shared__ float q[IH][ID], wh[IH];
     for (int i = threadIdx.x; i < IH * ID; i += blockDim.x) q[i / ID][i % ID] = qi[size_t(t) * IH * ID + i];
     if (threadIdx.x < IH) wh[threadIdx.x] = wi[t * IH + threadIdx.x];
@@ -438,8 +440,8 @@ __device__ __forceinline__ uint32_t order_key(float f) {
     return (u & 0x80000000u) ? ~u : u | 0x80000000u;
 }
 
-__global__ void __launch_bounds__(1024) k_topk(const float* scores, int sstride, int pos, int* sel) {
-    int t = blockIdx.x, n = pos + t + 1;
+__global__ void __launch_bounds__(1024) k_topk(const float* scores, int sstride, const int* posp, int* sel) {
+    int t = blockIdx.x, n = *posp + t + 1;
     if (n <= TOPK) return;
     const float* sc = scores + size_t(t) * sstride;
     __shared__ int hist[256];
@@ -485,8 +487,8 @@ __global__ void __launch_bounds__(1024) k_topk(const float* scores, int sstride,
     }
 }
 
-__global__ void __launch_bounds__(256) k_attn(const float* ax, AttnCache c, const int* sel, int pos, float* o) {
-    int h = blockIdx.x, t = blockIdx.y, p = pos + t, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+__global__ void __launch_bounds__(256) k_attn(const float* ax, AttnCache c, const int* sel, const int* posp, float* o) {
+    int h = blockIdx.x, t = blockIdx.y, p = *posp + t, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     int n = min(p + 1, TOPK);
     bool all = p + 1 <= TOPK;
     __shared__ float sc[TOPK];
@@ -586,32 +588,60 @@ __device__ __forceinline__ float fp4_dot32(uint4 q, const float* x) {
     return a;
 }
 
-__global__ void k_expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h) {
-    int p = blockIdx.x, row = blockIdx.y * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+// A routed expert for a few tokens: its input in shared memory, each 32-value piece 33 floats apart (lanes reading
+// different pieces fall in different banks).
+constexpr int UP_ROWS = 128, DN_ROWS = 32;
+
+// w1 rows: 8 lanes a row (3 of its 24 pieces each), 4 rows a warp, UP_ROWS rows a block
+__global__ void __launch_bounds__(256) k_expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h) {
+    int p = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, sub = lane >> 3, q = lane & 7;
     const uint8_t* e = slots[p];
     if (!e) return;  // computed elsewhere (on the CPU)
-    const float* x = lat + size_t(p / K) * ls;
-    float a = 0.f;
-    if (lane < LAT / 32) {
-        uint4 q = *reinterpret_cast<const uint4*>(e + size_t(row) * (LAT / 2) + lane * 16);
-        a = fp4_dot32(q, x + lane * 32) * e8m0(e[W1B + size_t(row) * (LAT / 32) + lane]);
+    __shared__ float x[LAT / 32 * 33];
+    for (int i = tid; i < LAT; i += 256) x[i / 32 * 33 + i % 32] = lat[size_t(p / K) * ls + i];
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < UP_ROWS / 32; ++it) {
+        int row = blockIdx.y * UP_ROWS + it * 32 + warp * 4 + sub;
+        const uint8_t* codes = e + size_t(row) * (LAT / 2);
+        const uint8_t* sc = e + W1B + size_t(row) * (LAT / 32);
+        float a = 0.f;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            int piece = q + 8 * j;
+            uint4 w = __ldg(reinterpret_cast<const uint4*>(codes + piece * 16));
+            a += fp4_dot32(w, x + piece * 33) * e8m0(__ldg(sc + piece));
+        }
+        a += __shfl_xor_sync(0xffffffffu, a, 1);
+        a += __shfl_xor_sync(0xffffffffu, a, 2);
+        a += __shfl_xor_sync(0xffffffffu, a, 4);
+        if (q == 0) h[size_t(p) * FE + row] = sqrelu1(a);
     }
-    a = warp_sum(a);
-    if (lane == 0) h[size_t(p) * FE + row] = sqrelu1(a);
 }
 
-__global__ void k_expert_down(const uint8_t* const* slots, const float* h, float* y) {
-    int p = blockIdx.x, row = blockIdx.y * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+// w2 rows: a warp a row (4 of its 128 pieces a lane), DN_ROWS rows a block
+__global__ void __launch_bounds__(256) k_expert_down(const uint8_t* const* slots, const float* h, float* y) {
+    int p = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     if (!slots[p]) return;
     const uint8_t* e = slots[p] + W1B + S1B;
-    const float* x = h + size_t(p) * FE;
-    float a = 0.f;
-    for (int b = lane; b < FE / 32; b += 32) {
-        uint4 q = *reinterpret_cast<const uint4*>(e + size_t(row) * (FE / 2) + b * 16);
-        a += fp4_dot32(q, x + b * 32) * e8m0(e[W2B + size_t(row) * (FE / 32) + b]);
+    __shared__ float x[FE / 32 * 33];
+    for (int i = tid; i < FE; i += 256) x[i / 32 * 33 + i % 32] = h[size_t(p) * FE + i];
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < DN_ROWS / 8; ++it) {
+        int row = blockIdx.y * DN_ROWS + it * 8 + warp;
+        const uint8_t* codes = e + size_t(row) * (FE / 2);
+        const uint8_t* sc = e + W2B + size_t(row) * (FE / 32);
+        float a = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int piece = lane + 32 * j;
+            uint4 w = __ldg(reinterpret_cast<const uint4*>(codes + piece * 16));
+            a += fp4_dot32(w, x + piece * 33) * e8m0(__ldg(sc + piece));
+        }
+        a = warp_sum(a);
+        if (lane == 0) y[size_t(p) * LAT + row] = a;
     }
-    a = warp_sum(a);
-    if (lane == 0) y[size_t(p) * LAT + row] = a;
 }
 
 __global__ void k_moe_sum(const float* y, const float* wts, float* acc) {
@@ -733,31 +763,38 @@ void gdp_step(const float* conv, const float* proj, const float* a_log, const fl
 void gdp_gate_norm(const float* o, const float* proj, const float* w, float* y, int T, cudaStream_t st) {
     k_gdp_gate_norm<<<dim3(T, GH), GV, 0, st>>>(o, proj, w, y);
 }
-void attn_store(const float* ax, const float* kn_w, const float* kn_b, AttnCache c, int pos, int T, cudaStream_t st) {
-    if (pos + T > c.cap) throw std::runtime_error("attention cache full");
-    k_attn_store<<<T, 256, 0, st>>>(ax, kn_w, kn_b, c, pos);
+void attn_store(const float* ax, const float* kn_w, const float* kn_b, AttnCache c, const int* posp, int pos_max, int T,
+                cudaStream_t st) {
+    if (pos_max + T > c.cap) throw std::runtime_error("attention cache full");
+    k_attn_store<<<T, 256, 0, st>>>(ax, kn_w, kn_b, c, posp);
 }
 void index_query(float* qi, const float* ax, float* wi, int T, cudaStream_t st) {
     k_index_query<<<T, IH * 32, 0, st>>>(qi, ax, wi);
 }
-void index_scores(const float* qi, const float* wi, AttnCache c, int pos, int T, float* scores, int sstride,
-                  cudaStream_t st) {
-    k_index_scores<<<dim3(blocks(pos + T, 256), T), 256, 0, st>>>(qi, wi, c, pos, scores, sstride);
+void index_scores(const float* qi, const float* wi, AttnCache c, const int* posp, int pos_max, int T, float* scores,
+                  int sstride, cudaStream_t st) {
+    k_index_scores<<<dim3(blocks(pos_max + T, 256), T), 256, 0, st>>>(qi, wi, c, posp, scores, sstride);
 }
-void topk(const float* scores, int sstride, int pos, int T, int* sel, cudaStream_t st) {
-    k_topk<<<T, 1024, 0, st>>>(scores, sstride, pos, sel);
+void topk(const float* scores, int sstride, const int* posp, int T, int* sel, cudaStream_t st) {
+    k_topk<<<T, 1024, 0, st>>>(scores, sstride, posp, sel);
 }
-void attn(const float* ax, AttnCache c, const int* sel, int pos, int T, float* o, cudaStream_t st) {
-    k_attn<<<dim3(AH, T), 256, 0, st>>>(ax, c, sel, pos, o);
+void attn(const float* ax, AttnCache c, const int* sel, const int* posp, int T, float* o, cudaStream_t st) {
+    k_attn<<<dim3(AH, T), 256, 0, st>>>(ax, c, sel, posp, o);
+}
+__global__ void k_set_int(int* p, int v) {
+    *p = v;
+}
+void set_int(int* p, int v, cudaStream_t st) {
+    k_set_int<<<1, 1, 0, st>>>(p, v);
 }
 void route(const float* logits, int ls, const float* bias, int* ids, float* wts, int T, cudaStream_t st) {
     k_route<<<T, NE, 0, st>>>(logits, ls, bias, ids, wts);
 }
 void expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h, int P, cudaStream_t st) {
-    k_expert_up<<<dim3(P, FE / 8), 256, 0, st>>>(slots, lat, ls, h);
+    k_expert_up<<<dim3(P, FE / UP_ROWS), 256, 0, st>>>(slots, lat, ls, h);
 }
 void expert_down(const uint8_t* const* slots, const float* h, float* y, int P, cudaStream_t st) {
-    k_expert_down<<<dim3(P, LAT / 8), 256, 0, st>>>(slots, h, y);
+    k_expert_down<<<dim3(P, LAT / DN_ROWS), 256, 0, st>>>(slots, h, y);
 }
 void moe_sum(const float* y, const float* wts, float* acc, int T, cudaStream_t st) {
     k_moe_sum<<<T, 256, 0, st>>>(y, wts, acc);
