@@ -13,6 +13,7 @@
 #include "gemm.cuh"
 #include "geo.hpp"
 #include "kern.cuh"
+#include "loader.hpp"
 #include "st.hpp"
 
 namespace m5 {
@@ -121,9 +122,9 @@ private:
     int pos_ = 0;
 
     // workspaces: a span (layer by layer), a mixer chunk, a decode-sized step
-    static constexpr int SCORE_Q = 64;  // index queries scored at a time
-    static constexpr int STAGE = 16;    // experts in flight from the checkpoint to the pool
-    static constexpr int PMAX = 8192;   // routed (token, expert) pairs one grouped matmul takes
+    static constexpr int SCORE_Q = 64;                  // index queries scored at a time
+    static constexpr int LOAD_THREADS = 8, STAGE = 64;  // expert loader: copying threads, pinned staging slots
+    static constexpr int PMAX = 8192;                   // routed (token, expert) pairs one grouped matmul takes
     float *R_, *rx_, *xn_, *u_, *u2_, *sh_, *rl_, *acc_, *accn_, *wts_, *y_;
     float* jit_ = nullptr;
     float *xm_, *um_, *proj_, *conv_, *og_, *ax_, *xq_, *qi_, *wi_, *ao_, *ff_, *scores_, *h_, *logits_;
@@ -144,9 +145,7 @@ private:
     uint64_t call_ = 0;
     std::list<int> lru_;  // slots, least recently used first
     std::vector<std::list<int>::iterator> lru_pos_;
-    uint8_t* stage_ = nullptr;  // pinned ring of experts on their way to the pool
-    std::vector<cudaEvent_t> stage_ev_;
-    int stage_next_ = 0;
+    std::unique_ptr<Loader> loader_;
     Stats stats_;
 };
 

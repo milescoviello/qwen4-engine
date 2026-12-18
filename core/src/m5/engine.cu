@@ -159,8 +159,7 @@ Engine::Engine(const Options& o) : o_(o) {
 Engine::~Engine() {
     if (st_) cudaStreamSynchronize(st_);
     while (!snaps_.empty()) drop_snap(snaps_.begin());
-    for (auto e : stage_ev_) cudaEventDestroy(e);
-    if (stage_) cudaFreeHost(stage_);
+    loader_.reset();
     for (void* p : {(void*)emb_h_, (void*)ids_h_, (void*)slots_h_, (void*)tok_h_, (void*)pair_h_, (void*)tiles_h_})
         if (p) cudaFreeHost(p);
     for (void* p : allocs_) cudaFree(p);
@@ -328,12 +327,7 @@ void Engine::alloc_state() {
     ck_cuda(cudaMallocHost(&tok_h_, S * K * 4), "pinned");
     ck_cuda(cudaMallocHost(&pair_h_, S * K * 4), "pinned");
     ck_cuda(cudaMallocHost(&tiles_h_, maxtiles * sizeof(GemmTile)), "pinned");
-    ck_cuda(cudaMallocHost(&stage_, STAGE * SLOT), "pinned");
-    stage_ev_.resize(STAGE);
-    for (auto& e : stage_ev_) {
-        ck_cuda(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
-        ck_cuda(cudaEventRecord(e, st_), "event");
-    }
+    loader_ = std::make_unique<Loader>(LOAD_THREADS, STAGE);
     size_t freeb = 0, total = 0;
     ck_cuda(cudaMemGetInfo(&freeb, &total), "cudaMemGetInfo");
     int64_t room = int64_t(freeb) - o_.vram_keep_mib * (1 << 20);

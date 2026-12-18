@@ -42,15 +42,8 @@ const uint8_t* Engine::slot(int moe_i, int e) {
         if (owner_[s] >= 0) slot_of_[owner_[s]] = -1;
         owner_[s] = key;
         slot_of_[key] = s;
-        int r = stage_next_++ % STAGE;
-        ck_cuda(cudaEventSynchronize(stage_ev_[r]), "stage");
-        uint8_t* dst = stage_ + uint64_t(r) * SLOT;
-        const uint64_t sz[4] = {W1B, S1B, W2B, S2B};
-        for (int i = 0; i < 4; ++i) std::memcpy(dst, moe_[moe_i].src[e][i], sz[i]), dst += sz[i];
-        ck_cuda(
-            cudaMemcpyAsync(pool_ + uint64_t(s) * SLOT, stage_ + uint64_t(r) * SLOT, SLOT, cudaMemcpyHostToDevice, st_),
-            "expert copy");
-        ck_cuda(cudaEventRecord(stage_ev_[r], st_), "event");
+        loader_->add({{moe_[moe_i].src[e][0], moe_[moe_i].src[e][1], moe_[moe_i].src[e][2], moe_[moe_i].src[e][3]},
+                      pool_ + uint64_t(s) * SLOT});
         ++stats_.expert_loads;
     }
     stamp_[s] = call_;
@@ -133,6 +126,7 @@ void Engine::moe_pairs(const Block& b, int T) {
     const int P = T * K;
     ++call_;
     for (int p = 0; p < P; ++p) slots_h_[p] = slot(b.moe_i, ids_h_[p]);
+    loader_->wait(st_);
     ck_cuda(cudaMemcpyAsync(slots_d_, slots_h_, P * sizeof(void*), cudaMemcpyHostToDevice, st_), "slots");
     expert_up(slots_d_, rl_ + NE, RX, h_, P, st_);
     expert_down(slots_d_, h_, y_, P, st_);
@@ -167,6 +161,7 @@ void Engine::moe_grouped(const Block& b, int T) {
             ++bt.ntiles;
         }
     }
+    loader_->wait(st_);
     ck_cuda(cudaMemcpyAsync(tok_d_, tok_h_, P * 4, cudaMemcpyHostToDevice, st_), "order");
     ck_cuda(cudaMemcpyAsync(pair_d_, pair_h_, P * 4, cudaMemcpyHostToDevice, st_), "order");
     ck_cuda(cudaMemcpyAsync(tiles_d_, tiles_h_, nt * sizeof(GemmTile), cudaMemcpyHostToDevice, st_), "tiles");
