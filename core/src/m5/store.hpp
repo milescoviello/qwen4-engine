@@ -128,6 +128,8 @@ private:
         int vslot;
     };
     std::vector<std::vector<Up>> waiting_;  // RAM slot -> uploads to queue once its read is done
+    std::vector<uint8_t> copying_;          // RAM slot -> filled by a copy down on the copy stream (an upload queued
+                                            // behind it waits for nothing)
     std::vector<cudaEvent_t> rev_;          // a RAM slot's last upload
     uint64_t step_ = 1;
     std::vector<double> heat_;  // in units of gain_ (a hit now adds gain_, which doubles every HALF_LIFE tokens)

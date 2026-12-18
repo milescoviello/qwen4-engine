@@ -1,10 +1,13 @@
 // m5test - the Mistral 5 kernels against a CPU reference on checkpoint weights: dense matvec (BF16, FP8), routed
-// experts (MXFP4); the 12.5-bit BF16 format against BF16 itself, bit for bit.
+// experts (MXFP4); the 12.5-bit BF16 format against BF16 itself, bit for bit; the expert store's copies against the
+// checkpoint, byte for byte.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -16,6 +19,7 @@
 #include "m5/geo.hpp"
 #include "m5/kern.cuh"
 #include "m5/st.hpp"
+#include "m5/store.hpp"
 
 using namespace m5;
 using namespace m5::geo;
@@ -457,6 +461,95 @@ static void test_expert(const Checkpoint& c, int layer, int e) {
     cudaFree(ds), cudaFree(dp), cudaFree(dx), cudaFree(dh), cudaFree(dy);
 }
 
+// a layer's experts: where they are in the checkpoint (appended to src) and the bytes of those at step multiples
+static std::vector<std::vector<uint8_t>> store_layer(const Checkpoint& c, int layer, int step,
+                                                     std::vector<std::array<Part, 4>>& src) {
+    std::vector<std::vector<uint8_t>> want;
+    for (int e = 0; e < NE; ++e) {
+        std::string pre = "layers." + std::to_string(layer) + ".experts." + std::to_string(e);
+        const Tensor* t[4] = {&c.get(pre + ".w1.weight", DType::U8, {FE, LAT / 2}),
+                              &c.get(pre + ".w1.weight_scale", DType::U8, {FE, LAT / 32}),
+                              &c.get(pre + ".w2.weight", DType::U8, {LAT, FE / 2}),
+                              &c.get(pre + ".w2.weight_scale", DType::U8, {LAT, FE / 32})};
+        src.push_back({Part{t[0]->dfd, t[0]->off, t[0]->bytes}, Part{t[1]->dfd, t[1]->off, t[1]->bytes},
+                       Part{t[2]->dfd, t[2]->off, t[2]->bytes}, Part{t[3]->dfd, t[3]->off, t[3]->bytes}});
+        if (e % step) continue;
+        want.emplace_back();
+        for (auto* x : t) want.back().insert(want.back().end(), x->data, x->data + x->bytes);
+    }
+    return want;
+}
+
+// the expert store, RAM for one layer's experts: a layer's experts read from the checkpoint and uploaded are the
+// checkpoint's bytes; pushed out of VRAM after RAM dropped them (copied down) and wanted back at once, they come back
+// whole (a regression: their uploads waited for a read that never came, and the store hung)
+static void test_store(const Checkpoint& c) {
+    const int R = 16, STEP = 32;
+    std::vector<std::array<Part, 4>> src;
+    auto a = store_layer(c, 5, STEP, src), b = store_layer(c, 41, STEP, src);
+    if (perturb) a[3][SLOT / 2] ^= 1;
+    uint8_t* pool;
+    cudaMalloc(&pool, uint64_t(R) * SLOT);
+    cudaStream_t s;
+    cudaStreamCreate(&s);
+    std::vector<uint32_t> uses(2 * NE, 0);
+    auto in_vram = [&](Store& st, int key, const std::vector<uint8_t>& want) {
+        const uint8_t* d = st.vram(key);
+        if (!d) throw std::runtime_error("expert store: a promoted expert is not in VRAM");
+        std::vector<uint8_t> got(SLOT);
+        cudaMemcpy(got.data(), d, SLOT, cudaMemcpyDeviceToHost);
+        return got != want;
+    };
+    auto settle = [&](Store& st) {
+        auto done = std::async(std::launch::async, [&] {
+            st.wait(s);
+            cudaStreamSynchronize(s);
+        });
+        if (done.wait_for(std::chrono::seconds(30)) == std::future_status::timeout) {
+            std::printf("store: uploads still not done after 30 s FAIL\n");
+            std::fflush(stdout);
+            std::_Exit(1);
+        }
+        done.get();
+    };
+    uint64_t ram_differ = 0, vram_differ = 0, back_differ = 0;
+    {
+        Store st(2 * NE, std::move(src), pool, R, 0, uint64_t(NE) * (SLOT + 4 * 4096), 4096, 8, uses.data());
+        st.begin_step();
+        for (int i = 0; i < R; ++i) st.prefetch_ram(i * STEP);
+        for (int i = 0; i < R; ++i) ram_differ += std::memcmp(st.ram(i * STEP), a[i].data(), SLOT) != 0;
+        for (int i = 0; i < R; ++i) st.promote(i * STEP);
+        settle(st);
+        for (int i = 0; i < R; ++i) vram_differ += in_vram(st, i * STEP, a[i]);
+        // the second layer through RAM pushes out the first's copies (what VRAM holds goes first)
+        st.begin_step();
+        for (int e = 0; e < NE; ++e) st.prefetch_ram(NE + e);
+        for (int e = 0; e < NE; e += STEP) ram_differ += std::memcmp(st.ram(NE + e), b[e / STEP].data(), SLOT) != 0;
+        for (int e = 0; e < NE; ++e) st.ram(NE + e);
+        // hotter experts of the second layer take the VRAM slots, the first layer's copied down to RAM; then the
+        // first layer's, hotter still, want them back before those copies are done
+        st.begin_step();
+        for (int i = 0; i < R; ++i) {
+            for (int h = 0; h < 3; ++h) st.hit(NE + i * STEP);
+            st.promote(NE + i * STEP);
+        }
+        st.begin_step();
+        for (int i = 0; i < R; ++i) {
+            for (int h = 0; h < 5; ++h) st.hit(i * STEP);
+            st.promote(i * STEP);
+        }
+        settle(st);
+        for (int i = 0; i < R; ++i) back_differ += in_vram(st, i * STEP, a[i]);
+        std::printf("store: %llu experts copied down from VRAM\n", (unsigned long long)st.stats().demotions);
+        if (st.stats().demotions == 0) ++fails;
+    }
+    report_exact("store RAM copies", ram_differ);
+    report_exact("store VRAM copies", vram_differ);
+    report_exact("store VRAM copies wanted back", back_differ);
+    cudaStreamDestroy(s);
+    cudaFree(pool);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: m5test CHECKPOINT_DIR\n");
@@ -481,6 +574,7 @@ int main(int argc, char** argv) {
         test_c12(c, "layers.0.attention.wo.weight", E, GO, true);
         test_c12(c, "layers.5.routed_expert_down_proj.weight", LAT, E, false);
         test_c12(c, "output.weight", V, E, false);
+        test_store(c);
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "m5test: %s\n", ex.what());
         return 1;
