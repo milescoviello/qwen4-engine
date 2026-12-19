@@ -75,7 +75,7 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   serves when built with `Q4_LIB_DIR` there and `Q4_MODEL` set to the checkpoint directory (one session, parked to a
   file and back like the Qwen engine's, `park.cpp` and `m5park`; a prompt fed a forward span a call, `q4_prompt_chunk`).
   Its attention caches grow with the conversation, 65,536 positions at a time, into address ranges reserved for the
-  whole window (`vmem.hpp`), the VRAM taken from the resident experts and given back after five idle minutes (`m5kv`).
+  whole window (`vmem.hpp`), the VRAM taken from the resident experts and given back after five idle minutes (`m5kv`); a prompt span's workspaces (`M5_SPAN` tokens, 8192) are mapped the same way only while a prompt reads.
   Its routed experts live in three tiers (`store.hpp`): VRAM, pinned RAM (as much as leaves `M5_RAM_KEEP_MIB`
   available, 4096 by default: given back within a second when the system needs it, taken back while idle) and the
   checkpoint (16 reader threads; a decoding step's reads in four parallel pieces); a decoding step's experts that are not in VRAM run on the CPU

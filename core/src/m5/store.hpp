@@ -82,6 +82,12 @@ public:
     /// holds them; the copy stream must be done before that memory is taken); more: empty slots come back. Between
     /// steps, after wait()
     void set_resident(int n);
+    /// the experts in resident slots [from, to), remembered before those slots are given up (set_resident), so that
+    /// reinstate() puts the same experts back
+    void hold(int from, int to);
+    /// the remembered experts back into their slots, those in use again (uploaded from RAM, read first if RAM gave them
+    /// up); the rest stay remembered until their slots are. Between steps
+    void reinstate();
     int ram_slots() const { return live_.load(std::memory_order_relaxed); }
     const StoreStats& stats() const { return stats_; }
 
@@ -127,6 +133,7 @@ private:
     uint8_t* vram_;
     int nres_, nbank_, nram_, per_chunk_ = 0, bank_next_ = 0;  // nram_: RAM slots there is room for
     int live_res_ = 0;                                         // resident slots in use (nres_: the pool's)
+    std::vector<std::pair<int, int>> held_;                    // (slot, expert) given up for a prompt (hold)
     std::vector<uint8_t*> chunks_;                             // a GiB of RAM slots each, nullptr when given back
     std::atomic<int> live_{0};                                 // RAM slots in pinned chunks
     std::vector<int> vram_of_, ram_of_;

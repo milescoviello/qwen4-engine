@@ -379,17 +379,27 @@ void Engine::alloc_state() {
         mtp_cache_ = cache();
     }
     const uint64_t S = o_.span, M = o_.mix, TD = o_.chunk;
-    R_ = f(S * WR * E);
-    rx_ = f(S * E);
-    xn_ = f(S * E);
-    u_ = f(S * E);
-    u2_ = f(S * E);
-    sh_ = f(S * SH);
-    rl_ = f(S * RX);
-    acc_ = f(S * LAT);
-    accn_ = f(S * LAT);
+    // the workspaces a span's rows fill: reserved for the whole span, mapped for the decode-sized rows (span_fit maps
+    // a prompt span's)
+    auto ws = [&](uint64_t per, uint64_t floor = 0) {
+        span_mem_.push_back({std::make_unique<Vmem>(std::max(S * per, floor)), per, floor});
+        SpanWs& w = span_mem_.back();
+        if (!w.m->resize(std::max(TD * per, floor))) throw std::runtime_error("no VRAM for the span workspaces");
+        return w.m->ptr();
+    };
+    auto fs = [&](uint64_t n) { return reinterpret_cast<float*>(ws(n * 4)); };
+    span_rows_ = int(TD);
+    R_ = fs(WR * E);
+    rx_ = fs(E);
+    xn_ = fs(E);
+    u_ = fs(E);
+    u2_ = fs(E);
+    sh_ = fs(SH);
+    rl_ = fs(RX);
+    acc_ = fs(LAT);
+    accn_ = fs(LAT);
     wts_ = f(S * K);
-    y_ = f(S * K * LAT);
+    y_ = fs(K * LAT);
     xm_ = f(M * E);
     um_ = f(M * E);
     proj_ = f(M * GPROJ);
@@ -418,11 +428,11 @@ void Engine::alloc_state() {
     next_ = static_cast<int*>(dalloc(4));
     pos_d_ = static_cast<int*>(dalloc(8));
     ck_cuda(cudaMallocHost(&pos_h_, 4), "pinned");
-    xb_ = static_cast<uint16_t*>(dalloc(std::max(S * SH, M * FD) * 4));
+    xb_ = reinterpret_cast<uint16_t*>(ws(SH * 4, M * FD * 4));
     if (wide_bytes_) wide_ = static_cast<uint16_t*>(dalloc(wide_bytes_));
-    latb_ = static_cast<uint16_t*>(dalloc(S * LAT * 4));
+    latb_ = reinterpret_cast<uint16_t*>(ws(LAT * 4));
     hb_ = static_cast<uint16_t*>(dalloc(uint64_t(PMAX) * FE * 4));
-    emb_d_ = static_cast<uint16_t*>(dalloc(S * E * 2));
+    emb_d_ = reinterpret_cast<uint16_t*>(ws(E * 2));
     slots_d_ = static_cast<const uint8_t**>(dalloc(TD * K * sizeof(void*)));
     tok_d_ = static_cast<int*>(dalloc(S * K * 4));
     pair_d_ = static_cast<int*>(dalloc(S * K * 4));
@@ -567,6 +577,45 @@ uint64_t Engine::kv_bytes(int cap) const {
 
 // the caches mapped for `need` positions (whole o_.kv_step blocks, at least one): growing takes the room from the
 // resident expert slots, shrinking gives it back; the decoding graphs are captured again for the new size
+void Engine::span_fit(int rows) {
+    rows = std::max(rows, o_.chunk);
+    if (rows == span_rows_) return;
+    store_->wait(st_);
+    ck_cuda(cudaStreamSynchronize(st_), "span workspaces");
+    const uint64_t g = Vmem::granule();
+    auto pool_bytes = [&](int r) { return (uint64_t(NE + r) * SLOT + g - 1) / g * g; };
+    auto bytes = [&](int r) {
+        uint64_t b = 0;
+        for (const SpanWs& w : span_mem_) b += (std::max(uint64_t(r) * w.per, w.floor) + g - 1) / g * g;
+        return b;
+    };
+    auto map = [&](int r) {
+        bool ok = true;
+        for (SpanWs& w : span_mem_) ok = w.m->resize(std::max(uint64_t(r) * w.per, w.floor)) && ok;
+        return ok;
+    };
+    int res = store_->resident_slots();
+    if (rows > span_rows_) {
+        if (span_res_ < 0) span_res_ = res;
+        const uint64_t more = bytes(rows) - bytes(span_rows_);
+        while (res >= NE && pool_bytes(store_->resident_slots()) - pool_bytes(res) < more) --res;
+        for (;;) {
+            if (res < NE) throw std::runtime_error("no VRAM for a span of " + std::to_string(rows) + " tokens");
+            store_->hold(res, store_->resident_slots());  // the experts it takes, put back when it ends
+            store_->set_resident(res);
+            pool_mem_->resize(pool_bytes(res));
+            if (map(rows)) break;
+            res -= 64;  // the device had less to give than the granules freed
+        }
+    } else {
+        map(rows);
+        if (span_res_ > res && pool_mem_->resize(pool_bytes(span_res_))) store_->set_resident(span_res_);
+        span_res_ = -1;
+        store_->reinstate();
+    }
+    span_rows_ = rows;
+}
+
 void Engine::kv_fit(int need) {
     const int cap = std::min(o_.ctx, std::max(o_.kv_step, (need + o_.kv_step - 1) / o_.kv_step * o_.kv_step));
     if (cap == kv_cap_) return;
