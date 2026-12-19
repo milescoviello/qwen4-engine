@@ -473,11 +473,101 @@ void quant8(const float* x, int xs, int8_t* y, float* s, int cols, int T, cudaSt
     k_quant8<<<(n + 7) / 8, 256, 0, st>>>(x, xs, y, s, cols, T);
 }
 
-void gemm8(const GemmW& w, const int8_t* X, const float* XS, int T, float* Y, int ys, cudaStream_t st) {
+// ---- the pipelined int8 matmul (Q8 weights): 128 rows x 128 tokens a block, 3 stages of 32 columns in flight ----
+constexpr int P_BN = 128, P_ST = 3, P_TILE = BM * LDB, P_STAGE = 2 * P_TILE + 2 * BM * 4;
+
+__device__ __forceinline__ void cp16z(void* dst, const void* src, bool ok) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem(dst)), "l"(src), "r"(ok ? 16 : 0));
+}
+__device__ __forceinline__ void cp4z(void* dst, const void* src, bool ok) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(smem(dst)), "l"(src), "r"(ok ? 4 : 0));
+}
+
+// 8 warps, 2 along the rows (64 each) by 4 along the tokens (32 each); a stage's loads: a 16-byte piece of a weight row
+// and of a token row a thread, then one scale a thread (threads 0..127 the rows', 128..255 the tokens'), zeros past the
+// matrix; each 32-block's sums scaled as the one-stage kernel's (the same results). The token blocks run along x, so
+// the blocks running together share a weight tile (read once) and the activations stay in L2.
+__global__ void __launch_bounds__(256) k_gemm8p(GemmW w, const int8_t* __restrict__ X, const float* __restrict__ XS,
+                                                int T, float* __restrict__ Y, int ys) {
+    extern __shared__ __align__(16) uint8_t sm[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wr = warp & 1, wt = warp >> 1;
+    const int tok0 = blockIdx.x * P_BN, row0 = blockIdx.y * BM, nkb = w.cols / BK;
+    const int lr = tid >> 1, lk = (tid & 1) * 16, sr = tid & 127;
+    const bool rok = row0 + lr < w.rows, tok = tok0 + lr < T, srow = tid < 128;
+    const bool sok = srow ? row0 + sr < w.rows : tok0 + sr < T;
+    const int8_t* wsrc = static_cast<const int8_t*>(w.w) + size_t(rok ? row0 + lr : 0) * w.cols + lk;
+    const int8_t* xsrc = X + size_t(tok ? tok0 + lr : 0) * w.cols + lk;
+    const float* ssrc = srow ? w.f + size_t(sok ? row0 + sr : 0) * nkb : XS + size_t(sok ? tok0 + sr : 0) * nkb;
+    auto load = [&](int kb) {
+        uint8_t* d = sm + (kb % P_ST) * P_STAGE;
+        cp16z(d + lr * LDB + lk, wsrc + size_t(kb) * BK, rok);
+        cp16z(d + P_TILE + lr * LDB + lk, xsrc + size_t(kb) * BK, tok);
+        cp4z(d + 2 * P_TILE + (srow ? 0 : BM * 4) + sr * 4, ssrc + kb, sok);
+    };
+    float acc[4][4][4] = {};
+#pragma unroll
+    for (int s = 0; s < P_ST - 1; ++s) {
+        if (s < nkb) load(s);
+        asm volatile("cp.async.commit_group;");
+    }
+    for (int kb = 0; kb < nkb; ++kb) {
+        asm volatile("cp.async.wait_group %0;" ::"n"(P_ST - 2));
+        __syncthreads();
+        if (kb + P_ST - 1 < nkb) load(kb + P_ST - 1);
+        asm volatile("cp.async.commit_group;");
+        const uint8_t* sW = sm + (kb % P_ST) * P_STAGE;
+        const uint8_t* sX = sW + P_TILE;
+        const float* sWS = reinterpret_cast<const float*>(sW + 2 * P_TILE);
+        const float* sXS = sWS + BM;
+        uint32_t a[4][4], b[4][2];
+        float ws[4][2], xs[4][2];
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            ldsm4(a[mi], &sW[(wr * 64 + mi * 16 + (lane & 15)) * LDB + (lane >> 4) * 16]);
+            ws[mi][0] = sWS[wr * 64 + mi * 16 + (lane >> 2)], ws[mi][1] = sWS[wr * 64 + mi * 16 + (lane >> 2) + 8];
+        }
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            ldsm2(b[ni], &sX[(wt * 32 + ni * 8 + (lane & 7)) * LDB + ((lane >> 3) & 1) * 16]);
+            xs[ni][0] = sXS[wt * 32 + ni * 8 + (lane & 3) * 2], xs[ni][1] = sXS[wt * 32 + ni * 8 + (lane & 3) * 2 + 1];
+        }
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                int c[4] = {kMagicBits8, kMagicBits8, kMagicBits8, kMagicBits8};
+                mma_i8<false>(c, a[mi], b[ni]);
+#pragma unroll
+                for (int e = 0; e < 4; ++e)
+                    acc[mi][ni][e] =
+                        fmaf((__int_as_float(c[e]) - kMagic8) * ws[mi][e >> 1], xs[ni][e & 1], acc[mi][ni][e]);
+            }
+    }
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int r = row0 + wr * 64 + mi * 16 + (lane >> 2) + (e >> 1) * 8;
+                const int t = tok0 + wt * 32 + ni * 8 + (lane & 3) * 2 + (e & 1);
+                if (r < w.rows && t < T) Y[size_t(t) * ys + r] = acc[mi][ni][e];
+            }
+}
+
+void gemm8_simple(const GemmW& w, const int8_t* X, const float* XS, int T, float* Y, int ys, cudaStream_t st) {
     if (w.fmt != WFmt::Q8 || w.cols % BK != 0)
         throw std::runtime_error("gemm8: int8 weights, columns a multiple of 32");
     launch8<WFmt::Q8, Epi::F32, false>(w, reinterpret_cast<const uint8_t*>(X), XS, w.cols, T, nullptr, nullptr, nullptr,
                                        0, 0, Y, ys, nullptr, st);
+}
+
+void gemm8(const GemmW& w, const int8_t* X, const float* XS, int T, float* Y, int ys, cudaStream_t st) {
+    if (w.fmt != WFmt::Q8 || w.cols % BK != 0)
+        throw std::runtime_error("gemm8: int8 weights, columns a multiple of 32");
+    k_gemm8p<<<dim3((T + P_BN - 1) / P_BN, (w.rows + BM - 1) / BM), 256, P_ST * P_STAGE, st>>>(w, X, XS, T, Y, ys);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("gemm8: ") + cudaGetErrorString(e));
 }
 
 void gemm8_experts_up(const int8_t* lat, const float* lats, const int* token_of, const GemmTile* tiles, int ntiles,
