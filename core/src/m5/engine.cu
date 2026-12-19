@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 #include "c12.cuh"
@@ -145,7 +146,10 @@ Mat Engine::upload_bf16(const std::vector<const Tensor*>& parts, int cols) {
 }
 
 Mat Engine::upload_q8(const std::vector<const Tensor*>& parts, int cols, int bit) {
-    if (!(o_.q8 & bit)) return upload_bf16(parts, cols);
+    return o_.q8 & bit ? to_int8(parts, cols) : upload_bf16(parts, cols);
+}
+
+Mat Engine::to_int8(const std::vector<const Tensor*>& parts, int cols) {
     Mat m;
     m.fmt = Fmt::Q8;
     m.cols = cols;
@@ -296,10 +300,22 @@ void Engine::load() {
         }
         if (b.mixer == Mixer::Gdp) {
             GdpW g;
-            g.proj =
-                upload_q8({bf(L(k, "attention.wq.weight"), {GQ, E}), bf(L(k, "attention.wk.weight"), {GKD, E}),
-                           bf(L(k, "attention.wv.weight"), {GVD, E}), bf(L(k, "attention.wo_gate.weight"), {GO, E})},
-                          E, 1);
+            // q k v gate, each int8 with bit 1 or its own bit; adjacent parts of one format share a matrix
+            const std::tuple<const char*, int, int> parts[] = {{"attention.wq.weight", GQ, 8},
+                                                               {"attention.wk.weight", GKD, 16},
+                                                               {"attention.wv.weight", GVD, 32},
+                                                               {"attention.wo_gate.weight", GO, 64}};
+            auto int8 = [&](int bit) { return (o_.q8 & (1 | bit)) != 0; };
+            for (int p = 0, row = 0; p < 4;) {
+                const bool q = int8(std::get<2>(parts[p]));
+                const int first = row;
+                std::vector<const Tensor*> run;
+                for (; p < 4 && int8(std::get<2>(parts[p])) == q; ++p) {
+                    run.push_back(bf(L(k, std::get<0>(parts[p])), {std::get<1>(parts[p]), E}));
+                    row += std::get<1>(parts[p]);
+                }
+                g.proj.push_back({q ? to_int8(run, E) : upload_bf16(run, E), first});
+            }
             g.pbd = upload_bf16(
                 {bf(L(k, "attention.w_beta.weight"), {GH * NHH, E}), bf(L(k, "attention.w_decay.weight"), {GH, E})}, E);
             g.wo = upload_q8({bf(L(k, "attention.wo.weight"), {E, GO})}, GO, 2);

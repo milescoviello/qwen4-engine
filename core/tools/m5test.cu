@@ -352,12 +352,40 @@ static void test_q8(const Checkpoint& c, const std::string& name, int rows, int 
     const uint16_t* W = reinterpret_cast<const uint16_t*>(c.get(name, DType::BF16, {rows, cols}).data);
     std::vector<int8_t> q(size_t(rows) * cols);
     std::vector<float> sc(size_t(rows) * cols / 32);
+    // the scale search as k_to_q8 does it, its sums in the same xor-butterfly order; no group's squared error above
+    // the plain max / 127 scale's
+    size_t worse = 0;
     for (size_t b = 0; b < sc.size(); ++b) {
-        float m = 0.f;
-        for (int i = 0; i < 32; ++i) m = std::max(m, std::fabs(bf(W[b * 32 + i])));
-        sc[b] = m / 127.f;
-        for (int i = 0; i < 32; ++i) q[b * 32 + i] = int8_t(sc[b] > 0 ? std::nearbyint(bf(W[b * 32 + i]) / sc[b]) : 0);
+        float v[32], m = 0.f;
+        for (int i = 0; i < 32; ++i) v[i] = bf(W[b * 32 + i]), m = std::max(m, std::fabs(v[i]));
+        auto code = [](float x, float s) { return std::fmin(std::fmax(std::nearbyint(x / s), -127.f), 127.f); };
+        auto sse = [&](float s) {
+            float e[32];
+            for (int i = 0; i < 32; ++i) {
+                volatile float p = code(v[i], s) * s;
+                volatile float d = v[i] - p;
+                volatile float sq = d * d;
+                e[i] = sq;
+            }
+            for (int o = 16; o; o >>= 1) {
+                float n[32];
+                for (int i = 0; i < 32; ++i) n[i] = e[i] + e[i ^ o];
+                std::copy(n, n + 32, e);
+            }
+            return e[0];
+        };
+        float best = m / 127.f, err = INFINITY;
+        for (int k = 0; m > 0.f && k <= Q8_STEPS; ++k) {
+            volatile float pk = 0.01f * float(k);
+            volatile float f = 1.f - pk;
+            const float s = (m / 127.f) * f, e = sse(s);
+            if (e < err) err = e, best = s;
+        }
+        worse += m > 0.f && err > sse(m / 127.f);
+        sc[b] = best;
+        for (int i = 0; i < 32; ++i) q[b * 32 + i] = int8_t(m > 0.f ? code(v[i], best) : 0.f);
     }
+    report((name + " q8 scale search no worse than max / 127").c_str(), double(worse), 0.5);
     for (int T : {3, 50}) {
         std::vector<float> x(size_t(T) * cols);
         std::vector<uint16_t> xb(2 * x.size(), 0);
