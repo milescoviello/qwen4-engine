@@ -88,6 +88,9 @@ public:
     /// (their experts leave VRAM, copied down to RAM unless it holds them). Between steps, after wait()
     void lend(bool on);
     bool lent() const { return lent_; }
+    /// resident slots below n are stable (no prompt takes them back): RAM drops their experts' copies first, keeping
+    /// room for experts that are not in VRAM (all the pool's slots until set)
+    void set_stable(int n) { stable_ = n; }
     /// resident VRAM slots in use, the lent bank's included
     int vram_slots() const { return live_res_ + (lent_ ? nbank_ : 0); }
     int ram_slots() const { return live_.load(std::memory_order_relaxed); }
@@ -121,8 +124,9 @@ private:
     uint8_t* ram_ptr(int r) const { return ram_base(r) + src_[rlru_.owner[r]][0].off % kPage; }
     static constexpr uint64_t kPage = 4096;
     int alloc_ram(int key);
-    bool add_chunk(int c);                     // pins RAM chunk c and frees its slots; false when it cannot be pinned
-    bool drop_chunk(int c);                    // gives chunk c back; false when a read or upload still uses it
+    int copy_victim();       // a RAM slot holding a copy of an expert in a stable resident slot, else -1 (under mu_)
+    bool add_chunk(int c);   // pins RAM chunk c and frees its slots; false when it cannot be pinned
+    bool drop_chunk(int c);  // gives chunk c back; false when a read or upload still uses it
     int ram_slot(int key, bool cold = false);  // the expert's RAM slot, its read started if it is new there
     void demote(int key, int s);
     static void CUDART_CB demoted(void* p);
@@ -140,6 +144,9 @@ private:
     int nres_, nbank_, nram_, per_chunk_ = 0, bank_next_ = 0;  // nram_: RAM slots there is room for
     int live_res_ = 0;                                         // resident slots in use (nres_: the pool's)
     bool lent_ = false;                                        // the bank's slots serve as resident slots
+    int stable_ = 1 << 30;                                     // resident slots below it are stable (set_stable)
+    int scan_ = 0;                                             // where the last search for a copy to drop stopped
+    bool dry_ = false;                                         // that search found none (until a promotion)
     std::vector<uint8_t*> chunks_;                             // a GiB of RAM slots each, nullptr when given back
     std::atomic<int> live_{0};                                 // RAM slots in pinned chunks
     std::vector<int> vram_of_, ram_of_;
