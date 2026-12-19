@@ -322,6 +322,7 @@ void Engine::forward(const int32_t* tokens, int T) {
     embed(emb_d_, T, R_, st_);
     if (jit_) add(R_, E, jit_, 0, E, T * WR, st_);
     for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+        live_tick();
         const Block& b = blocks_[bi];
         const BlockW& w = bw_[bi];
         if (b.mixer != Mixer::None) {
@@ -506,6 +507,7 @@ void Engine::watch() {
         if (!run.owns_lock()) continue;
         try {
             store_->keep_ram(o_.ram_keep_mib, now_s() - idle_since_ > 2.0);
+            live_tick();
             if (now_s() - idle_since_ > o_.kv_idle_s) {
                 int need = pos_;  // the checkpoints' positions too: a restore may go back to any of them
                 for (const auto& s : snaps_) need = std::max(need, s.second.pos);
@@ -520,9 +522,14 @@ void Engine::watch() {
 int Engine::feed(const int32_t* tokens, int n, float* logits) {
     std::lock_guard<std::mutex> run(run_mu_);
     struct Idle {
-        double& since;
-        ~Idle() { since = now_s(); }
-    } idle{idle_since_};
+        Engine& e;
+        ~Idle() {
+            e.idle_since_ = now_s();
+            e.live_busy_ = false;
+            e.live_left_ = 0;
+        }
+    } idle{*this};
+    live_busy_ = true;
     if (n <= 0) throw std::runtime_error("feed: no tokens");
     // the system's RAM floor holds whatever else grows: pinned expert RAM given back when it does not (between calls
     // the watcher does it)
@@ -541,18 +548,51 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
     if (o_.graphs && (n == 1 || (n == verifying_ && n <= VMAX))) {
         decode_tokens(tokens, n);
         pos_ += n;
+        if (!verifying_) live_gen_ += n, live_since_ += n;  // a verification's tokens count once accepted
     } else {
+        live_since_ = 0;
         for (int i = 0; i < n; i += o_.span) {
             int T = n - i < o_.span ? n - i : o_.span;
+            live_left_ = n - i;
             forward(tokens + i, T);
             pos_ += T;
         }
+        live_read_ += n;
     }
+    live_tick();
     int next = 0;
     ck_cuda(cudaMemcpyAsync(&next, next_, 4, cudaMemcpyDeviceToHost, st_), "next");
     if (logits) ck_cuda(cudaMemcpyAsync(logits, logits_, uint64_t(V) * 4, cudaMemcpyDeviceToHost, st_), "logits");
     ck_cuda(cudaStreamSynchronize(st_), "feed");
     return next;
+}
+
+// the console's live document (live.hpp): what runs, the tokens read and decoded, where the experts are and how
+// often each is routed to; written at most twice a second
+void Engine::live_tick() {
+    const double now = now_s();
+    if (!live_ || !live_->due(now)) return;
+    LiveState s;
+    std::string dir = o_.dir;
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    s.model = dir.substr(dir.find_last_of('/') + 1);  // the checkpoint's folder
+    s.max_ctx = o_.ctx;
+    s.pos = pos_;
+    s.reading = live_left_;
+    s.busy = live_busy_ || now - idle_since_ < 2.0;
+    s.uptime_s = now - live_t0_;
+    s.read = live_read_;
+    s.generated = live_gen_;
+    s.since_prompt = live_since_;
+    s.uses = uses_;
+    s.tiers.resize(uses_.size());
+    store_->tiers(s.tiers.data(), int(s.tiers.size()));
+    s.expert_bytes = SLOT;
+    const StoreStats& st = store_->stats();
+    s.lookups[0] = st.vram_hits;
+    s.lookups[1] = st.ram_hits + st.bank_ram;
+    s.lookups[2] = st.disk_reads;
+    live_->write(s, now);
 }
 
 }  // namespace m5

@@ -459,9 +459,16 @@ async fn run(app: Arc<App>, cmd: String, what: String, model: String) {
 
 /// POST v1/chat/completions (the console's chat and Bench): passed to the engine that answers, its reply streamed back
 pub async fn chat(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Response {
-    let Some((addr, _)) = app.engine_at().await else {
+    let Some((addr, st)) = app.engine_at().await else {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "no model is running: load one first");
     };
+    if addr == "live" {
+        let msg = format!(
+            "{} runs without a server: no chat until it ends",
+            st["model"].as_str().unwrap_or("a program")
+        );
+        return fail(StatusCode::SERVICE_UNAVAILABLE, &msg);
+    }
     match forward(&addr, "/v1/chat/completions", &body).await {
         Ok(r) => r,
         Err(e) => fail(StatusCode::BAD_GATEWAY, &format!("the engine at {addr}: {e}")),
