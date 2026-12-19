@@ -169,8 +169,11 @@ impl Follow {
 }
 
 impl Drop for Follow {
+    // the last one gone: sampling stops, so the next page waits for a fresh frame rather than an old one
     fn drop(&mut self) {
-        self.0.live.followers.fetch_sub(1, Ordering::Relaxed);
+        if self.0.live.followers.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.0.live.frame.send_replace(Arc::new(String::new()));
+        }
     }
 }
 
