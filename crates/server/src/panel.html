@@ -354,7 +354,7 @@ async function poll() {
   kv("best", [["Decode", tot.best_decode ? tot.best_decode.toFixed(1) + " tok/s" : "-"],
     ["Prompt reading", tot.best_read ? sep(tot.best_read) + " tok/s" : "-"]]);
   kv("totals", [["Requests served", sep(tot.requests)], ["Tokens written", sep(tot.output)],
-    ["Prompt tokens", sep(tot.input)], ["Reused from cache", sep(tot.cached)], ["Time reading", dur(tot.prefill_s)],
+    ["Prompt tokens", sep(tot.input)], ["Reused from cache", sep(tot.cached)], ["Time reading", dur(tot.prefill_s)], ["Time waiting for a session", dur(tot.waited_s || 0)],
     ["Time generating", dur(tot.decode_s)], ["Average decode", (tot.output / Math.max(tot.decode_s, 1e-3)).toFixed(1) + " tok/s"],
     ["Average read", sep((tot.input - tot.cached) / Math.max(tot.prefill_s, 1e-3)) + " tok/s"], ["Uptime", dur(st.uptime_s)],
     ["Read again (cached before)", sep(tot.read_again || 0) + " tok, " + dur(tot.read_again_s || 0)],

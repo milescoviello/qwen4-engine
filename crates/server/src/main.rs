@@ -257,6 +257,7 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
         client: body["metadata"]["user_id"].as_str().map(str::to_string),
         images,
         tx,
+        at: Instant::now(),
     };
     if a.jobs.lock().unwrap().send(sched::Work::Job(job)).is_err() {
         return error(
@@ -307,6 +308,7 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
         let mut looped = false;
         let mut again = 0usize;
         let mut evicted = 0usize;
+        let mut waited = 0f64;
         let mut lookups = None;
         let (mut generated, mut calls) = (Vec::new(), Vec::new()); // the reply's tokens and tool call ids
                                                                    // an event: named (the Messages API's) or data alone (chat completions')
@@ -332,8 +334,9 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
                     session: sl,
                     again: g,
                     evicted: ev,
+                    waited: w,
                 } => {
-                    (input, cached, session, again, evicted) = (i, c, sl, g, ev);
+                    (input, cached, session, again, evicted, waited) = (i, c, sl, g, ev, w);
                     let first = match kind {
                         Api::Messages => (
                             "message_start",
@@ -396,7 +399,11 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
             }
         }
         let first = t_first.unwrap_or_else(Instant::now);
-        let (prefill_s, decode_s) = ((first - t_start).as_secs_f64(), first.elapsed().as_secs_f64());
+        // the prompt's time is its reading, not the wait for a session other conversations had
+        let (prefill_s, decode_s) = (
+            ((first - t_start).as_secs_f64() - waited).max(0.0),
+            first.elapsed().as_secs_f64(),
+        );
         let (usage, timings) = (
             openai::usage(input, cached, output),
             openai::timings(input, cached, output, prefill_s, decode_s),
@@ -432,7 +439,12 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
         let stop = reason.clone().unwrap_or_else(|e| format!("error: {e}"));
         let line = format!(
             "q4serve: request: {input} prompt tokens ({cached} cached) in {prefill_s:.2} s, \
-             {output} out in {decode_s:.2} s ({rounds} rounds), {stop}, session {session}{}{}{}",
+             {output} out in {decode_s:.2} s ({rounds} rounds), {stop}, session {session}{}{}{}{}",
+            if waited >= 0.05 {
+                format!(" after {waited:.2} s waiting for it")
+            } else {
+                String::new()
+            },
             if looped { ", reasoning loop closed" } else { "" },
             if again > 0 {
                 format!(", {again} read again")
@@ -458,6 +470,7 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
             rounds,
             prefill_s,
             decode_s,
+            waited,
             stop,
             looped,
             again,
