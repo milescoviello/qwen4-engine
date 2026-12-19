@@ -189,7 +189,7 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
         Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &e),
     };
-    if a.tok.family == Family::Mistral5 {
+    if matches!(a.tok.family, Family::Mistral5 | Family::Muse) {
         a.replies.lock().unwrap().apply(&mut req.messages);
     }
     let prompt = match prompt_of(&a, &req) {
@@ -326,7 +326,7 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
                 out::Ev::Tool(id, ..) => Some(id.clone()),
                 _ => None,
             }));
-            if matches!(done, Ok(sched::Stop::End)) && app.tok.family == Family::Mistral5 {
+            if matches!(done, Ok(sched::Stop::End)) && matches!(app.tok.family, Family::Mistral5 | Family::Muse) {
                 app.replies.lock().unwrap().add(&calls, std::mem::take(&mut generated));
             }
             for ev in evs {

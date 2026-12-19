@@ -50,7 +50,8 @@ pub struct Message {
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
-    /// an assistant reply as the model generated it, its end token last: the Mistral 5 template renders it as is
+    /// an assistant reply as the model generated it, its end token last: the Mistral 5 and Muse templates render it
+    /// as is
     pub raw: Option<Vec<u32>>,
 }
 

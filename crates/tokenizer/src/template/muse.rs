@@ -224,6 +224,13 @@ pub(super) fn render(
                 o.sp("<|eot|>");
             }
             Role::Assistant => {
+                // a reply as the model generated it after the turn's opening (its end token last)
+                if let Some(raw) = &m.raw {
+                    o.sp("<|start|>");
+                    o.tx("assistant");
+                    o.ids(raw.clone());
+                    continue;
+                }
                 if !m.reasoning.is_empty() {
                     o.sp("<|start|>");
                     o.tx("assistant to=self");
