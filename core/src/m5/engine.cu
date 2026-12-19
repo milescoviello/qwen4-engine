@@ -509,6 +509,9 @@ void Engine::alloc_state() {
     int slots = room > 0 ? int(room / int64_t(SLOT)) : 0;
     if (slots < 2 * NE) throw std::runtime_error("not enough VRAM for the routed experts (a bank and a resident set)");
     pool_mem_ = std::make_unique<Vmem>(uint64_t(slots) * SLOT);
+    vis_mem_ = std::make_unique<Vmem>(Vision::work_bytes(Vision::MAXSIDE, Vision::MAXSIDE));
+    img_mem_ = std::make_unique<Vmem>(uint64_t(MAX_IMAGE_ROWS) * E * 4);
+    img_pos_d_ = static_cast<int*>(dalloc(uint64_t(std::max(o_.span, o_.chunk)) * 4));
     if (!pool_mem_->resize(uint64_t(slots) * SLOT)) throw std::runtime_error("no VRAM for the expert pool");
     pool_ = pool_mem_->ptr();
     pool_res_ = slots - NE;
@@ -726,7 +729,65 @@ void Engine::kv_fit(int need) {
     drop_graphs();
 }
 
+bool Engine::has_vision() const {
+    return ck_->has("vision_encoder.patch_conv.weight");
+}
+
+void Engine::drop_images() {
+    img_n_ = img_used_ = 0;
+    img_mem_->resize(0);
+}
+
+int Engine::encode_image(const float* pixels, int h, int w, int skip) {
+    if (!has_vision()) throw std::runtime_error("image: the checkpoint has no vision encoder");
+    if (!vision_) vision_ = std::make_unique<Vision>(*ck_);
+    if (h <= 0 || w <= 0 || h % Vision::CELL || w % Vision::CELL || h > Vision::MAXSIDE || w > Vision::MAXSIDE)
+        throw std::runtime_error("image: sides multiples of 28 up to 1540");
+    const int cells = (h / Vision::CELL) * (w / Vision::CELL);
+    if (skip < 0 || skip >= cells) throw std::runtime_error("image: rows to skip out of range");
+    if (img_used_ == img_n_) img_n_ = img_used_ = 0;  // every row read: start over
+    if (uint64_t(img_n_ + cells) > MAX_IMAGE_ROWS)
+        throw std::runtime_error("image: more image rows than a prompt holds");
+    store_->wait(st_);
+    ck_cuda(cudaStreamSynchronize(st_), "image");
+    const uint64_t g = Vmem::granule(), work = Vision::work_bytes(h, w), rows = uint64_t(img_n_ + cells) * E * 4;
+    auto up = [&](uint64_t b) { return (b + g - 1) / g * g; };
+    auto pool_bytes = [&](int r) { return up(uint64_t(NE + r) * SLOT); };
+    const uint64_t need = up(work) + (up(rows) > img_mem_->mapped() ? up(rows) - img_mem_->mapped() : 0);
+    const int was = store_->resident_slots();
+    int res = was;
+    while (res >= NE && pool_bytes(was) - pool_bytes(res) < need) --res;
+    for (;;) {
+        if (res < NE) throw std::runtime_error("no VRAM to encode an image");
+        store_->hold(res, store_->resident_slots());  // the experts it takes, put back after
+        store_->set_resident(res);
+        pool_mem_->resize(pool_bytes(res));
+        if (vis_mem_->resize(work) && img_mem_->resize(rows)) break;
+        res -= 64;
+    }
+    float* rows_d = reinterpret_cast<float*>(img_mem_->ptr()) + uint64_t(img_n_) * E;
+    vision_->encode(pixels, h, w, vis_mem_->ptr(), rows_d, st_);
+    for (int k = skip; k < cells; k += skip) {  // the kept rows down, in pieces that do not overlap
+        const int m = std::min(skip, cells - k);
+        ck_cuda(cudaMemcpyAsync(rows_d + uint64_t(k - skip) * E, rows_d + uint64_t(k) * E, uint64_t(m) * E * 4,
+                                cudaMemcpyDeviceToDevice, st_),
+                "image rows");
+    }
+    ck_cuda(cudaStreamSynchronize(st_), "image");
+    img_n_ += cells - skip;
+    vis_mem_->resize(0);
+    int back = was;  // the slots back, as many as the rows still mapped leave room for
+    while (back > res && !pool_mem_->resize(pool_bytes(back))) --back;
+    store_->set_resident(back);
+    store_->reinstate();
+    drop_graphs();
+    std::fprintf(stderr, "m5: an image of %d x %d encoded (%d rows, %d kept), %d experts resident in VRAM\n", w, h,
+                 cells, cells - skip, back);
+    return cells - skip;
+}
+
 void Engine::reset() {
+    drop_images();
     ck_cuda(cudaMemsetAsync(gdp_S_, 0, gdp_.size() * GH * GK * GV * 4, st_), "memset");
     ck_cuda(cudaMemsetAsync(gdp_hist_, 0, gdp_.size() * 3 * GCONV * 4, st_), "memset");
     ck_cuda(cudaStreamSynchronize(st_), "reset");

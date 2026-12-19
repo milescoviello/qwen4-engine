@@ -23,6 +23,7 @@ mod openai;
 mod out;
 mod panel;
 mod park;
+mod pixels;
 mod replies;
 mod sched;
 mod sizes;
@@ -37,7 +38,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use q4tok::template::{render, Effort};
+use q4tok::template::{render, Effort, ImageTokens, IMAGE_MARK};
 use q4tok::{Family, Tokenizer};
 use serde_json::{json, Value};
 use tokio_stream::wrappers::ReceiverStream;
@@ -57,6 +58,7 @@ struct App {
     log: panel::Log,
     t0: Instant,
     replies: Mutex<replies::Replies>, // Mistral 5: the replies written, for prompts that send them back rewritten
+    vision: bool,                     // the engine reads images (its model has a vision encoder)
 }
 
 // the vocabulary's filler tokens ("Hmm", " hmm": an h and two or more m's) for the loop guard's cap on filler spirals
@@ -143,6 +145,38 @@ async fn status(State(a): State<Arc<App>>) -> Json<Value> {
     }))
 }
 
+/// The request's images decoded, each message's ImageTokens set (an engine without vision reads NO_IMAGES there).
+fn see(vision: bool, req: &mut api::Request) -> Result<Vec<Arc<pixels::Image>>, String> {
+    let sources = std::mem::take(&mut req.images);
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !vision {
+        for m in &mut req.messages {
+            m.content = m.content.replace(IMAGE_MARK, api::NO_IMAGES);
+        }
+        return Ok(Vec::new());
+    }
+    let images = sources
+        .iter()
+        .map(|s| pixels::of_source(s).map(Arc::new))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut next = images.iter();
+    for m in &mut req.messages {
+        m.images = (0..m.content.matches(IMAGE_MARK).count())
+            .map(|_| {
+                next.next().map(|i| ImageTokens {
+                    cols: i.cols as u32,
+                    rows: i.rows as u32,
+                    id: i.id,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("more image marks than images")?;
+    }
+    Ok(images)
+}
+
 fn prompt_of(a: &App, req: &api::Request) -> Result<Vec<i32>, Response> {
     let toks = render(&a.tok, &req.messages, &req.tools, req.effort, true, a.loop_guard)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e.0))?;
@@ -154,7 +188,8 @@ fn prompt_of(a: &App, req: &api::Request) -> Result<Vec<i32>, Response> {
 }
 
 async fn count_tokens(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Response {
-    match api::parse(&body, 0) {
+    let parsed = api::parse(&body, 0).and_then(|mut r| see(a.vision, &mut r).map(|_| r));
+    match parsed {
         Ok(req) => match render(&a.tok, &req.messages, &req.tools, req.effort, true, a.loop_guard) {
             Ok(t) => Json(json!({"input_tokens": t.len()})).into_response(),
             Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e.0),
@@ -192,6 +227,10 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
     if a.tok.family == Family::Mistral5 {
         a.replies.lock().unwrap().apply(&mut req.messages);
     }
+    let images = match see(a.vision, &mut req) {
+        Ok(i) => i,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &e),
+    };
     let prompt = match prompt_of(&a, &req) {
         Ok(p) => p,
         Err(r) => return r,
@@ -216,6 +255,7 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
         },
         max_tokens: req.max_tokens,
         client: body["metadata"]["user_id"].as_str().map(str::to_string),
+        images,
         tx,
     };
     if a.jobs.lock().unwrap().send(sched::Work::Job(job)).is_err() {
@@ -461,13 +501,22 @@ fn render_stdin() {
         eprintln!("q4serve render: not JSON: {e}");
         std::process::exit(1)
     });
+    // (Mistral 5 renders its images as the server does with vision: an image's tokens are its negative id)
+    let vision = tok.family == Family::Mistral5;
     let ids = api::parse(&body, 0)
+        .and_then(|mut r| see(vision, &mut r).map(|_| r))
         .and_then(|r| render(&tok, &r.messages, &r.tools, r.effort, true, loop_guard()).map_err(|e| e.0))
         .unwrap_or_else(|e| {
             eprintln!("q4serve render: {e}");
             std::process::exit(1)
         });
-    println!("{}", ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+    println!(
+        "{}",
+        ids.iter()
+            .map(|&t| (t as i32).to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
 }
 
 #[tokio::main]
@@ -551,6 +600,7 @@ async fn main() {
         std::process::exit(1)
     });
     let vram_cells = engine.vram_cells();
+    let vision = engine.has_vision();
     let sizes: Vec<String> = (0..sessions)
         .map(|i| {
             let (cells, vram) = engine.session_ctx(i);
@@ -571,6 +621,7 @@ async fn main() {
     let st = stats.clone();
     let hot = std::time::Duration::from_secs(hot_s);
     let call = marks.call as i32;
+    let img_end = if qwen { -1 } else { id("[IMG_END]") as i32 };
     let bytes: Vec<Vec<u8>> = (0..tok.n_vocab() as u32).map(|t| tok.token_bytes(t)).collect();
     let park_free: u64 = env("Q4_PARK_FREE_GB", "20").parse().expect("Q4_PARK_FREE_GB: GB");
     let park = (park_gb > 0).then(|| park_store(&model, park_gb, park_free));
@@ -579,7 +630,13 @@ async fn main() {
         sched::run(
             engine,
             jrx,
-            sched::Tokens { eos, open, call, bytes },
+            sched::Tokens {
+                eos,
+                open,
+                call,
+                img_end,
+                bytes,
+            },
             sched::Budget {
                 total,
                 ram_free,
@@ -606,6 +663,7 @@ async fn main() {
         log: panel::Log::default(),
         t0: Instant::now(),
         replies: Mutex::new(replies::Replies::default()),
+        vision,
     });
     let chats = Router::new()
         .route("/panel/chats", get(panel::list))

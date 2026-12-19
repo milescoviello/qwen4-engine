@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use q4sys::{Engine, Sampling, DECODE_MAX};
 
 use crate::park::{Parked, Store};
+use crate::pixels::{Image, CELL};
 use crate::sizes::{self, up, Admit, Seat, STEP};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -60,6 +61,8 @@ pub struct Job {
     pub max_tokens: usize,
     /// who sent it (the API's metadata.user_id): one client's conversations, one after another
     pub client: Option<String>,
+    /// the images the prompt's image tokens (negative ids) stand for, by id
+    pub images: Vec<Arc<Image>>,
     pub tx: UnboundedSender<Gen>,
 }
 
@@ -75,20 +78,49 @@ pub struct Tokens {
     pub eos: i32,
     pub open: i32,
     pub call: i32,
+    /// the token that ends an image's tokens (-1: no images)
+    pub img_end: i32,
     pub bytes: Vec<Vec<u8>>,
+}
+
+/// The images in a prompt: each run of an image's tokens (its negative id, up to the `end` token) as (its first
+/// token, the token after its last, the image), in the prompt's order.
+pub fn image_spans(prompt: &[i32], end: i32, images: &[Arc<Image>]) -> Result<Vec<(usize, usize, Arc<Image>)>, String> {
+    let mut out: Vec<(usize, usize, Arc<Image>)> = Vec::new();
+    let mut open: Option<(usize, i32)> = None;
+    for (k, &t) in prompt.iter().enumerate() {
+        match open {
+            None if t < 0 => open = Some((k, t)),
+            Some((_, id)) if t < 0 && t != id => return Err("image tokens of two images in one run".into()),
+            Some((a, id)) if t == end => {
+                let img = images
+                    .iter()
+                    .find(|i| i.id == id)
+                    .ok_or("image tokens without their image")?;
+                out.push((a, k, img.clone()));
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    match open {
+        Some(_) => Err("an image's tokens without their end".into()),
+        None => Ok(out),
+    }
 }
 
 // the shortest spans from p[i] and h[j] (up to SPELL tokens each) that spell the same bytes: their lengths
 fn same_bytes(p: &[i32], i: usize, h: &[i32], j: usize, bytes: &[Vec<u8>]) -> Option<(usize, usize)> {
     const SPELL: usize = 32;
-    let of = |t: i32| bytes.get(t as usize).map_or(&[][..], |b| &b[..]);
+    // (an image's tokens spell nothing: they match only themselves)
+    let of = |t: i32| (t >= 0).then(|| bytes.get(t as usize).map_or(&[][..], |b| &b[..]));
     let (mut a, mut b, mut pa, mut pb) = (0, 0, Vec::new(), Vec::new());
     while a < SPELL && b < SPELL {
         if pa.len() <= pb.len() {
-            pa.extend_from_slice(of(*p.get(i + a)?));
+            pa.extend_from_slice(of(*p.get(i + a)?)?);
             a += 1;
         } else {
-            pb.extend_from_slice(of(*h.get(j + b)?));
+            pb.extend_from_slice(of(*h.get(j + b)?)?);
             b += 1;
         }
         let n = pa.len().min(pb.len());
@@ -775,6 +807,8 @@ impl Sched {
         } else {
             None
         };
+        // the images whose tokens are read from pos on, encoded for the feeds (the rows before pos skipped)
+        let r = r.and_then(|pos| self.see(i, &job, pos).map(|_| pos));
         let s = &mut self.s[i];
         match r {
             Ok(pos) => {
@@ -832,6 +866,21 @@ impl Sched {
                 let _ = job.tx.send(Gen::Error(e));
             }
         }
+    }
+
+    fn see(&mut self, i: usize, job: &Job, pos: usize) -> Result<(), String> {
+        if job.images.is_empty() {
+            return Ok(());
+        }
+        for (a, b, img) in image_spans(&job.prompt, self.t.img_end, &job.images)? {
+            if b <= pos {
+                continue;
+            }
+            let skip = job.prompt[a..pos.max(a)].iter().filter(|&&t| t < 0).count();
+            let (h, w) = (img.rows * CELL, img.cols * CELL);
+            self.e.image(i, &img.pixels, h, w, skip)?;
+        }
+        Ok(())
     }
 
     // ends session i's job; the session keeps what it read and a checkpoint there
@@ -1299,9 +1348,35 @@ fn chunk_end(fed: usize, feed: usize, n: usize, marks: [usize; 4]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        align, body, chunk_end, company_wait, conversation_start, learned_mark, marks, ram_budget, Cells, Turns, BACK,
-        BURST, CELLS,
+        align, body, chunk_end, company_wait, conversation_start, image_spans, learned_mark, marks, ram_budget, Cells,
+        Turns, BACK, BURST, CELLS,
     };
+    use crate::pixels::Image;
+    use std::sync::Arc;
+
+    // each run of an image's tokens up to the end token is a span of that image (the same image twice: two spans);
+    // tokens of two images in one run, an id with no image, a run with no end are errors
+    #[test]
+    fn image_spans_follow_the_end_tokens() {
+        let img = |id| {
+            Arc::new(Image {
+                cols: 1,
+                rows: 2,
+                pixels: Vec::new(),
+                id,
+            })
+        };
+        let (a, b, end, brk) = (-5, -9, 13, 12);
+        let imgs = [img(a), img(b)];
+        let p = [1, a, brk, a, end, 7, b, brk, b, end, a, brk, a, end];
+        let spans = image_spans(&p, end, &imgs).unwrap();
+        let got: Vec<(usize, usize, i32)> = spans.iter().map(|s| (s.0, s.1, s.2.id)).collect();
+        assert_eq!(got, [(1, 4, a), (6, 9, b), (10, 13, a)]);
+        assert!(image_spans(&[a, brk, b, end], end, &imgs).is_err());
+        assert!(image_spans(&[-3, end], end, &imgs).is_err());
+        assert!(image_spans(&[a, brk, a], end, &imgs).is_err());
+        assert!(image_spans(&[1, 2, 3], end, &[]).unwrap().is_empty());
+    }
     use std::time::Duration;
 
     // a slice's tier is the slowest one holding a quarter of its routes (each expert's plus one)

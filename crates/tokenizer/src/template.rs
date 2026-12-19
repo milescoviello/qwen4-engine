@@ -49,6 +49,20 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     /// an assistant reply as the model generated it, its end token last: the Mistral 5 template renders it as is
     pub raw: Option<Vec<u32>>,
+    /// the images IMAGE_MARK stands for in `content`, in order (Mistral 5)
+    pub images: Vec<ImageTokens>,
+}
+
+/// Where an image is in a message's content (one char per image; client text has it taken out).
+pub const IMAGE_MARK: char = '\u{FFFC}';
+
+/// An image's token grid and the id its [IMG] tokens take (negative: the engine reads the image's rows for them; as
+/// u32 in the rendered ids, the server's i32 cast gives it back).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageTokens {
+    pub cols: u32,
+    pub rows: u32,
+    pub id: i32,
 }
 
 impl Message {
@@ -60,6 +74,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             raw: None,
+            images: Vec::new(),
         }
     }
 }
@@ -150,6 +165,35 @@ impl Out<'_> {
     }
     fn ids(&mut self, v: Vec<u32>) {
         self.pieces.push(Piece::Ids(v));
+    }
+    // a message's text with its images in place: per row, an [IMG] a cell then [IMG_BREAK]; the last one [IMG_END]
+    fn content(&mut self, text: &str, images: &[ImageTokens]) -> Result<(), Error> {
+        let mut parts = text.split(IMAGE_MARK);
+        self.tx(parts.next().unwrap_or(""));
+        let (mut seen, mut ids) = (0, None);
+        for part in parts {
+            let im = images
+                .get(seen)
+                .ok_or_else(|| Error("an image mark without its image".into()))?;
+            seen += 1;
+            let (brk, end) = *ids.get_or_insert(self.image_ids()?);
+            let mut v = Vec::with_capacity(((im.cols + 1) * im.rows) as usize);
+            for _ in 0..im.rows {
+                v.extend(std::iter::repeat_n(im.id as u32, im.cols as usize));
+                v.push(brk);
+            }
+            *v.last_mut().ok_or_else(|| Error("an image of no cells".into()))? = end;
+            self.ids(v);
+            self.tx(part);
+        }
+        if seen != images.len() {
+            return Err(Error(format!("{} images for {seen} image marks", images.len())));
+        }
+        Ok(())
+    }
+    fn image_ids(&self) -> Result<(u32, u32), Error> {
+        let id = |t: &str| self.tok.id(t).ok_or_else(|| Error(format!("no token {t}")));
+        Ok((id("[IMG_BREAK]")?, id("[IMG_END]")?))
     }
     fn tokens(self) -> Result<Vec<u32>, Error> {
         let mut out = Vec::new();
@@ -404,7 +448,7 @@ fn render_mistral5(tok: &Tokenizer, messages: &[Message], tools: &[Value], effor
                     set = true;
                 }
                 o.sp("[INST]");
-                o.tx(&m.content);
+                o.content(&m.content, &m.images)?;
                 o.sp("[/INST]");
             }
             Role::Assistant => {
@@ -428,7 +472,7 @@ fn render_mistral5(tok: &Tokenizer, messages: &[Message], tools: &[Value], effor
             }
             Role::Tool => {
                 o.sp("[TOOL_RESULTS]");
-                o.tx(&m.content);
+                o.content(&m.content, &m.images)?;
                 o.sp("[/TOOL_RESULTS]");
             }
         }

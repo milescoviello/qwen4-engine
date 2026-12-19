@@ -338,11 +338,22 @@ void Engine::dense(const Block& b, int T) {
 }
 
 void Engine::forward(const int32_t* tokens, int T) {
+    std::vector<int> img;  // image tokens (negative ids): the next encoded rows in place of their embeddings
     for (int t = 0; t < T; ++t) {
-        if (tokens[t] < 0 || tokens[t] >= V) throw std::runtime_error("token id out of range");
-        std::memcpy(emb_h_ + uint64_t(t) * E, emb_ + uint64_t(tokens[t]) * E, E * 2);
+        if (tokens[t] >= V) throw std::runtime_error("token id out of range");
+        if (tokens[t] < 0)
+            img.push_back(t);
+        else
+            std::memcpy(emb_h_ + uint64_t(t) * E, emb_ + uint64_t(tokens[t]) * E, E * 2);
     }
     ck_cuda(cudaMemcpyAsync(emb_d_, emb_h_, uint64_t(T) * E * 2, cudaMemcpyHostToDevice, st_), "embed");
+    if (!img.empty()) {
+        if (img_used_ + int(img.size()) > img_n_) throw std::runtime_error("image tokens without an encoded image");
+        ck_cuda(cudaMemcpyAsync(img_pos_d_, img.data(), img.size() * 4, cudaMemcpyHostToDevice, st_), "image");
+        image_rows(reinterpret_cast<const float*>(img_mem_->ptr()) + uint64_t(img_used_) * E, img_pos_d_,
+                   int(img.size()), emb_d_, st_);
+        img_used_ += int(img.size());
+    }
     embed(emb_d_, T, R_, st_);
     if (jit_) add(R_, E, jit_, 0, E, T * WR, st_);
     for (size_t bi = 0; bi < blocks_.size(); ++bi) {

@@ -29,6 +29,8 @@ void mv(const Mat& m, const float* x, int xs, float* y, int ys, int T, cudaStrea
 
 /// R[t][k][:] = row t of `emb` (BF16 [T][E]) for each of the 3 streams
 void embed(const uint16_t* emb, int T, float* R, cudaStream_t st);
+/// emb[pos[i]] = rows[i] as BF16 (the image tokens' rows in place of their embeddings), n rows of E
+void image_rows(const float* rows, const int* pos, int n, uint16_t* emb, cudaStream_t st);
 /// out[t] = rms(sum_k sigmoid(l[k]) R[t][k]) * w
 void read_rms(const float* R, const float* l, const float* w, float* out, int T, cudaStream_t st);
 /// R[t][k] = (1 - 0.1 sigmoid(-retain[k])) R[t][k] + 2 sigmoid(write[k]) u[t]

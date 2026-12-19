@@ -114,6 +114,13 @@ int q4_unpark(q4_engine* e, int session, const char* path, int upto, const int* 
 int q4_reset(q4_engine* e, int session, char* err, size_t err_len);
 /* Waits until the engine's queued GPU work (a prompt chunk q4_feed left running) is done. */
 int q4_wait(q4_engine* e, char* err, size_t err_len);
+/* 1 when the engine reads images (its model has a vision encoder), else 0. */
+int q4_has_vision(const q4_engine* e);
+/* Encodes an image for the session's next q4_feed calls: pixels 3 x h x w floats as the model's preprocessor leaves
+ * them, h and w multiples of 28 up to 1540; its rows from `skip` on are kept (the image tokens before them were read).
+ * The feeds read image tokens (negative ids) in order, one row each; q4_restore, q4_reset and q4_unpark drop the rows
+ * not read. The encoder is on the card only during the call. Returns the rows kept, or -1 (no vision, a bad size). */
+int q4_image(q4_engine* e, int session, const float* pixels, int h, int w, int skip, char* err, size_t err_len);
 
 #ifdef __cplusplus
 }

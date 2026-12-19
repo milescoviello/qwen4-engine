@@ -1,7 +1,7 @@
 //! Anthropic Messages requests as the chat template's input (the OpenAI chat format: `openai.rs`).
 
 use q4sys::Sampling;
-use q4tok::template::{Effort, Message, Role, ToolCall};
+use q4tok::template::{Effort, Message, Role, ToolCall, IMAGE_MARK};
 use serde_json::{Map, Value};
 
 pub struct Request {
@@ -13,23 +13,49 @@ pub struct Request {
     pub max_tokens: usize,
     pub stream: bool,
     pub model: String,
+    /// the images IMAGE_MARK stands for in the messages, in order: an Anthropic image source, or {"type": "data_url",
+    /// "url": ...} from the OpenAI API
+    pub images: Vec<Value>,
 }
 
-/// What the model reads in place of an image (the vision tower is not in yet).
+/// What the model reads in place of an image when the engine has no vision encoder.
 pub const NO_IMAGES: &str = "[an image was attached here; this server cannot see images]";
 
-fn text_of(v: &Value) -> String {
+/// client text without the image mark (it stands for the request's images only)
+pub fn clean(s: &str) -> String {
+    s.replace(IMAGE_MARK, "")
+}
+
+/// blocks' text one after another: a newline between two texts, none at an image (as the model's own preprocessor
+/// puts text and image chunks together)
+pub fn join(parts: &[String]) -> String {
+    let mut out = String::new();
+    for (k, p) in parts.iter().enumerate() {
+        let mark = |s: &String| s.starts_with(IMAGE_MARK);
+        if k > 0 && !mark(p) && !mark(&parts[k - 1]) {
+            out.push('\n');
+        }
+        out.push_str(p);
+    }
+    out
+}
+
+/// a content's text, an IMAGE_MARK where each image is (its source pushed to `images`)
+fn text_of(v: &Value, images: &mut Vec<Value>) -> String {
     match v {
-        Value::String(s) => s.clone(),
-        Value::Array(a) => a
-            .iter()
-            .filter_map(|b| match b["type"].as_str() {
-                Some("text") => b["text"].as_str(),
-                Some("image") => Some(NO_IMAGES),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Value::String(s) => clean(s),
+        Value::Array(a) => join(
+            &a.iter()
+                .filter_map(|b| match b["type"].as_str() {
+                    Some("text") => Some(clean(b["text"].as_str().unwrap_or(""))),
+                    Some("image") => {
+                        images.push(b["source"].clone());
+                        Some(IMAGE_MARK.to_string())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        ),
         _ => String::new(),
     }
 }
@@ -54,17 +80,18 @@ pub fn effort(body: &Value) -> Effort {
 /// request, so rendered it would make every session's prompt part at its first line
 const BILLING: &str = "x-anthropic-billing-header:";
 
-/// the system prompt without the client's billing metadata
+/// the system prompt without the client's billing metadata (its images as NO_IMAGES)
 fn system_of(v: &Value) -> String {
+    let text = |v: &Value| text_of(v, &mut Vec::new()).replace(IMAGE_MARK, NO_IMAGES);
     match v {
-        Value::Array(a) => text_of(&Value::Array(
+        Value::Array(a) => text(&Value::Array(
             a.iter()
                 .filter(|b| !b["text"].as_str().is_some_and(|t| t.starts_with(BILLING)))
                 .cloned()
                 .collect(),
         )),
-        Value::String(s) if s.starts_with(BILLING) => s.split_once('\n').map_or("", |x| x.1).to_string(),
-        _ => text_of(v),
+        Value::String(s) if s.starts_with(BILLING) => clean(s.split_once('\n').map_or("", |x| x.1)),
+        _ => text(v),
     }
 }
 
@@ -85,7 +112,7 @@ pub fn sampling(body: &Value, seed: u64) -> Sampling {
 }
 
 pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
-    let mut messages = Vec::new();
+    let (mut messages, mut images) = (Vec::new(), Vec::new());
     let system = system_of(&body["system"]);
     if !system.is_empty() {
         messages.push(Message::new(Role::System, system));
@@ -101,23 +128,26 @@ pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
         match role {
             // a system message after the start (Claude Code's context) is a user turn of its own: the template takes a
             // system message first only, and the prefix before it stays as it was for the cache
-            "system" => messages.push(Message::new(Role::User, text_of(content))),
+            "system" => messages.push(Message::new(Role::User, text_of(content, &mut images))),
             "user" => {
                 let mut text = Vec::new();
                 for b in &blocks {
                     match b["type"].as_str() {
                         Some("tool_result") => {
-                            let mut t = Message::new(Role::Tool, text_of(&b["content"]));
+                            let mut t = Message::new(Role::Tool, text_of(&b["content"], &mut images));
                             t.tool_call_id = b["tool_use_id"].as_str().map(str::to_string);
                             messages.push(t);
                         }
-                        Some("text") => text.push(b["text"].as_str().unwrap_or("").to_string()),
-                        Some("image") => text.push(NO_IMAGES.to_string()),
+                        Some("text") => text.push(clean(b["text"].as_str().unwrap_or(""))),
+                        Some("image") => {
+                            images.push(b["source"].clone());
+                            text.push(IMAGE_MARK.to_string());
+                        }
                         _ => {}
                     }
                 }
                 if !text.is_empty() {
-                    messages.push(Message::new(Role::User, text.join("\n")));
+                    messages.push(Message::new(Role::User, join(&text)));
                 }
             }
             "assistant" => {
@@ -160,6 +190,7 @@ pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
         max_tokens: body["max_tokens"].as_u64().unwrap_or(4096) as usize,
         stream: body["stream"].as_bool().unwrap_or(false),
         model: body["model"].as_str().unwrap_or("").to_string(),
+        images,
     })
 }
 
@@ -167,6 +198,27 @@ pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // an image block is a mark in its message, flush against the text around it, its source kept in order; a mark in
+    // the client's text is taken out
+    #[test]
+    fn images_become_marks_in_order() {
+        let png =
+            |d: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": d}});
+        let body = json!({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "look\u{FFFC}"}, png("A"), {"type": "text", "text": "x"},
+                                         {"type": "text", "text": "y"}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [png("B")]}]}]});
+        let r = parse(&body, 0).unwrap();
+        let m = IMAGE_MARK;
+        assert_eq!(r.messages[0].content, format!("look{m}x\ny"));
+        assert_eq!(r.messages[2].content, m.to_string());
+        assert_eq!(
+            r.images.iter().map(|s| s["data"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+    }
 
     #[test]
     fn billing_metadata_is_left_out() {

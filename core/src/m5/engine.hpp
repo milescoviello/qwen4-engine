@@ -21,6 +21,7 @@
 #include "live.hpp"
 #include "st.hpp"
 #include "store.hpp"
+#include "vision.hpp"
 #include "vmem.hpp"
 
 namespace m5 {
@@ -74,6 +75,15 @@ public:
     /// if `logits` is given, copies its V logits there
     int feed(const int32_t* tokens, int n, float* logits = nullptr);
     void reset();
+    /// encodes an image (3 x h x w preprocessed floats on the host, sides multiples of 28 up to 1540) for the image
+    /// tokens a later feed reads (negative ids: one row each, in order), keeping its rows from `skip` on (the tokens
+    /// before them were read); returns the rows kept. The encoder's work buffer takes VRAM from the resident experts
+    /// only for the encode (they are put back after).
+    int encode_image(const float* pixels, int h, int w, int skip);
+    /// forgets the encoded rows no feed has read (a restore, reset or unpark starts the next prompt's images afresh)
+    void drop_images();
+    /// whether the checkpoint has the vision encoder
+    bool has_vision() const;
     /// checkpoint `id` at the current position (the recurrent state, copied to pinned host memory); restore puts the
     /// session back there. Reading on drops the checkpoints past the position it writes from.
     void save(int id);
@@ -102,6 +112,7 @@ public:
     void set_drafting(bool on) { drafting_ = on && o_.mtp; }
     bool drafting() const { return drafting_; }
     static constexpr int VMAX = 4;  // tokens a verification reads: the pending one and up to 3 drafts
+    static constexpr int MAX_IMAGE_ROWS = 8 * 55 * 55;  // a prompt's image rows not read yet (8 images of 1540 px)
     /// a draft: the MTP block's most likely token after `tok` (step 0: tok is the pending token, at the position the
     /// session is at; step i: tok is draft i - 1)
     int draft(int32_t tok, int step, float* p = nullptr);  // p: the draft's probability under the drafter
@@ -251,6 +262,10 @@ private:
     // o_.ctx positions, memory mapped for kv_cap_ of them in o_.kv_step blocks, taken from the resident expert slots
     std::vector<std::pair<std::unique_ptr<Vmem>, uint64_t>> kv_mem_;  // each array and its bytes a position
     std::unique_ptr<Vmem> pool_mem_;
+    std::unique_ptr<Vision> vision_;           // built at the first image (its tensors checked)
+    std::unique_ptr<Vmem> vis_mem_, img_mem_;  // an encode's work buffer; the encoded rows not read yet
+    int img_n_ = 0, img_used_ = 0;             // rows encoded, rows a feed has read
+    int* img_pos_d_ = nullptr;                 // a chunk's image token positions
     struct SpanWs {
         std::unique_ptr<Vmem> m;
         uint64_t per, floor;  // bytes a row; bytes it keeps mapped at least

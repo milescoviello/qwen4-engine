@@ -1,8 +1,9 @@
 //! Mistral 5: every text of oracle/tok-m5/cases.jsonl must tokenize to mistral-common's ids and decode back, and every
-//! request of oracle/tok-m5/chat.jsonl must render to its prompt's ids. Needs M5_MODEL (the checkpoint directory); with
+//! request of oracle/tok-m5/chat.jsonl and oracle/img-m5/chat.jsonl (with images: their tokens are the image's id,
+//! [IMG] in mistral-common's) must render to its prompt's ids. Needs M5_MODEL (the checkpoint directory); with
 //! Q4_PERTURB set, one wanted id is changed and the test must fail.
 
-use q4tok::template::{render, Effort, Message, Role, ToolCall};
+use q4tok::template::{render, Effort, ImageTokens, Message, Role, ToolCall, IMAGE_MARK};
 use serde_json::Value;
 
 fn ids(v: &Value) -> Vec<u32> {
@@ -13,8 +14,10 @@ fn ids(v: &Value) -> Vec<u32> {
         .collect()
 }
 
+const IMAGE_ID: i32 = -7;
+
 fn lines(name: &str) -> Vec<Value> {
-    let path = format!("{}/../../oracle/tok-m5/{name}", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/../../oracle/{name}", env!("CARGO_MANIFEST_DIR"));
     std::fs::read_to_string(path)
         .unwrap()
         .lines()
@@ -28,7 +31,25 @@ fn message(m: &Value) -> Message {
         "assistant" => Role::Assistant,
         _ => Role::Tool,
     };
-    let mut out = Message::new(role, m["content"].as_str().unwrap());
+    let mut out = Message::new(role, "");
+    match &m["content"] {
+        Value::Array(parts) => {
+            for p in parts {
+                match p.as_str() {
+                    Some(t) => out.content.push_str(t),
+                    None => {
+                        out.content.push(IMAGE_MARK);
+                        out.images.push(ImageTokens {
+                            cols: p["cols"].as_u64().unwrap() as u32,
+                            rows: p["rows"].as_u64().unwrap() as u32,
+                            id: IMAGE_ID,
+                        });
+                    }
+                }
+            }
+        }
+        c => out.content = c.as_str().unwrap().to_string(),
+    }
     out.reasoning = m["reasoning"].as_str().unwrap_or("").to_string();
     for c in m["tool_calls"].as_array().into_iter().flatten() {
         out.tool_calls.push(ToolCall {
@@ -46,7 +67,7 @@ fn same_ids_as_mistral_common() {
     let tok = q4tok::Tokenizer::open(&dir).unwrap();
     let perturb = std::env::var_os("Q4_PERTURB").is_some();
     let mut bad = 0;
-    for (n, c) in lines("cases.jsonl").iter().enumerate() {
+    for (n, c) in lines("tok-m5/cases.jsonl").iter().enumerate() {
         let text = c["text"].as_str().unwrap();
         let mut want = ids(&c["ids"]);
         if perturb && n == 0 {
@@ -68,7 +89,8 @@ fn same_ids_as_mistral_common() {
             "text {n} does not decode back"
         );
     }
-    for (n, c) in lines("chat.jsonl").iter().enumerate() {
+    let chats = [lines("tok-m5/chat.jsonl"), lines("img-m5/chat.jsonl")].concat();
+    for (n, c) in chats.iter().enumerate() {
         let mut msgs = vec![Message::new(Role::System, c["system"].as_str().unwrap())];
         msgs.extend(c["messages"].as_array().unwrap().iter().map(message));
         let tools: Vec<Value> = c["tools"]
@@ -82,7 +104,12 @@ fn same_ids_as_mistral_common() {
             "max" => Effort::XHigh,
             _ => Effort::High,
         };
-        let got = render(&tok, &msgs, &tools, effort, true, false).unwrap();
+        let img = tok.id("[IMG]").unwrap();
+        let got: Vec<u32> = render(&tok, &msgs, &tools, effort, true, false)
+            .unwrap()
+            .into_iter()
+            .map(|t| if t == IMAGE_ID as u32 { img } else { t })
+            .collect();
         let want = ids(&c["ids"]);
         if got != want {
             bad += 1;
