@@ -769,30 +769,38 @@ __device__ __forceinline__ float fp4_dot32(uint4 q, const float* x, const float*
 
 // A routed expert for a few tokens: its input in shared memory, each 32-value piece 36 floats apart (16-byte aligned;
 // the eight lanes of a quarter-warp reading different pieces fall in different banks).
-constexpr int UP_ROWS = 32;
+constexpr int UP_ROWS = 64;
 
-// w1 rows: 8 lanes a row (3 of its 24 pieces each), 4 rows a warp, UP_ROWS rows a block
+// w1 rows: 8 lanes a row (3 of its 24 pieces each), 4 rows a warp per pass, UP_ROWS rows a block; a lane's weights are
+// loaded before the input (they do not wait for it), so both round trips overlap
 __global__ void __launch_bounds__(256) k_expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h) {
     int p = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, sub = lane >> 3, q = lane & 7;
     const uint8_t* e = slots[p];
     if (!e) return;  // computed elsewhere (on the CPU)
+    constexpr int IT = UP_ROWS / 32;
+    uint4 w[IT][3];
+    uint8_t sc[IT][3];
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        const int row = blockIdx.y * UP_ROWS + it * 32 + warp * 4 + sub;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int piece = q + 8 * j;
+            w[it][j] = __ldg(reinterpret_cast<const uint4*>(e + size_t(row) * (LAT / 2) + piece * 16));
+            sc[it][j] = __ldg(e + W1B + size_t(row) * (LAT / 32) + piece);
+        }
+    }
     __shared__ alignas(16) float x[LAT / 32 * 36];
     __shared__ float lut[16];
     if (tid < 16) lut[tid] = kFp4[tid];
     for (int i = tid; i < LAT; i += 256) x[i / 32 * 36 + i % 32] = lat[size_t(p / K) * ls + i];
     __syncthreads();
 #pragma unroll
-    for (int it = 0; it < UP_ROWS / 32; ++it) {
-        int row = blockIdx.y * UP_ROWS + it * 32 + warp * 4 + sub;
-        const uint8_t* codes = e + size_t(row) * (LAT / 2);
-        const uint8_t* sc = e + W1B + size_t(row) * (LAT / 32);
+    for (int it = 0; it < IT; ++it) {
+        const int row = blockIdx.y * UP_ROWS + it * 32 + warp * 4 + sub;
         float a = 0.f;
 #pragma unroll
-        for (int j = 0; j < 3; ++j) {
-            int piece = q + 8 * j;
-            uint4 w = __ldg(reinterpret_cast<const uint4*>(codes + piece * 16));
-            a += fp4_dot32(w, x + piece * 36, lut) * e8m0(__ldg(sc + piece));
-        }
+        for (int j = 0; j < 3; ++j) a += fp4_dot32(w[it][j], x + (q + 8 * j) * 36, lut) * e8m0(sc[it][j]);
         a += __shfl_xor_sync(0xffffffffu, a, 1);
         a += __shfl_xor_sync(0xffffffffu, a, 2);
         a += __shfl_xor_sync(0xffffffffu, a, 4);
