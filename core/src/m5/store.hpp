@@ -30,6 +30,7 @@ int64_t meminfo_mib(const char* field);
 
 struct StoreStats {
     uint64_t vram_hits = 0, ram_hits = 0, disk_reads = 0, uploads = 0, demotions = 0, ram_given_back = 0;
+    uint64_t bank_ram = 0;  // a prompt's experts uploaded to the bank from RAM (ram_hits: the CPU's at decode)
 };
 
 class Store {
@@ -49,6 +50,10 @@ public:
     const uint8_t* vram(int key);
     /// the expert in RAM: its read starts if it is not there; the host copy once read (blocks until then)
     const uint8_t* ram(int key);
+    /// ram() without the wait: where the host copy is (whole once ram_wait returns) and whether it is whole now
+    const uint8_t* ram_at(int key, bool& ready);
+    /// blocks until the expert's host copy (from ram_at, in this step) is whole
+    void ram_wait(int key);
     /// starts reading the expert into RAM if it is in neither RAM nor flight
     void prefetch_ram(int key);
     /// starts reading into RAM every expert of keys [k0, k1) that is in neither VRAM nor RAM (a prompt span's next
@@ -57,7 +62,7 @@ public:
     /// the expert into a resident VRAM slot in the background (from RAM, once read), if it is hotter than the one it
     /// would push out (see hit); whether it is resident (or on its way) now
     bool promote(int key);
-    /// a decoding token routed to the expert: its heat, a count that halves every HALF_LIFE decoded tokens, goes up by
+    /// a decoding token routed to the expert: its heat, a count that halves every half_life decoded tokens, goes up by
     /// one. An expert takes a resident VRAM slot once it has two hits' worth and 15% more than the slot's expert; RAM
     /// gives up its coldest first (after what VRAM holds)
     void hit(int key) { heat_[key] += gain_; }
@@ -65,7 +70,8 @@ public:
     void tick(int n);
     /// heat at start from the long-term counts (uses), the most used worth one hit: the session's own hits soon decide
     void seed_heat();
-    static constexpr int HALF_LIFE = 1024;
+    /// heat halving every half_life decoded tokens (1024); a promotion needs margin times the slot's expert's (1.15)
+    void set_heat(int half_life, double margin) { half_life_ = half_life, margin_ = margin; }
     /// a bank slot holding the expert for this step (uploaded from RAM, read from the checkpoint first if needed)
     const uint8_t* bank(int key);
     /// st waits for the uploads queued so far
@@ -82,7 +88,25 @@ public:
     /// holds them; the copy stream must be done before that memory is taken); more: empty slots come back. Between
     /// steps, after wait()
     void set_resident(int n);
+    /// the bank's slots lent to the resident set (decoding: more experts in VRAM) or taken back for a prompt span
+    /// (their experts leave VRAM, copied down to RAM unless it holds them). Between steps, after wait()
+    void lend(bool on);
+    /// the experts in resident slots [from, to), remembered before those slots are given up (set_resident), so that
+    /// reinstate() puts the same experts back
+    void hold(int from, int to);
+    /// the remembered experts back into their slots, those slots that are in use again (uploaded from RAM, read first
+    /// if RAM gave them up); the rest stay remembered until their slots are. Between steps
+    void reinstate();
+    bool lent() const { return lent_; }
+    /// resident slots below n are stable (no prompt takes them back): RAM drops their experts' copies first, keeping
+    /// room for experts that are not in VRAM (all the pool's slots until set)
+    void set_stable(int n) { stable_ = n; }
+    /// resident VRAM slots in use, the lent bank's included
+    int vram_slots() const { return live_res_ + (lent_ ? nbank_ : 0); }
     int ram_slots() const { return live_.load(std::memory_order_relaxed); }
+    /// where each expert is now: 0 a resident VRAM slot, 1 that and a RAM slot, 2 a RAM slot, 3 only the checkpoint;
+    /// up to cap of them into out, by key; how many keys there are
+    int tiers(uint8_t* out, int cap) const;
     const StoreStats& stats() const { return stats_; }
 
 private:
@@ -99,10 +123,10 @@ private:
     struct Read {
         int key, ram, piece, pieces;
     };
-    // a decoding step's read is split into PIECES parallel reads: on this disk (behind dm-crypt) one expert comes in
-    // 1.35 ms so, 2.32 ms whole; streamed reads (a prompt's) stay whole, which the disk serves fastest in bulk (5.2
-    // GiB/s with 12 or more in flight, 4.2-4.8 in pieces)
-    static constexpr int PIECES = 4;
+    // a decoding step's read is split into PIECES parallel reads: through the filesystem one expert comes in 1.44 ms
+    // so (1.68 ms in 4, 2.52 ms whole); streamed reads (a prompt's) stay whole, which the disk serves fastest in bulk
+    // (5.2 GiB/s with 12 or more in flight, 4.2-4.8 in pieces)
+    static constexpr int PIECES = 8;
 
     // a RAM slot holds the page-aligned stretch of the checkpoint around its expert (read with O_DIRECT); the expert
     // starts at the slot plus its offset within a page
@@ -110,15 +134,17 @@ private:
     uint8_t* ram_ptr(int r) const { return ram_base(r) + src_[rlru_.owner[r]][0].off % kPage; }
     static constexpr uint64_t kPage = 4096;
     int alloc_ram(int key);
-    bool add_chunk(int c);                     // pins RAM chunk c and frees its slots; false when it cannot be pinned
-    bool drop_chunk(int c);                    // gives chunk c back; false when a read or upload still uses it
+    int copy_victim();       // a RAM slot holding a copy of an expert in a stable resident slot, else -1 (under mu_)
+    bool add_chunk(int c);   // pins RAM chunk c and frees its slots; false when it cannot be pinned
+    bool drop_chunk(int c);  // gives chunk c back; false when a read or upload still uses it
     int ram_slot(int key, bool cold = false);  // the expert's RAM slot, its read started if it is new there
     void demote(int key, int s);
     static void CUDART_CB demoted(void* p);
     void upload(int r, uint8_t* dst, std::atomic<bool>* flag);
     void upload_when_read(int r, uint8_t* dst, std::atomic<bool>* flag, int vslot);
     void work();
-    uint8_t* res_ptr(int s) const { return vram_ + uint64_t(nbank_ + s) * slot_; }
+    // resident slot s: the pool's past the bank, then (from nres_) the bank's own slots while they are lent
+    uint8_t* res_ptr(int s) const { return vram_ + uint64_t(s < nres_ ? nbank_ + s : s - nres_) * slot_; }
     void read_piece(const Read& j);
 
     std::vector<std::array<Part, 4>> src_;
@@ -127,6 +153,11 @@ private:
     uint8_t* vram_;
     int nres_, nbank_, nram_, per_chunk_ = 0, bank_next_ = 0;  // nram_: RAM slots there is room for
     int live_res_ = 0;                                         // resident slots in use (nres_: the pool's)
+    bool lent_ = false;                                        // the bank's slots serve as resident slots
+    int stable_ = 1 << 30;                                     // resident slots below it are stable (set_stable)
+    int scan_ = 0;                                             // where the last search for a copy to drop stopped
+    bool dry_ = false;                                         // that search found none (until a promotion)
+    std::vector<std::pair<int, int>> held_;                    // (slot, expert) given up for a prompt (hold)
     std::vector<uint8_t*> chunks_;                             // a GiB of RAM slots each, nullptr when given back
     std::atomic<int> live_{0};                                 // RAM slots in pinned chunks
     std::vector<int> vram_of_, ram_of_;
@@ -146,8 +177,10 @@ private:
     std::vector<uint8_t> failed_;           // RAM slot -> a piece of its read failed
     std::vector<cudaEvent_t> rev_;          // a RAM slot's last upload
     uint64_t step_ = 1;
-    std::vector<double> heat_;  // in units of gain_ (a hit now adds gain_, which doubles every HALF_LIFE tokens)
+    std::vector<double> heat_;  // in units of gain_ (a hit now adds gain_, which doubles every half_life tokens)
     double gain_ = 1;
+    int half_life_ = 1024;
+    double margin_ = 1.15;
     cudaStream_t copy_ = nullptr;
     std::vector<std::thread> threads_;
     std::mutex mu_;

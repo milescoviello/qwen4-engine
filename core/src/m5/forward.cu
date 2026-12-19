@@ -38,19 +38,20 @@ void Engine::proj(const Mat& m, const float* x, int xs, float* y, int ys, int T)
     // many tokens: decoding the 12.5 bits once beats decoding them in every token tile (a tile of 64 tokens each)
     if (m.fmt == Fmt::C12 && T > C12_WIDEN_T) {
         c12_to_bf16(static_cast<const uint8_t*>(m.w), wide_, m.rows, m.cols, st_);
-        return gemm(GemmW{WFmt::BF16, m.rows, m.cols, wide_, nullptr}, xb_, m.cols, T, y, ys, st_);
+        return gemm(GemmW{WFmt::BF16, m.rows, m.cols, wide_, nullptr, nullptr, planes()}, xb_, m.cols, T, y, ys, st_);
     }
     const WFmt f = m.fmt == Fmt::BF16  ? WFmt::BF16
                    : m.fmt == Fmt::FP8 ? WFmt::FP8
                    : m.fmt == Fmt::C12 ? WFmt::C12
                                        : WFmt::Q8;
-    gemm(GemmW{f, m.rows, m.cols, m.w, m.s, m.f}, xb_, m.cols, T, y, ys, st_);
+    gemm(GemmW{f, m.rows, m.cols, m.w, m.s, m.f, planes()}, xb_, m.cols, T, y, ys, st_);
 }
 
 std::pair<double, std::string> Engine::check_proj(int T) {
     std::vector<std::pair<const Mat*, std::string>> mats;
     for (size_t i = 0; i < gdp_.size(); ++i) {
-        mats.push_back({&gdp_[i].proj, "gdp proj " + std::to_string(i)});
+        for (const auto& [m, first] : gdp_[i].proj)
+            mats.push_back({&m, "gdp proj " + std::to_string(i) + " from row " + std::to_string(first)});
         mats.push_back({&gdp_[i].pbd, "gdp beta decay " + std::to_string(i)});
         mats.push_back({&gdp_[i].wo, "gdp wo " + std::to_string(i)});
     }
@@ -94,7 +95,7 @@ std::pair<double, std::string> Engine::check_proj(int T) {
 
 void Engine::mixer_gdp(const Block& b, int T) {
     const GdpW& g = gdp_[b.gdp];
-    proj(g.proj, xm_, E, proj_, GPROJ, T);
+    for (const auto& [m, first] : g.proj) proj(m, xm_, E, proj_ + first, GPROJ, T);
     proj(g.pbd, xm_, E, proj_ + GCONV + GO, GPROJ, T);
     // a verification keeps the state after each of its tokens (the first k stay)
     float* sh = verifying_ ? vsnap_h_ + uint64_t(b.gdp) * (VMAX - 1) * 3 * GCONV : nullptr;
@@ -156,31 +157,58 @@ void Engine::moe_pairs(int layer, int T) {
     miss_.clear();
     for (int p = 0; p < P; ++p) {
         slots_h_[p] = store_->vram(layer * NE + ids_h_[p]);
+        cpu_h_[p] = slots_h_[p] ? -1 : int(miss_.size());
         if (!slots_h_[p]) miss_.push_back(p);
     }
     store_->fence(st_);
     for (int p : miss_) store_->prefetch_ram(layer * NE + ids_h_[p]);
     for (int p : miss_) store_->promote(layer * NE + ids_h_[p]);
-    double t0 = now_s();
-    // the missing pairs by expert, up to CpuJob::MAX tokens a job (its weights read once for them all)
+    // the missing pairs by expert, up to CpuJob::MAX tokens a job (its weights read once for them all); the jobs whose
+    // experts are still being read go last (late_), so that nothing waits for a read before it must
     std::vector<int> keys;
+    std::vector<char> ready;
     for (size_t j = 0; j < miss_.size(); ++j) {
         const int p = miss_[j], key = layer * NE + ids_h_[p];
         size_t k = 0;
         while (k < jobs_.size() && (keys[k] != key || jobs_[k].n == CpuJob::MAX)) ++k;
         if (k == jobs_.size()) {
-            const uint8_t* r = store_->ram(key);
+            bool in_ram;
+            const uint8_t* r = store_->ram_at(key, in_ram);
             jobs_.push_back({{r, r + W1B, r + W1B + S1B, r + W1B + S1B + W2B}, 0, {}, {}});
             keys.push_back(key);
+            ready.push_back(in_ram);
         }
         CpuJob& job = jobs_[k];
         job.lat[job.n] = lat_h_ + uint64_t(p / K) * LAT;
         job.y[job.n++] = ycpu_h_ + j * LAT;
     }
-    stats_.t_ram += now_s() - t0;
+    late_.clear();
+    late_keys_.clear();
+    size_t now = 0;
+    for (size_t k = 0; k < jobs_.size(); ++k)
+        if (ready[k])
+            jobs_[now++] = jobs_[k];
+        else
+            late_.push_back(jobs_[k]), late_keys_.push_back(keys[k]);
+    jobs_.resize(now);
     stats_.expert_uses += P;
     stats_.cpu_experts += miss_.size();
-    ck_cuda(cudaMemcpyAsync(slots_d_, slots_h_, P * sizeof(void*), cudaMemcpyHostToDevice, st_), "slots");
+    // the slots and the pair table in one copy
+    ck_cuda(cudaMemcpyAsync(slots_d_, slots_h_, uint64_t(o_.chunk) * K * (sizeof(void*) + sizeof(int)),
+                            cudaMemcpyHostToDevice, st_),
+            "slots");
+}
+
+// the CPU's routed pairs (the GPU's already launched): those whose experts are in RAM while the rest are read
+void Engine::experts_cpu() {
+    const double t0 = now_s();
+    cpu_->run(jobs_);
+    const double t1 = now_s();
+    for (int key : late_keys_) store_->ram_wait(key);
+    const double t2 = now_s();
+    cpu_->run(late_);
+    stats_.t_ram += t2 - t1;
+    stats_.t_cpu += (t1 - t0) + (now_s() - t2);
 }
 
 // the routed pairs in VRAM (the others' slots are null: the CPU computes them)
@@ -196,19 +224,13 @@ void Engine::shared_expert(const MoeW& m, int T) {
     proj(m.sh2, sh_, SH, u2_, E, T);
 }
 
-// the CPU's routed experts up to their rows of y_
-void Engine::upload_cpu() {
-    for (size_t j = 0; j < miss_.size(); ++j)
-        ck_cuda(cudaMemcpyAsync(y_ + uint64_t(miss_[j]) * LAT, ycpu_h_ + j * LAT, LAT * 4, cudaMemcpyHostToDevice, st_),
-                "cpu experts");
-}
-
 // the routed experts' weighted sum through the latent norm and up projection, plus the shared expert, into the
 // residual streams
-void Engine::moe_tail(const Block& b, int T) {
+// cpu: a decoding step's, whose pairs the CPU computed read their rows in place (pinned host memory)
+void Engine::moe_tail(const Block& b, int T, bool cpu) {
     const MoeW& m = moe_[b.moe_i];
     const BlockW& w = bw_[&b - blocks_.data()];
-    moe_sum(y_, wts_, acc_, T, st_);
+    moe_sum(y_, cpu ? cpu_d_ : nullptr, ycpu_h_, wts_, acc_, T, st_);
     rms(acc_, LAT, m.lat_norm, accn_, LAT, LAT, 1, T, EPS, st_);
     proj(m.up, accn_, LAT, u_, E, T);
     add(u_, E, u2_, E, E, T, st_);
@@ -216,7 +238,16 @@ void Engine::moe_tail(const Block& b, int T) {
 }
 
 // many tokens: the pairs grouped by expert, each expert loaded once and multiplied with all of its tokens
-void Engine::moe_grouped(const Block& b, int T) {
+// a prompt span's routing, from the residual before the mixer (rx_): its experts start coming into the bank (from RAM
+// or the checkpoint) while the mixer runs; moe_grouped multiplies them after it
+void Engine::route_span(const Block& b, int T) {
+    const MoeW& m = moe_[b.moe_i];
+    proj(m.rx, rx_, E, rl_, RX, T);
+    route(rl_, RX, m.bias, ids_, wts_, T, st_);
+    ck_cuda(cudaMemcpyAsync(ids_h_, ids_, uint64_t(T) * K * 4, cudaMemcpyDeviceToHost, st_), "ids");
+    double t0 = now_s();
+    ck_cuda(cudaStreamSynchronize(st_), "route");  // the previous layer's matmuls are done with the bank too
+    stats_.t_route += now_s() - t0;
     const int P = T * K;
     int count[NE] = {}, start[NE + 1];
     for (int p = 0; p < P; ++p) ++count[ids_h_[p]];
@@ -230,37 +261,37 @@ void Engine::moe_grouped(const Block& b, int T) {
     }
     store_->begin_step();
     stats_.expert_uses += P;
-    struct Batch {
-        int base, tile0, ntiles;
-    };
-    std::vector<Batch> batches;
-    int nt = 0;
+    const void* w[NE] = {};
     for (int e = 0; e < NE; ++e) {
         if (count[e] == 0) continue;
-        const uint8_t* w = store_->vram(b.moe_i * NE + e);
-        if (!w) w = store_->bank(b.moe_i * NE + e);
-        if (batches.empty() || start[e + 1] - batches.back().base > PMAX) batches.push_back({start[e], nt, 0});
-        Batch& bt = batches.back();
-        for (int t0 = start[e]; t0 < start[e + 1]; t0 += 64) {
-            tiles_h_[nt++] = {w, t0 - bt.base, (t0 + 64 < start[e + 1] ? t0 + 64 : start[e + 1]) - bt.base};
-            ++bt.ntiles;
-        }
+        w[e] = store_->vram(b.moe_i * NE + e);
+        if (!w[e]) w[e] = store_->bank(b.moe_i * NE + e);
     }
+    // at most PMAX pairs a batch (its hidden rows): a span past PMAX tokens can route more to one expert
+    ntiles_ = plan_batches(start, NE, w, PMAX, tiles_h_, batches_);
     // the next MoE layer's experts come in from the checkpoint while this one computes (a span this long routes to
     // nearly all of them)
     if (T >= PREFETCH_T && b.moe_i + 1 < int(moe_.size()))
         store_->prefetch_layer((b.moe_i + 1) * NE, (b.moe_i + 2) * NE);
+    staged_ = b.moe_i;
+}
+
+// many tokens: the pairs grouped by expert (route_span), each expert loaded once and multiplied with all of its tokens
+void Engine::moe_grouped(const Block& b, int T) {
+    if (staged_ != b.moe_i) throw std::runtime_error("moe_grouped: the span was not routed for this layer");
+    staged_ = -1;
+    const int P = T * K;
     double t0 = now_s();
     store_->wait(st_);
     stats_.t_bank += now_s() - t0;
     ck_cuda(cudaMemcpyAsync(tok_d_, tok_h_, P * 4, cudaMemcpyHostToDevice, st_), "order");
     ck_cuda(cudaMemcpyAsync(pair_d_, pair_h_, P * 4, cudaMemcpyHostToDevice, st_), "order");
-    ck_cuda(cudaMemcpyAsync(tiles_d_, tiles_h_, nt * sizeof(GemmTile), cudaMemcpyHostToDevice, st_), "tiles");
+    ck_cuda(cudaMemcpyAsync(tiles_d_, tiles_h_, ntiles_ * sizeof(GemmTile), cudaMemcpyHostToDevice, st_), "tiles");
     split_bf16(rl_ + NE, RX, latb_, LAT, T, st_);
     const uint64_t hplane = uint64_t(PMAX) * FE;
-    for (const Batch& bt : batches) {
-        gemm_experts_up(latb_, T, tok_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, hb_, hplane, st_);
-        gemm_experts_down(hb_, hplane, pair_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, y_, st_);
+    for (const GemmBatch& bt : batches_) {
+        gemm_experts_up(latb_, T, tok_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, hb_, hplane, st_, planes());
+        gemm_experts_down(hb_, hplane, pair_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, y_, st_, planes());
     }
 }
 
@@ -273,11 +304,6 @@ void Engine::moe(const Block& b, int T) {
         double t0 = now_s();
         ck_cuda(cudaEventSynchronize(routed_), "route");
         stats_.t_route += now_s() - t0;
-    } else {
-        proj(m.rx, rx_, E, rl_, RX, T);
-        route(rl_, RX, m.bias, ids_, wts_, T, st_);
-        ck_cuda(cudaMemcpyAsync(ids_h_, ids_, uint64_t(T) * K * 4, cudaMemcpyDeviceToHost, st_), "ids");
-        ck_cuda(cudaStreamSynchronize(st_), "route");
     }
     // decoding's routing is what places the experts in the tiers (a prompt streams through the bank)
     if (small)
@@ -290,13 +316,8 @@ void Engine::moe(const Block& b, int T) {
     }
     // the shared expert on the GPU while the CPU computes the routed experts that are not in VRAM
     shared_expert(m, T);
-    if (small) {
-        double t0 = now_s();
-        cpu_->run(jobs_);
-        stats_.t_cpu += now_s() - t0;
-        upload_cpu();
-    }
-    moe_tail(b, T);
+    if (small) experts_cpu();
+    moe_tail(b, T, small);
 }
 
 void Engine::dense(const Block& b, int T) {
@@ -322,12 +343,14 @@ void Engine::forward(const int32_t* tokens, int T) {
     embed(emb_d_, T, R_, st_);
     if (jit_) add(R_, E, jit_, 0, E, T * WR, st_);
     for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+        live_tick();
         const Block& b = blocks_[bi];
         const BlockW& w = bw_[bi];
         if (b.mixer != Mixer::None) {
             // the routed experts read the residual from before the mixer
             if (b.moe) read_rms(R_, moe_[b.moe_i].sc_read, moe_[b.moe_i].sc_norm, rx_, T, st_);
             if (b.moe && T <= o_.chunk) route_early(b, T);
+            if (b.moe && T > o_.chunk) route_span(b, T);
             for (int c0 = 0; c0 < T; c0 += o_.mix) {
                 int n = T - c0 < o_.mix ? T - c0 : o_.mix;
                 float* R = R_ + uint64_t(c0) * WR * E;
@@ -346,16 +369,27 @@ void Engine::forward(const int32_t* tokens, int T) {
         if (b.dense) dense(b, T);
         if (o_.profile) (b.moe ? stats_.t_moe : stats_.t_dense) += sync_now() - t0;
     }
-    const float* last = xn_;
     if (drafting_) {
         read_rms(R_, readout_, final_norm_, xn_, T, st_);  // every token's hidden, for the MTP block's cells
         mtp_after(T);
-        last = xn_ + uint64_t(T - 1) * E;
-        if (verifying_) mv(out_, xn_, E, vlogits_, V, T, st_);
+        head(T, verifying_ != 0);
     } else {
         read_rms(R_ + uint64_t(T - 1) * WR * E, readout_, final_norm_, xn_, 1, st_);
+        head(1, false);
     }
-    mv(out_, last, E, logits_, V, 1, st_);
+}
+
+// the output head over xn_'s T rows: a verification's logits of each token, the head read once (the multi-row matvec
+// sums each row in the same order as one row alone), its last row the next token's logits; else the last row's alone
+void Engine::head(int T, bool verify) {
+    if (verify && T > 1) {
+        mv(out_, xn_, E, vlogits_, V, T, st_);
+        ck_cuda(
+            cudaMemcpyAsync(logits_, vlogits_ + uint64_t(T - 1) * V, uint64_t(V) * 4, cudaMemcpyDeviceToDevice, st_),
+            "logits");
+    } else {
+        mv(out_, xn_ + uint64_t(T - 1) * E, E, logits_, V, 1, st_);
+    }
     argmax(logits_, V, next_, st_);
 }
 
@@ -385,7 +419,7 @@ void Engine::seg_pre(int i) {
         ck_cuda(cudaMemcpyAsync(emb_d_, emb_h_, uint64_t(gt_) * E * 2, cudaMemcpyHostToDevice, st_), "embed");
         embed(emb_d_, gt_, R_, st_);
     } else {
-        moe_tail(blocks_[moe_blocks_[i - 1]], gt_);
+        moe_tail(blocks_[moe_blocks_[i - 1]], gt_, true);
         from = moe_blocks_[i - 1] + 1;
     }
     size_t to = i < n ? moe_blocks_[i] : blocks_.size();
@@ -404,9 +438,7 @@ void Engine::seg_pre(int i) {
     } else {
         // every token's hidden (the MTP block's cells, a verification's logits of each)
         read_rms(R_, readout_, final_norm_, xn_, gt_, st_);
-        mv(out_, xn_ + uint64_t(gt_ - 1) * E, E, logits_, V, 1, st_);
-        argmax(logits_, V, next_, st_);
-        if (gt_ > 1) mv(out_, xn_, E, vlogits_, V, gt_, st_);
+        head(gt_, gt_ > 1);
     }
 }
 
@@ -472,10 +504,7 @@ void Engine::decode_tokens(const int32_t* toks, int T) {
         mark();
         ck_cuda(cudaGraphLaunch(post[i], st_), "graph");
         mark();
-        t0 = now_s();
-        cpu_->run(jobs_);
-        stats_.t_cpu += now_s() - t0;
-        upload_cpu();
+        experts_cpu();
     }
     mark();
     ck_cuda(cudaGraphLaunch(pre.back(), st_), "graph");
@@ -506,6 +535,7 @@ void Engine::watch() {
         if (!run.owns_lock()) continue;
         try {
             store_->keep_ram(o_.ram_keep_mib, now_s() - idle_since_ > 2.0);
+            live_tick();
             if (now_s() - idle_since_ > o_.kv_idle_s) {
                 int need = pos_;  // the checkpoints' positions too: a restore may go back to any of them
                 for (const auto& s : snaps_) need = std::max(need, s.second.pos);
@@ -520,9 +550,14 @@ void Engine::watch() {
 int Engine::feed(const int32_t* tokens, int n, float* logits) {
     std::lock_guard<std::mutex> run(run_mu_);
     struct Idle {
-        double& since;
-        ~Idle() { since = now_s(); }
-    } idle{idle_since_};
+        Engine& e;
+        ~Idle() {
+            e.idle_since_ = now_s();
+            e.live_busy_ = false;
+            e.live_left_ = 0;
+        }
+    } idle{*this};
+    live_busy_ = true;
     if (n <= 0) throw std::runtime_error("feed: no tokens");
     // the system's RAM floor holds whatever else grows: pinned expert RAM given back when it does not (between calls
     // the watcher does it)
@@ -541,18 +576,63 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
     if (o_.graphs && (n == 1 || (n == verifying_ && n <= VMAX))) {
         decode_tokens(tokens, n);
         pos_ += n;
+        if (!verifying_) live_gen_ += n, live_since_ += n;  // a verification's tokens count once accepted
     } else {
+        live_since_ = 0;
+        if (n > o_.chunk && store_->lent()) {  // a span streams experts through the bank: its slots come back
+            store_->wait(st_);
+            ck_cuda(cudaStreamSynchronize(st_), "bank");
+            store_->lend(false);
+        }
+        span_fit(std::min(n, o_.span));  // a span's rows mapped (the room from the expert pool), given back after
         for (int i = 0; i < n; i += o_.span) {
             int T = n - i < o_.span ? n - i : o_.span;
+            live_left_ = n - i;
             forward(tokens + i, T);
             pos_ += T;
         }
+        span_fit(o_.chunk);
+        live_read_ += n;
+        if (!store_->lent()) {  // decoding next: the bank's slots serve as resident slots again
+            store_->wait(st_);
+            ck_cuda(cudaStreamSynchronize(st_), "bank");
+            store_->lend(true);
+        }
     }
+    live_tick();
     int next = 0;
     ck_cuda(cudaMemcpyAsync(&next, next_, 4, cudaMemcpyDeviceToHost, st_), "next");
     if (logits) ck_cuda(cudaMemcpyAsync(logits, logits_, uint64_t(V) * 4, cudaMemcpyDeviceToHost, st_), "logits");
     ck_cuda(cudaStreamSynchronize(st_), "feed");
     return next;
+}
+
+// the console's live document (live.hpp): what runs, the tokens read and decoded, where the experts are and how
+// often each is routed to; written at most twice a second
+void Engine::live_tick() {
+    const double now = now_s();
+    if (!live_ || !live_->due(now)) return;
+    LiveState s;
+    std::string dir = o_.dir;
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    s.model = dir.substr(dir.find_last_of('/') + 1);  // the checkpoint's folder
+    s.max_ctx = o_.ctx;
+    s.pos = pos_;
+    s.reading = live_left_;
+    s.busy = live_busy_ || now - idle_since_ < 2.0;
+    s.uptime_s = now - live_t0_;
+    s.read = live_read_;
+    s.generated = live_gen_;
+    s.since_prompt = live_since_;
+    s.uses = uses_;
+    s.tiers.resize(uses_.size());
+    store_->tiers(s.tiers.data(), int(s.tiers.size()));
+    s.expert_bytes = SLOT;
+    const StoreStats& st = store_->stats();
+    s.lookups[0] = st.vram_hits;
+    s.lookups[1] = st.ram_hits + st.bank_ram;
+    s.lookups[2] = st.disk_reads;
+    live_->write(s, now);
 }
 
 }  // namespace m5

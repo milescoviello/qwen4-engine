@@ -2,6 +2,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -80,11 +81,13 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
     per_chunk_ = int(kChunk / rstride_);
     nram_ = int(ram_bytes / rstride_);
     chunks_.assign((nram_ + per_chunk_ - 1) / per_chunk_, nullptr);
-    vlru_.init(nres_);
+    vlru_.init(nres_ + nbank_);
     rlru_.init(nram_);
-    vready_ = std::make_unique<std::atomic<bool>[]>(nres_);
-    for (int i = 0; i < nres_; ++i) vready_[i] = false;
-    vbusy_.assign(nres_, 0);
+    vready_ = std::make_unique<std::atomic<bool>[]>(nres_ + nbank_);
+    for (int i = 0; i < nres_ + nbank_; ++i) vready_[i] = false;
+    vbusy_.assign(nres_ + nbank_, 0);
+    for (int s = nres_; s < nres_ + nbank_; ++s) vbusy_[s] = -1;  // the bank's, until lent
+    lend(true);
     live_res_ = nres_;
     rready_ = std::make_unique<std::atomic<bool>[]>(nram_);
     for (int i = 0; i < nram_; ++i) rready_[i] = false;
@@ -124,7 +127,7 @@ Store::~Store() {
 }
 
 void Store::tick(int n) {
-    gain_ *= std::exp2(double(n) / HALF_LIFE);
+    gain_ *= std::exp2(double(n) / half_life_);
     if (gain_ < 1e100) return;
     for (double& h : heat_) h /= gain_;
     gain_ = 1;
@@ -154,6 +157,51 @@ void Store::set_resident(int n) {
     live_res_ = n;
 }
 
+void Store::lend(bool on) {
+    if (on == lent_) return;
+    if (!on) hold(nres_, nres_ + nbank_);
+    for (int s = nres_; s < nres_ + nbank_; ++s) {
+        if (on) {
+            vlru_.owner[s] = -1;
+            vlru_.stamp[s] = 0;
+            vbusy_[s] = 0;
+            vlru_.order.splice(vlru_.order.begin(), vlru_.order, vlru_.pos[s]);  // empty slots are picked first
+            continue;
+        }
+        if (vbusy_[s] > 0) throw std::runtime_error("expert store: a lent slot taken back while an upload waits");
+        if (vlru_.owner[s] >= 0) demote(vlru_.owner[s], s);
+        vlru_.owner[s] = -1;
+        vready_[s].store(false, std::memory_order_relaxed);
+        vbusy_[s] = -1;
+    }
+    lent_ = on;
+    if (on) reinstate();
+}
+
+void Store::hold(int from, int to) {
+    for (int s = from; s < to; ++s)
+        if (vlru_.owner[s] >= 0) held_.push_back({s, vlru_.owner[s]});
+}
+
+void Store::reinstate() {
+    std::vector<std::pair<int, int>> later;
+    for (auto [s, key] : held_) {
+        const bool open = s < nres_ ? s < live_res_ : lent_;
+        if (!open) {
+            later.push_back({s, key});
+            continue;
+        }
+        if (vlru_.owner[s] >= 0 || vram_of_[key] >= 0 || vbusy_[s] != 0) continue;  // taken meanwhile
+        vlru_.touch(s);
+        vlru_.owner[s] = key;
+        vram_of_[key] = s;
+        vlru_.stamp[s] = step_;
+        vready_[s].store(false, std::memory_order_relaxed);
+        upload_when_read(ram_slot(key), res_ptr(s), &vready_[s], s);
+    }
+    held_ = std::move(later);
+}
+
 void Store::begin_step() {
     ++step_;
     bank_next_ = 0;
@@ -168,12 +216,35 @@ const uint8_t* Store::vram(int key) {
     return res_ptr(s);
 }
 
+int Store::tiers(uint8_t* out, int cap) const {
+    const int n = (int)vram_of_.size();
+    for (int k = 0; k < std::min(n, cap); ++k)
+        out[k] = vram_of_[k] >= 0 ? (ram_of_[k] >= 0 ? 1 : 0) : ram_of_[k] >= 0 ? 2 : 3;
+    return n;
+}
+
 // a RAM slot for the expert (the least recently used one nothing in flight refers to), marked busy and not read
+// a copy in RAM of an expert in a stable resident slot is worth nothing until that slot gives it up: such slots go
+// first (scanned on from where the last search stopped; none found, none sought until the next promotion)
+int Store::copy_victim() {
+    if (dry_) return -1;
+    for (int i = 0; i < nram_; ++i) {
+        scan_ = scan_ + 1 < nram_ ? scan_ + 1 : 0;
+        const int r = scan_, k = rlru_.owner[r];
+        if (k >= 0 && rbusy_[r] == 0 && rlru_.stamp[r] != step_ && vram_of_[k] >= 0 && vram_of_[k] < stable_ &&
+            vram_of_[k] < nres_)
+            return r;
+    }
+    dry_ = true;
+    return -1;
+}
+
 int Store::alloc_ram(int key) {
     int r;
     {
         std::lock_guard<std::mutex> g(mu_);
-        r = rlru_.pick(step_, rbusy_, [&](int k) { return vram_of_[k] >= 0 ? -1.0 : heat_[k]; });
+        r = copy_victim();
+        if (r < 0) r = rlru_.pick(step_, rbusy_, [&](int k) { return vram_of_[k] >= 0 ? -1.0 : heat_[k]; });
         if (r >= 0) rlru_.touch(r);
         if (r < 0) throw std::runtime_error("expert store: every RAM slot is in use");
         rbusy_[r] = 1;
@@ -237,15 +308,25 @@ void Store::upload_when_read(int r, uint8_t* dst, std::atomic<bool>* flag, int v
 }
 
 const uint8_t* Store::ram(int key) {
-    int r = ram_slot(key);
-    if (rready_[r].load(std::memory_order_acquire)) {
-        ++stats_.ram_hits;
-    } else {
-        std::unique_lock<std::mutex> g(mu_);
-        done_.wait(g, [&] { return rready_[r].load(std::memory_order_acquire) || !error_.empty(); });
-        if (!error_.empty()) throw std::runtime_error("expert reads: " + error_);
-    }
+    bool ready;
+    const uint8_t* p = ram_at(key, ready);
+    if (!ready) ram_wait(key);
+    return p;
+}
+
+const uint8_t* Store::ram_at(int key, bool& ready) {
+    const int r = ram_slot(key);
+    ready = rready_[r].load(std::memory_order_acquire);
+    if (ready) ++stats_.ram_hits;
     return ram_ptr(r);
+}
+
+void Store::ram_wait(int key) {
+    const int r = ram_of_[key];
+    if (r < 0) throw std::runtime_error("expert store: waited for an expert that has no RAM slot");
+    std::unique_lock<std::mutex> g(mu_);
+    done_.wait(g, [&] { return rready_[r].load(std::memory_order_acquire) || !error_.empty(); });
+    if (!error_.empty()) throw std::runtime_error("expert reads: " + error_);
 }
 
 void Store::prefetch_layer(int k0, int k1) {
@@ -270,7 +351,7 @@ bool Store::promote(int key) {
     }
     if (s < 0) throw std::runtime_error("expert store: every resident VRAM slot is in use");
     const int old = vlru_.owner[s];
-    if (old >= 0 && (heat_[key] < 2 * gain_ || heat_[key] <= 1.15 * heat_[old])) return false;
+    if (old >= 0 && (heat_[key] < 2 * gain_ || heat_[key] <= margin_ * heat_[old])) return false;
     vlru_.touch(s);
     if (vlru_.owner[s] >= 0) demote(vlru_.owner[s], s);
     vlru_.owner[s] = key;
@@ -278,12 +359,15 @@ bool Store::promote(int key) {
     vlru_.stamp[s] = step_;
     vready_[s].store(false, std::memory_order_relaxed);
     upload_when_read(ram_slot(key), res_ptr(s), &vready_[s], s);
+    dry_ = false;  // its RAM copy is one to drop first
     return true;
 }
 
 const uint8_t* Store::bank(int key) {
+    if (lent_) throw std::runtime_error("expert store: the bank is lent to the resident set (lend(false) first)");
     if (bank_next_ >= nbank_) throw std::runtime_error("expert store: more experts in a step than bank slots");
     uint8_t* dst = vram_ + uint64_t(bank_next_++) * slot_;
+    if (ram_of_[key] >= 0) ++stats_.bank_ram;
     upload_when_read(ram_slot(key, true), dst, nullptr, -1);
     return dst;
 }

@@ -264,6 +264,10 @@ static void test_gemm(const Checkpoint& c, const std::string& name, int rows, in
     gemm(GemmW{WFmt::BF16, rows, cols, dw, nullptr}, dx, cols, T, dy, rows, nullptr);
     cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
     report((name + " gemm bf16 T=" + std::to_string(T)).c_str(), rel(ref, y), 1e-5);
+    // one activation plane (M5_ACT8): the inputs are BF16 already, so the same sums
+    gemm(GemmW{WFmt::BF16, rows, cols, dw, nullptr, nullptr, 1}, dx, cols, T, dy, rows, nullptr);
+    cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+    report((name + " gemm bf16 one plane T=" + std::to_string(T)).c_str(), rel(ref, y), 1e-5);
     uint8_t* d8;
     int8_t* de;
     cudaMalloc(&d8, size_t(rows) * cols);
@@ -348,16 +352,99 @@ static void test_grouped(const Checkpoint& c, int layer) {
 }
 
 // int8 weights (absmax / 127 per 32 columns): the matvec and the matmul against the CPU on the same codes
+// the 4-bit format of an MTP draft's head: the GPU's codes and scales equal the reference quantizer's, and its matvec
+// the reference sums over the same 4-bit weights
+static void test_q4(const Checkpoint& c, const std::string& name, int rows, int cols) {
+    const uint16_t* W = reinterpret_cast<const uint16_t*>(c.get(name, DType::BF16, {rows, cols}).data);
+    std::vector<uint8_t> q(size_t(rows) * cols / 2);
+    std::vector<float> sc(size_t(rows) * cols / 32);
+    auto code = [&](size_t i) { return int((q[i / 2] >> (4 * (i & 1))) & 15) - 8; };
+    for (size_t b = 0; b < sc.size(); ++b) {
+        float m = 0.f;
+        for (int i = 0; i < 32; ++i) m = std::max(m, std::fabs(bf(W[b * 32 + i])));
+        sc[b] = m / 7.f;
+        for (int i = 0; i < 32; ++i) {
+            int v = (sc[b] > 0 ? int(std::nearbyint(bf(W[b * 32 + i]) / sc[b])) : 0) + 8;
+            q[(b * 32 + i) / 2] |= uint8_t(v << (4 * (i & 1)));
+        }
+    }
+    std::vector<uint16_t> wh(W, W + size_t(rows) * cols);
+    uint16_t* dw = dev(wh);
+    uint8_t* dq;
+    float* ds;
+    cudaMalloc(&dq, q.size());
+    cudaMalloc(&ds, sc.size() * 4);
+    to_q4(dw, dq, ds, rows, cols, nullptr);
+    std::vector<uint8_t> qg(q.size());
+    std::vector<float> sg(sc.size());
+    cudaMemcpy(qg.data(), dq, q.size(), cudaMemcpyDeviceToHost);
+    cudaMemcpy(sg.data(), ds, sc.size() * 4, cudaMemcpyDeviceToHost);
+    report_exact(name + " q4 codes and scales", differ(qg, q) + differ(sg, sc));
+    for (int T : {1, 3}) {
+        std::vector<float> x(size_t(T) * cols);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = float(std::sin(0.37 * i));
+        std::vector<double> ref(size_t(T) * rows);
+        for (int t = 0; t < T; ++t)
+            for (int r = 0; r < rows; ++r) {
+                double a = 0;
+                for (int k = 0; k < cols; ++k) {
+                    const size_t i = size_t(r) * cols + k;
+                    a += double(code(i)) * sc[i / 32] * x[size_t(t) * cols + k];
+                }
+                ref[size_t(t) * rows + r] = a;
+            }
+        if (perturb) x[0] += 1.f;
+        float *dx = dev(x), *dy;
+        cudaMalloc(&dy, size_t(T) * rows * 4);
+        Mat m;
+        m.fmt = Fmt::Q4, m.rows = rows, m.cols = cols, m.w = dq, m.f = ds;
+        mv(m, dx, cols, dy, rows, T, nullptr);
+        std::vector<float> y(size_t(T) * rows);
+        cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+        report((name + " q4 matvec T=" + std::to_string(T)).c_str(), rel(ref, y), 1e-5);
+        cudaFree(dx), cudaFree(dy);
+    }
+    cudaFree(dw), cudaFree(dq), cudaFree(ds);
+}
+
 static void test_q8(const Checkpoint& c, const std::string& name, int rows, int cols) {
     const uint16_t* W = reinterpret_cast<const uint16_t*>(c.get(name, DType::BF16, {rows, cols}).data);
     std::vector<int8_t> q(size_t(rows) * cols);
     std::vector<float> sc(size_t(rows) * cols / 32);
+    // the scale search as k_to_q8 does it, its sums in the same xor-butterfly order; no group's squared error above
+    // the plain max / 127 scale's
+    size_t worse = 0;
     for (size_t b = 0; b < sc.size(); ++b) {
-        float m = 0.f;
-        for (int i = 0; i < 32; ++i) m = std::max(m, std::fabs(bf(W[b * 32 + i])));
-        sc[b] = m / 127.f;
-        for (int i = 0; i < 32; ++i) q[b * 32 + i] = int8_t(sc[b] > 0 ? std::nearbyint(bf(W[b * 32 + i]) / sc[b]) : 0);
+        float v[32], m = 0.f;
+        for (int i = 0; i < 32; ++i) v[i] = bf(W[b * 32 + i]), m = std::max(m, std::fabs(v[i]));
+        auto code = [](float x, float s) { return std::fmin(std::fmax(std::nearbyint(x / s), -127.f), 127.f); };
+        auto sse = [&](float s) {
+            float e[32];
+            for (int i = 0; i < 32; ++i) {
+                volatile float p = code(v[i], s) * s;
+                volatile float d = v[i] - p;
+                volatile float sq = d * d;
+                e[i] = sq;
+            }
+            for (int o = 16; o; o >>= 1) {
+                float n[32];
+                for (int i = 0; i < 32; ++i) n[i] = e[i] + e[i ^ o];
+                std::copy(n, n + 32, e);
+            }
+            return e[0];
+        };
+        float best = m / 127.f, err = INFINITY;
+        for (int k = 0; m > 0.f && k <= Q8_STEPS; ++k) {
+            volatile float pk = 0.01f * float(k);
+            volatile float f = 1.f - pk;
+            const float s = (m / 127.f) * f, e = sse(s);
+            if (e < err) err = e, best = s;
+        }
+        worse += m > 0.f && err > sse(m / 127.f);
+        sc[b] = best;
+        for (int i = 0; i < 32; ++i) q[b * 32 + i] = int8_t(m > 0.f ? code(v[i], best) : 0.f);
     }
+    report((name + " q8 scale search no worse than max / 127").c_str(), double(worse), 0.5);
     for (int T : {3, 50}) {
         std::vector<float> x(size_t(T) * cols);
         std::vector<uint16_t> xb(2 * x.size(), 0);
@@ -399,6 +486,37 @@ static void test_q8(const Checkpoint& c, const std::string& name, int rows, int 
         report(what.c_str(), rel(ref, y) + double(diff), 1e-5);
         cudaFree(dw), cudaFree(dq), cudaFree(ds), cudaFree(dx), cudaFree(dxb), cudaFree(dy);
     }
+}
+
+// a grouped matmul's batches stay within PMAX pairs when one expert has more (a span past PMAX tokens): every pair in
+// exactly one tile, in order, each tile within one expert and 64 pairs, each batch's tiles within max_rows of its base
+static void test_batches() {
+    const int ne = 16, max_rows = 8192;
+    const int counts[ne] = {100, 0, 9000, 37, 8192, 1, 0, 64, 65, 300, 8191, 2, 0, 0, 5000, 3};
+    std::vector<int> start(ne + 1, 0);
+    std::vector<const void*> w(ne, nullptr);
+    for (int e = 0; e < ne; ++e) {
+        start[e + 1] = start[e] + counts[e];
+        if (counts[e]) w[e] = reinterpret_cast<const void*>(uintptr_t(4096) * (e + 1));
+    }
+    std::vector<GemmTile> tiles(start[ne] / 64 + ne);
+    std::vector<GemmBatch> batches;
+    const int nt = plan_batches(start.data(), ne, w.data(), max_rows, tiles.data(), batches);
+    uint64_t bad = 0;
+    int next = 0, seen = 0;
+    for (const GemmBatch& b : batches) {
+        bad += b.tile0 != seen;
+        for (int i = 0; i < b.ntiles; ++i) {
+            const GemmTile& g = tiles[b.tile0 + i];
+            const int lo = b.base + g.tok0, hi = b.base + g.end;
+            const int e = int(std::upper_bound(start.begin(), start.end(), lo) - start.begin()) - 1;
+            bad += lo != next || hi <= lo || hi - lo > 64 || g.end > max_rows || hi > start[e + 1] || g.w != w[e];
+            next = hi;
+        }
+        seen += b.ntiles;
+    }
+    bad += next != start[ne] || seen != nt;
+    report_exact("grouped matmul batches within PMAX pairs", bad);
 }
 
 static void test_expert(const Checkpoint& c, int layer, int e) {
@@ -562,6 +680,7 @@ int main(int argc, char** argv) {
         test_mv(c, "layers.5.attention.wq", AQ, E, 5);
         test_mv(c, "layers.5.shared_experts.w2", E, SH, 2);
         test_mv(c, "layers.1.ffn.ffn.w2", E, FD, 1);
+        test_batches();
         test_expert(c, 5, 0);
         test_expert(c, 41, 311);
         test_gemm(c, "layers.5.shared_experts.w2", E, SH, 100);
@@ -569,6 +688,7 @@ int main(int argc, char** argv) {
         test_grouped(c, 5);
         test_q8(c, "layers.0.attention.wq.weight", GQ, E);
         test_q8(c, "layers.0.attention.wo.weight", E, GO);
+        test_q4(c, "layers.0.attention.wq.weight", GQ, E);
         test_mv_tokens(c, "layers.5.attention.wq", AQ, E);
         test_mv_tokens(c, "layers.5.shared_experts.w2", E, SH);
         test_c12(c, "layers.0.attention.wq.weight", GQ, E, true);

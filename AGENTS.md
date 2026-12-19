@@ -5,25 +5,27 @@ rules as written, never from what you remember of them, and never drop one.** Wr
 commits, issues, PRs) as if it is public: no personal names, home paths, private hosts, tokens or local setup details.
 Paths and machine settings come from environment variables or arguments.
 
-Decode engine for local models on the RTX 5090 Laptop GPU (sm_120, 24 GB, 862 GB/s measured). Current focus: the
-Qwen4-35B-A3B engine (an uncensored fine-tune, IQ4_NL or IQ4_XS GGUF, up to four sessions a step), the model served to
-Claude Code, and its caching first: a conversation, a restart or a new conversation that starts like an earlier one is
-not read again. Its plan and byte budget: [DESIGN.md](DESIGN.md). Mistral 5 Nano (an uncensored checkpoint,
-safetensors; `core/src/m5/`, #245) is paused, its work kept; its goals stay below.
+Decode engine for local models on the RTX 5090 Laptop GPU (sm_120, 24 GB, 862 GB/s measured). Current focus: Mistral
+5 Nano (an uncensored checkpoint, safetensors; `core/src/m5/`, #245) served to Claude Code, faster and on fewer
+resources, 8-bit weights where they keep the most quality. The Qwen4-35B-A3B engine (an uncensored fine-tune, IQ4_NL or
+IQ4_XS GGUF, up to four sessions a step) is paused, its caching work kept; its goals stay below. Its plan and byte
+budget: [DESIGN.md](DESIGN.md).
 
 ## The owner's requirements (hard rules)
 
 These come from the owner and override any other rule or measurement here. A change that breaks one is not merged.
 
-- Mistral 5 Nano (paused): the best quality possible; 200 tok/s decode, counted as tokens a second in real
+- Mistral 5 Nano (current focus): the best quality possible; 200 tok/s decode, counted as tokens a second in real
   interactive agent sessions (drafted tokens included); 10,000 tok/s prompt reading; one session, a 1M window whose
   cache grows as it is used (taking room from the expert cache). Prompt math stays as exact as today: no
-  lower-precision activations. No lower-precision weights serve, whatever a benchmark shows: the weights stay at their
-  shipped precision or a lossless form of it (the 12.5-bit format). MTP drafting, which keeps the model's own
-  distribution, is not held behind the hard benchmark: the fastest measured number of drafts serves.
+  lower-precision activations. 8-bit weights serve where they keep the most quality: a BF16 matrix serves as int8 with
+  a scale per 32 (the scale with the least error) when its KL against the exact build stays at the run-to-run noise
+  floor (the output head), else only with no hard-benchmark loss; the rest stay at their shipped precision or a lossless
+  form of it (the 12.5-bit format); the routed experts stay as shipped (MXFP4). MTP drafting, which keeps the model's
+  own distribution, is not held behind the hard benchmark: the fastest measured number of drafts serves.
 - Real use is long interactive Claude Code sessions (many turns, tool calls, a growing context, compaction): real-use
   checks replay or drive those, not one-shot prompts.
-- Qwen4 (current focus): 600 tok/s in one session with a 1M window, at full quality and deep context; 1000 tok/s in all
+- Qwen4 (paused): 600 tok/s in one session with a 1M window, at full quality and deep context; 1000 tok/s in all
   for four sessions of at least 262k each; 20,000 tok/s cold prompt reading.
 - Performance is useful work per second. A reply that loops, runs on to max_tokens, or makes the engine read a
   conversation again counts against speed; a change that is faster but loops more or answers worse is not faster.
@@ -42,6 +44,9 @@ These come from the owner and override any other rule or measurement here. A cha
 - RAM: the system always keeps at least 4 GB available; the engine uses the rest to be faster or smarter (the shared
   budget grows only while that holds: `Q4_RAM_FREE_GB`).
 - Reasoning does not loop: no repeated stretches, no filler spirals, no running the same command over and over.
+- Everything that runs on the engine (the server, a test server, `m5run` and the other tools, profiles, KL or quality
+  runs, benchmarks) shows live in the console, the expert heatmap and all: the engine publishes its state whatever
+  program drives it (`Q4_LIVE_DIR`), and nothing runs that the console does not show.
 
 ## From a change to service
 
@@ -75,13 +80,15 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   serves when built with `Q4_LIB_DIR` there and `Q4_MODEL` set to the checkpoint directory (one session, parked to a
   file and back like the Qwen engine's, `park.cpp` and `m5park`; a prompt fed a forward span a call, `q4_prompt_chunk`).
   Its attention caches grow with the conversation, 65,536 positions at a time, into address ranges reserved for the
-  whole window (`vmem.hpp`), the VRAM taken from the resident experts and given back after five idle minutes (`m5kv`).
+  whole window (`vmem.hpp`), the VRAM taken from the resident experts and given back after five idle minutes (`m5kv`); a prompt span's workspaces (`M5_SPAN` tokens, 8192) are mapped the same way only while a prompt reads.
   Its routed experts live in three tiers (`store.hpp`): VRAM, pinned RAM (as much as leaves `M5_RAM_KEEP_MIB`
   available, 4096 by default: given back within a second when the system needs it, taken back while idle) and the
-  checkpoint (16 reader threads; a decoding step's reads in four parallel pieces); a decoding step's experts that are not in VRAM run on the CPU
+  checkpoint (16 reader threads; a decoding step's reads in eight parallel pieces); a decoding step's experts that are not in VRAM run on the CPU
   (`cpuexp.hpp`, an expert's tokens of a step together); `M5_HITS` names the file of hit counts that places them at
   start, and a decaying count of the session's own routes moves them after; `M5_PROFILE=1` reports where each prompt read's and decoding's time went. Its BF16 projections are kept in 12.5 bits a weight
-  and decoded exactly (`c12.cuh`; `m5run --no-c12` keeps BF16). Its MTP block drafts tokens (`mtp.cu`): `M5_DRAFT=N`
+  and decoded exactly (`c12.cuh`; `m5run --no-c12` keeps BF16); `M5_Q8` (`m5run --q8`) a mask of those served as int8
+  (1 the GDP q k v gate, 2 the GDP out, 4 the output head, 8 / 16 / 32 / 64 a GDP part alone). Its MTP block drafts
+  tokens (`mtp.cu`): `M5_DRAFT=N`
   makes N drafts a decoding round, verified in one pass and each kept with the model's own probability (off by
   default); `m5draft` holds drafted greedy decoding to plain greedy decoding.
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
@@ -94,7 +101,9 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
 - `crates/`: Rust. `tokenizer` (byte-level BPE from the GGUF and the chat template, tested against llama.cpp ids
   in `oracle/tok`; Mistral 5's Tekken and request layout, tested against mistral-common's ids in `oracle/tok-m5`),
   `q4sys` (the C interface; its `unsafe`), `server` (`q4serve`, tested end to end by `q4servecheck`), `checks`
-  (`q4servecheck`, `q4quality`, `q4kl`).
+  (`q4servecheck`, `q4quality`, `q4kl`), `dash` (`q4dash`, the always-on console: Basalt's web page from the
+  `third_party/basalt` submodule, `Q4_BASALT_WEB`, fed from the engine's `/v1/status`, NVML and `/proc`; its model
+  buttons run `Q4_DASH_CONTROL`; the older panel at `/classic`).
 
 ## Check before every push
 

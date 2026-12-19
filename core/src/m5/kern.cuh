@@ -6,10 +6,12 @@
 
 namespace m5 {
 
-enum class Fmt : uint8_t { BF16, FP8, Q8, C12 };
+enum class Fmt : uint8_t { BF16, FP8, Q8, C12, Q4 };
 
 /// A dense matrix [rows][cols] on the GPU: BF16; FP8 E4M3 codes with a power-of-two scale (its exponent, s) per 32
-/// columns of a row; int8 codes with an fp32 scale (f) per 32 columns of a row; or BF16 in 12.5 bits (c12.cuh).
+/// columns of a row; int8 codes with an fp32 scale (f) per 32 columns of a row; or BF16 in 12.5 bits (c12.cuh); or
+/// 4-bit codes (two a byte, the even column low, -7..7 stored + 8) with an fp32 scale (f) per 32 columns, only for what
+/// does not decide the output (an MTP draft's head).
 struct Mat {
     Fmt fmt = Fmt::BF16;
     int rows = 0, cols = 0;
@@ -82,15 +84,21 @@ void route(const float* logits, int ls, const float* bias, int* ids, float* wts,
 void expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h, int P, cudaStream_t st);
 /// y[p] = W2 of slot[p] . h[p]
 void expert_down(const uint8_t* const* slots, const float* h, float* y, int P, cudaStream_t st);
-/// acc[t] = sum_k wts[t][k] y[t * 10 + k]
-void moe_sum(const float* y, const float* wts, float* acc, int T, cudaStream_t st);
+/// acc[t] = sum_k wts[t][k] y[t * 10 + k], a pair p the CPU computed (cpu[p] >= 0, cpu may be null) from ycpu[cpu[p]]
+void moe_sum(const float* y, const int* cpu, const float* ycpu, const float* wts, float* acc, int T, cudaStream_t st);
 
 /// FP8 E4M3 codes and per-32 exponents of a BF16 matrix with the checkpoint's power-of-two scales [rows][cols/32]
 void to_fp8(const uint16_t* w, const float* qs, uint8_t* out, int8_t* se, int64_t rows, int cols, cudaStream_t st);
 void bf16_to_f32(const uint16_t* x, float* y, int64_t n, cudaStream_t st);
 /// int8 codes and fp32 scales (absmax / 127 per 32 columns of a row) of a BF16 matrix
+/// the int8 scale search: (1 - k / 100) max / 127 for k 0..Q8_STEPS, the least squared error kept
+constexpr int Q8_STEPS = 30;
 void to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st);
+/// BF16 rows to 4-bit codes and a scale per 32 (the block's largest magnitude / 7)
+void to_q4(const uint16_t* w, uint8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st);
 /// index of the largest of n values (the lowest index on ties)
 void argmax(const float* x, int n, int* out, cudaStream_t st);
+/// argmax, and the probability softmax gives that index (p, device)
+void top_prob(const float* x, int n, int* out, float* p, cudaStream_t st);
 
 }  // namespace m5

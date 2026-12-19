@@ -70,6 +70,8 @@ int main(int argc, char** argv) {
             o.profile = true;
         else if (a == "--q8")
             o.q8 = std::atoi(next().c_str());
+        else if (a == "--act8")
+            o.act8 = true;
         else if (a == "--no-c12")
             o.c12 = false;
         else if (a == "--mtp-agreement")

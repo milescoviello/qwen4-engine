@@ -19,6 +19,7 @@
 
 mod api;
 mod blocks;
+mod openai;
 mod out;
 mod panel;
 mod park;
@@ -136,6 +137,9 @@ async fn status(State(a): State<Arc<App>>) -> Json<Value> {
         "uptime_s": a.t0.elapsed().as_secs_f64(), "generated": st.generated, "read": st.read,
         "sessions": ses, "requests": a.log.json(), "totals": a.log.totals(), "lines": a.log.lines(),
         "experts": st.experts, "vram_mib": {"free": st.vram_mib.0, "total": st.vram_mib.1}, "budget": st.budget,
+        "expert_cells": {"total": st.cells.total, "uses": st.cells.uses, "tier": st.cells.tier},
+        "expert_tiers": {"vram": st.tiers[0], "ram": st.tiers[1], "file": st.tiers[2], "in_ram": st.tiers[3]},
+        "expert_bytes": st.expert_bytes, "lookups": st.lookups.map(|l| json!({"vram": l[0], "ram": l[1], "file": l[2]})),
     }))
 }
 
@@ -159,10 +163,29 @@ async fn count_tokens(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Res
     }
 }
 
+/// the request's API: Anthropic Messages or OpenAI chat completions
+#[derive(Clone, Copy, PartialEq)]
+enum Api {
+    Messages,
+    Chat,
+}
+
 async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Response {
+    serve(a, body, Api::Messages).await
+}
+
+async fn chat_completions(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Response {
+    serve(a, body, Api::Chat).await
+}
+
+async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
     let s = now_ns();
     let t_start = Instant::now();
-    let mut req = match api::parse(&body, s) {
+    let parsed = match kind {
+        Api::Messages => api::parse(&body, s),
+        Api::Chat => openai::parse(&body, s),
+    };
+    let mut req = match parsed {
         Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &e),
     };
@@ -220,13 +243,17 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
     // the Qwen4 prompt opens the reasoning; Mistral 5 opens its own ([THINK])
     let opened = a.marks.think_begin.is_none() && req.effort != Effort::Off;
     let mut parser = out::Parser::new(a.marks, opened, req.schemas.clone(), s);
-    let id = format!("msg_{s:016x}");
+    let id = match kind {
+        Api::Messages => format!("msg_{s:016x}"),
+        Api::Chat => format!("chatcmpl-{s:016x}"),
+    };
     let model = if req.model.is_empty() {
         a.model.clone()
     } else {
         req.model.clone()
     };
     let app = a.clone();
+    let mut chunks = openai::Chunks::new(id.clone(), model.clone(), s / 1_000_000_000);
     let mid = id.clone();
     let (etx, erx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(256);
     let stream = req.stream;
@@ -240,9 +267,15 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         let mut looped = false;
         let mut again = 0usize;
         let mut evicted = 0usize;
+        let mut lookups = None;
         let (mut generated, mut calls) = (Vec::new(), Vec::new()); // the reply's tokens and tool call ids
-        let send = |etx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>, name: String, v: Value| {
-            let ev = Event::default().event(name).data(v.to_string());
+                                                                   // an event: named (the Messages API's) or data alone (chat completions')
+        let send = |etx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>, name: String, v: String| {
+            let ev = if name.is_empty() {
+                Event::default().data(v)
+            } else {
+                Event::default().event(name).data(v)
+            };
             let etx = etx.clone();
             async move { etx.send(Ok(ev)).await.is_ok() }
         };
@@ -261,14 +294,18 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                     evicted: ev,
                 } => {
                     (input, cached, session, again, evicted) = (i, c, sl, g, ev);
-                    if stream {
-                        let m = json!({"type": "message_start", "message": {"id": mid, "type": "message",
-                            "role": "assistant", "model": model, "content": [], "stop_reason": null,
-                            "stop_sequence": null, "usage": {"input_tokens": input - cached,
-                            "cache_read_input_tokens": cached, "output_tokens": 0}}});
-                        if !send(&etx, "message_start".into(), m).await {
-                            break;
-                        }
+                    let first = match kind {
+                        Api::Messages => (
+                            "message_start",
+                            json!({"type": "message_start", "message": {"id": mid,
+                            "type": "message", "role": "assistant", "model": model, "content": [],
+                            "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": input - cached,
+                            "cache_read_input_tokens": cached, "output_tokens": 0}}}),
+                        ),
+                        Api::Chat => ("", chunks.start()),
+                    };
+                    if stream && !send(&etx, first.0.into(), first.1.to_string()).await {
+                        break;
                     }
                 }
                 sched::Gen::Tokens(ts) => {
@@ -279,9 +316,9 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                         parser.push(t, &app.tok.token_bytes(t), &mut evs);
                     }
                 }
-                sched::Gen::Done(stop, r, closed) => {
+                sched::Gen::Done(stop, r, closed, l) => {
                     parser.finish(&mut evs);
-                    (done, ended, rounds, looped) = (Ok(stop), true, r, closed);
+                    (done, ended, rounds, looped, lookups) = (Ok(stop), true, r, closed, l);
                 }
                 sched::Gen::Error(e) | sched::Gen::Refused(e) => (done, ended) = (Err(e), true),
             }
@@ -293,9 +330,24 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                 app.replies.lock().unwrap().add(&calls, std::mem::take(&mut generated));
             }
             for ev in evs {
-                for (name, v) in blocks.sse(ev) {
-                    if stream && !send(&etx, name, v).await {
-                        return (blocks, input, cached, output, Err("the client went away".to_string()));
+                let out = match kind {
+                    Api::Messages => blocks.sse(ev),
+                    Api::Chat => chunks.event(ev).map(|c| (String::new(), c)).into_iter().collect(),
+                };
+                for (name, v) in out {
+                    if stream && !send(&etx, name, v.to_string()).await {
+                        let gone = Err("the client went away".to_string());
+                        return (
+                            blocks,
+                            chunks,
+                            input,
+                            cached,
+                            output,
+                            gone.clone(),
+                            gone,
+                            Value::Null,
+                            Value::Null,
+                        );
                     }
                 }
             }
@@ -303,24 +355,40 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                 break;
             }
         }
+        let first = t_first.unwrap_or_else(Instant::now);
+        let (prefill_s, decode_s) = ((first - t_start).as_secs_f64(), first.elapsed().as_secs_f64());
+        let (usage, timings) = (
+            openai::usage(input, cached, output),
+            openai::timings(input, cached, output, prefill_s, decode_s),
+        );
         if stream {
-            match &done {
-                Ok(stop) => {
+            match (&done, kind) {
+                (Ok(stop), Api::Messages) => {
                     let why = blocks::stop_reason(*stop, parser.tools);
                     let d = json!({"type": "message_delta", "delta": {"stop_reason": why, "stop_sequence": null},
                         "usage": {"output_tokens": output}});
-                    send(&etx, "message_delta".into(), d).await;
-                    send(&etx, "message_stop".into(), json!({"type": "message_stop"})).await;
+                    send(&etx, "message_delta".into(), d.to_string()).await;
+                    send(&etx, "message_stop".into(), json!({"type": "message_stop"}).to_string()).await;
                 }
-                Err(e) => {
+                (Err(e), Api::Messages) => {
                     let ev = json!({"type": "error", "error": {"type": "api_error", "message": e}});
-                    send(&etx, "error".into(), ev).await;
+                    send(&etx, "error".into(), ev.to_string()).await;
+                }
+                (Ok(stop), Api::Chat) => {
+                    let why = openai::finish_reason(*stop, parser.tools);
+                    for c in chunks.end(why, usage.clone(), timings.clone()) {
+                        send(&etx, String::new(), c.to_string()).await;
+                    }
+                    send(&etx, String::new(), "[DONE]".into()).await;
+                }
+                (Err(e), Api::Chat) => {
+                    let ev = json!({"error": {"type": "api_error", "message": e}});
+                    send(&etx, String::new(), ev.to_string()).await;
+                    send(&etx, String::new(), "[DONE]".into()).await;
                 }
             }
         }
-        let first = t_first.unwrap_or_else(Instant::now);
-        let (prefill_s, decode_s) = ((first - t_start).as_secs_f64(), first.elapsed().as_secs_f64());
-        let reason = done.map(|s| blocks::stop_reason(s, parser.tools).to_string());
+        let reason = done.clone().map(|s| blocks::stop_reason(s, parser.tools).to_string());
         let stop = reason.clone().unwrap_or_else(|e| format!("error: {e}"));
         let line = format!(
             "q4serve: request: {input} prompt tokens ({cached} cached) in {prefill_s:.2} s, \
@@ -354,8 +422,14 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
             looped,
             again,
             evicted,
+            lookups,
+            path: match kind {
+                Api::Messages => "/v1/messages",
+                Api::Chat => "/v1/chat/completions",
+            },
         });
-        (blocks, input, cached, output, reason)
+        let finish = done.map(|s| openai::finish_reason(s, parser.tools).to_string());
+        (blocks, chunks, input, cached, output, reason, finish, usage, timings)
     });
     if stream {
         return Sse::new(ReceiverStream::new(erx))
@@ -364,12 +438,14 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
     }
     drop(erx);
     match task.await {
-        Ok((blocks, input, cached, output, Ok(reason))) => Json(json!({"id": id, "type": "message",
-            "role": "assistant", "model": a.model, "content": blocks.content, "stop_reason": reason,
-            "stop_sequence": null, "usage": {"input_tokens": input - cached, "cache_read_input_tokens": cached,
-            "output_tokens": output}}))
+        Ok((blocks, _, input, cached, output, Ok(reason), _, _, _)) if kind == Api::Messages => Json(
+            json!({"id": id, "type": "message", "role": "assistant", "model": a.model,
+                "content": blocks.content, "stop_reason": reason, "stop_sequence": null,
+                "usage": {"input_tokens": input - cached, "cache_read_input_tokens": cached, "output_tokens": output}}),
+        )
         .into_response(),
-        Ok((_, _, _, _, Err(e))) => error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e),
+        Ok((_, chunks, .., Ok(finish), usage, timings)) => Json(chunks.whole(&finish, usage, timings)).into_response(),
+        Ok((.., Err(e), _, _)) => error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e.to_string()),
     }
 }
@@ -544,6 +620,7 @@ async fn main() {
         .route("/health", get(health))
         .route("/v1/status", get(status))
         .route("/v1/messages", post(messages))
+        .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages/count_tokens", post(count_tokens))
         .with_state(app)
         .merge(chats)

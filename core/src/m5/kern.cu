@@ -60,11 +60,6 @@ __device__ __forceinline__ float2 fp8x2(uint16_t c) {
     return __half22float2(*reinterpret_cast<__half2*>(&h));
 }
 
-__device__ __forceinline__ float2 fp4x2(uint8_t c) {
-    __half2_raw h = __nv_cvt_fp4x2_to_halfraw2(c, __NV_E2M1);
-    return __half22float2(*reinterpret_cast<__half2*>(&h));
-}
-
 __device__ __forceinline__ float fp8(uint8_t c) {
     __half_raw h = __nv_cvt_fp8_to_halfraw(c, __NV_E4M3);
     return __half2float(*reinterpret_cast<__half*>(&h));
@@ -205,21 +200,47 @@ __global__ void mv_fp8(const uint8_t* __restrict__ W, const int8_t* __restrict__
     mv16<T, RW>([&](int row, int i, float (&f)[16]) { fp8_piece(W, S, cols, row, i, f); }, rows, cols, x, xs, y, ys);
 }
 
+__device__ __forceinline__ void q4_piece(const uint8_t* __restrict__ W, const float* __restrict__ S, int cols, int row,
+                                         int i, float (&f)[16]) {
+    uint2 q = __ldg(reinterpret_cast<const uint2*>(W + size_t(row) * (cols / 2)) + i);
+    float sc = __ldg(S + size_t(row) * (cols / 32) + (i >> 1));
+    const uint32_t u[2] = {q.x, q.y};
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+#pragma unroll
+        for (int b = 0; b < 8; ++b) f[8 * j + b] = float(int((u[j] >> (4 * b)) & 15) - 8) * sc;
+}
+
+template <int T, int RW>
+__global__ void mv_q4(const uint8_t* __restrict__ W, const float* __restrict__ S, int rows, int cols,
+                      const float* __restrict__ x, int xs, float* __restrict__ y, int ys) {
+    mv16<T, RW>([&](int row, int i, float (&f)[16]) { q4_piece(W, S, cols, row, i, f); }, rows, cols, x, xs, y, ys);
+}
+
 template <int T, int RW>
 __global__ void mv_q8(const int8_t* __restrict__ W, const float* __restrict__ S, int rows, int cols,
                       const float* __restrict__ x, int xs, float* __restrict__ y, int ys) {
     mv16<T, RW>([&](int row, int i, float (&f)[16]) { q8_piece(W, S, cols, row, i, f); }, rows, cols, x, xs, y, ys);
 }
 
+// int8 codes with a scale per 32: the scale among (1 - k / 100) max / 127, k 0..Q8_STEPS (the largest clipped below
+// 1) with the least squared error over the 32 (the first of equals); the sums in xor-butterfly order, products and
+// differences rounded alone, so the host reference repeats it bit for bit
 __global__ void k_to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t blocks) {
     int64_t b = int64_t(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     if (b >= blocks) return;
-    float v = bf(w[b * 32 + lane]);
-    float m = warp_max(fabsf(v));
-    float s = m / 127.f;
-    q[b * 32 + lane] = int8_t(s > 0.f ? __float2int_rn(v / s) : 0);
-    if (lane == 0) sc[b] = s;
+    const float v = bf(w[b * 32 + lane]), m = warp_max(fabsf(v));
+    float best = __fdiv_rn(m, 127.f), err = INFINITY;
+    for (int k = 0; m > 0.f && k <= Q8_STEPS; ++k) {
+        const float s = __fmul_rn(__fdiv_rn(m, 127.f), __fsub_rn(1.f, __fmul_rn(0.01f, float(k))));
+        const float c = fminf(fmaxf(rintf(__fdiv_rn(v, s)), -127.f), 127.f), d = __fsub_rn(v, __fmul_rn(c, s));
+        float e = __fmul_rn(d, d);
+        for (int o = 16; o; o >>= 1) e = __fadd_rn(e, __shfl_xor_sync(0xffffffffu, e, o));
+        if (e < err) err = e, best = s;
+    }
+    q[b * 32 + lane] = int8_t(m > 0.f ? fminf(fmaxf(rintf(__fdiv_rn(v, best)), -127.f), 127.f) : 0.f);
+    if (lane == 0) sc[b] = best;
 }
 
 template <int T>
@@ -235,6 +256,8 @@ void mv_t(const Mat& m, const float* x, int xs, float* y, int ys, cudaStream_t s
         const int b8 = (m.rows + 8 * RW - 1) / (8 * RW);
         if (m.fmt == Fmt::FP8)
             mv_fp8<T, RW><<<b8, 256, 0, st>>>(static_cast<const uint8_t*>(m.w), m.s, m.rows, m.cols, x, xs, y, ys);
+        else if (m.fmt == Fmt::Q4)
+            mv_q4<T, RW><<<b8, 256, 0, st>>>(static_cast<const uint8_t*>(m.w), m.f, m.rows, m.cols, x, xs, y, ys);
         else
             mv_q8<T, RW><<<b8, 256, 0, st>>>(static_cast<const int8_t*>(m.w), m.f, m.rows, m.cols, x, xs, y, ys);
     }
@@ -623,15 +646,20 @@ __global__ void __launch_bounds__(512) k_route(const float* logits, int ls, cons
     }
 }
 
-__device__ __forceinline__ float fp4_dot32(uint4 q, const float* x) {
+// E2M1 values by code; the conversion intrinsic is integer emulation on this card (about 16 instructions a weight in
+// the expert kernels, which were bound by it), a 16-entry table in shared memory is one conflict-free load a code
+__constant__ float kFp4[16] = {0.f,  .5f,  1.f,  1.5f,  2.f,  3.f,  4.f,  6.f,
+                               -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+
+__device__ __forceinline__ float fp4_dot32(uint4 q, const float* x, const float* lut) {
     const uint32_t u[4] = {q.x, q.y, q.z, q.w};
     float a = 0.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j)
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
-            float2 f = fp4x2(uint8_t(u[j] >> (8 * b)));
-            a += f.x * x[8 * j + 2 * b] + f.y * x[8 * j + 2 * b + 1];
+            const uint32_t c = (u[j] >> (8 * b)) & 255u;
+            a += lut[c & 15u] * x[8 * j + 2 * b] + lut[c >> 4] * x[8 * j + 2 * b + 1];
         }
     return a;
 }
@@ -645,7 +673,8 @@ __global__ void __launch_bounds__(256) k_expert_up(const uint8_t* const* slots, 
     int p = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, sub = lane >> 3, q = lane & 7;
     const uint8_t* e = slots[p];
     if (!e) return;  // computed elsewhere (on the CPU)
-    __shared__ float x[LAT / 32 * 33];
+    __shared__ float x[LAT / 32 * 33], lut[16];
+    if (tid < 16) lut[tid] = kFp4[tid];
     for (int i = tid; i < LAT; i += 256) x[i / 32 * 33 + i % 32] = lat[size_t(p / K) * ls + i];
     __syncthreads();
 #pragma unroll
@@ -658,7 +687,7 @@ __global__ void __launch_bounds__(256) k_expert_up(const uint8_t* const* slots, 
         for (int j = 0; j < 3; ++j) {
             int piece = q + 8 * j;
             uint4 w = __ldg(reinterpret_cast<const uint4*>(codes + piece * 16));
-            a += fp4_dot32(w, x + piece * 33) * e8m0(__ldg(sc + piece));
+            a += fp4_dot32(w, x + piece * 33, lut) * e8m0(__ldg(sc + piece));
         }
         a += __shfl_xor_sync(0xffffffffu, a, 1);
         a += __shfl_xor_sync(0xffffffffu, a, 2);
@@ -672,7 +701,8 @@ __global__ void __launch_bounds__(256) k_expert_down(const uint8_t* const* slots
     int p = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     if (!slots[p]) return;
     const uint8_t* e = slots[p] + W1B + S1B;
-    __shared__ float x[FE / 32 * 33];
+    __shared__ float x[FE / 32 * 33], lut[16];
+    if (tid < 16) lut[tid] = kFp4[tid];
     for (int i = tid; i < FE; i += 256) x[i / 32 * 33 + i % 32] = h[size_t(p) * FE + i];
     __syncthreads();
 #pragma unroll
@@ -685,18 +715,22 @@ __global__ void __launch_bounds__(256) k_expert_down(const uint8_t* const* slots
         for (int j = 0; j < 4; ++j) {
             int piece = lane + 32 * j;
             uint4 w = __ldg(reinterpret_cast<const uint4*>(codes + piece * 16));
-            a += fp4_dot32(w, x + piece * 33) * e8m0(__ldg(sc + piece));
+            a += fp4_dot32(w, x + piece * 33, lut) * e8m0(__ldg(sc + piece));
         }
         a = warp_sum(a);
         if (lane == 0) y[size_t(p) * LAT + row] = a;
     }
 }
 
-__global__ void k_moe_sum(const float* y, const float* wts, float* acc) {
+// a pair the CPU computed (cpu[p] >= 0) reads its row from the CPU's outputs in pinned host memory, in place
+__global__ void k_moe_sum(const float* y, const int* cpu, const float* ycpu, const float* wts, float* acc) {
     int t = blockIdx.x;
     for (int d = threadIdx.x; d < LAT; d += blockDim.x) {
         float s = 0.f;
-        for (int k = 0; k < K; ++k) s += wts[t * K + k] * y[(size_t(t) * K + k) * LAT + d];
+        for (int k = 0; k < K; ++k) {
+            const int p = t * K + k, c = cpu ? cpu[p] : -1;
+            s += wts[p] * (c >= 0 ? ycpu[size_t(c) * LAT + d] : y[size_t(p) * LAT + d]);
+        }
         acc[size_t(t) * LAT + d] = s;
     }
 }
@@ -716,24 +750,59 @@ __global__ void k_bf16_to_f32(const uint16_t* x, float* y, int64_t n) {
     if (i < n) y[i] = bf(x[i]);
 }
 
-__global__ void __launch_bounds__(1024) k_argmax(const float* x, int n, int* out) {
+// a row's largest value (the lowest index of equals) and the sum of every value's exp relative to it, in two stages:
+// TOP_PARTS blocks a slice each, then one block over their results in a fixed order (the same token as one pass)
+constexpr int TOP_PARTS = 64;
+__device__ float g_top_v[TOP_PARTS], g_top_s[TOP_PARTS];
+__device__ int g_top_i[TOP_PARTS];
+
+__device__ __forceinline__ void best_of(float& bv, int& bi, float v2, int i2) {
+    if (v2 > bv || (v2 == bv && i2 < bi)) bv = v2, bi = i2;
+}
+
+__global__ void __launch_bounds__(1024) k_top_parts(const float* x, int n) {
+    const int per = (n + TOP_PARTS - 1) / TOP_PARTS, lo = blockIdx.x * per, hi = min(n, lo + per);
     float bv = -FLT_MAX;
     int bi = 0x7fffffff;
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
-        if (x[i] > bv) bv = x[i], bi = i;
-    for (int o = 16; o; o >>= 1) {
-        float v2 = __shfl_xor_sync(0xffffffffu, bv, o);
-        int i2 = __shfl_xor_sync(0xffffffffu, bi, o);
-        if (v2 > bv || (v2 == bv && i2 < bi)) bv = v2, bi = i2;
-    }
-    __shared__ float pv[32];
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) best_of(bv, bi, x[i], i);
+    __shared__ float pv[32], ps[32];
     __shared__ int pi[32];
+    for (int o = 16; o; o >>= 1)
+        best_of(bv, bi, __shfl_xor_sync(0xffffffffu, bv, o), __shfl_xor_sync(0xffffffffu, bi, o));
     if ((threadIdx.x & 31) == 0) pv[threadIdx.x >> 5] = bv, pi[threadIdx.x >> 5] = bi;
     __syncthreads();
+    if (threadIdx.x < 32) {
+        bv = pv[threadIdx.x], bi = pi[threadIdx.x];
+        for (int o = 16; o; o >>= 1)
+            best_of(bv, bi, __shfl_xor_sync(0xffffffffu, bv, o), __shfl_xor_sync(0xffffffffu, bi, o));
+        if (threadIdx.x == 0) pv[0] = bv, pi[0] = bi;
+    }
+    __syncthreads();
+    const float m = pv[0];
+    float s = 0.f;
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) s += __expf(x[i] - m);
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) ps[threadIdx.x >> 5] = s;
+    __syncthreads();
     if (threadIdx.x == 0) {
-        for (int w = 1; w < 32; ++w)
-            if (pv[w] > bv || (pv[w] == bv && pi[w] < bi)) bv = pv[w], bi = pi[w];
-        *out = bi;
+        float t = 0.f;
+        for (int w = 0; w < 32; ++w) t += ps[w];
+        g_top_v[blockIdx.x] = m, g_top_i[blockIdx.x] = pi[0], g_top_s[blockIdx.x] = t;
+    }
+}
+
+// the parts in order: the largest value's index, and with p its probability (1 / the row's sum of exp relative to it)
+__global__ void k_top_join(int* out, float* p) {
+    if (threadIdx.x != 0) return;
+    float bv = -FLT_MAX;
+    int bi = 0x7fffffff;
+    for (int k = 0; k < TOP_PARTS; ++k) best_of(bv, bi, g_top_v[k], g_top_i[k]);
+    *out = bi;
+    if (p) {
+        float s = 0.f;
+        for (int k = 0; k < TOP_PARTS; ++k) s += g_top_s[k] * __expf(g_top_v[k] - bv);
+        *p = 1.f / s;
     }
 }
 
@@ -844,8 +913,8 @@ void expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h, 
 void expert_down(const uint8_t* const* slots, const float* h, float* y, int P, cudaStream_t st) {
     k_expert_down<<<dim3(P, LAT / DN_ROWS), 256, 0, st>>>(slots, h, y);
 }
-void moe_sum(const float* y, const float* wts, float* acc, int T, cudaStream_t st) {
-    k_moe_sum<<<T, 256, 0, st>>>(y, wts, acc);
+void moe_sum(const float* y, const int* cpu, const float* ycpu, const float* wts, float* acc, int T, cudaStream_t st) {
+    k_moe_sum<<<T, 256, 0, st>>>(y, cpu, ycpu, wts, acc);
 }
 void to_fp8(const uint16_t* w, const float* qs, uint8_t* out, int8_t* se, int64_t rows, int cols, cudaStream_t st) {
     k_to_fp8<<<blocks(rows * cols, 256), 256, 0, st>>>(w, qs, out, se, rows * cols, cols);
@@ -853,12 +922,34 @@ void to_fp8(const uint16_t* w, const float* qs, uint8_t* out, int8_t* se, int64_
 void bf16_to_f32(const uint16_t* x, float* y, int64_t n, cudaStream_t st) {
     k_bf16_to_f32<<<blocks(n, 256), 256, 0, st>>>(x, y, n);
 }
+__global__ void k_to_q4(const uint16_t* w, uint8_t* q, float* sc, int64_t blocks) {
+    int64_t b = int64_t(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (b >= blocks) return;
+    float v = bf(w[b * 32 + lane]);
+    float s = warp_max(fabsf(v)) / 7.f;
+    uint32_t c = uint32_t((s > 0.f ? __float2int_rn(v / s) : 0) + 8);
+    uint32_t hi = __shfl_down_sync(0xffffffffu, c, 1);
+    if ((lane & 1) == 0) q[b * 16 + lane / 2] = uint8_t(c | hi << 4);
+    if (lane == 0) sc[b] = s;
+}
+
+void to_q4(const uint16_t* w, uint8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st) {
+    const int64_t nb = rows * cols / 32;
+    k_to_q4<<<blocks(nb, 8), 256, 0, st>>>(w, q, sc, nb);
+}
+
 void to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st) {
     int64_t nb = rows * cols / 32;
     k_to_q8<<<blocks(nb, 8), 256, 0, st>>>(w, q, sc, nb);
 }
 void argmax(const float* x, int n, int* out, cudaStream_t st) {
-    k_argmax<<<1, 1024, 0, st>>>(x, n, out);
+    k_top_parts<<<TOP_PARTS, 1024, 0, st>>>(x, n);
+    k_top_join<<<1, 32, 0, st>>>(out, nullptr);
+}
+void top_prob(const float* x, int n, int* out, float* p, cudaStream_t st) {
+    k_top_parts<<<TOP_PARTS, 1024, 0, st>>>(x, n);
+    k_top_join<<<1, 32, 0, st>>>(out, p);
 }
 
 }  // namespace m5

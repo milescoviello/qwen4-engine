@@ -1,7 +1,8 @@
 // mtp.cu - the MTP block, which drafts tokens: the embedding of the next token and the model's hidden state (each
 // normalized) through one linear to a single residual stream, a sparse attention layer with cells of its own, and an
 // MoE whose routed experts read the residual from before the attention and whose shared expert reads it after. Its
-// output, normalized, gives the draft's logits through the model's head and is the hidden of the next draft. Cell row p
+// output, normalized, gives the draft's logits through a 4-bit copy of the model's head (a draft only proposes: the
+// verification uses the exact head) and is the hidden of the next draft. Cell row p
 // holds the hidden at p with the token at p + 1.
 #include <algorithm>
 #include <cstring>
@@ -57,15 +58,14 @@ void Engine::mtp_draft(const uint16_t* emb, const float* h, int pos, float* h_ou
     experts_gpu(1);
     rms(um_, E, mtp_.ffn_norm, xn_, E, E, 1, 1, EPS, st_);
     shared_expert(m, 1);
-    cpu_->run(jobs_);
-    upload_cpu();
-    moe_sum(y_, wts_, acc_, 1, st_);
+    experts_cpu();
+    moe_sum(y_, cpu_d_, ycpu_h_, wts_, acc_, 1, st_);
     rms(acc_, LAT, m.lat_norm, accn_, LAT, LAT, 1, 1, EPS, st_);
     proj(m.up, accn_, LAT, u_, E, 1);
     add(u_, E, u2_, E, E, 1, st_);
     add(u_, E, um_, E, E, 1, st_);
     rms(u_, E, mtp_.norm, h_out, E, E, 1, 1, EPS, st_);
-    mv(out_, h_out, E, logits, V, 1, st_);
+    mv(draft_head_, h_out, E, logits, V, 1, st_);
 }
 
 // after a forward pass of T tokens from pos_ (their hiddens in xn_, their embeddings in emb_d_): the cell row that
@@ -77,17 +77,20 @@ void Engine::mtp_after(int T) {
     mtp_wait_ = pos_ + T - 1;
 }
 
-int Engine::draft(int32_t tok, int step) {
+int Engine::draft(int32_t tok, int step, float* p) {
     if (!drafting_ || mtp_wait_ != pos_ - 1 || step < 0 || step + 1 >= VMAX)
         throw std::runtime_error("draft: no draft to make here (drafting off, or no hidden waiting)");
     if (tok < 0 || tok >= V) throw std::runtime_error("draft: token id out of range");
     std::memcpy(emb_h_, emb_ + uint64_t(tok) * E, E * 2);
     ck(cudaMemcpyAsync(emb_d_, emb_h_, E * 2, cudaMemcpyHostToDevice, st_), "embed");
     mtp_draft(emb_d_, step == 0 ? mtp_h_ : mtp_o_, pos_ - 1 + step, mtp_o_, mtp_logits_);
-    argmax(mtp_logits_, V, next_, st_);
+    top_prob(mtp_logits_, V, next_, next_p_, st_);
     int top = -1;
+    float prob = 0.f;
     ck(cudaMemcpyAsync(&top, next_, 4, cudaMemcpyDeviceToHost, st_), "draft");
+    ck(cudaMemcpyAsync(&prob, next_p_, 4, cudaMemcpyDeviceToHost, st_), "draft");
     ck(cudaStreamSynchronize(st_), "draft");
+    if (p) *p = prob;
     return top;
 }
 
@@ -110,6 +113,8 @@ void Engine::accept(int k) {
     const int T = vread_;
     if (T < 2 || k < 1 || k > T) throw std::runtime_error("accept: 1 to T tokens of the last verification");
     vread_ = 0;
+    live_gen_ += k;
+    live_since_ += k;
     if (k == T) return;
     // the GDP layers as after token k - 1, the position back to there, its hidden waiting for the next token
     const uint64_t ns = uint64_t(GH) * GK * GV, nh = 3ull * GCONV;

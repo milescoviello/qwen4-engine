@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 #include "c12.cuh"
@@ -144,8 +146,29 @@ Mat Engine::upload_bf16(const std::vector<const Tensor*>& parts, int cols) {
     return m;
 }
 
+Mat Engine::upload_q4(const Tensor& t, int cols) {
+    Mat m;
+    m.fmt = Fmt::Q4;
+    m.rows = int(t.shape[0]);
+    m.cols = cols;
+    auto* q = static_cast<uint8_t*>(dalloc(uint64_t(m.rows) * cols / 2));
+    auto* f = static_cast<float*>(dalloc(uint64_t(m.rows) * cols / 32 * 4));
+    void* tw = nullptr;
+    ck_cuda(cudaMalloc(&tw, t.bytes), "cudaMalloc");
+    h2d(tw, t.data, t.bytes);
+    to_q4(static_cast<const uint16_t*>(tw), q, f, m.rows, cols, st_);
+    ck_cuda(cudaStreamSynchronize(st_), "to_q4");
+    cudaFree(tw);
+    m.w = q;
+    m.f = f;
+    return m;
+}
+
 Mat Engine::upload_q8(const std::vector<const Tensor*>& parts, int cols, int bit) {
-    if (!(o_.q8 & bit)) return upload_bf16(parts, cols);
+    return o_.q8 & bit ? to_int8(parts, cols) : upload_bf16(parts, cols);
+}
+
+Mat Engine::to_int8(const std::vector<const Tensor*>& parts, int cols) {
     Mat m;
     m.fmt = Fmt::Q8;
     m.cols = cols;
@@ -208,6 +231,8 @@ Engine::Engine(const Options& o) : o_(o) {
     blocks_ = blocks_of(p.at("hybrid_layer_pattern").str);
     load();
     alloc_state();
+    live_ = std::make_unique<Live>();
+    live_t0_ = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     watch_ = std::thread([this] { watch(); });
 }
 
@@ -296,10 +321,22 @@ void Engine::load() {
         }
         if (b.mixer == Mixer::Gdp) {
             GdpW g;
-            g.proj =
-                upload_q8({bf(L(k, "attention.wq.weight"), {GQ, E}), bf(L(k, "attention.wk.weight"), {GKD, E}),
-                           bf(L(k, "attention.wv.weight"), {GVD, E}), bf(L(k, "attention.wo_gate.weight"), {GO, E})},
-                          E, 1);
+            // q k v gate, each int8 with bit 1 or its own bit; adjacent parts of one format share a matrix
+            const std::tuple<const char*, int, int> parts[] = {{"attention.wq.weight", GQ, 8},
+                                                               {"attention.wk.weight", GKD, 16},
+                                                               {"attention.wv.weight", GVD, 32},
+                                                               {"attention.wo_gate.weight", GO, 64}};
+            auto int8 = [&](int bit) { return (o_.q8 & (1 | bit)) != 0; };
+            for (int p = 0, row = 0; p < 4;) {
+                const bool q = int8(std::get<2>(parts[p]));
+                const int first = row;
+                std::vector<const Tensor*> run;
+                for (; p < 4 && int8(std::get<2>(parts[p])) == q; ++p) {
+                    run.push_back(bf(L(k, std::get<0>(parts[p])), {std::get<1>(parts[p]), E}));
+                    row += std::get<1>(parts[p]);
+                }
+                g.proj.push_back({q ? to_int8(run, E) : upload_bf16(run, E), first});
+            }
             g.pbd = upload_bf16(
                 {bf(L(k, "attention.w_beta.weight"), {GH * NHH, E}), bf(L(k, "attention.w_decay.weight"), {GH, E})}, E);
             g.wo = upload_q8({bf(L(k, "attention.wo.weight"), {E, GO})}, GO, 2);
@@ -338,7 +375,12 @@ void Engine::load() {
         mtp_.a = attn_w(p);
         mtp_.m = moe_w(p, false);
     }
+    // the head only ever multiplies a few rows at a time (mv), so it is never widened to BF16 for a prompt's matmul:
+    // the widening buffer is sized by the other matrices (805 MB for the head, the largest)
+    const uint64_t widest = wide_bytes_;
     out_ = upload_q8({bf("output.weight", {V, E})}, E, 4);
+    wide_bytes_ = widest;
+    if (o_.mtp) draft_head_ = upload_q4(*bf("output.weight", {V, E}), E);
     final_norm_ = vec("norm.weight", E);
     readout_ = vec("wide_residual_readout.read_logit", WR);
     emb_ = reinterpret_cast<const uint16_t*>(bf("tok_embeddings.weight", {V, E})->data);
@@ -379,17 +421,27 @@ void Engine::alloc_state() {
         mtp_cache_ = cache();
     }
     const uint64_t S = o_.span, M = o_.mix, TD = o_.chunk;
-    R_ = f(S * WR * E);
-    rx_ = f(S * E);
-    xn_ = f(S * E);
-    u_ = f(S * E);
-    u2_ = f(S * E);
-    sh_ = f(S * SH);
-    rl_ = f(S * RX);
-    acc_ = f(S * LAT);
-    accn_ = f(S * LAT);
+    // the workspaces a span's rows fill: reserved for the whole span, mapped for the decode-sized rows (span_fit maps
+    // a prompt span's)
+    auto ws = [&](uint64_t per, uint64_t floor = 0) {
+        span_mem_.push_back({std::make_unique<Vmem>(std::max(S * per, floor)), per, floor});
+        SpanWs& w = span_mem_.back();
+        if (!w.m->resize(std::max(TD * per, floor))) throw std::runtime_error("no VRAM for the span workspaces");
+        return w.m->ptr();
+    };
+    auto fs = [&](uint64_t n) { return reinterpret_cast<float*>(ws(n * 4)); };
+    span_rows_ = int(TD);
+    R_ = fs(WR * E);
+    rx_ = fs(E);
+    xn_ = fs(E);
+    u_ = fs(E);
+    u2_ = fs(E);
+    sh_ = fs(SH);
+    rl_ = fs(RX);
+    acc_ = fs(LAT);
+    accn_ = fs(LAT);
     wts_ = f(S * K);
-    y_ = f(S * K * LAT);
+    y_ = fs(K * LAT);
     xm_ = f(M * E);
     um_ = f(M * E);
     proj_ = f(M * GPROJ);
@@ -416,21 +468,24 @@ void Engine::alloc_state() {
     sel_ = static_cast<int*>(dalloc(M * TOPK * 4));
     ids_ = static_cast<int*>(dalloc(S * K * 4));
     next_ = static_cast<int*>(dalloc(4));
+    next_p_ = f(1);
     pos_d_ = static_cast<int*>(dalloc(8));
     ck_cuda(cudaMallocHost(&pos_h_, 4), "pinned");
-    xb_ = static_cast<uint16_t*>(dalloc(std::max(S * SH, M * FD) * 4));
+    xb_ = reinterpret_cast<uint16_t*>(ws(SH * 4, M * FD * 4));
     if (wide_bytes_) wide_ = static_cast<uint16_t*>(dalloc(wide_bytes_));
-    latb_ = static_cast<uint16_t*>(dalloc(S * LAT * 4));
+    latb_ = reinterpret_cast<uint16_t*>(ws(LAT * 4));
     hb_ = static_cast<uint16_t*>(dalloc(uint64_t(PMAX) * FE * 4));
-    emb_d_ = static_cast<uint16_t*>(dalloc(S * E * 2));
-    slots_d_ = static_cast<const uint8_t**>(dalloc(TD * K * sizeof(void*)));
+    emb_d_ = reinterpret_cast<uint16_t*>(ws(E * 2));
+    slots_d_ = static_cast<const uint8_t**>(dalloc(TD * K * (sizeof(void*) + sizeof(int))));
+    cpu_d_ = reinterpret_cast<int*>(slots_d_ + TD * K);
     tok_d_ = static_cast<int*>(dalloc(S * K * 4));
     pair_d_ = static_cast<int*>(dalloc(S * K * 4));
     const uint64_t maxtiles = S * K / 64 + NE;
     tiles_d_ = static_cast<GemmTile*>(dalloc(maxtiles * sizeof(GemmTile)));
     ck_cuda(cudaMallocHost(&emb_h_, S * E * 2), "pinned");
     ck_cuda(cudaMallocHost(&ids_h_, S * K * 4), "pinned");
-    ck_cuda(cudaMallocHost(&slots_h_, TD * K * sizeof(void*)), "pinned");
+    ck_cuda(cudaMallocHost(&slots_h_, TD * K * (sizeof(void*) + sizeof(int))), "pinned");
+    cpu_h_ = reinterpret_cast<int*>(slots_h_ + TD * K);
     ck_cuda(cudaMallocHost(&tok_h_, S * K * 4), "pinned");
     ck_cuda(cudaMallocHost(&pair_h_, S * K * 4), "pinned");
     ck_cuda(cudaMallocHost(&tiles_h_, maxtiles * sizeof(GemmTile)), "pinned");
@@ -461,10 +516,19 @@ void Engine::alloc_state() {
     uses_.assign(src.size(), 0);
     store_ = std::make_unique<Store>(int(src.size()), std::move(src), pool_, slots - NE, NE, ram, o_.ram_keep_mib,
                                      LOAD_THREADS, uses_.data());
+    store_->set_heat(o_.heat_half_life, o_.heat_margin);
+    {  // the top resident slots a full span's workspaces borrow are not stable: their experts keep their RAM copies
+        uint64_t take = 0;
+        for (const SpanWs& w : span_mem_)
+            take += std::max(uint64_t(o_.span) * w.per, w.floor) - std::max(uint64_t(o_.chunk) * w.per, w.floor);
+        store_->set_stable(std::max(0, store_->resident_slots() - int(take / SLOT) - 1));
+    }
     preload();
-    std::fprintf(stderr,
-                 "m5: %d experts resident in VRAM, %d in pinned RAM, the attention caches mapped for %d positions\n",
-                 store_->resident_slots(), store_->ram_slots(), kv_cap_);
+    std::fprintf(
+        stderr,
+        "m5: %d experts resident in VRAM (%d in the bank's slots while decoding), %d in pinned RAM, the attention "
+        "caches mapped for %d positions\n",
+        store_->vram_slots(), store_->vram_slots() - store_->resident_slots(), store_->ram_slots(), kv_cap_);
     reset();
 }
 
@@ -519,7 +583,7 @@ void Engine::preload() {
         !f.read(reinterpret_cast<char*>(h.data()), std::min<uint64_t>(bytes, h.size() * 4)))
         throw std::runtime_error(o_.hits + ": not this model's hit counts");
     uses_ = h;
-    const int n = int(uses_.size() / NE), nv = store_->resident_slots() / n, nr = (store_->ram_slots() - NE) / n;
+    const int n = int(uses_.size() / NE), nv = store_->vram_slots() / n, nr = (store_->ram_slots() - NE) / n;
     for (int m = 0; m < n; ++m) {
         std::vector<int> e(NE);
         for (int i = 0; i < NE; ++i) e[i] = i;
@@ -567,6 +631,45 @@ uint64_t Engine::kv_bytes(int cap) const {
 
 // the caches mapped for `need` positions (whole o_.kv_step blocks, at least one): growing takes the room from the
 // resident expert slots, shrinking gives it back; the decoding graphs are captured again for the new size
+void Engine::span_fit(int rows) {
+    rows = std::max(rows, o_.chunk);
+    if (rows == span_rows_) return;
+    store_->wait(st_);
+    ck_cuda(cudaStreamSynchronize(st_), "span workspaces");
+    const uint64_t g = Vmem::granule();
+    auto pool_bytes = [&](int r) { return (uint64_t(NE + r) * SLOT + g - 1) / g * g; };
+    auto bytes = [&](int r) {
+        uint64_t b = 0;
+        for (const SpanWs& w : span_mem_) b += (std::max(uint64_t(r) * w.per, w.floor) + g - 1) / g * g;
+        return b;
+    };
+    auto map = [&](int r) {
+        bool ok = true;
+        for (SpanWs& w : span_mem_) ok = w.m->resize(std::max(uint64_t(r) * w.per, w.floor)) && ok;
+        return ok;
+    };
+    int res = store_->resident_slots();
+    if (rows > span_rows_) {
+        if (span_res_ < 0) span_res_ = res;
+        const uint64_t more = bytes(rows) - bytes(span_rows_);
+        while (res >= NE && pool_bytes(store_->resident_slots()) - pool_bytes(res) < more) --res;
+        for (;;) {
+            if (res < NE) throw std::runtime_error("no VRAM for a span of " + std::to_string(rows) + " tokens");
+            store_->hold(res, store_->resident_slots());  // the experts it takes, put back when it ends
+            store_->set_resident(res);
+            pool_mem_->resize(pool_bytes(res));
+            if (map(rows)) break;
+            res -= 64;  // the device had less to give than the granules freed
+        }
+    } else {
+        map(rows);
+        if (span_res_ > res && pool_mem_->resize(pool_bytes(span_res_))) store_->set_resident(span_res_);
+        span_res_ = -1;
+        store_->reinstate();
+    }
+    span_rows_ = rows;
+}
+
 void Engine::kv_fit(int need) {
     const int cap = std::min(o_.ctx, std::max(o_.kv_step, (need + o_.kv_step - 1) / o_.kv_step * o_.kv_step));
     if (cap == kv_cap_) return;
@@ -582,6 +685,7 @@ void Engine::kv_fit(int need) {
     int res = store_->resident_slots();
     if (cap > kv_cap_) {
         // the fewest resident slots given back whose granules cover what the caches map more
+        res_at_[kv_cap_] = res;
         const uint64_t more = kv_bytes(cap) - kv_bytes(kv_cap_);
         while (res >= NE && pool_bytes(store_->resident_slots()) - pool_bytes(res) < more) --res;
         for (;;) {
@@ -592,12 +696,19 @@ void Engine::kv_fit(int need) {
             res -= 64;  // the device had less to give than the granules freed
         }
     } else {
-        // the most resident slots back whose granules fit in what the caches gave up
+        // back to the slots the pool had at this size before it grew (the same granules), else the most whose
+        // granules fit in what the caches gave up
         const uint64_t freed = kv_bytes(kv_cap_) - kv_bytes(cap);
         map(cap);
         const int was = res;
-        while (res < pool_res_ && pool_bytes(res + 1) - pool_bytes(was) <= freed) ++res;
-        if (res > was && pool_mem_->resize(pool_bytes(res))) store_->set_resident(res);
+        const auto before = res_at_.find(cap);
+        if (before != res_at_.end() && before->second > was && pool_mem_->resize(pool_bytes(before->second))) {
+            store_->set_resident(before->second);
+        } else {
+            while (res < pool_res_ && pool_bytes(res + 1) - pool_bytes(was) <= freed) ++res;
+            if (res > was && pool_mem_->resize(pool_bytes(res))) store_->set_resident(res);
+        }
+        res_at_.erase(res_at_.upper_bound(cap), res_at_.end());
     }
     std::fprintf(stderr, "m5: attention caches hold %d positions, %d experts resident in VRAM\n", cap,
                  store_->resident_slots());

@@ -176,6 +176,25 @@ int q4_expert_hits(const q4_engine* e, uint32_t* out, int cap) {
         return -1;
     }
 }
+int q4_experts_per_layer(const q4_engine*) {
+    return 256;
+}
+// this engine keeps every expert in VRAM
+int q4_expert_tiers(const q4_engine* e, uint8_t* out, int cap) {
+    try {
+        const size_t n = e->e.expert_hits().size();
+        std::fill_n(out, std::min<size_t>(n, (size_t)std::max(cap, 0)), uint8_t(0));
+        return (int)n;
+    } catch (const std::exception&) {
+        return -1;
+    }
+}
+int64_t q4_expert_bytes(const q4_engine*) {
+    return -1;
+}
+int q4_expert_lookups(const q4_engine*, uint64_t*) {
+    return -1;
+}
 int q4_vram_info(int* free_mib, int* total_mib) {
     size_t f = 0, t = 0;
     if (cudaMemGetInfo(&f, &t) != cudaSuccess) return -1;

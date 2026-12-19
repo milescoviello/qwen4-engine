@@ -18,6 +18,7 @@
 #include "gemm.cuh"
 #include "geo.hpp"
 #include "kern.cuh"
+#include "live.hpp"
 #include "st.hpp"
 #include "store.hpp"
 #include "vmem.hpp"
@@ -35,13 +36,16 @@ struct Options {
     int chunk = 64;                // the most tokens decode-sized steps take (routed experts one token at a time)
     int mix = 512;                 // tokens a mixer chunk takes
     int span = 8192;               // tokens a forward pass takes, layer by layer (a layer's experts read once a span)
-    int mv_max = 8;                // up to this many tokens a projection is a matvec, past it a tensor-core matmul
+    bool act8 = false;  // a prompt's matmuls take each activation's BF16 rounding alone (8 bits), not the exact split
+    int heat_half_life = 1024;  // decoded tokens over which an expert's session heat halves
+    double heat_margin = 1.15;  // the heat over the VRAM slot's expert a promotion needs
+    int mv_max = 8;             // up to this many tokens a projection is a matvec, past it a tensor-core matmul
     float jitter = 0;       // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
     bool bf16_all = false;  // keep the projections that ship FP8 scales in BF16 too
     bool graphs = true;     // single-token steps in captured CUDA graphs
     bool profile = false;   // diagnostic: time each kind of block (the stream synchronized around each)
-    // BF16 projections as int8 with a scale per 32, bits: 1 GDP q k v gate, 2 GDP out, 4 the output head. Off: a
-    // lower-precision copy serves only once KL and the hard benchmark show no loss (the head's int8: KL 2e-5)
+    // BF16 projections as int8 with a scale per 32 (the scale with the least squared error), bits: 1 GDP q k v gate,
+    // 2 GDP out, 4 the output head, 8 / 16 / 32 / 64 the GDP q / k / v / gate alone
     int q8 = 0;
     bool c12 = true;  // the other BF16 projections in 12.5 bits a weight, decoded exactly (c12.cuh)
     bool mtp = true;  // load the MTP block (drafting); its routed experts are the store's last layer
@@ -97,7 +101,7 @@ public:
     static constexpr int VMAX = 4;  // tokens a verification reads: the pending one and up to 3 drafts
     /// a draft: the MTP block's most likely token after `tok` (step 0: tok is the pending token, at the position the
     /// session is at; step i: tok is draft i - 1)
-    int draft(int32_t tok, int step);
+    int draft(int32_t tok, int step, float* p = nullptr);  // p: the draft's probability under the drafter
     /// a verification: tokens [pending, drafts...] (2 to VMAX) read in one pass; each one's next-token logits to
     /// logits (host, T rows of V); then accept(k): the first k of them stay read (the rest as if never read)
     void verify(const int32_t* tokens, int T, float* logits);
@@ -113,10 +117,15 @@ public:
     const Stats& stats() const { return stats_; }
     /// tokens routed to each expert since load, [moe layer][512]
     const std::vector<uint32_t>& expert_uses() const { return uses_; }
+    /// where each expert is now (Store::tiers), up to cap of them into out; how many there are
+    int expert_tiers(uint8_t* out, int cap) const { return store_->tiers(out, cap); }
 
 private:
     struct GdpW {
-        Mat proj, pbd, wo;  // q k v gate | beta decay (BF16: they set how fast the state decays) | out
+        // q k v gate as runs of adjacent parts in one format, each with its first row; beta decay (BF16: they set how
+        // fast the state decays); out
+        std::vector<std::pair<Mat, int>> proj;
+        Mat pbd, wo;
         float *conv, *o_norm, *a_log, *dt_bias;
     };
     struct AttnW {
@@ -146,6 +155,8 @@ private:
     void load();
     Mat upload_bf16(const std::vector<const Tensor*>& parts, int cols);
     Mat upload_q8(const std::vector<const Tensor*>& parts, int cols, int bit);  // BF16 parts, int8 when o_.q8 & bit
+    Mat to_int8(const std::vector<const Tensor*>& parts, int cols);             // BF16 parts as int8
+    Mat upload_q4(const Tensor& t, int cols);  // a BF16 matrix in 4 bits (what does not decide the output)
     Mat upload_fp8(const std::vector<std::pair<const Tensor*, const Tensor*>>& parts, int cols);
     float* upload_f32(const Tensor& t);
     void upload_f32_to(float* d, const Tensor& t);
@@ -153,6 +164,7 @@ private:
     void h2d(void* dst, const void* src, uint64_t bytes);
     void alloc_state();
     void proj(const Mat& m, const float* x, int xs, float* y, int ys, int T);
+    int planes() const { return o_.act8 ? 1 : 2; }  // activation planes a prompt's matmuls multiply
     double sync_now();
     void mixer_gdp(const Block& b, int T);
     void mixer_attn(const Block& b, int pos, int T);
@@ -168,20 +180,23 @@ private:
     void moe_pairs(int layer,
                    int T);  // a decode-sized step's routed experts of MoE layer `layer` (the MTP block's: the last)
     void experts_gpu(int T);
+    void experts_cpu();
     void shared_expert(const MoeW& m, int T);
-    void upload_cpu();
-    void moe_tail(const Block& b, int T);
+    void moe_tail(const Block& b, int T, bool cpu);
     void plain_block(size_t bi);
     void seg_pre(int i);
     void seg_post(int i);
     void capture(std::vector<cudaGraphExec_t>& out, int n, void (Engine::*seg)(int));
     void decode_tokens(const int32_t* toks, int T);
+    void head(int T, bool verify);  // the output head's logits (forward.cu)
+    void route_span(const Block& b, int T);
     void moe_grouped(const Block& b, int T);
     void dense(const Block& b, int T);
     void forward(const int32_t* tokens, int T);
     void preload();
     void save_hits() const;
-    void watch();  // the RAM floor between calls
+    void watch();      // the RAM floor between calls
+    void live_tick();  // the console's live document, when one is due (the thread that runs the engine)
 
     Options o_;
     std::unique_ptr<Checkpoint> ck_;
@@ -201,6 +216,7 @@ private:
     float* mtp_logits_ = nullptr;
     std::vector<DenseW> dense_;
     Mat out_;
+    Mat draft_head_;  // with the MTP block: the output head in 4 bits, for drafts only (verification uses out_)
     float *final_norm_ = nullptr, *readout_ = nullptr;
     const uint16_t* emb_ = nullptr;
     std::vector<void*> allocs_;
@@ -223,7 +239,9 @@ private:
     static constexpr int LOAD_THREADS = 16;  // threads reading experts from the checkpoint into RAM (8: 2.5 GiB/s)
     static constexpr int CPU_THREADS = 12;   // routed experts computed on the CPU
     static constexpr int PMAX = 8192;        // routed (token, expert) pairs one grouped matmul takes
-    static constexpr int PREFETCH_T = 512;   // from this many tokens a span reads the next layer's experts ahead
+    // from this many tokens a span reads the next layer's experts ahead (shorter spans use too few of them: a 672-token
+    // prompt used 899 of 4,360 read ahead; a 6,501-token one is faster with them)
+    static constexpr int PREFETCH_T = 4096;
     // past this many tokens a 12.5-bit matmul widens its matrix to BF16 first (18528 x 3072: 256 tokens 0.94 ms direct,
     // 1.14 widened; 1024 tokens 4.06 direct, 3.93 widened)
     static constexpr int C12_WIDEN_T = 768;
@@ -231,14 +249,26 @@ private:
     // o_.ctx positions, memory mapped for kv_cap_ of them in o_.kv_step blocks, taken from the resident expert slots
     std::vector<std::pair<std::unique_ptr<Vmem>, uint64_t>> kv_mem_;  // each array and its bytes a position
     std::unique_ptr<Vmem> pool_mem_;
+    struct SpanWs {
+        std::unique_ptr<Vmem> m;
+        uint64_t per, floor;  // bytes a row; bytes it keeps mapped at least
+    };
+    std::vector<SpanWs> span_mem_;   // the workspaces a prompt span's rows fill (mapped for the rows in use)
+    int span_rows_ = 0;              // rows they map now
+    int span_res_ = -1;              // resident slots before a span took room from the pool (-1: none taken)
     int kv_cap_ = 0, pool_res_ = 0;  // positions the caches hold; resident slots the pool was made with
+    std::map<int, int> res_at_;      // resident slots the pool had at each cache size it grew from
     uint64_t kv_bytes(int cap) const;
     void kv_fit(int need);
+    /// the span workspaces mapped for `rows` (at least the decode-sized steps'): more taken from the expert pool's top
+    /// (its experts leave VRAM first), the room given back when they shrink to the decode-sized rows
+    void span_fit(int rows);
     void drop_graphs();
     float *R_, *rx_, *xn_, *u_, *u2_, *sh_, *rl_, *acc_, *accn_, *wts_, *y_;
     float* jit_ = nullptr;
     float *xm_, *um_, *proj_, *conv_, *og_, *ax_, *xq_, *qi_, *wi_, *ao_, *ff_, *scores_, *h_, *logits_;
     int *sel_, *ids_, *next_, *tok_d_, *pair_d_;
+    float* next_p_ = nullptr;  // a draft's probability under the drafter
     uint16_t *xb_, *latb_, *hb_, *emb_d_, *emb_h_ = nullptr;
     uint16_t* wide_ = nullptr;  // a 12.5-bit matrix back in BF16, for a prompt's matmul
     uint64_t wide_bytes_ = 0;   // the largest 12.5-bit matrix in BF16
@@ -247,14 +277,21 @@ private:
     GemmTile* tiles_h_ = nullptr;
     const uint8_t** slots_h_ = nullptr;
     const uint8_t** slots_d_;
+    int *cpu_h_ = nullptr, *cpu_d_ = nullptr;  // pair -> its row of ycpu_h_ when the CPU computed it, else -1 (copied
+                                               // with the slots, which they follow in the same buffer)
 
     // routed experts: VRAM resident set + prompt bank, pinned RAM, the checkpoint
     uint8_t* pool_ = nullptr;
     std::unique_ptr<Store> store_;
-    std::vector<uint32_t> uses_;  // tokens routed to each expert
-    double ram_checked_ = 0;      // when the RAM floor was last checked
-    double idle_since_ = 0;       // when the last call ended
-    std::mutex run_mu_;           // held by a call (feed), or by the watcher
+    std::vector<uint32_t> uses_;                              // tokens routed to each expert
+    double ram_checked_ = 0;                                  // when the RAM floor was last checked
+    double idle_since_ = 0;                                   // when the last call ended
+    std::unique_ptr<Live> live_;                              // the console's live document (live.hpp)
+    double live_t0_ = 0;                                      // when the engine opened
+    bool live_busy_ = false;                                  // a call runs
+    int live_left_ = 0;                                       // prompt tokens of the current call not read yet
+    uint64_t live_read_ = 0, live_gen_ = 0, live_since_ = 0;  // tokens read, decoded, decoded since the last prompt
+    std::mutex run_mu_;                                       // held by a call (feed), or by the watcher
     std::mutex watch_mu_;
     std::condition_variable watch_cv_;
     bool watch_stop_ = false;
@@ -269,7 +306,11 @@ private:
     std::unique_ptr<CpuExperts> cpu_;
     float *lat_h_ = nullptr, *ycpu_h_ = nullptr;  // pinned: routed latents, the CPU's expert outputs
     cudaEvent_t routed_ = nullptr;                // a decode-sized step's routing is on the host side
-    std::vector<CpuJob> jobs_;
+    std::vector<GemmBatch> batches_;  // a routed span's matmul batches (route_span), ntiles_ tiles; staged_ its layer
+    int ntiles_ = 0, staged_ = -1;
+    std::vector<CpuJob> jobs_;  // the CPU's jobs of the current step whose experts are in RAM
+    std::vector<CpuJob> late_;  // and those whose experts are still being read (late_keys_: which)
+    std::vector<int> late_keys_;
     std::vector<int> miss_;  // the routed pairs the CPU computes in the current step
     Stats stats_;
 };

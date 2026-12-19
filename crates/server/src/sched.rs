@@ -11,7 +11,9 @@
 //! (where the last prompt's reply opens, so the same prompt again, or a new message after a reply cut off, reads only
 //! what follows; where that prompt's last message and the one before it start, so a request that changes them, as a
 //! client does to mark a reply it interrupted, reads only those messages again; and the end of its last reply) and
-//! marks where a prompt's second and third messages start (after the tools, after the system prompt).
+//! marks where a prompt's second and third messages start (after the tools, after the system prompt), and, in a
+//! conversation's first prompt, where it parts from the most alike of the last conversations' first prompts (past the
+//! client's context, before the user's words). A conversation's start (its marks) is pinned to a file when it parks.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
@@ -38,9 +40,10 @@ pub enum Gen {
     Tokens(Vec<u32>),
     /// the prompt does not fit beside the other sessions (before Start): the API's prompt-too-long error
     Refused(String),
-    /// the reply ended; its decode rounds (every token after the first comes from one), and whether the loop guard
-    /// ended its reasoning, stuck in a loop
-    Done(Stop, usize, bool),
+    /// the reply ended; its decode rounds (every token after the first comes from one), whether the loop guard ended
+    /// its reasoning, stuck in a loop, and its expert lookups served from VRAM, host RAM and the model file (an engine
+    /// of one session that counts them)
+    Done(Stop, usize, bool, Option<[u64; 3]>),
     Error(String),
 }
 
@@ -148,10 +151,55 @@ pub struct Stats {
     pub read: u64,
     /// tokens routed to each expert since the start, summed over the layers (refreshed twice a second)
     pub experts: Vec<u64>,
+    /// the expert map: every (layer, expert) in CELLS slices
+    pub cells: Cells,
+    /// experts now in VRAM, in host RAM alone, only in the model file, and in host RAM (alone or beside VRAM); the
+    /// bytes one takes (when the engine says)
+    pub tiers: [usize; 4],
+    pub expert_bytes: Option<u64>,
+    /// expert lookups since the start served from VRAM, host RAM and the model file (when the engine counts them)
+    pub lookups: Option<[u64; 3]>,
     /// free and total VRAM, MiB
     pub vram_mib: (usize, usize),
     /// the cells the sessions may hold together now (Sched::budget; 0: fixed sizes)
     pub budget: usize,
+}
+
+/// the expert map's slices of the (layer, expert) pairs, in order
+pub const CELLS: usize = 576;
+
+/// The expert map: `total` (layer, expert) pairs in CELLS slices; each slice's tokens routed and the slowest tier (0
+/// VRAM, 2 host RAM, 3 the model file) that holds a quarter or more of them, counting each expert's routes plus one
+#[derive(Default)]
+pub struct Cells {
+    pub total: usize,
+    pub uses: Vec<u64>,
+    pub tier: Vec<u8>,
+}
+
+impl Cells {
+    pub fn of(hits: &[u32], tiers: &[u8]) -> Cells {
+        let n = hits.len().min(tiers.len());
+        if n == 0 {
+            return Cells::default();
+        }
+        let (mut uses, mut tier) = (vec![0u64; CELLS], vec![0u8; CELLS]);
+        for c in 0..CELLS {
+            let (a, b) = (c * n / CELLS, ((c + 1) * n / CELLS).max(c * n / CELLS + 1).min(n));
+            let mut w = [0u64; 4];
+            for k in a..b {
+                uses[c] += hits[k] as u64;
+                w[match tiers[k] {
+                    0 | 1 => 0,
+                    2 => 2,
+                    _ => 3,
+                }] += hits[k] as u64 + 1;
+            }
+            let all: u64 = w.iter().sum();
+            tier[c] = (0..4).rev().find(|&t| w[t] * 4 >= all).unwrap_or(0) as u8;
+        }
+        Cells { total: n, uses, tier }
+    }
 }
 
 // checkpoint ids from MARK on: the starts of a prompt's second and third messages (ids below it near its ends); a
@@ -159,6 +207,12 @@ pub struct Stats {
 // faster than a copy)
 const MARK: i32 = 5;
 const SHARE_MIN: usize = 2048;
+// a conversation's first prompt keeps a checkpoint where it parts from the most alike of the last STARTS first prompts
+// (the client's context before the user's words), LEARN_MIN tokens or more past its system prompt; BACK tokens short
+// of there, so a third prompt that splits its next word differently still has it
+const STARTS: usize = 8;
+const LEARN_MIN: usize = 1024;
+const BACK: usize = 2;
 // a conversation of this many tokens or more is parked to a file rather than lost (reading it back takes a second or
 // two, reading it again from the prompt minutes); one parked costs a sixteenth of its tokens when a job writes over it
 const PARK_MIN: usize = 8192;
@@ -181,7 +235,8 @@ struct Active {
     generated: usize,
     rounds: usize,
     t0: Instant,
-    writing: Option<Instant>, // when its reply began (its prompt read)
+    writing: Option<Instant>,  // when its reply began (its prompt read)
+    lookups: Option<[u64; 3]>, // the engine's expert lookups when it started
 }
 
 struct Session {
@@ -221,9 +276,20 @@ const WAIT_OVER: usize = 8192;
 // a conversation whose last reply called a tool keeps its idle session this long from a job that does not go on from it
 // (the client comes back in a moment; a side request such as Claude Code's session title runs once it has not)
 const BACK_HOLD: Duration = Duration::from_secs(30);
-// a request that reads everything waits this long for another before it is placed (Claude Code sends its title request
-// just before the turn); one that goes on from a held or parked conversation starts at once
+// with one session, a request that reads everything waits this long for another before it is placed (Claude Code sends
+// its title request just before the turn, and the title would take the only session); one that goes on from a held or
+// parked conversation starts at once, and with several sessions every request does (the title runs beside the turn)
 const BURST: Duration = Duration::from_millis(300);
+
+// how long a job waits for company: it goes on when SHARE_MIN tokens or half of its prompt come from a cache (a short
+// conversation's next turn too)
+fn company_wait(sessions: usize, reuse: usize, len: usize) -> Duration {
+    if sessions > 1 || reuse >= SHARE_MIN || 2 * reuse >= len {
+        Duration::ZERO
+    } else {
+        BURST
+    }
+}
 
 /// What a session would give a prompt: the checkpoint it restarts from (tokens not read again), and the cost of the
 /// cached tokens past it that the prompt writes over.
@@ -252,6 +318,27 @@ fn body(prompt: &[i32], marks: &[usize]) -> usize {
     }
 }
 
+// a conversation's first prompt: one message after its body, then the reply's opening (at `opens`)
+fn first_prompt(prompt: &[i32], body: usize, opens: usize, open: i32) -> bool {
+    body > 0 && prompt[body..opens].iter().filter(|&&t| t == open).count() <= 1
+}
+
+// a conversation's first prompt with a system prompt of SHARE_MIN tokens or more (its tools and instructions): one
+// learned_mark compares later ones with; a side request (a short system prompt, no tools: a session title) is not
+fn conversation_start(prompt: &[i32], body: usize, opens: usize, open: i32) -> bool {
+    body >= SHARE_MIN && first_prompt(prompt, body, opens, open)
+}
+
+// where a conversation's first prompt parts from the most alike of `starts`, BACK tokens short: a checkpoint there
+// lets the next conversation read only its own words
+fn learned_mark(prompt: &[i32], body: usize, opens: usize, open: i32, starts: &[Vec<i32>]) -> Option<usize> {
+    if !first_prompt(prompt, body, opens, open) {
+        return None;
+    }
+    let at = starts.iter().map(|s| common(prompt, s)).max()?.saturating_sub(BACK);
+    (at >= body + LEARN_MIN && at < opens).then_some(at)
+}
+
 struct Sched {
     e: Engine,
     feed: usize, // prompt tokens a session reads between two rounds (the engine's prompt chunk)
@@ -270,6 +357,7 @@ struct Sched {
     hot: Vec<bool>,
     hot_for: Duration,
     park: Option<Store>,
+    starts: Vec<Vec<i32>>, // the last conversations' first prompts, newest first (learned_mark)
     // the system RAM the sessions leave available, and a cell's pinned host bytes (Sched::budget)
     ram_free: u64,
     cell: u64,
@@ -523,6 +611,7 @@ impl Sched {
     }
     // session j's conversation (PARK_MIN tokens or more, with checkpoints) to a file before it is written over
     fn park_session(&mut self, j: usize) {
+        self.pin_start(j);
         let s = &self.s[j];
         let Some(store) = self.park.as_mut() else { return };
         if s.history.len() < PARK_MIN || s.ckpts.is_empty() || s.job.is_some() {
@@ -548,6 +637,37 @@ impl Sched {
             ),
             Err(e) => {
                 eprintln!("q4serve: parking session {j}: {e}");
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    // session j's start (its tools, its system prompt and the client's context its first prompt shared with recent
+    // ones: its mark checkpoints, one where its conversation begins) to the pinned file, unless a pinned start covers
+    // it: a new conversation that starts the same way reads only its own words
+    fn pin_start(&mut self, j: usize) {
+        let s = &self.s[j];
+        if s.job.is_some() || !s.ckpts.iter().any(|c| c.1 >= MARK && c.0 == s.body) {
+            return;
+        }
+        let mut pins: Vec<(usize, i32)> = s.ckpts.iter().copied().filter(|c| c.1 >= MARK).collect();
+        pins.sort_unstable();
+        let at = pins.last().map_or(0, |c| c.0);
+        let (start, body) = (s.history[..at].to_vec(), s.body);
+        let Some(store) = self.park.as_mut() else { return };
+        let covered = store.covers(&start);
+        if at < SHARE_MIN || covered || !store.room(park_bytes(at, pins.len())) {
+            return;
+        }
+        let (stops, ids): (Vec<usize>, Vec<i32>) = pins.into_iter().unzip();
+        let path = store.pin_path(&start, body);
+        let r = self
+            .e
+            .park(j, &ids, &path)
+            .and_then(|_| store.pin(path.clone(), stops, ids, start));
+        match r {
+            Ok(()) => eprintln!("q4serve: the start of session {j}'s conversation ({at} tokens) pinned"),
+            Err(e) => {
+                eprintln!("q4serve: pinning session {j}'s start: {e}");
                 let _ = std::fs::remove_file(&path);
             }
         }
@@ -649,6 +769,12 @@ impl Sched {
             (None, None) => r,
         };
         let again = r.as_ref().map_or(0, |&pos| self.why_read(i, &job.prompt, pos));
+        // one session engines: the job's own expert lookups are the counters' change while it runs
+        let lookups = if self.s.len() == 1 {
+            self.e.expert_lookups()
+        } else {
+            None
+        };
         let s = &mut self.s[i];
         match r {
             Ok(pos) => {
@@ -662,15 +788,28 @@ impl Sched {
                     again,
                     evicted,
                 });
-                let marks = marks(&job.prompt, self.t.open);
+                let mut marks = marks(&job.prompt, self.t.open);
                 let opens = (1..n).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(n - 1);
+                let body_at = body(&job.prompt, &marks);
                 let lasts = (1..opens).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(0);
                 let prevs = (1..lasts).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(0);
                 let ends = (lasts..opens)
                     .rev()
                     .find(|&k| job.prompt[k] == self.t.eos)
                     .unwrap_or(lasts);
-                (s.client, s.body, s.back, s.tool) = (job.client.clone(), body(&job.prompt, &marks), false, false);
+                (s.client, s.body, s.back, s.tool) = (job.client.clone(), body_at, false, false);
+                let learned = learned_mark(&job.prompt, body_at, opens, self.t.open, &self.starts);
+                if conversation_start(&job.prompt, body_at, opens, self.t.open) {
+                    self.starts.retain(|x| x[..] != job.prompt[..opens]);
+                    self.starts.insert(0, job.prompt[..opens].to_vec());
+                    self.starts.truncate(STARTS);
+                }
+                if let Some(at) = learned.filter(|&at| at > pos && !marks.contains(&at)) {
+                    eprintln!("q4serve: session {i}: a checkpoint at {at}, where recent conversations part");
+                    marks.push(at);
+                    marks.sort_unstable();
+                }
+                let s = &mut self.s[i];
                 s.job = Some(Active {
                     job,
                     marks,
@@ -686,6 +825,7 @@ impl Sched {
                     generated: 0,
                     rounds: 0,
                     t0: Instant::now(),
+                    lookups,
                 });
             }
             Err(e) => {
@@ -703,7 +843,13 @@ impl Sched {
         self.ended += 1;
         let saved = if why.is_ok() { self.save(i) } else { Ok(()) };
         let _ = a.job.tx.send(match (why, saved) {
-            (Ok(stop), Ok(())) => Gen::Done(stop, a.rounds, self.e.loop_closed(i)),
+            (Ok(stop), Ok(())) => {
+                let own = a
+                    .lookups
+                    .zip(self.e.expert_lookups())
+                    .map(|(s, e)| [e[0] - s[0], e[1] - s[1], e[2] - s[2]]);
+                Gen::Done(stop, a.rounds, self.e.loop_closed(i), own)
+            }
             (Err(e), _) | (_, Err(e)) => {
                 let _ = self.e.reset(i);
                 self.s[i] = Session::default();
@@ -852,13 +998,23 @@ impl Sched {
         let probe = self.probed.elapsed() >= Duration::from_millis(500);
         let experts = if probe {
             self.probed = Instant::now();
-            match self.e.expert_hits() {
-                Ok(h) => {
-                    let mut sum = vec![0u64; 256];
+            match self.e.expert_hits().and_then(|h| Ok((self.e.expert_tiers()?, h))) {
+                Ok((t, h)) => {
+                    let per = self.e.experts_per_layer();
+                    let mut sum = vec![0u64; per];
                     for (k, v) in h.iter().enumerate() {
-                        sum[k % 256] += *v as u64;
+                        sum[k % per] += *v as u64;
                     }
-                    Some(sum)
+                    let mut tiers = [0usize; 4];
+                    for &x in &t {
+                        tiers[match x {
+                            0 | 1 => 0,
+                            2 => 1,
+                            _ => 2,
+                        }] += 1;
+                        tiers[3] += matches!(x, 1 | 2) as usize;
+                    }
+                    Some((sum, Cells::of(&h, &t), tiers))
                 }
                 Err(e) => {
                     eprintln!("q4serve: the panel's expert counts: {e}");
@@ -876,8 +1032,9 @@ impl Sched {
             None
         };
         let mut st = self.stats.lock().unwrap();
-        if let Some(x) = experts {
-            st.experts = x;
+        if let Some((sum, cells, tiers)) = experts {
+            (st.experts, st.cells, st.tiers) = (sum, cells, tiers);
+            (st.expert_bytes, st.lookups) = (self.e.expert_bytes(), self.e.expert_lookups());
         }
         if let Some(v) = vram {
             st.vram_mib = v;
@@ -946,6 +1103,7 @@ pub fn run(
         hot: vec![false; n],
         hot_for,
         park,
+        starts: Vec::new(),
         ram_free,
         cell,
     };
@@ -962,18 +1120,13 @@ pub fn run(
             match rx.recv() {
                 Ok(Work::Job(j)) => {
                     let j = s.aligned(j);
-                    let until = Instant::now()
-                        + if s.reuse(&j) >= SHARE_MIN {
-                            Duration::ZERO
-                        } else {
-                            BURST
-                        };
+                    let until = Instant::now() + company_wait(n, s.reuse(&j), j.prompt.len());
                     queue.push_back(j);
                     while let Ok(w) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                         match w {
                             Work::Job(j) => {
                                 let j = s.aligned(j);
-                                let goes_on = s.reuse(&j) >= SHARE_MIN;
+                                let goes_on = company_wait(n, s.reuse(&j), j.prompt.len()).is_zero();
                                 queue.push_back(j);
                                 if goes_on {
                                     break;
@@ -1145,8 +1298,27 @@ fn chunk_end(fed: usize, feed: usize, n: usize, marks: [usize; 4]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{align, chunk_end, ram_budget, Turns};
+    use super::{
+        align, body, chunk_end, company_wait, conversation_start, learned_mark, marks, ram_budget, Cells, Turns, BACK,
+        BURST, CELLS,
+    };
     use std::time::Duration;
+
+    // a slice's tier is the slowest one holding a quarter of its routes (each expert's plus one)
+    #[test]
+    fn map_cells_sum_routes_and_take_the_slowest_quarter() {
+        let n = 2 * CELLS;
+        let (mut hits, mut tiers) = (vec![0u32; n], vec![0u8; n]);
+        (hits[0], hits[1], tiers[1]) = (9, 1, 3); // slice 0: 2 of 12 on file: under a quarter
+        (hits[2], hits[3], tiers[3]) = (5, 5, 2); // slice 1: half in RAM
+        (tiers[4], tiers[5]) = (1, 3); // slice 2: no routes, one expert of two on file (the other in VRAM and RAM)
+        let c = Cells::of(&hits, &tiers);
+        assert_eq!((c.total, c.uses.len(), c.tier.len()), (n, CELLS, CELLS));
+        assert_eq!((c.uses[0], c.tier[0]), (10, 0));
+        assert_eq!((c.uses[1], c.tier[1]), (10, 2));
+        assert_eq!((c.uses[2], c.tier[2]), (0, 3));
+        assert_eq!(Cells::of(&[], &[]).total, 0);
+    }
 
     // while a session writes, a prompt chunk is followed by rounds for its share of the time; with none writing,
     // chunks follow one another; share 0 is a round a chunk as before
@@ -1201,6 +1373,24 @@ mod tests {
 
     // a prompt read a chunk at a time: to each mark in turn, then one short of its end, then the end; never more than a
     // chunk at once, even when the reply's mark is near the start (a single long message)
+    // with one session a request that reads everything waits for company; a short conversation's next turn (most of
+    // its prompt cached) and every request with several sessions start at once
+    #[test]
+    fn only_a_cold_request_with_one_session_waits_for_company() {
+        assert_eq!(company_wait(1, 0, 40_000), BURST);
+        assert_eq!(
+            company_wait(1, 355, 383),
+            Duration::ZERO,
+            "a short conversation goes on"
+        );
+        assert_eq!(company_wait(1, 30_000, 33_000), Duration::ZERO);
+        assert_eq!(
+            company_wait(4, 0, 40_000),
+            Duration::ZERO,
+            "several sessions: the title runs beside the turn"
+        );
+    }
+
     #[test]
     fn chunks_stop_at_marks_and_never_pass_the_chunk() {
         assert_eq!(chunk_end(0, 512, 5000, [100, 200, 4000, 4990]), 100);
@@ -1210,5 +1400,54 @@ mod tests {
         assert_eq!(chunk_end(4999, 512, 5000, [100, 200, 4000, 4990]), 5000);
         assert_eq!(chunk_end(21, 8192, 233_884, [0, 0, 21, 21]), 8213);
         assert_eq!(chunk_end(229_397, 8192, 233_884, [0, 0, 21, 21]), 233_883);
+    }
+
+    // a first prompt: tools, a system prompt, then the user's message (the client's context, then the words) and the
+    // reply's opening; 1 opens a message, 9 / 8 / 7 the roles
+    fn first(context: usize, words: &[i32]) -> Vec<i32> {
+        let mut p = vec![1, 9];
+        p.extend(vec![20; 3000]);
+        p.extend([1, 9]);
+        p.extend(vec![21; 500]);
+        p.extend([1, 8]);
+        p.extend(vec![22; context]);
+        p.extend(words);
+        p.extend([1, 7]);
+        p
+    }
+
+    fn mark_of(p: &[i32], starts: &[Vec<i32>]) -> Option<usize> {
+        let opens = (1..p.len()).rev().find(|&k| p[k] == 1).unwrap();
+        learned_mark(p, body(p, &marks(p, 1)), opens, 1, starts)
+    }
+
+    #[test]
+    fn a_first_prompt_learns_where_conversations_part() {
+        let (a, b) = (first(4000, &[30, 31]), first(4000, &[40, 41, 42]));
+        assert_eq!(body(&b, &marks(&b, 1)), 3504);
+        assert_eq!(
+            mark_of(&b, std::slice::from_ref(&a)),
+            Some(3504 + 2 + 4000 - BACK),
+            "short of the user's words"
+        );
+        assert_eq!(mark_of(&b, &[]), None, "nothing to learn from");
+        let (c, d) = (first(500, &[30]), first(500, &[40]));
+        assert_eq!(mark_of(&d, &[c]), None, "too little past the system prompt");
+        let mut later = b.clone();
+        later.extend([50, 51, 1, 8, 52, 1, 7]);
+        assert_eq!(
+            mark_of(&later, std::slice::from_ref(&a)),
+            None,
+            "not a conversation's first prompt"
+        );
+        let starts = |p: &[i32]| {
+            let opens = (1..p.len()).rev().find(|&k| p[k] == 1).unwrap();
+            conversation_start(p, body(p, &marks(p, 1)), opens, 1)
+        };
+        let side = vec![1, 9, 21, 21, 1, 8, 30, 31, 1, 7];
+        assert!(
+            starts(&a) && !starts(&later) && !starts(&side),
+            "a start; a later prompt; a side request"
+        );
     }
 }

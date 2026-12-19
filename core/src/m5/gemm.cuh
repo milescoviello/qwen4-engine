@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <vector>
 
 namespace m5 {
 
@@ -18,6 +19,7 @@ struct GemmW {
     const void* w;
     const int8_t* s;
     const float* f = nullptr;  // Q8: the fp32 scale per 32 columns of a row
+    int planes = 2;            // activation planes multiplied: 2 the exact split (rounding and rest), 1 the rounding
 };
 
 /// One block column of a grouped matmul: an expert's record and the tokens [tok0, end) of the order it multiplies
@@ -27,16 +29,41 @@ struct GemmTile {
     int tok0, end;
 };
 
+/// A grouped matmul's batch of tiles: its pairs from base on (at most max_rows of them), its tiles from tile0.
+struct GemmBatch {
+    int base, tile0, ntiles;
+};
+
+/// The pairs sorted by expert (expert e's from start[e] to start[e + 1], w[e] its weights, null when none is routed to
+/// it) cut into tiles of up to 64 pairs and the tiles into batches of at most max_rows pairs: an expert with more pairs
+/// than that spans batches. Returns the number of tiles written to tiles.
+inline int plan_batches(const int* start, int ne, const void* const* w, int max_rows, GemmTile* tiles,
+                        std::vector<GemmBatch>& batches) {
+    batches.clear();
+    int nt = 0;
+    for (int e = 0; e < ne; ++e) {
+        if (start[e + 1] == start[e]) continue;
+        for (int t0 = start[e]; t0 < start[e + 1]; t0 += 64) {
+            const int t1 = t0 + 64 < start[e + 1] ? t0 + 64 : start[e + 1];
+            if (batches.empty() || t1 - batches.back().base > max_rows) batches.push_back({t0, nt, 0});
+            GemmBatch& bt = batches.back();
+            tiles[nt++] = {w[e], t0 - bt.base, t1 - bt.base};
+            ++bt.ntiles;
+        }
+    }
+    return nt;
+}
+
 /// Activations as two BF16 planes, each [T][cols]: the rounding of each value, then the rest (split_bf16).
 /// Y[t][r] = sum_c W[r][c] X[t][c] for t < T (X split rows of xs, Y fp32 rows of ys)
 void gemm(const GemmW& w, const uint16_t* X, int xs, int T, float* Y, int ys, cudaStream_t st);
 /// H[i] = sqrelu(W1 . lat[token_of[i]]) for each tile's order positions i (W1 of its expert): lat split [T][768], H
 /// split rows of 4096 with planes hplane apart
 void gemm_experts_up(const uint16_t* lat, int T, const int* token_of, const GemmTile* tiles, int ntiles, uint16_t* H,
-                     uint64_t hplane, cudaStream_t st);
+                     uint64_t hplane, cudaStream_t st, int planes = 2);
 /// Y[pair_of[i]] = W2 . H[i] (fp32 rows of 768), for each tile's order positions i (W2 of its expert)
 void gemm_experts_down(const uint16_t* H, uint64_t hplane, const int* pair_of, const GemmTile* tiles, int ntiles,
-                       float* Y, cudaStream_t st);
+                       float* Y, cudaStream_t st, int planes = 2);
 /// T rows of `cols` floats (rows of xs) split into two contiguous BF16 planes
 void split_bf16(const float* x, int xs, uint16_t* y, int cols, int T, cudaStream_t st);
 
