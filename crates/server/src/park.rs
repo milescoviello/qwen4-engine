@@ -62,6 +62,10 @@ fn read_idx(p: &Path) -> Option<(Vec<usize>, Vec<i32>, Vec<i32>)> {
 }
 
 impl Store {
+    /// the folder the files are parked in
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
     /// The files parked in `dir` (made if missing); a file without its index, or the other way round, goes.
     pub fn open(dir: PathBuf, budget: u64, floor: u64) -> Result<Store, String> {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
