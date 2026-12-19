@@ -94,7 +94,9 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
 - `crates/`: Rust. `tokenizer` (byte-level BPE from the GGUF and the chat template, tested against llama.cpp ids
   in `oracle/tok`; Mistral 5's Tekken and request layout, tested against mistral-common's ids in `oracle/tok-m5`),
   `q4sys` (the C interface; its `unsafe`), `server` (`q4serve`, tested end to end by `q4servecheck`), `checks`
-  (`q4servecheck`, `q4quality`, `q4kl`).
+  (`q4servecheck`, `q4quality`, `q4kl`), `dash` (`q4dash`, the always-on console: Basalt's web page from the
+  `third_party/basalt` submodule, `Q4_BASALT_WEB`, fed from the engine's `/v1/status`, NVML and `/proc`; its model
+  buttons run `Q4_DASH_CONTROL`; the older panel at `/classic`).
 
 ## Check before every push
 

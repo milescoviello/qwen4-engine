@@ -113,6 +113,8 @@ public:
     const Stats& stats() const { return stats_; }
     /// tokens routed to each expert since load, [moe layer][512]
     const std::vector<uint32_t>& expert_uses() const { return uses_; }
+    /// where each expert is now (Store::tiers), up to cap of them into out; how many there are
+    int expert_tiers(uint8_t* out, int cap) const { return store_->tiers(out, cap); }
 
 private:
     struct GdpW {

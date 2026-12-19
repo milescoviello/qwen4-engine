@@ -38,9 +38,10 @@ pub enum Gen {
     Tokens(Vec<u32>),
     /// the prompt does not fit beside the other sessions (before Start): the API's prompt-too-long error
     Refused(String),
-    /// the reply ended; its decode rounds (every token after the first comes from one), and whether the loop guard
-    /// ended its reasoning, stuck in a loop
-    Done(Stop, usize, bool),
+    /// the reply ended; its decode rounds (every token after the first comes from one), whether the loop guard ended
+    /// its reasoning, stuck in a loop, and its expert lookups served from VRAM, host RAM and the model file (an engine
+    /// of one session that counts them)
+    Done(Stop, usize, bool, Option<[u64; 3]>),
     Error(String),
 }
 
@@ -148,10 +149,51 @@ pub struct Stats {
     pub read: u64,
     /// tokens routed to each expert since the start, summed over the layers (refreshed twice a second)
     pub experts: Vec<u64>,
+    /// the expert map: every (layer, expert) in CELLS slices
+    pub cells: Cells,
+    /// experts now in VRAM, host RAM and only the model file; the bytes one takes (when the engine says)
+    pub tiers: [usize; 3],
+    pub expert_bytes: Option<u64>,
+    /// expert lookups since the start served from VRAM, host RAM and the model file (when the engine counts them)
+    pub lookups: Option<[u64; 3]>,
     /// free and total VRAM, MiB
     pub vram_mib: (usize, usize),
     /// the cells the sessions may hold together now (Sched::budget; 0: fixed sizes)
     pub budget: usize,
+}
+
+/// the expert map's slices of the (layer, expert) pairs, in order
+pub const CELLS: usize = 576;
+
+/// The expert map: `total` (layer, expert) pairs in CELLS slices; each slice's tokens routed since load and the slowest
+/// tier (0 VRAM, 2 host RAM, 3 the model file) that holds a quarter or more of them, counting each expert's routes
+/// plus one
+#[derive(Default)]
+pub struct Cells {
+    pub total: usize,
+    pub uses: Vec<u64>,
+    pub tier: Vec<u8>,
+}
+
+impl Cells {
+    pub fn of(hits: &[u32], tiers: &[u8]) -> Cells {
+        let n = hits.len().min(tiers.len());
+        if n == 0 {
+            return Cells::default();
+        }
+        let (mut uses, mut tier) = (vec![0u64; CELLS], vec![0u8; CELLS]);
+        for c in 0..CELLS {
+            let (a, b) = (c * n / CELLS, ((c + 1) * n / CELLS).max(c * n / CELLS + 1).min(n));
+            let mut w = [0u64; 4];
+            for k in a..b {
+                uses[c] += hits[k] as u64;
+                w[tiers[k].min(3) as usize] += hits[k] as u64 + 1;
+            }
+            let all: u64 = w.iter().sum();
+            tier[c] = (0..4).rev().find(|&t| w[t] * 4 >= all).unwrap_or(0) as u8;
+        }
+        Cells { total: n, uses, tier }
+    }
 }
 
 // checkpoint ids from MARK on: the starts of a prompt's second and third messages (ids below it near its ends); a
@@ -181,7 +223,8 @@ struct Active {
     generated: usize,
     rounds: usize,
     t0: Instant,
-    writing: Option<Instant>, // when its reply began (its prompt read)
+    writing: Option<Instant>,  // when its reply began (its prompt read)
+    lookups: Option<[u64; 3]>, // the engine's expert lookups when it started
 }
 
 struct Session {
@@ -649,6 +692,12 @@ impl Sched {
             (None, None) => r,
         };
         let again = r.as_ref().map_or(0, |&pos| self.why_read(i, &job.prompt, pos));
+        // one session engines: the job's own expert lookups are the counters' change while it runs
+        let lookups = if self.s.len() == 1 {
+            self.e.expert_lookups()
+        } else {
+            None
+        };
         let s = &mut self.s[i];
         match r {
             Ok(pos) => {
@@ -686,6 +735,7 @@ impl Sched {
                     generated: 0,
                     rounds: 0,
                     t0: Instant::now(),
+                    lookups,
                 });
             }
             Err(e) => {
@@ -703,7 +753,13 @@ impl Sched {
         self.ended += 1;
         let saved = if why.is_ok() { self.save(i) } else { Ok(()) };
         let _ = a.job.tx.send(match (why, saved) {
-            (Ok(stop), Ok(())) => Gen::Done(stop, a.rounds, self.e.loop_closed(i)),
+            (Ok(stop), Ok(())) => {
+                let own = a
+                    .lookups
+                    .zip(self.e.expert_lookups())
+                    .map(|(s, e)| [e[0] - s[0], e[1] - s[1], e[2] - s[2]]);
+                Gen::Done(stop, a.rounds, self.e.loop_closed(i), own)
+            }
             (Err(e), _) | (_, Err(e)) => {
                 let _ = self.e.reset(i);
                 self.s[i] = Session::default();
@@ -852,13 +908,22 @@ impl Sched {
         let probe = self.probed.elapsed() >= Duration::from_millis(500);
         let experts = if probe {
             self.probed = Instant::now();
-            match self.e.expert_hits() {
-                Ok(h) => {
-                    let mut sum = vec![0u64; 256];
+            match self.e.expert_hits().and_then(|h| Ok((self.e.expert_tiers()?, h))) {
+                Ok((t, h)) => {
+                    let per = self.e.experts_per_layer();
+                    let mut sum = vec![0u64; per];
                     for (k, v) in h.iter().enumerate() {
-                        sum[k % 256] += *v as u64;
+                        sum[k % per] += *v as u64;
                     }
-                    Some(sum)
+                    let mut tiers = [0usize; 3];
+                    for &x in &t {
+                        tiers[match x {
+                            0 => 0,
+                            2 => 1,
+                            _ => 2,
+                        }] += 1;
+                    }
+                    Some((sum, Cells::of(&h, &t), tiers))
                 }
                 Err(e) => {
                     eprintln!("q4serve: the panel's expert counts: {e}");
@@ -876,8 +941,9 @@ impl Sched {
             None
         };
         let mut st = self.stats.lock().unwrap();
-        if let Some(x) = experts {
-            st.experts = x;
+        if let Some((sum, cells, tiers)) = experts {
+            (st.experts, st.cells, st.tiers) = (sum, cells, tiers);
+            (st.expert_bytes, st.lookups) = (self.e.expert_bytes(), self.e.expert_lookups());
         }
         if let Some(v) = vram {
             st.vram_mib = v;
@@ -1145,8 +1211,24 @@ fn chunk_end(fed: usize, feed: usize, n: usize, marks: [usize; 4]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{align, chunk_end, ram_budget, Turns};
+    use super::{align, chunk_end, ram_budget, Cells, Turns, CELLS};
     use std::time::Duration;
+
+    // a slice's tier is the slowest one holding a quarter of its routes (each expert's plus one)
+    #[test]
+    fn map_cells_sum_routes_and_take_the_slowest_quarter() {
+        let n = 2 * CELLS;
+        let (mut hits, mut tiers) = (vec![0u32; n], vec![0u8; n]);
+        (hits[0], hits[1], tiers[1]) = (9, 1, 3); // slice 0: 2 of 12 on file: under a quarter
+        (hits[2], hits[3], tiers[3]) = (5, 5, 2); // slice 1: half in RAM
+        tiers[5] = 3; // slice 2: no routes, one expert of two on file
+        let c = Cells::of(&hits, &tiers);
+        assert_eq!((c.total, c.uses.len(), c.tier.len()), (n, CELLS, CELLS));
+        assert_eq!((c.uses[0], c.tier[0]), (10, 0));
+        assert_eq!((c.uses[1], c.tier[1]), (10, 2));
+        assert_eq!((c.uses[2], c.tier[2]), (0, 3));
+        assert_eq!(Cells::of(&[], &[]).total, 0);
+    }
 
     // while a session writes, a prompt chunk is followed by rounds for its share of the time; with none writing,
     // chunks follow one another; share 0 is a round a chunk as before
