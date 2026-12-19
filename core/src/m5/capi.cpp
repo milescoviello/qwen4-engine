@@ -221,11 +221,14 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
             const m5::StoreStats& sb = E->e->store_stats();
             std::fprintf(stderr,
                          "m5: read %d tokens in %.2f s: waiting for streamed experts %.2f s; GDP %.2f, attention %.2f, "
-                         "MoE %.2f, dense %.2f s; %llu disk reads, %llu uploads\n",
+                         "MoE %.2f, dense %.2f s; %llu disk reads (%llu ahead of their layer, %llu of those used), "
+                         "%llu uploads (%llu to the bank from RAM)\n",
                          n, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                          b.t_bank - a.t_bank, b.t_gdp - a.t_gdp, b.t_attn - a.t_attn, b.t_moe - a.t_moe,
                          b.t_dense - a.t_dense, (unsigned long long)(sb.disk_reads - sa.disk_reads),
-                         (unsigned long long)(sb.uploads - sa.uploads));
+                         (unsigned long long)(sb.ahead - sa.ahead), (unsigned long long)(sb.ahead_used - sa.ahead_used),
+                         (unsigned long long)(sb.uploads - sa.uploads),
+                         (unsigned long long)(sb.bank_ram - sa.bank_ram));
         }
         E->pending = E->draw(*s);
         *next = E->pending;

@@ -72,6 +72,7 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
       nbank_(bank),
       vram_of_(keys, -1),
       ram_of_(keys, -1),
+      ahead_(keys, 0),
       heat_(keys, 0.0) {
     for (auto& p : src_)
         for (int i = 0; i < 3; ++i)
@@ -178,7 +179,7 @@ int Store::alloc_ram(int key) {
         if (r < 0) throw std::runtime_error("expert store: every RAM slot is in use");
         rbusy_[r] = 1;
     }
-    if (rlru_.owner[r] >= 0) ram_of_[rlru_.owner[r]] = -1;
+    if (rlru_.owner[r] >= 0) ram_of_[rlru_.owner[r]] = -1, ahead_[rlru_.owner[r]] = 0;
     ck(cudaEventSynchronize(rev_[r]), "RAM slot");
     rlru_.owner[r] = key;
     ram_of_[key] = r;
@@ -250,7 +251,11 @@ const uint8_t* Store::ram(int key) {
 
 void Store::prefetch_layer(int k0, int k1) {
     for (int k = k0; k < k1; ++k)
-        if (vram_of_[k] < 0 && ram_of_[k] < 0) ram_slot(k, true);
+        if (vram_of_[k] < 0 && ram_of_[k] < 0) {
+            ram_slot(k, true);
+            ahead_[k] = 1;
+            ++stats_.ahead;
+        }
 }
 
 void Store::prefetch_ram(int key) {
@@ -284,6 +289,8 @@ bool Store::promote(int key) {
 const uint8_t* Store::bank(int key) {
     if (bank_next_ >= nbank_) throw std::runtime_error("expert store: more experts in a step than bank slots");
     uint8_t* dst = vram_ + uint64_t(bank_next_++) * slot_;
+    if (ram_of_[key] >= 0) ++stats_.bank_ram;
+    if (ahead_[key]) ahead_[key] = 0, ++stats_.ahead_used;
     upload_when_read(ram_slot(key, true), dst, nullptr, -1);
     return dst;
 }
@@ -351,7 +358,7 @@ bool Store::drop_chunk(int c) {
     {
         std::lock_guard<std::mutex> g(mu_);
         for (int r = r0; r < r1; ++r) {
-            if (rlru_.owner[r] >= 0) ram_of_[rlru_.owner[r]] = -1;
+            if (rlru_.owner[r] >= 0) ram_of_[rlru_.owner[r]] = -1, ahead_[rlru_.owner[r]] = 0;
             rlru_.owner[r] = -1;
             rlru_.order.splice(rlru_.order.end(), rlru_.order, rlru_.pos[r]);  // out of the way of the picks
         }
