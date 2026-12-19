@@ -59,3 +59,5 @@ rules for working here.
   a python with PyTorch (`Q4_TRAIN_PYTHON`).
 
 MIT License, see [LICENSE](LICENSE).
+
+More projects: [milescoviello.com](https://milescoviello.com)
