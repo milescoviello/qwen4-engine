@@ -114,6 +114,8 @@ void Engine::accept(int k) {
     const int T = vread_;
     if (T < 2 || k < 1 || k > T) throw std::runtime_error("accept: 1 to T tokens of the last verification");
     vread_ = 0;
+    live_gen_ += k;
+    live_since_ += k;
     if (k == T) return;
     // the GDP layers as after token k - 1, the position back to there, its hidden waiting for the next token
     const uint64_t ns = uint64_t(GH) * GK * GV, nh = 3ull * GCONV;

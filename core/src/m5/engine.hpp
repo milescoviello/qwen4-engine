@@ -18,6 +18,7 @@
 #include "gemm.cuh"
 #include "geo.hpp"
 #include "kern.cuh"
+#include "live.hpp"
 #include "st.hpp"
 #include "store.hpp"
 #include "vmem.hpp"
@@ -192,7 +193,8 @@ private:
     void forward(const int32_t* tokens, int T);
     void preload();
     void save_hits() const;
-    void watch();  // the RAM floor between calls
+    void watch();      // the RAM floor between calls
+    void live_tick();  // the console's live document, when one is due (the thread that runs the engine)
 
     Options o_;
     std::unique_ptr<Checkpoint> ck_;
@@ -265,10 +267,15 @@ private:
     // routed experts: VRAM resident set + prompt bank, pinned RAM, the checkpoint
     uint8_t* pool_ = nullptr;
     std::unique_ptr<Store> store_;
-    std::vector<uint32_t> uses_;  // tokens routed to each expert
-    double ram_checked_ = 0;      // when the RAM floor was last checked
-    double idle_since_ = 0;       // when the last call ended
-    std::mutex run_mu_;           // held by a call (feed), or by the watcher
+    std::vector<uint32_t> uses_;                              // tokens routed to each expert
+    double ram_checked_ = 0;                                  // when the RAM floor was last checked
+    double idle_since_ = 0;                                   // when the last call ended
+    std::unique_ptr<Live> live_;                              // the console's live document (live.hpp)
+    double live_t0_ = 0;                                      // when the engine opened
+    bool live_busy_ = false;                                  // a call runs
+    int live_left_ = 0;                                       // prompt tokens of the current call not read yet
+    uint64_t live_read_ = 0, live_gen_ = 0, live_since_ = 0;  // tokens read, decoded, decoded since the last prompt
+    std::mutex run_mu_;                                       // held by a call (feed), or by the watcher
     std::mutex watch_mu_;
     std::condition_variable watch_cv_;
     bool watch_stop_ = false;

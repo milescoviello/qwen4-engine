@@ -44,6 +44,9 @@ These come from the owner and override any other rule or measurement here. A cha
 - RAM: the system always keeps at least 4 GB available; the engine uses the rest to be faster or smarter (the shared
   budget grows only while that holds: `Q4_RAM_FREE_GB`).
 - Reasoning does not loop: no repeated stretches, no filler spirals, no running the same command over and over.
+- Everything that runs on the engine (the server, a test server, `m5run` and the other tools, profiles, KL or quality
+  runs, benchmarks) shows live in the console, the expert heatmap and all: the engine publishes its state whatever
+  program drives it (`Q4_LIVE_DIR`), and nothing runs that the console does not show.
 
 ## From a change to service
 
