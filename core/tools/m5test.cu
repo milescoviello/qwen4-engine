@@ -279,6 +279,12 @@ static void test_gemm(const Checkpoint& c, const std::string& name, int rows, in
     cudaFree(dw), cudaFree(dx), cudaFree(ds), cudaFree(dy), cudaFree(d8), cudaFree(de);
 }
 
+// an expert as the store holds it (RAM and VRAM): its down projection grouped
+static std::vector<uint8_t> ram_copy(std::vector<uint8_t> x) {
+    group_down_host(x.data() + DOWN);
+    return x;
+}
+
 // the grouped expert matmuls (up with sqrelu to BF16, then down to each pair's row) against the CPU
 static void test_grouped(const Checkpoint& c, int layer) {
     static const float lut[16] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6};
@@ -330,7 +336,7 @@ static void test_grouped(const Checkpoint& c, int layer) {
     }
     if (perturb) lat[0] = to_bf(bf(lat[0]) + 1.f);
     lat.resize(2 * lat.size(), 0);
-    uint8_t *r0 = dev(rec[0]), *r1 = dev(rec[1]);
+    uint8_t *r0 = dev(ram_copy(rec[0])), *r1 = dev(ram_copy(rec[1]));
     std::vector<GemmTile> tiles;
     for (int g = 0; g < 2; ++g)
         for (int t0 = start[g]; t0 < start[g + 1]; t0 += 64)
@@ -661,7 +667,8 @@ static void test_expert(const Checkpoint& c, int layer, int e) {
     std::vector<double> href, yref;
     expert_ref(x, href, yref);
     const std::vector<float> x0(x);  // before the negative control's change
-    uint8_t* ds = dev(slot);
+    const std::vector<uint8_t> grouped = ram_copy(slot);
+    uint8_t* ds = dev(grouped);
     std::vector<const uint8_t*> ptrs(K, ds);
     const uint8_t** dp = dev(ptrs);
     if (perturb) x[0] += 1.f;
@@ -676,21 +683,6 @@ static void test_expert(const Checkpoint& c, int layer, int e) {
     cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
     report(("expert " + pre + " up").c_str(), rel(href, h), 1e-5);
     report(("expert " + pre + " down").c_str(), rel(yref, y), 1e-5);
-    // the RAM copy's grouped down projection: back in row order on the card, the checkpoint's bytes; grouped on the
-    // card, the host's grouping
-    std::vector<uint8_t> grouped(slot.begin() + DOWN, slot.end());
-    group_down_host(grouped.data());
-    uint8_t* dg = dev(grouped);
-    uint8_t* dr;
-    cudaMalloc(&dr, DOWNB);
-    ungroup_down(dg, dr, nullptr);
-    std::vector<uint8_t> back(DOWNB);
-    cudaMemcpy(back.data(), dr, DOWNB, cudaMemcpyDeviceToHost);
-    report_exact("expert down ungrouped on the card", std::memcmp(back.data(), slot.data() + DOWN, DOWNB) != 0);
-    group_down(ds + DOWN, dr, nullptr);
-    cudaMemcpy(back.data(), dr, DOWNB, cudaMemcpyDeviceToHost);
-    report_exact("expert down grouped on the card", back != grouped);
-    cudaFree(dg), cudaFree(dr);
     uint64_t zeros = 0;
     for (double v : href) zeros += v == 0;
     std::printf("expert %s: %.1f%% of the hidden values are zero\n", pre.c_str(), 100.0 * zeros / href.size());
@@ -698,7 +690,7 @@ static void test_expert(const Checkpoint& c, int layer, int e) {
     std::vector<CpuJob> jobs;  // the K pairs as jobs of up to CpuJob::MAX tokens (one decode of each row for all)
     for (int p = 0; p < K; ++p) {
         if (jobs.empty() || jobs.back().n == CpuJob::MAX)
-            jobs.push_back({{t[0]->data, t[1]->data, grouped.data()}, 0, {}, {}});
+            jobs.push_back({{grouped.data(), grouped.data() + W1B, grouped.data() + DOWN}, 0, {}, {}});
         CpuJob& j = jobs.back();
         j.lat[j.n] = x.data() + size_t(p / K) * LAT;
         j.y[j.n++] = yc.data() + size_t(p) * LAT;
@@ -735,12 +727,6 @@ static std::vector<std::vector<uint8_t>> store_layer(const Checkpoint& c, int la
         for (auto* x : t) want.back().insert(want.back().end(), x->data, x->data + x->bytes);
     }
     return want;
-}
-
-// an expert as a RAM copy holds it: its down projection grouped
-static std::vector<uint8_t> ram_copy(std::vector<uint8_t> x) {
-    group_down_host(x.data() + DOWN);
-    return x;
 }
 
 // the expert store, RAM for one layer's experts: a layer's experts read from the checkpoint and uploaded are the
@@ -783,7 +769,7 @@ static void test_store(const Checkpoint& c) {
         for (int i = 0; i < R; ++i) ram_differ += std::memcmp(st.ram(i * STEP), ram_copy(a[i]).data(), SLOT) != 0;
         for (int i = 0; i < R; ++i) st.promote(i * STEP);
         settle(st);
-        for (int i = 0; i < R; ++i) vram_differ += in_vram(st, i * STEP, a[i]);
+        for (int i = 0; i < R; ++i) vram_differ += in_vram(st, i * STEP, ram_copy(a[i]));
         // the second layer streamed through RAM, as a prompt reads it (each expert in one read, the first layer's in
         // pieces), pushes out the first's copies (what VRAM holds goes first)
         st.begin_step();
@@ -804,7 +790,7 @@ static void test_store(const Checkpoint& c) {
             st.promote(i * STEP);
         }
         settle(st);
-        for (int i = 0; i < R; ++i) back_differ += in_vram(st, i * STEP, a[i]);
+        for (int i = 0; i < R; ++i) back_differ += in_vram(st, i * STEP, ram_copy(a[i]));
         std::printf("store: %llu experts copied down from VRAM\n", (unsigned long long)st.stats().demotions);
         if (st.stats().demotions == 0) ++fails;
     }

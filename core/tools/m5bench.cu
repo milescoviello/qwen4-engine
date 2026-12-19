@@ -32,20 +32,46 @@ static double timed(F f, int reps) {
     return (now() - t0) / reps;
 }
 
-// routed experts for a step of T tokens (T * 10 pairs) whose tokens share `shared` of their 10 experts, slots from a
-// pool too big for L2, the slot tables uploaded beforehand: kernel time, and GB/s of the distinct experts read
-static void bench_experts() {
-    const int slots = 256, TABLES = 64, MAXT = 4;
+// a pool of expert slots too big for L2, each a copy of one random expert (scales near 2^-6, its down projection
+// grouped as the store holds it), and random latents: about half the hidden values nonzero
+static uint8_t* expert_pool(int slots, float* lat, int n) {
+    std::vector<uint8_t> e(SLOT);
+    uint32_t r = 12345;
+    auto next = [&] { return r = r * 1664525u + 1013904223u; };
+    for (auto& b : e) b = uint8_t(next() >> 24);
+    for (uint64_t i = W1B; i < W1B + S1B; ++i) e[i] = uint8_t(119 + (next() >> 30));
+    for (uint64_t i = W1B + S1B + W2B; i < SLOT; ++i) e[i] = uint8_t(119 + (next() >> 30));
+    group_down_host(e.data() + DOWN);
     uint8_t* pool;
     cudaMalloc(&pool, size_t(slots) * SLOT);
-    cudaMemset(pool, 0x11, size_t(slots) * SLOT);
+    for (int s = 0; s < slots; ++s) cudaMemcpy(pool + size_t(s) * SLOT, e.data(), SLOT, cudaMemcpyHostToDevice);
+    std::vector<float> x(n);
+    for (int i = 0; i < n; ++i) x[i] = std::sin(0.37f * float(i)) + 0.3f * std::sin(1.9f * float(i));
+    cudaMemcpy(lat, x.data(), size_t(n) * 4, cudaMemcpyHostToDevice);
+    return pool;
+}
+
+// the share of nonzero hidden values in h[n]
+static double nonzero(const float* h, int n) {
+    std::vector<float> v(n);
+    cudaMemcpy(v.data(), h, size_t(n) * 4, cudaMemcpyDeviceToHost);
+    int nz = 0;
+    for (float x : v) nz += x != 0.f;
+    return double(nz) / n;
+}
+
+// routed experts for a step of T tokens (T * 10 pairs) whose tokens share `shared` of their 10 experts, slots from a
+// pool too big for L2, the slot tables uploaded beforehand: kernel time, and GB/s of the distinct experts' bytes read
+// (up whole, down only the nonzero hidden columns)
+static void bench_experts() {
+    const int slots = 256, TABLES = 64, MAXT = 4;
     const uint8_t** dp;
     cudaMalloc(&dp, size_t(TABLES) * MAXT * K * sizeof(void*));
     float *lat, *h, *yy;
     cudaMalloc(&lat, MAXT * K * RX * 4);
     cudaMalloc(&h, MAXT * K * FE * 4);
     cudaMalloc(&yy, MAXT * K * LAT * 4);
-    cudaMemset(lat, 0, MAXT * K * RX * 4);
+    uint8_t* pool = expert_pool(slots, lat, MAXT * K * RX);
     for (auto [t_, sh_] : {std::pair{1, 0}, {2, 0}, {2, 3}, {2, 5}, {2, 10}, {4, 5}}) {
         const int T = t_, shared = sh_;
         std::vector<const uint8_t*> tab(size_t(TABLES) * MAXT * K);
@@ -66,9 +92,11 @@ static void bench_experts() {
                 expert_down(d, h, yy, T * K, nullptr);
             },
             200);
-        std::printf("routed experts, T=%d sharing %2d of 10: %7.1f us  %6.1f GB/s  %5.1f%% of 862 (%d distinct)\n", T,
-                    shared, sec * 1e6, distinct * double(SLOT) / sec / 1e9,
-                    100 * distinct * double(SLOT) / sec / 1e9 / 862, distinct);
+        const double nz = nonzero(h, T * K * FE), bytes = distinct * (double(DOWN) + nz * double(DOWNB));
+        std::printf(
+            "routed experts, T=%d sharing %2d of 10: %7.1f us  %6.1f GB/s  %5.1f%% of 862 (%d distinct, %.0f%% "
+            "of hidden values nonzero)\n",
+            T, shared, sec * 1e6, bytes / sec / 1e9, 100 * bytes / sec / 1e9 / 862, distinct, 100 * nz);
     }
     cudaFree(pool), cudaFree(dp), cudaFree(lat), cudaFree(h), cudaFree(yy);
 }
@@ -94,7 +122,7 @@ static void bench_cpu_experts(int threads) {
             std::vector<CpuJob> v;
             for (int j = 0; j < J; ++j) {
                 const uint8_t* r = pool.data() + size_t(next++ % POOL) * SLOT;
-                CpuJob c{{r, r + W1B, r + W1B + S1B, r + W1B + S1B + W2B}, n, {}, {}};
+                CpuJob c{{r, r + W1B, r + DOWN}, n, {}, {}};
                 for (int t = 0; t < n; ++t) c.lat[t] = lat.data() + t * LAT, c.y[t] = y.data() + (j * 4 + t) * LAT;
                 v.push_back(c);
             }
@@ -188,16 +216,13 @@ int main(int argc, char** argv) {
     // routed experts for one token: 10 slots of a pool too big for L2
     {
         const int slots = 256;
-        uint8_t* pool;
-        cudaMalloc(&pool, size_t(slots) * SLOT);
-        cudaMemset(pool, 0x11, size_t(slots) * SLOT);
         const uint8_t** dp;
         cudaMalloc(&dp, K * sizeof(void*));
         float *lat, *h, *yy;
         cudaMalloc(&lat, K * RX * 4);
         cudaMalloc(&h, K * FE * 4);
         cudaMalloc(&yy, K * LAT * 4);
-        cudaMemset(lat, 0, K * RX * 4);
+        uint8_t* pool = expert_pool(slots, lat, K * RX);
         int it = 0;
         std::vector<const uint8_t*> ptrs(K);
         double sec = timed(
@@ -209,8 +234,11 @@ int main(int argc, char** argv) {
                 expert_down(dp, h, yy, K, nullptr);
             },
             50);
-        std::printf("routed experts, 10 for one token: %7.1f us  %6.1f GB/s (with a 80-byte upload of slots)\n",
-                    sec * 1e6, K * double(SLOT) / sec / 1e9);
+        const double nz = nonzero(h, K * FE);
+        std::printf(
+            "routed experts, 10 for one token: %7.1f us  %6.1f GB/s (with a 80-byte upload of slots; %.0f%% of "
+            "hidden values nonzero)\n",
+            sec * 1e6, K * (double(DOWN) + nz * double(DOWNB)) / sec / 1e9, 100 * nz);
     }
     bench_experts();
     return 0;

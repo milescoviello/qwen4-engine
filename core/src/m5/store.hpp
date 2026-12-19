@@ -182,10 +182,6 @@ private:
     int half_life_ = 1024;
     double margin_ = 1.15;
     cudaStream_t copy_ = nullptr;
-    // the down projection between RAM's grouped order and VRAM's row order passes through scratch_ on the copy stream,
-    // one copy at a time (copy_mu_)
-    uint8_t* scratch_ = nullptr;
-    std::mutex copy_mu_;
     std::vector<std::thread> threads_;
     std::mutex mu_;
     std::condition_variable cv_, done_;

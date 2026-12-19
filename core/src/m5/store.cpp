@@ -13,7 +13,6 @@
 
 #include "cpuexp.hpp"
 #include "geo.hpp"
-#include "kern.cuh"
 
 namespace m5 {
 
@@ -100,7 +99,6 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
     left_.assign(nram_, 0);
     failed_.assign(nram_, 0);
     ck(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking), "copy stream");
-    ck(cudaMalloc(&scratch_, DOWNB), "expert copy scratch");
     for (auto& e : rev_) {
         ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
         ck(cudaEventRecord(e, copy_), "event");
@@ -126,7 +124,6 @@ Store::~Store() {
     for (auto e : rev_) cudaEventDestroy(e);
     for (uint8_t* c : chunks_)
         if (c) cudaFreeHost(c);
-    cudaFree(scratch_);
     cudaStreamDestroy(copy_);
 }
 
@@ -288,13 +285,7 @@ int Store::ram_slot(int key, bool cold) {
 }
 
 void Store::upload(int r, uint8_t* dst, std::atomic<bool>* flag) {
-    {
-        std::lock_guard<std::mutex> g(copy_mu_);
-        ck(cudaMemcpyAsync(dst, ram_ptr(r), DOWN, cudaMemcpyHostToDevice, copy_), "upload");
-        ck(cudaMemcpyAsync(scratch_, ram_ptr(r) + DOWN, DOWNB, cudaMemcpyHostToDevice, copy_), "upload");
-        ungroup_down(scratch_, dst + DOWN, copy_);
-        ck(cudaGetLastError(), "upload");
-    }
+    ck(cudaMemcpyAsync(dst, ram_ptr(r), slot_, cudaMemcpyHostToDevice, copy_), "upload");
     ck(cudaEventRecord(rev_[r], copy_), "event");
     if (flag) flag->store(true, std::memory_order_release);
 }
@@ -390,13 +381,7 @@ void Store::demote(int key, int s) {
     int r = alloc_ram(key);
     copying_[r] = 1;
     ++stats_.demotions;
-    {
-        std::lock_guard<std::mutex> g(copy_mu_);
-        group_down(res_ptr(s) + DOWN, scratch_, copy_);
-        ck(cudaGetLastError(), "demote");
-        ck(cudaMemcpyAsync(ram_ptr(r), res_ptr(s), DOWN, cudaMemcpyDeviceToHost, copy_), "demote");
-        ck(cudaMemcpyAsync(ram_ptr(r) + DOWN, scratch_, DOWNB, cudaMemcpyDeviceToHost, copy_), "demote");
-    }
+    ck(cudaMemcpyAsync(ram_ptr(r), res_ptr(s), slot_, cudaMemcpyDeviceToHost, copy_), "demote");
     ck(cudaEventRecord(rev_[r], copy_), "event");
     {
         std::lock_guard<std::mutex> g(mu_);
@@ -526,7 +511,8 @@ void Store::work() {
             if (--left_[j.ram] > 0) continue;
             ok = !failed_[j.ram];
         }
-        // the whole expert is in: its down projection into the CPU's grouped order before anything reads it
+        // the whole expert is in: its down projection into the grouped order (the kernels' and the CPU's) before
+        // anything reads it
         if (ok) group_down_host(ram_base(j.ram) + src_[j.key][0].off % kPage + DOWN);
         {
             std::lock_guard<std::mutex> g(mu_);
