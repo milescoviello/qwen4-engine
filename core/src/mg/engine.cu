@@ -111,6 +111,12 @@ Engine::~Engine() {
     for (void* p : hosts_) cudaFreeHost(p);
     if (emb_host_) cudaFreeHost(emb_host_);
     for (void* p : allocs_) cudaFree(p);
+    for (int b = 0; b < 2; ++b) {
+        if (older_.copied[b]) cudaEventDestroy(older_.copied[b]);
+        if (older_.done[b]) cudaEventDestroy(older_.done[b]);
+    }
+    if (older_.ready) cudaEventDestroy(older_.ready);
+    if (older_.copy) cudaStreamDestroy(older_.copy);
     if (st_) cudaStreamDestroy(st_);
 }
 
@@ -280,7 +286,11 @@ void Engine::alloc_caches() {
     size_t freeb = 0, total = 0;
     ck(cudaMemGetInfo(&freeb, &total), "cudaMemGetInfo");
     const uint64_t per = (uint64_t)(NL / 4) * KVD * 2 * 2;  // a position's K and V over the global blocks
-    const int64_t room = (int64_t)freeb - o_.vram_free_mib * (1ll << 20);
+    int64_t room = (int64_t)freeb - o_.vram_free_mib * (1ll << 20);
+    // a window longer than VRAM holds: the staging a prompt pass over the older keys borrows comes first
+    constexpr int kOlder = 32768;
+    const uint64_t older_bytes = 4ull * kOlder * KVD * 2 + 2ull * o_.chunk * QH * (HD + 2) * 4;
+    if (room > 0 && room / (int64_t)per < o_.ctx) room -= (int64_t)older_bytes;
     const int64_t cells = room > 0 ? room / (int64_t)per / 64 * 64 : 0;
     vram_cells_ = (int)std::min<int64_t>(o_.ctx, cells);
     if (o_.max_vram_cells > 0) vram_cells_ = std::min(vram_cells_, o_.max_vram_cells);
@@ -310,7 +320,21 @@ void Engine::alloc_caches() {
             *h = static_cast<__half*>(d);
         }
         host_[l] = {static_cast<__half*>(hosts_[hosts_.size() - 2]), static_cast<__half*>(hosts_.back())};
+        c.host_k = host_[l].first, c.host_v = host_[l].second;
     }
+    if (!spill) return;
+    for (int b = 0; b < 2; ++b) {
+        older_.k[b] = static_cast<__half*>(dalloc((uint64_t)kOlder * KVD * 2));
+        older_.v[b] = static_cast<__half*>(dalloc((uint64_t)kOlder * KVD * 2));
+        ck(cudaEventCreateWithFlags(&older_.copied[b], cudaEventDisableTiming), "event");
+        ck(cudaEventCreateWithFlags(&older_.done[b], cudaEventDisableTiming), "event");
+    }
+    older_.positions = kOlder;
+    older_.rows = o_.chunk * QH;
+    older_.part = static_cast<float*>(dalloc((uint64_t)older_.rows * (HD + 2) * 4));
+    older_.acc = static_cast<float*>(dalloc((uint64_t)older_.rows * (HD + 2) * 4));
+    ck(cudaStreamCreateWithFlags(&older_.copy, cudaStreamNonBlocking), "stream");
+    ck(cudaEventCreateWithFlags(&older_.ready, cudaEventDisableTiming), "event");
 }
 
 void Engine::matmul(const Mat& m, const float* x, int T, float* y, bool swiglu) {
@@ -409,7 +433,11 @@ void Engine::block(int l, int T) {
     // a decoding window's splits do not depend on the position (its pass is captured once); a prompt pass's do
     const int splits =
         T <= MAXQT ? (global(l) ? std::min(24, 512 / T) : attn_splits(WIN, T, true)) : attn_splits(pos_, T, !global(l));
-    attention(q16_, k16_, v16_, b.kv, pos_d_, T, !global(l), splits, part_, ao_, st_);
+    // a prompt pass of a global block that reads keys older than its ring: those staged once a pass
+    if (global(l) && b.kv.hk != nullptr && T > MAXQT && pos_ > b.kv.ring - MAXQT)
+        attention_staged(q16_, k16_, v16_, b.kv, older_, pos_d_, pos_, T, ao_, st_);
+    else
+        attention(q16_, k16_, v16_, b.kv, pos_d_, T, !global(l), splits, part_, ao_, st_);
     probe(ao_, (uint64_t)T * QD, l, "attention");
     kv_store(k16_, v16_, b.kv, pos_d_, T, st_);
     gate_mul(ao_, qkg_, T, st_);

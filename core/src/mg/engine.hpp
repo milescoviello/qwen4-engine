@@ -165,6 +165,7 @@ private:
     int vram_cells_ = 0;
     std::vector<void*> hosts_;                        // pinned host copies of the global blocks' caches
     std::pair<__half*, __half*> host_[geo::NL] = {};  // block l's host copy (host addresses), K and V
+    Staging older_;  // with a host copy: what a prompt pass over keys older than the ring borrows
     Stats stats_;
 
     std::unique_ptr<Drafter> dr_;

@@ -21,6 +21,19 @@ struct KvLayer {
     int ring = 0;
     __half* hk = nullptr;
     __half* hv = nullptr;
+    const __half* host_k = nullptr;  // the host copy's own pointers (copies from it)
+    const __half* host_v = nullptr;
+};
+/// What a prompt pass over keys older than a global block's ring borrows: two buffers of `positions` keys and values
+/// (fp16 [position][KVH][HD]) the older keys are copied into in turn on `copy` (copied / done: each buffer's events),
+/// and a partial and a running result of `rows` (token, head) rows (HD + 2 floats each).
+struct Staging {
+    __half *k[2] = {}, *v[2] = {};
+    int positions = 0, rows = 0;
+    float *part = nullptr, *acc = nullptr;
+    cudaStream_t copy = nullptr;
+    cudaEvent_t copied[2] = {}, done[2] = {};
+    cudaEvent_t ready = nullptr;  // the pass's stream up to the call: the copies start after it (the host copy written)
 };
 
 /// x[t] = token t's embedding row (Q8_0 blocks, raw[t] row_bytes apart) RMS-normed without a weight
@@ -46,6 +59,12 @@ uint64_t attn_part_floats(int T);
 /// attn_part_floats(T) of scratch.
 void attention(const __half* q, const __half* k, const __half* v, const KvLayer& c, const int* pos, int T, bool window,
                int splits, float* part, float* out, cudaStream_t st);
+/// attention for a prompt pass (T > MAXQT, pos known on the host) of a global block whose ring no longer holds every
+/// key: the keys older than the ring keeps copied from the host copy into the staging buffers a piece at a time (each
+/// key over the bus once a pass, not once a block of rows) and attended piece by piece, then the ring's; the same
+/// result as attention()
+void attention_staged(const __half* q, const __half* k, const __half* v, const KvLayer& c, const Staging& sg,
+                      const int* posd, int pos, int T, float* out, cudaStream_t st);
 /// how many ways a pass of T tokens from pos splits its keys
 int attn_splits(int pos, int T, bool window);
 /// o[t][i] *= sigmoid(gate_t[i]), the gate in qkg's last QD columns

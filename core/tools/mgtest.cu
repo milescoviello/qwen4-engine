@@ -60,7 +60,8 @@ std::vector<__half> randh(size_t n, std::mt19937& rng, float scale) {
 
 // a cache of `ring` slots holding positions [0, pos) (position c at c % ring), the window's T new tokens, and the
 // attention of every (token, head) against the CPU's
-void attn_case(int pos, int T, bool window, int ring, std::mt19937& rng, bool spill = false) {
+// staged: the prompt path that copies the keys older than the ring in pieces of `staged` positions (attention_staged)
+void attn_case(int pos, int T, bool window, int ring, std::mt19937& rng, bool spill = false, int staged = 0) {
     const std::vector<__half> q = randh((size_t)T * QD, rng, 1.0f), k = randh((size_t)T * KVD, rng, 1.0f),
                               v = randh((size_t)T * KVD, rng, 1.0f);
     // every position's K and V; the cache gets the ones before pos in their slots
@@ -81,13 +82,30 @@ void attn_case(int pos, int T, bool window, int ring, std::mt19937& rng, bool sp
         std::copy(vall.begin(), vall.end(), hv);
         ck(cudaHostGetDevicePointer((void**)&c.hk, hk, 0));
         ck(cudaHostGetDevicePointer((void**)&c.hv, hv, 0));
+        c.host_k = hk, c.host_v = hv;
     }
     __half *dq = dev(q), *dk = dev(k), *dv = dev(v);
     float *part = nullptr, *out = nullptr;
     ck(cudaMalloc(&part, mg::attn_part_floats(T) * 4));
     ck(cudaMalloc(&out, (size_t)T * QD * 4));
     int* dpos = dev(std::vector<int>{pos});
-    mg::attention(dq, dk, dv, c, dpos, T, window, mg::attn_splits(pos, T, window), part, out, nullptr);
+    mg::Staging sg;
+    if (staged > 0) {
+        for (int b = 0; b < 2; ++b) {
+            ck(cudaMalloc(&sg.k[b], (size_t)staged * KVD * 2));
+            ck(cudaMalloc(&sg.v[b], (size_t)staged * KVD * 2));
+            ck(cudaEventCreate(&sg.copied[b]));
+            ck(cudaEventCreate(&sg.done[b]));
+        }
+        sg.positions = staged, sg.rows = T * QH;
+        ck(cudaMalloc(&sg.part, (size_t)sg.rows * (HD + 2) * 4));
+        ck(cudaMalloc(&sg.acc, (size_t)sg.rows * (HD + 2) * 4));
+        ck(cudaStreamCreate(&sg.copy));
+        ck(cudaEventCreate(&sg.ready));
+        mg::attention_staged(dq, dk, dv, c, sg, dpos, pos, T, out, nullptr);
+    } else {
+        mg::attention(dq, dk, dv, c, dpos, T, window, mg::attn_splits(pos, T, window), part, out, nullptr);
+    }
     ck(cudaDeviceSynchronize());
     const std::vector<float> got = host(out, (size_t)T * QD);
     auto K = [&](int cc, int g, int i) {
@@ -119,10 +137,15 @@ void attn_case(int pos, int T, bool window, int ring, std::mt19937& rng, bool sp
             }
         }
     char name[160];
-    std::snprintf(name, sizeof name, "attention pos %d T %d %s ring %d%s: largest difference %.2e", pos, T,
-                  window ? "window" : "global", ring, spill ? " + host copy" : "", worst);
+    std::snprintf(name, sizeof name, "attention pos %d T %d %s ring %d%s%s: largest difference %.2e", pos, T,
+                  window ? "window" : "global", ring, spill ? " + host copy" : "", staged ? " staged" : "", worst);
     ok(worst < 4e-3, name);
     cudaFree(c.k), cudaFree(c.v), cudaFree(dq), cudaFree(dk), cudaFree(dv), cudaFree(part), cudaFree(out);
+    if (staged > 0) {
+        for (int b = 0; b < 2; ++b)
+            cudaFree(sg.k[b]), cudaFree(sg.v[b]), cudaEventDestroy(sg.copied[b]), cudaEventDestroy(sg.done[b]);
+        cudaFree(sg.part), cudaFree(sg.acc), cudaStreamDestroy(sg.copy), cudaEventDestroy(sg.ready);
+    }
     if (spill) cudaFreeHost(hk), cudaFreeHost(hv);
 }
 
@@ -354,6 +377,10 @@ int main(int argc, char** argv) {
         attn_case(100, 520, false, 1024, rng);  // the same, global
         attn_case(6000, 16, false, 1024, rng, true);  // global past the VRAM ring: the oldest from the host copy
         attn_case(5000, 300, false, 1024, rng, true);
+        // the prompt path staging the older keys: pieces that end inside a tile, a last short piece, past 512 rows
+        attn_case(5000, 300, false, 1024, rng, true, 700);
+        attn_case(2500, 40, false, 1024, rng, true, 1000);
+        attn_case(3000, 600, false, 1024, rng, true, 4096);
         if (argc > 1) {
             q4::GgufFile g(argv[1]);
             matmul_case(g, "blk.10.attn_q.weight", 256, 40, rng);

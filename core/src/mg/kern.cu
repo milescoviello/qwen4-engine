@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -216,18 +217,27 @@ struct AttnArgs {
     int ring, T, window, splits;
     float scale;  // log2(e) / sqrt(HD)
     float *part, *out;
+    // a piece of the keys (khi >= 0): only keys klo..khi, from the staged copy sk / sv of positions s0.. when given,
+    // the result a partial (part, split 0) for attn_fold
+    const __half *sk = nullptr, *sv = nullptr;
+    int s0 = 0, klo = 0, khi = -1;
 };
 
 // a tile of BN keys from c0 into s (keys past hi zero): the window's own from pos on, the ring's, or (older than the
 // ring keeps) the host copy's, read plainly (cp.async takes device memory)
 __device__ __forceinline__ void load_tile(__half (*s)[LDS], const __half* own, const __half* cache, const __half* host,
-                                          int ring, int pos, int c0, int hi, int g) {
+                                          const __half* stage, int s0, int ring, int pos, int c0, int lo, int hi,
+                                          int g) {
     const int oldest = host != nullptr ? pos - (ring - MAXQT) : 0;
 #pragma unroll
     for (int j = 0; j < BN * HD / 8 / kAttnThreads; ++j) {
         const int i = threadIdx.x + j * kAttnThreads, r = i / (HD / 8), piece = i % (HD / 8);
         const int c = c0 + r;
-        const bool ok = c <= hi && c >= 0;
+        const bool ok = c <= hi && c >= lo;
+        if (stage != nullptr) {
+            cp16(&s[r][8 * piece], ok ? stage + ((int64_t)(c - s0) * KVH + g) * HD + 8 * piece : stage, ok);
+            continue;
+        }
         if (ok && c < oldest) {
             *reinterpret_cast<uint4*>(&s[r][8 * piece]) =
                 *reinterpret_cast<const uint4*>(host + ((int64_t)c * KVH + g) * HD + 8 * piece);
@@ -247,9 +257,10 @@ __global__ void __launch_bounds__(kAttnThreads) k_attn(AttnArgs A) {
     const int gid = lane >> 2, tig = lane & 3, pos = *A.posp;
     const int nrows = A.T * GQ, R0 = blockIdx.x * BM;
     const int tlast = min(A.T - 1, (R0 + BM - 1) / GQ);
-    const int hi = pos + tlast;
-    const int lo = A.window ? max(0, pos + R0 / GQ - WIN + 1) : 0;
-    const int t0 = lo / BN, ntiles = hi / BN - t0 + 1;
+    const bool piece = A.khi >= 0;
+    const int hi = piece ? min(pos + tlast, A.khi) : pos + tlast;
+    const int lo = max(A.window ? max(0, pos + R0 / GQ - WIN + 1) : 0, A.klo);
+    const int t0 = lo / BN, ntiles = hi < lo ? 0 : hi / BN - t0 + 1;
     const int per = (ntiles + A.splits - 1) / A.splits;
     const int ta = t0 + z * per, tb = min(t0 + ntiles, ta + per);
 
@@ -278,7 +289,8 @@ __global__ void __launch_bounds__(kAttnThreads) k_attn(AttnArgs A) {
         const int R = R0 + warp * 16 + gid + 8 * u;
         if (R < nrows) {
             rp[u] = pos + R / GQ;
-            rlo[u] = A.window ? rp[u] - WIN + 1 : 0;
+            rlo[u] = max(A.window ? rp[u] - WIN + 1 : 0, A.klo);
+            if (piece) rp[u] = min(rp[u], A.khi);
         } else {
             rp[u] = -1, rlo[u] = 0;
         }
@@ -288,9 +300,9 @@ __global__ void __launch_bounds__(kAttnThreads) k_attn(AttnArgs A) {
 
     for (int tile = ta; tile < tb; ++tile) {
         const int c0 = tile * BN;
-        load_tile(sK, A.k, A.ck, A.hk, A.ring, pos, c0, hi, g);
+        load_tile(sK, A.k, A.ck, A.hk, A.sk, A.s0, A.ring, pos, c0, lo, hi, g);
         cp_commit();
-        load_tile(sV, A.v, A.cv, A.hv, A.ring, pos, c0, hi, g);
+        load_tile(sV, A.v, A.cv, A.hv, A.sv, A.s0, A.ring, pos, c0, lo, hi, g);
         cp_commit();
         cp_wait<1>();
         __syncthreads();
@@ -366,7 +378,7 @@ __global__ void __launch_bounds__(kAttnThreads) k_attn(AttnArgs A) {
         if (R >= nrows) continue;
         const int t = R / GQ, h = g * GQ + R % GQ;
         const int64_t row = (int64_t)t * QH + h;
-        if (A.splits == 1) {
+        if (A.splits == 1 && !piece) {
             float* y = A.out + row * HD;
             const float inv = 1.0f / l[u];
 #pragma unroll
@@ -381,6 +393,27 @@ __global__ void __launch_bounds__(kAttnThreads) k_attn(AttnArgs A) {
                 *reinterpret_cast<float2*>(p + 2 + 8 * dt + 2 * tig) = make_float2(o[dt][2 * u], o[dt][2 * u + 1]);
         }
     }
+}
+
+// one block of HD threads a (token, head) row: a piece's partial (m, l, o) folded into the row's running one (first:
+// taken as it is); a piece with no keys for the row (m = -inf) changes nothing
+__global__ void __launch_bounds__(HD) k_attn_fold(float* __restrict__ acc, const float* __restrict__ part, int first) {
+    const int64_t row = blockIdx.x;
+    const int d = threadIdx.x;
+    float* a = acc + row * (HD + 2);
+    const float* p = part + row * (HD + 2);
+    const float pm = p[0], pl = p[1], po = p[2 + d];
+    const float am = first ? -INFINITY : a[0], al = first ? 0.0f : a[1], ao = first ? 0.0f : a[2 + d];
+    const float M = fmaxf(am, pm);
+    const float wa = am == -INFINITY ? 0.0f : exp2f(am - M), wp = pm == -INFINITY ? 0.0f : exp2f(pm - M);
+    __syncthreads();
+    a[2 + d] = ao * wa + po * wp;
+    if (d == 0) a[0] = M, a[1] = al * wa + pl * wp;
+}
+
+__global__ void __launch_bounds__(HD) k_attn_finish(const float* __restrict__ acc, float* __restrict__ out) {
+    const int64_t row = blockIdx.x;
+    out[row * HD + threadIdx.x] = acc[row * (HD + 2) + 2 + threadIdx.x] / acc[row * (HD + 2) + 1];
 }
 
 // one block of HD threads a (token, head) row: the splits' partials into its output
@@ -604,6 +637,42 @@ void attention(const __half* q, const __half* k, const __half* v, const KvLayer&
         k_attn_join<<<T * QH, HD, 0, st>>>(part, splits, T * QH, out);
         check("attention join");
     }
+}
+
+void attention_staged(const __half* q, const __half* k, const __half* v, const KvLayer& c, const Staging& sg,
+                      const int* posd, int pos, int T, float* out, cudaStream_t st) {
+    const int oldest = pos - (c.ring - MAXQT);
+    if (c.hk == nullptr || oldest <= 0 || T <= MAXQT || T * QH > sg.rows)
+        throw std::runtime_error("mg attention_staged: a prompt pass over keys older than the ring, at most rows");
+    const int nrb = (T * GQ + BM - 1) / BM;
+    auto pass = [&](const __half* sk, const __half* sv, int klo, int khi, bool first) {
+        AttnArgs A{q, k, v, c.k, c.v, nullptr, nullptr, posd, c.ring, T, 0, 1, kLog2e / sqrtf((float)HD), sg.part, out};
+        A.sk = sk, A.sv = sv, A.s0 = klo, A.klo = klo, A.khi = khi;
+        k_attn<<<dim3(nrb, KVH, 1), kAttnThreads, 0, st>>>(A);
+        check("attention piece");
+        k_attn_fold<<<T * QH, HD, 0, st>>>(sg.acc, sg.part, first ? 1 : 0);
+        check("attention fold");
+    };
+    if (cudaEventRecord(sg.ready, st) != cudaSuccess || cudaStreamWaitEvent(sg.copy, sg.ready, 0) != cudaSuccess)
+        throw std::runtime_error("mg attention_staged: event");
+    int b = 0;
+    for (int p = 0; p < oldest; p += sg.positions, b ^= 1) {
+        const int n = std::min(sg.positions, oldest - p);
+        const uint64_t bytes = (uint64_t)n * KVD * 2;
+        if (cudaStreamWaitEvent(sg.copy, sg.done[b], 0) != cudaSuccess ||
+            cudaMemcpyAsync(sg.k[b], c.host_k + (int64_t)p * KVD, bytes, cudaMemcpyHostToDevice, sg.copy) !=
+                cudaSuccess ||
+            cudaMemcpyAsync(sg.v[b], c.host_v + (int64_t)p * KVD, bytes, cudaMemcpyHostToDevice, sg.copy) !=
+                cudaSuccess ||
+            cudaEventRecord(sg.copied[b], sg.copy) != cudaSuccess ||
+            cudaStreamWaitEvent(st, sg.copied[b], 0) != cudaSuccess)
+            throw std::runtime_error("mg attention_staged: staging the older keys");
+        pass(sg.k[b], sg.v[b], p, p + n - 1, p == 0);
+        if (cudaEventRecord(sg.done[b], st) != cudaSuccess) throw std::runtime_error("mg attention_staged: event");
+    }
+    pass(nullptr, nullptr, oldest, INT_MAX, false);  // the newest keys: the ring's and the window's own
+    k_attn_finish<<<T * QH, HD, 0, st>>>(sg.acc, out);
+    check("attention finish");
 }
 
 void gate_mul(float* o, const float* qkg, int T, cudaStream_t st) {
