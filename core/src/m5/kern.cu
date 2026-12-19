@@ -728,21 +728,26 @@ __global__ void __launch_bounds__(512) k_route(const float* logits, int ls, cons
 __constant__ float kFp4[16] = {0.f,  .5f,  1.f,  1.5f,  2.f,  3.f,  4.f,  6.f,
                                -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
 
+// x: 32 values, 16-byte aligned (read four at a time)
 __device__ __forceinline__ float fp4_dot32(uint4 q, const float* x, const float* lut) {
     const uint32_t u[4] = {q.x, q.y, q.z, q.w};
+    const float4* x4 = reinterpret_cast<const float4*>(x);
     float a = 0.f;
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int j = 0; j < 4; ++j) {
+        const float4 lo = x4[2 * j], hi = x4[2 * j + 1];
+        const float xv[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
             const uint32_t c = (u[j] >> (8 * b)) & 255u;
-            a += lut[c & 15u] * x[8 * j + 2 * b] + lut[c >> 4] * x[8 * j + 2 * b + 1];
+            a += lut[c & 15u] * xv[2 * b] + lut[c >> 4] * xv[2 * b + 1];
         }
+    }
     return a;
 }
 
-// A routed expert for a few tokens: its input in shared memory, each 32-value piece 33 floats apart (lanes reading
-// different pieces fall in different banks).
+// A routed expert for a few tokens: its input in shared memory, each 32-value piece 36 floats apart (16-byte aligned;
+// the eight lanes of a quarter-warp reading different pieces fall in different banks).
 constexpr int UP_ROWS = 32, DN_ROWS = 8;
 
 // w1 rows: 8 lanes a row (3 of its 24 pieces each), 4 rows a warp, UP_ROWS rows a block
@@ -750,9 +755,10 @@ __global__ void __launch_bounds__(256) k_expert_up(const uint8_t* const* slots, 
     int p = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, sub = lane >> 3, q = lane & 7;
     const uint8_t* e = slots[p];
     if (!e) return;  // computed elsewhere (on the CPU)
-    __shared__ float x[LAT / 32 * 33], lut[16];
+    __shared__ alignas(16) float x[LAT / 32 * 36];
+    __shared__ float lut[16];
     if (tid < 16) lut[tid] = kFp4[tid];
-    for (int i = tid; i < LAT; i += 256) x[i / 32 * 33 + i % 32] = lat[size_t(p / K) * ls + i];
+    for (int i = tid; i < LAT; i += 256) x[i / 32 * 36 + i % 32] = lat[size_t(p / K) * ls + i];
     __syncthreads();
 #pragma unroll
     for (int it = 0; it < UP_ROWS / 32; ++it) {
@@ -764,7 +770,7 @@ __global__ void __launch_bounds__(256) k_expert_up(const uint8_t* const* slots, 
         for (int j = 0; j < 3; ++j) {
             int piece = q + 8 * j;
             uint4 w = __ldg(reinterpret_cast<const uint4*>(codes + piece * 16));
-            a += fp4_dot32(w, x + piece * 33, lut) * e8m0(__ldg(sc + piece));
+            a += fp4_dot32(w, x + piece * 36, lut) * e8m0(__ldg(sc + piece));
         }
         a += __shfl_xor_sync(0xffffffffu, a, 1);
         a += __shfl_xor_sync(0xffffffffu, a, 2);
@@ -778,9 +784,10 @@ __global__ void __launch_bounds__(256) k_expert_down(const uint8_t* const* slots
     int p = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     if (!slots[p]) return;
     const uint8_t* e = slots[p] + W1B + S1B;
-    __shared__ float x[FE / 32 * 33], lut[16];
+    __shared__ alignas(16) float x[FE / 32 * 36];
+    __shared__ float lut[16];
     if (tid < 16) lut[tid] = kFp4[tid];
-    for (int i = tid; i < FE; i += 256) x[i / 32 * 33 + i % 32] = h[size_t(p) * FE + i];
+    for (int i = tid; i < FE; i += 256) x[i / 32 * 36 + i % 32] = h[size_t(p) * FE + i];
     __syncthreads();
 #pragma unroll
     for (int it = 0; it < DN_ROWS / 8; ++it) {
@@ -792,7 +799,7 @@ __global__ void __launch_bounds__(256) k_expert_down(const uint8_t* const* slots
         for (int j = 0; j < 4; ++j) {
             int piece = lane + 32 * j;
             uint4 w = __ldg(reinterpret_cast<const uint4*>(codes + piece * 16));
-            a += fp4_dot32(w, x + piece * 33, lut) * e8m0(__ldg(sc + piece));
+            a += fp4_dot32(w, x + piece * 36, lut) * e8m0(__ldg(sc + piece));
         }
         a = warp_sum(a);
         if (lane == 0) y[size_t(p) * LAT + row] = a;
