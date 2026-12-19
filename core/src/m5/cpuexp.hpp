@@ -26,6 +26,8 @@ struct QLat {
 
 /// a RAM copy's down projection (w2 codes | scales, geo::DOWNB bytes) into the grouped order, in place
 void group_down_host(uint8_t* down);
+/// groups [g0, g1) of a down projection in row order (rows: w2 codes | scales) written in the grouped order into down
+void group_down_part(const uint8_t* rows, uint8_t* down, int g0, int g1);
 
 /// one expert for up to MAX tokens (its weights read once for all of them)
 struct CpuJob {

@@ -176,9 +176,13 @@ inline void transpose16(__m128i x[16]) {
 void group_down_host(uint8_t* down) {
     thread_local std::vector<uint8_t> tmp;
     tmp.assign(down, down + DOWNB);
-    const uint8_t *W = tmp.data(), *S = W + W2B;
+    group_down_part(tmp.data(), down, 0, DG);
+}
+
+void group_down_part(const uint8_t* rows, uint8_t* down, int g0, int g1) {
+    const uint8_t *W = rows, *S = W + W2B;
     const __m128i m0f = _mm_set1_epi8(0x0f), mf0 = _mm_set1_epi8(char(0xf0));
-    for (int g = 0; g < DG; ++g) {
+    for (int g = g0; g < g1; ++g) {
         uint8_t* G = down + size_t(g) * GROUPB;
         for (int r = 0; r < LAT; ++r) G[r] = S[size_t(r) * DG + g];
         uint8_t* C = G + LAT;
