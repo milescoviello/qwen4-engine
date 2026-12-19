@@ -91,6 +91,11 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   tokens (`mtp.cu`): `M5_DRAFT=N`
   makes N drafts a decoding round, verified in one pass and each kept with the model's own probability (off by
   default); `m5draft` holds drafted greedy decoding to plain greedy decoding.
+- `core/src/mg/`: Muse Glimmer 1.5 30B (dense, #382) from its GGUF (Q5_K / Q6_K blocks resident as shipped, the Q8_0
+  head; the embedding in pinned host memory): `mgrun` runs it (`--logits`, `--gen`, `--bench`, `--act8` int8 prompt
+  matmuls, `--drafter` its DFlash2 pack from `train/df2_pack.py`), `mgtest` holds its kernels to CPU math, `mgref` is
+  its exact CPU reference; `capi.cpp` its `q4.h` as `core/build/mg/libq4.so` (one session; checkpoints keep the
+  windowed blocks' newest 2,048 cells). The DFlash2 drafter's kernels serve both models' geometries (`df2core.cuh`).
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
   `core/build/q4rows`); `train/check.py` holds it to the engine's drafter. Its prompts come from `crates/prompts`:
   `q4prompts` (tasks and files), `q4agentprompts` (agent sessions shaped like a captured request) and

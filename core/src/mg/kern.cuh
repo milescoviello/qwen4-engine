@@ -1,0 +1,51 @@
+// kern.cuh - Muse Glimmer's own ops ([T][...] row-major): norms, q/k preparation, the windowed and global attention on
+// the fp16 tensor cores, the attention gate, SwiGLU into the prompt matmuls' activations, the head's softcap.
+#pragma once
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+#include "mg/geo.hpp"
+
+namespace mg {
+
+/// A block's attention cache: K and V as fp16 [slot][KVH][HD]; position c at slot c % ring (a windowed block's ring
+/// keeps the newest positions; a global block's ring is its whole capacity).
+struct KvLayer {
+    __half* k = nullptr;
+    __half* v = nullptr;
+    int ring = 0;
+};
+
+/// x[t] = token t's embedding row (Q8_0 blocks, raw[t] row_bytes apart) RMS-normed without a weight
+void embed_q8(const uint8_t* raw, int64_t row_bytes, int T, float* x, cudaStream_t st);
+/// y[t] = x[t] rsqrt(mean x[t]^2 + eps) w, rows of n
+void rms_norm(const float* x, const float* w, float* y, int T, int n, float eps, cudaStream_t st);
+/// x[t] += rms(y[t]) w (eps), rows of n: a post-norm and the residual add
+void post_add(float* x, const float* y, const float* w, int T, int n, float eps, cudaStream_t st);
+/// From the fused projection rows (qkg [T][QKG]: q | k | gate) and v ([T][KVD]): q and k RMS-normed per head (weights
+/// qn, kn), roped at positions pos + t when `rope` (adjacent pairs, theta_i = base^(-2i / HD)), as fp16 q [T][QH][HD],
+/// k [T][KVH][HD], and v as fp16 [T][KVH][HD]
+void qkv_prep(const float* qkg, const float* v, const float* qn, const float* kn, bool rope, float base, int pos, int T,
+              __half* q, __half* k, __half* vh, cudaStream_t st);
+/// The window's K and V (fp16 [T][KVH][HD], positions pos ..) into the cache (the newest `ring` of them)
+void kv_store(const __half* k, const __half* v, const KvLayer& c, int pos, int T, cudaStream_t st);
+/// Floats of attention's partials for T tokens.
+uint64_t attn_part_floats(int T);
+/// out[t][h * HD ..] = softmax(q_h . k_c / sqrt(HD)) . v_c over the keys position pos + t sees: c <= pos + t and, when
+/// `window`, c > pos + t - WIN. Keys from pos on are the window's own (k, v), the earlier ones the cache's (not yet
+/// holding the window's). part: attn_part_floats(T) of scratch.
+void attention(const __half* q, const __half* k, const __half* v, const KvLayer& c, int pos, int T, bool window,
+               float* part, float* out, cudaStream_t st);
+/// o[t][i] *= sigmoid(gate_t[i]), the gate in qkg's last QD columns
+void gate_mul(float* o, const float* qkg, int T, cudaStream_t st);
+/// silu(gate) * up of each row of gu ([T][2 FF]: gate | up) as the fp16 activations of the prompt matmuls (prep_h's
+/// layout, zeros past T)
+void prep_h_swiglu(const float* gu, int T, uint2* frag, cudaStream_t st);
+/// y = cap tanh(y scale / cap)
+void softcap(float* y, int64_t n, float scale, float cap, cudaStream_t st);
+/// out[r] = the index of the largest of x[r][0..n) (ties to the lower index)
+void argmax_rows(const float* x, int n, int rows, int32_t* out, cudaStream_t st);
+
+}  // namespace mg
