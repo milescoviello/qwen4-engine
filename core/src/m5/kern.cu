@@ -692,11 +692,15 @@ __global__ void __launch_bounds__(256) k_expert_down(const uint8_t* const* slots
     }
 }
 
-__global__ void k_moe_sum(const float* y, const float* wts, float* acc) {
+// a pair the CPU computed (cpu[p] >= 0) reads its row from the CPU's outputs in pinned host memory, in place
+__global__ void k_moe_sum(const float* y, const int* cpu, const float* ycpu, const float* wts, float* acc) {
     int t = blockIdx.x;
     for (int d = threadIdx.x; d < LAT; d += blockDim.x) {
         float s = 0.f;
-        for (int k = 0; k < K; ++k) s += wts[t * K + k] * y[(size_t(t) * K + k) * LAT + d];
+        for (int k = 0; k < K; ++k) {
+            const int p = t * K + k, c = cpu ? cpu[p] : -1;
+            s += wts[p] * (c >= 0 ? ycpu[size_t(c) * LAT + d] : y[size_t(p) * LAT + d]);
+        }
         acc[size_t(t) * LAT + d] = s;
     }
 }
@@ -844,8 +848,8 @@ void expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h, 
 void expert_down(const uint8_t* const* slots, const float* h, float* y, int P, cudaStream_t st) {
     k_expert_down<<<dim3(P, LAT / DN_ROWS), 256, 0, st>>>(slots, h, y);
 }
-void moe_sum(const float* y, const float* wts, float* acc, int T, cudaStream_t st) {
-    k_moe_sum<<<T, 256, 0, st>>>(y, wts, acc);
+void moe_sum(const float* y, const int* cpu, const float* ycpu, const float* wts, float* acc, int T, cudaStream_t st) {
+    k_moe_sum<<<T, 256, 0, st>>>(y, cpu, ycpu, wts, acc);
 }
 void to_fp8(const uint16_t* w, const float* qs, uint8_t* out, int8_t* se, int64_t rows, int cols, cudaStream_t st) {
     k_to_fp8<<<blocks(rows * cols, 256), 256, 0, st>>>(w, qs, out, se, rows * cols, cols);

@@ -423,14 +423,16 @@ void Engine::alloc_state() {
     latb_ = static_cast<uint16_t*>(dalloc(S * LAT * 4));
     hb_ = static_cast<uint16_t*>(dalloc(uint64_t(PMAX) * FE * 4));
     emb_d_ = static_cast<uint16_t*>(dalloc(S * E * 2));
-    slots_d_ = static_cast<const uint8_t**>(dalloc(TD * K * sizeof(void*)));
+    slots_d_ = static_cast<const uint8_t**>(dalloc(TD * K * (sizeof(void*) + sizeof(int))));
+    cpu_d_ = reinterpret_cast<int*>(slots_d_ + TD * K);
     tok_d_ = static_cast<int*>(dalloc(S * K * 4));
     pair_d_ = static_cast<int*>(dalloc(S * K * 4));
     const uint64_t maxtiles = S * K / 64 + NE;
     tiles_d_ = static_cast<GemmTile*>(dalloc(maxtiles * sizeof(GemmTile)));
     ck_cuda(cudaMallocHost(&emb_h_, S * E * 2), "pinned");
     ck_cuda(cudaMallocHost(&ids_h_, S * K * 4), "pinned");
-    ck_cuda(cudaMallocHost(&slots_h_, TD * K * sizeof(void*)), "pinned");
+    ck_cuda(cudaMallocHost(&slots_h_, TD * K * (sizeof(void*) + sizeof(int))), "pinned");
+    cpu_h_ = reinterpret_cast<int*>(slots_h_ + TD * K);
     ck_cuda(cudaMallocHost(&tok_h_, S * K * 4), "pinned");
     ck_cuda(cudaMallocHost(&pair_h_, S * K * 4), "pinned");
     ck_cuda(cudaMallocHost(&tiles_h_, maxtiles * sizeof(GemmTile)), "pinned");

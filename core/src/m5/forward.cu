@@ -156,6 +156,7 @@ void Engine::moe_pairs(int layer, int T) {
     miss_.clear();
     for (int p = 0; p < P; ++p) {
         slots_h_[p] = store_->vram(layer * NE + ids_h_[p]);
+        cpu_h_[p] = slots_h_[p] ? -1 : int(miss_.size());
         if (!slots_h_[p]) miss_.push_back(p);
     }
     store_->fence(st_);
@@ -180,7 +181,10 @@ void Engine::moe_pairs(int layer, int T) {
     stats_.t_ram += now_s() - t0;
     stats_.expert_uses += P;
     stats_.cpu_experts += miss_.size();
-    ck_cuda(cudaMemcpyAsync(slots_d_, slots_h_, P * sizeof(void*), cudaMemcpyHostToDevice, st_), "slots");
+    // the slots and the pair table in one copy
+    ck_cuda(cudaMemcpyAsync(slots_d_, slots_h_, uint64_t(o_.chunk) * K * (sizeof(void*) + sizeof(int)),
+                            cudaMemcpyHostToDevice, st_),
+            "slots");
 }
 
 // the routed pairs in VRAM (the others' slots are null: the CPU computes them)
@@ -196,19 +200,13 @@ void Engine::shared_expert(const MoeW& m, int T) {
     proj(m.sh2, sh_, SH, u2_, E, T);
 }
 
-// the CPU's routed experts up to their rows of y_
-void Engine::upload_cpu() {
-    for (size_t j = 0; j < miss_.size(); ++j)
-        ck_cuda(cudaMemcpyAsync(y_ + uint64_t(miss_[j]) * LAT, ycpu_h_ + j * LAT, LAT * 4, cudaMemcpyHostToDevice, st_),
-                "cpu experts");
-}
-
 // the routed experts' weighted sum through the latent norm and up projection, plus the shared expert, into the
 // residual streams
-void Engine::moe_tail(const Block& b, int T) {
+// cpu: a decoding step's, whose pairs the CPU computed read their rows in place (pinned host memory)
+void Engine::moe_tail(const Block& b, int T, bool cpu) {
     const MoeW& m = moe_[b.moe_i];
     const BlockW& w = bw_[&b - blocks_.data()];
-    moe_sum(y_, wts_, acc_, T, st_);
+    moe_sum(y_, cpu ? cpu_d_ : nullptr, ycpu_h_, wts_, acc_, T, st_);
     rms(acc_, LAT, m.lat_norm, accn_, LAT, LAT, 1, T, EPS, st_);
     proj(m.up, accn_, LAT, u_, E, T);
     add(u_, E, u2_, E, E, T, st_);
@@ -294,9 +292,8 @@ void Engine::moe(const Block& b, int T) {
         double t0 = now_s();
         cpu_->run(jobs_);
         stats_.t_cpu += now_s() - t0;
-        upload_cpu();
     }
-    moe_tail(b, T);
+    moe_tail(b, T, small);
 }
 
 void Engine::dense(const Block& b, int T) {
@@ -385,7 +382,7 @@ void Engine::seg_pre(int i) {
         ck_cuda(cudaMemcpyAsync(emb_d_, emb_h_, uint64_t(gt_) * E * 2, cudaMemcpyHostToDevice, st_), "embed");
         embed(emb_d_, gt_, R_, st_);
     } else {
-        moe_tail(blocks_[moe_blocks_[i - 1]], gt_);
+        moe_tail(blocks_[moe_blocks_[i - 1]], gt_, true);
         from = moe_blocks_[i - 1] + 1;
     }
     size_t to = i < n ? moe_blocks_[i] : blocks_.size();
@@ -475,7 +472,6 @@ void Engine::decode_tokens(const int32_t* toks, int T) {
         t0 = now_s();
         cpu_->run(jobs_);
         stats_.t_cpu += now_s() - t0;
-        upload_cpu();
     }
     mark();
     ck_cuda(cudaGraphLaunch(pre.back(), st_), "graph");
