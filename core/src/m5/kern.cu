@@ -637,59 +637,117 @@ __device__ __forceinline__ float fp4_dot32(uint4 q, const float* x) {
 }
 
 // A routed expert for a few tokens: its input in shared memory, each 32-value piece 33 floats apart (lanes reading
-// different pieces fall in different banks).
-constexpr int UP_ROWS = 32, DN_ROWS = 8;
+// different pieces fall in different banks). A block reads its rows' weights before anything else and keeps them in
+// registers; the first pair routed to a slot computes them for every pair of the step routed there (the others' blocks
+// return at once), so the tokens of a step that share an expert read it once.
+constexpr int UP_ROWS = 32, DN_ROWS = 8, UP_G = 4, DN_G = 2;
+
+// whether no pair before p is routed to slot e (every warp scans the same slots: the same answer across the block)
+__device__ __forceinline__ bool first_of(const uint8_t* const* slots, const uint8_t* e, int p) {
+    const int lane = threadIdx.x & 31;
+    for (int b = 0; b < p; b += 32)
+        if (__any_sync(0xffffffffu, b + lane < p && slots[b + lane] == e)) return false;
+    return true;
+}
+
+// f(pairs, n) for the pairs from p on routed to slot e, in order, at most G at a time
+template <int G, class F>
+__device__ __forceinline__ void each_group(const uint8_t* const* slots, const uint8_t* e, int p, int P, F f) {
+    const int lane = threadIdx.x & 31;
+    int m[G], n = 0;
+    for (int b = p; b < P; b += 32) {
+        unsigned mask = __ballot_sync(0xffffffffu, b + lane < P && slots[b + lane] == e);
+        while (mask) {
+            m[n++] = b + __ffs(mask) - 1;
+            mask &= mask - 1;
+            if (n == G) f(m, n), n = 0;
+        }
+    }
+    if (n) f(m, n);
+}
 
 // w1 rows: 8 lanes a row (3 of its 24 pieces each), 4 rows a warp, UP_ROWS rows a block
-__global__ void __launch_bounds__(256) k_expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h) {
-    int p = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, sub = lane >> 3, q = lane & 7;
+__global__ void __launch_bounds__(256)
+    k_expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h, int P) {
+    const int p = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, sub = lane >> 3, q = lane & 7;
     const uint8_t* e = slots[p];
-    if (!e) return;  // computed elsewhere (on the CPU)
-    __shared__ float x[LAT / 32 * 33];
-    for (int i = tid; i < LAT; i += 256) x[i / 32 * 33 + i % 32] = lat[size_t(p / K) * ls + i];
-    __syncthreads();
+    if (!e || !first_of(slots, e, p)) return;  // on the CPU, or computed with the first pair routed to its slot
+    constexpr int IT = UP_ROWS / 32;
+    uint4 w[IT][3];
+    float sc[IT][3];
 #pragma unroll
-    for (int it = 0; it < UP_ROWS / 32; ++it) {
-        int row = blockIdx.y * UP_ROWS + it * 32 + warp * 4 + sub;
-        const uint8_t* codes = e + size_t(row) * (LAT / 2);
-        const uint8_t* sc = e + W1B + size_t(row) * (LAT / 32);
-        float a = 0.f;
+    for (int it = 0; it < IT; ++it) {
+        const int row = blockIdx.y * UP_ROWS + it * 32 + warp * 4 + sub;
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
-            int piece = q + 8 * j;
-            uint4 w = __ldg(reinterpret_cast<const uint4*>(codes + piece * 16));
-            a += fp4_dot32(w, x + piece * 33) * e8m0(__ldg(sc + piece));
+            const int piece = q + 8 * j;
+            w[it][j] = __ldg(reinterpret_cast<const uint4*>(e + size_t(row) * (LAT / 2) + piece * 16));
+            sc[it][j] = e8m0(__ldg(e + W1B + size_t(row) * (LAT / 32) + piece));
         }
-        a += __shfl_xor_sync(0xffffffffu, a, 1);
-        a += __shfl_xor_sync(0xffffffffu, a, 2);
-        a += __shfl_xor_sync(0xffffffffu, a, 4);
-        if (q == 0) h[size_t(p) * FE + row] = sqrelu1(a);
     }
+    __shared__ float x[UP_G][LAT / 32 * 33];
+    each_group<UP_G>(slots, e, p, P, [&](const int* m, int n) {
+        __syncthreads();  // the last group's inputs read
+        for (int g = 0; g < n; ++g)
+            for (int i = tid; i < LAT; i += 256) x[g][i / 32 * 33 + i % 32] = lat[size_t(m[g] / K) * ls + i];
+        __syncthreads();
+#pragma unroll
+        for (int it = 0; it < IT; ++it) {
+            const int row = blockIdx.y * UP_ROWS + it * 32 + warp * 4 + sub;
+#pragma unroll
+            for (int g = 0; g < UP_G; ++g) {
+                if (g == n) break;
+                float a = 0.f;
+#pragma unroll
+                for (int j = 0; j < 3; ++j) a += fp4_dot32(w[it][j], x[g] + (q + 8 * j) * 33) * sc[it][j];
+                a += __shfl_xor_sync(0xffffffffu, a, 1);
+                a += __shfl_xor_sync(0xffffffffu, a, 2);
+                a += __shfl_xor_sync(0xffffffffu, a, 4);
+                if (q == 0) h[size_t(m[g]) * FE + row] = sqrelu1(a);
+            }
+        }
+    });
 }
 
 // w2 rows: a warp a row (4 of its 128 pieces a lane), DN_ROWS rows a block
-__global__ void __launch_bounds__(256) k_expert_down(const uint8_t* const* slots, const float* h, float* y) {
-    int p = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    if (!slots[p]) return;
-    const uint8_t* e = slots[p] + W1B + S1B;
-    __shared__ float x[FE / 32 * 33];
-    for (int i = tid; i < FE; i += 256) x[i / 32 * 33 + i % 32] = h[size_t(p) * FE + i];
-    __syncthreads();
+__global__ void __launch_bounds__(256) k_expert_down(const uint8_t* const* slots, const float* h, float* y, int P) {
+    const int p = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const uint8_t* s = slots[p];
+    if (!s || !first_of(slots, s, p)) return;
+    const uint8_t* e = s + W1B + S1B;
+    constexpr int IT = DN_ROWS / 8;
+    uint4 w[IT][4];
+    float sc[IT][4];
 #pragma unroll
-    for (int it = 0; it < DN_ROWS / 8; ++it) {
-        int row = blockIdx.y * DN_ROWS + it * 8 + warp;
-        const uint8_t* codes = e + size_t(row) * (FE / 2);
-        const uint8_t* sc = e + W2B + size_t(row) * (FE / 32);
-        float a = 0.f;
+    for (int it = 0; it < IT; ++it) {
+        const int row = blockIdx.y * DN_ROWS + it * 8 + warp;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            int piece = lane + 32 * j;
-            uint4 w = __ldg(reinterpret_cast<const uint4*>(codes + piece * 16));
-            a += fp4_dot32(w, x + piece * 33) * e8m0(__ldg(sc + piece));
+            const int piece = lane + 32 * j;
+            w[it][j] = __ldg(reinterpret_cast<const uint4*>(e + size_t(row) * (FE / 2) + piece * 16));
+            sc[it][j] = e8m0(__ldg(e + W2B + size_t(row) * (FE / 32) + piece));
         }
-        a = warp_sum(a);
-        if (lane == 0) y[size_t(p) * LAT + row] = a;
     }
+    __shared__ float x[DN_G][FE / 32 * 33];
+    each_group<DN_G>(slots, s, p, P, [&](const int* m, int n) {
+        __syncthreads();
+        for (int g = 0; g < n; ++g)
+            for (int i = tid; i < FE; i += 256) x[g][i / 32 * 33 + i % 32] = h[size_t(m[g]) * FE + i];
+        __syncthreads();
+#pragma unroll
+        for (int it = 0; it < IT; ++it) {
+            const int row = blockIdx.y * DN_ROWS + it * 8 + warp;
+#pragma unroll
+            for (int g = 0; g < DN_G; ++g) {
+                if (g == n) break;
+                float a = 0.f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) a += fp4_dot32(w[it][j], x[g] + (lane + 32 * j) * 33) * sc[it][j];
+                a = warp_sum(a);
+                if (lane == 0) y[size_t(m[g]) * LAT + row] = a;
+            }
+        }
+    });
 }
 
 __global__ void k_moe_sum(const float* y, const float* wts, float* acc) {
@@ -839,10 +897,10 @@ void route(const float* logits, int ls, const float* bias, int* ids, float* wts,
     k_route<<<T, NE, 0, st>>>(logits, ls, bias, ids, wts);
 }
 void expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h, int P, cudaStream_t st) {
-    k_expert_up<<<dim3(P, FE / UP_ROWS), 256, 0, st>>>(slots, lat, ls, h);
+    k_expert_up<<<dim3(P, FE / UP_ROWS), 256, 0, st>>>(slots, lat, ls, h, P);
 }
 void expert_down(const uint8_t* const* slots, const float* h, float* y, int P, cudaStream_t st) {
-    k_expert_down<<<dim3(P, LAT / DN_ROWS), 256, 0, st>>>(slots, h, y);
+    k_expert_down<<<dim3(P, LAT / DN_ROWS), 256, 0, st>>>(slots, h, y, P);
 }
 void moe_sum(const float* y, const float* wts, float* acc, int T, cudaStream_t st) {
     k_moe_sum<<<T, 256, 0, st>>>(y, wts, acc);

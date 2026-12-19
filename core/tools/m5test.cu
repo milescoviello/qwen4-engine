@@ -458,6 +458,59 @@ static void test_expert(const Checkpoint& c, int layer, int e) {
     }
     CpuExperts(8).run(jobs);
     report(("cpu expert " + pre).c_str(), rel(yref, yc), 1e-5);
+    // three tokens, 30 pairs on two slots holding this expert, some pairs on the CPU: the pairs routed to one slot,
+    // computed together, match the reference, and each matches itself computed alone bit for bit
+    {
+        const int T = 3, P = T * K;
+        std::vector<float> x3(size_t(T) * LAT);
+        for (size_t i = 0; i < x3.size(); ++i) x3[i] = std::cos(0.07 * i + 0.3);
+        std::vector<double> y3(size_t(T) * LAT), hh(FE);
+        for (int tk = 0; tk < T; ++tk) {
+            for (int r = 0; r < FE; ++r) {
+                double a = 0;
+                for (int k = 0; k < LAT; ++k) a += deq(t[0]->data, t[1]->data, LAT, r, k) * x3[size_t(tk) * LAT + k];
+                double v = CLAMP * std::tanh(a / CLAMP);
+                hh[r] = v > 0 ? v * v : 0;
+            }
+            for (int r = 0; r < LAT; ++r) {
+                double a = 0;
+                for (int k = 0; k < FE; ++k) a += deq(t[2]->data, t[3]->data, FE, r, k) * hh[k];
+                y3[size_t(tk) * LAT + r] = a;
+            }
+        }
+        uint8_t* ds2 = dev(slot);
+        std::vector<const uint8_t*> pp(P);
+        for (int p = 0; p < P; ++p) pp[p] = p % 4 == 2 ? nullptr : p % 4 == 1 ? ds2 : ds;
+        const uint8_t** dpp = dev(pp);
+        if (perturb) x3[LAT] += 1.f;
+        float* dx3 = dev(x3);
+        float *dh3, *dy3, *dh1, *dy1;
+        cudaMalloc(&dh3, size_t(P) * FE * 4);
+        cudaMalloc(&dy3, size_t(P) * LAT * 4);
+        cudaMalloc(&dh1, size_t(FE) * 4);
+        cudaMalloc(&dy1, size_t(LAT) * 4);
+        expert_up(dpp, dx3, LAT, dh3, P, nullptr);
+        expert_down(dpp, dh3, dy3, P, nullptr);
+        std::vector<float> hg(size_t(P) * FE), yg(size_t(P) * LAT), h1(FE), y1(LAT), got;
+        cudaMemcpy(hg.data(), dh3, hg.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(yg.data(), dy3, yg.size() * 4, cudaMemcpyDeviceToHost);
+        std::vector<double> want;
+        uint64_t differ = 0;
+        for (int p = 0; p < P; ++p) {
+            if (!pp[p]) continue;
+            want.insert(want.end(), y3.begin() + size_t(p / K) * LAT, y3.begin() + size_t(p / K + 1) * LAT);
+            got.insert(got.end(), yg.begin() + size_t(p) * LAT, yg.begin() + size_t(p + 1) * LAT);
+            expert_up(dpp + p, dx3 + size_t(p / K) * LAT, LAT, dh1, 1, nullptr);
+            expert_down(dpp + p, dh1, dy1, 1, nullptr);
+            cudaMemcpy(h1.data(), dh1, h1.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(y1.data(), dy1, y1.size() * 4, cudaMemcpyDeviceToHost);
+            differ += std::memcmp(h1.data(), hg.data() + size_t(p) * FE, FE * 4) != 0;
+            differ += std::memcmp(y1.data(), yg.data() + size_t(p) * LAT, LAT * 4) != 0;
+        }
+        report(("expert " + pre + " shared by 3 tokens").c_str(), rel(want, got), 1e-5);
+        report_exact("expert " + pre + " shared, as computed alone", differ);
+        cudaFree(ds2), cudaFree(dpp), cudaFree(dx3), cudaFree(dh3), cudaFree(dy3), cudaFree(dh1), cudaFree(dy1);
+    }
     cudaFree(ds), cudaFree(dp), cudaFree(dx), cudaFree(dh), cudaFree(dy);
 }
 
