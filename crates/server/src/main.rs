@@ -612,6 +612,20 @@ async fn main() {
     let park_free: u64 = env("Q4_PARK_FREE_GB", "20").parse().expect("Q4_PARK_FREE_GB: GB");
     let park = (park_gb > 0).then(|| park_store(&model, park_gb, park_free));
     let parked = park.as_ref().map_or(0, |p| p.len());
+    // the replies table beside the parked files (their folder keeps only parked files): kept across restarts
+    let replies_file = park.as_ref().map(|p| {
+        let mut f = p.dir().as_os_str().to_owned();
+        f.push(".replies.json");
+        std::path::PathBuf::from(f)
+    });
+    let replies = match replies_file.as_deref().map(replies::Replies::load) {
+        Some(Ok(r)) => r,
+        Some(Err(e)) => {
+            eprintln!("q4serve: the replies table not read ({e}); starting without it");
+            replies::Replies::default()
+        }
+        None => replies::Replies::default(),
+    };
     let engine = std::thread::spawn(move || {
         sched::run(
             engine,
@@ -649,7 +663,7 @@ async fn main() {
         ),
         log: panel::Log::default(),
         t0: Instant::now(),
-        replies: Mutex::new(replies::Replies::default()),
+        replies: Mutex::new(replies),
     });
     let chats = Router::new()
         .route("/panel/chats", get(panel::list))
@@ -658,6 +672,7 @@ async fn main() {
             get(panel::get).put(panel::put).delete(panel::delete),
         )
         .with_state(panel::chats_dir());
+    let kept = app.clone();
     let router = Router::new()
         .route("/", get(panel::page))
         .route("/v1/models", get(models))
@@ -690,6 +705,11 @@ async fn main() {
         .await
         .expect("q4serve: server failed");
     let _ = engine.join();
+    if let Some(path) = replies_file {
+        if let Err(e) = kept.replies.lock().unwrap().save(&path) {
+            eprintln!("q4serve: the replies table not saved: {e}");
+        }
+    }
 }
 
 // the parked conversations of this model file (its name, size and change time name their folder): Q4_PARK, else the
