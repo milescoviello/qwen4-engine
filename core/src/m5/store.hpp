@@ -50,6 +50,10 @@ public:
     const uint8_t* vram(int key);
     /// the expert in RAM: its read starts if it is not there; the host copy once read (blocks until then)
     const uint8_t* ram(int key);
+    /// ram() without the wait: where the host copy is (whole once ram_wait returns) and whether it is whole now
+    const uint8_t* ram_at(int key, bool& ready);
+    /// blocks until the expert's host copy (from ram_at, in this step) is whole
+    void ram_wait(int key);
     /// starts reading the expert into RAM if it is in neither RAM nor flight
     void prefetch_ram(int key);
     /// starts reading into RAM every expert of keys [k0, k1) that is in neither VRAM nor RAM (a prompt span's next

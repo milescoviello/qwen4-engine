@@ -308,15 +308,25 @@ void Store::upload_when_read(int r, uint8_t* dst, std::atomic<bool>* flag, int v
 }
 
 const uint8_t* Store::ram(int key) {
-    int r = ram_slot(key);
-    if (rready_[r].load(std::memory_order_acquire)) {
-        ++stats_.ram_hits;
-    } else {
-        std::unique_lock<std::mutex> g(mu_);
-        done_.wait(g, [&] { return rready_[r].load(std::memory_order_acquire) || !error_.empty(); });
-        if (!error_.empty()) throw std::runtime_error("expert reads: " + error_);
-    }
+    bool ready;
+    const uint8_t* p = ram_at(key, ready);
+    if (!ready) ram_wait(key);
+    return p;
+}
+
+const uint8_t* Store::ram_at(int key, bool& ready) {
+    const int r = ram_slot(key);
+    ready = rready_[r].load(std::memory_order_acquire);
+    if (ready) ++stats_.ram_hits;
     return ram_ptr(r);
+}
+
+void Store::ram_wait(int key) {
+    const int r = ram_of_[key];
+    if (r < 0) throw std::runtime_error("expert store: waited for an expert that has no RAM slot");
+    std::unique_lock<std::mutex> g(mu_);
+    done_.wait(g, [&] { return rready_[r].load(std::memory_order_acquire) || !error_.empty(); });
+    if (!error_.empty()) throw std::runtime_error("expert reads: " + error_);
 }
 
 void Store::prefetch_layer(int k0, int k1) {
