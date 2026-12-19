@@ -168,6 +168,7 @@ private:
     void moe_pairs(int layer,
                    int T);  // a decode-sized step's routed experts of MoE layer `layer` (the MTP block's: the last)
     void experts_gpu(int T);
+    void experts_cpu();
     void shared_expert(const MoeW& m, int T);
     void moe_tail(const Block& b, int T, bool cpu);
     void plain_block(size_t bi);
@@ -270,7 +271,9 @@ private:
     std::unique_ptr<CpuExperts> cpu_;
     float *lat_h_ = nullptr, *ycpu_h_ = nullptr;  // pinned: routed latents, the CPU's expert outputs
     cudaEvent_t routed_ = nullptr;                // a decode-sized step's routing is on the host side
-    std::vector<CpuJob> jobs_;
+    std::vector<CpuJob> jobs_;                    // the CPU's jobs of the current step whose experts are in RAM
+    std::vector<CpuJob> late_;                    // and those whose experts are still being read (late_keys_: which)
+    std::vector<int> late_keys_;
     std::vector<int> miss_;  // the routed pairs the CPU computes in the current step
     Stats stats_;
 };

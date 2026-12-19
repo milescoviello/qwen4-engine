@@ -162,29 +162,52 @@ void Engine::moe_pairs(int layer, int T) {
     store_->fence(st_);
     for (int p : miss_) store_->prefetch_ram(layer * NE + ids_h_[p]);
     for (int p : miss_) store_->promote(layer * NE + ids_h_[p]);
-    double t0 = now_s();
-    // the missing pairs by expert, up to CpuJob::MAX tokens a job (its weights read once for them all)
+    // the missing pairs by expert, up to CpuJob::MAX tokens a job (its weights read once for them all); the jobs whose
+    // experts are still being read go last (late_), so that nothing waits for a read before it must
     std::vector<int> keys;
+    std::vector<char> ready;
     for (size_t j = 0; j < miss_.size(); ++j) {
         const int p = miss_[j], key = layer * NE + ids_h_[p];
         size_t k = 0;
         while (k < jobs_.size() && (keys[k] != key || jobs_[k].n == CpuJob::MAX)) ++k;
         if (k == jobs_.size()) {
-            const uint8_t* r = store_->ram(key);
+            bool in_ram;
+            const uint8_t* r = store_->ram_at(key, in_ram);
             jobs_.push_back({{r, r + W1B, r + W1B + S1B, r + W1B + S1B + W2B}, 0, {}, {}});
             keys.push_back(key);
+            ready.push_back(in_ram);
         }
         CpuJob& job = jobs_[k];
         job.lat[job.n] = lat_h_ + uint64_t(p / K) * LAT;
         job.y[job.n++] = ycpu_h_ + j * LAT;
     }
-    stats_.t_ram += now_s() - t0;
+    late_.clear();
+    late_keys_.clear();
+    size_t now = 0;
+    for (size_t k = 0; k < jobs_.size(); ++k)
+        if (ready[k])
+            jobs_[now++] = jobs_[k];
+        else
+            late_.push_back(jobs_[k]), late_keys_.push_back(keys[k]);
+    jobs_.resize(now);
     stats_.expert_uses += P;
     stats_.cpu_experts += miss_.size();
     // the slots and the pair table in one copy
     ck_cuda(cudaMemcpyAsync(slots_d_, slots_h_, uint64_t(o_.chunk) * K * (sizeof(void*) + sizeof(int)),
                             cudaMemcpyHostToDevice, st_),
             "slots");
+}
+
+// the CPU's routed pairs (the GPU's already launched): those whose experts are in RAM while the rest are read
+void Engine::experts_cpu() {
+    const double t0 = now_s();
+    cpu_->run(jobs_);
+    const double t1 = now_s();
+    for (int key : late_keys_) store_->ram_wait(key);
+    const double t2 = now_s();
+    cpu_->run(late_);
+    stats_.t_ram += t2 - t1;
+    stats_.t_cpu += (t1 - t0) + (now_s() - t2);
 }
 
 // the routed pairs in VRAM (the others' slots are null: the CPU computes them)
@@ -288,11 +311,7 @@ void Engine::moe(const Block& b, int T) {
     }
     // the shared expert on the GPU while the CPU computes the routed experts that are not in VRAM
     shared_expert(m, T);
-    if (small) {
-        double t0 = now_s();
-        cpu_->run(jobs_);
-        stats_.t_cpu += now_s() - t0;
-    }
+    if (small) experts_cpu();
     moe_tail(b, T, small);
 }
 
@@ -469,9 +488,7 @@ void Engine::decode_tokens(const int32_t* toks, int T) {
         mark();
         ck_cuda(cudaGraphLaunch(post[i], st_), "graph");
         mark();
-        t0 = now_s();
-        cpu_->run(jobs_);
-        stats_.t_cpu += now_s() - t0;
+        experts_cpu();
     }
     mark();
     ck_cuda(cudaGraphLaunch(pre.back(), st_), "graph");
