@@ -2,6 +2,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -168,6 +169,12 @@ const uint8_t* Store::vram(int key) {
     return res_ptr(s);
 }
 
+int Store::tiers(uint8_t* out, int cap) const {
+    const int n = (int)vram_of_.size();
+    for (int k = 0; k < std::min(n, cap); ++k) out[k] = vram_of_[k] >= 0 ? 0 : ram_of_[k] >= 0 ? 2 : 3;
+    return n;
+}
+
 // a RAM slot for the expert (the least recently used one nothing in flight refers to), marked busy and not read
 int Store::alloc_ram(int key) {
     int r;
@@ -284,6 +291,7 @@ bool Store::promote(int key) {
 const uint8_t* Store::bank(int key) {
     if (bank_next_ >= nbank_) throw std::runtime_error("expert store: more experts in a step than bank slots");
     uint8_t* dst = vram_ + uint64_t(bank_next_++) * slot_;
+    if (ram_of_[key] >= 0) ++stats_.bank_ram;
     upload_when_read(ram_slot(key, true), dst, nullptr, -1);
     return dst;
 }

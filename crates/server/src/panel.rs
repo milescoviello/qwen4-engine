@@ -27,9 +27,10 @@ pub struct Record {
     pub prefill_s: f64,
     pub decode_s: f64,
     pub stop: String,
-    pub looped: bool,   // the loop guard ended its reasoning
-    pub again: usize,   // prompt tokens read again that a cache or a parked file held
-    pub evicted: usize, // other conversations whose cache it took (parked to a file first when they can be)
+    pub looped: bool,              // the loop guard ended its reasoning
+    pub again: usize,              // prompt tokens read again that a cache or a parked file held
+    pub evicted: usize,            // other conversations whose cache it took (parked to a file first when they can be)
+    pub lookups: Option<[u64; 3]>, // its expert lookups served from VRAM, host RAM, the model file (when counted)
 }
 
 /// Totals since the server started, the best single request's speeds (64+ tokens out; 512+ read), and what counts
@@ -53,6 +54,8 @@ struct Totals {
     decode_s: f64,
     best_decode: f64,
     best_read: f64,
+    best_decode_req: (u64, u64, usize), // the best request's id, start (ms) and tokens out / read
+    best_read_req: (u64, u64, usize),
 }
 
 #[derive(Default)]
@@ -88,11 +91,14 @@ impl Log {
         if r.input > r.cached {
             t.again_s += r.prefill_s * r.again.min(r.input - r.cached) as f64 / (r.input - r.cached) as f64;
         }
-        if r.output >= 64 && r.decode_s > 0.0 {
-            t.best_decode = t.best_decode.max(r.output as f64 / r.decode_s);
+        if r.output >= 64 && r.decode_s > 0.0 && r.output as f64 / r.decode_s > t.best_decode {
+            t.best_decode = r.output as f64 / r.decode_s;
+            t.best_decode_req = (r.id, r.at_ms, r.output);
         }
-        if r.input - r.cached >= 512 && r.prefill_s > 0.0 {
-            t.best_read = t.best_read.max((r.input - r.cached) as f64 / r.prefill_s);
+        let read = r.input - r.cached;
+        if read >= 512 && r.prefill_s > 0.0 && read as f64 / r.prefill_s > t.best_read {
+            t.best_read = read as f64 / r.prefill_s;
+            t.best_read_req = (r.id, r.at_ms, read);
         }
         if g.recent.len() == KEEP {
             g.recent.pop_front();
@@ -124,7 +130,8 @@ impl Log {
                 .map(|r| {
                     json!({"id": r.id, "session": r.session, "at_ms": r.at_ms, "input": r.input, "cached": r.cached,
                            "output": r.output, "rounds": r.rounds, "prefill_s": r.prefill_s, "decode_s": r.decode_s,
-                           "stop": r.stop, "looped": r.looped, "again": r.again, "evicted": r.evicted})
+                           "stop": r.stop, "looped": r.looped, "again": r.again, "evicted": r.evicted,
+                           "lookups": r.lookups})
                 })
                 .collect(),
         )
@@ -134,7 +141,8 @@ impl Log {
         let t = &self.0.lock().unwrap().totals;
         json!({"requests": t.requests, "input": t.input, "cached": t.cached, "output": t.output, "rounds": t.rounds,
                "prefill_s": t.prefill_s, "decode_s": t.decode_s, "best_decode": t.best_decode,
-               "best_read": t.best_read, "loops_closed": t.looped, "max_tokens": t.cut, "refused": t.refused,
+               "best_read": t.best_read, "best_decode_req": t.best_decode_req, "best_read_req": t.best_read_req,
+               "loops_closed": t.looped, "max_tokens": t.cut, "refused": t.refused,
                "read_again": t.again, "read_again_s": t.again_s, "evicted": t.evicted})
     }
 

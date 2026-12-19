@@ -136,6 +136,9 @@ async fn status(State(a): State<Arc<App>>) -> Json<Value> {
         "uptime_s": a.t0.elapsed().as_secs_f64(), "generated": st.generated, "read": st.read,
         "sessions": ses, "requests": a.log.json(), "totals": a.log.totals(), "lines": a.log.lines(),
         "experts": st.experts, "vram_mib": {"free": st.vram_mib.0, "total": st.vram_mib.1}, "budget": st.budget,
+        "expert_cells": {"total": st.cells.total, "uses": st.cells.uses, "tier": st.cells.tier},
+        "expert_tiers": {"vram": st.tiers[0], "ram": st.tiers[1], "file": st.tiers[2]},
+        "expert_bytes": st.expert_bytes, "lookups": st.lookups.map(|l| json!({"vram": l[0], "ram": l[1], "file": l[2]})),
     }))
 }
 
@@ -240,6 +243,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         let mut looped = false;
         let mut again = 0usize;
         let mut evicted = 0usize;
+        let mut lookups = None;
         let (mut generated, mut calls) = (Vec::new(), Vec::new()); // the reply's tokens and tool call ids
         let send = |etx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>, name: String, v: Value| {
             let ev = Event::default().event(name).data(v.to_string());
@@ -279,9 +283,9 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                         parser.push(t, &app.tok.token_bytes(t), &mut evs);
                     }
                 }
-                sched::Gen::Done(stop, r, closed) => {
+                sched::Gen::Done(stop, r, closed, l) => {
                     parser.finish(&mut evs);
-                    (done, ended, rounds, looped) = (Ok(stop), true, r, closed);
+                    (done, ended, rounds, looped, lookups) = (Ok(stop), true, r, closed, l);
                 }
                 sched::Gen::Error(e) | sched::Gen::Refused(e) => (done, ended) = (Err(e), true),
             }
@@ -354,6 +358,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
             looped,
             again,
             evicted,
+            lookups,
         });
         (blocks, input, cached, output, reason)
     });

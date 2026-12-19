@@ -198,7 +198,25 @@ int q4_session_ctx(const q4_engine* e, int session, int* vram) {
 int64_t q4_cell_host_bytes(const q4_engine*) {
     return 0;
 }
-int q4_expert_hits(const q4_engine*, uint32_t*, int) {
+int q4_expert_hits(const q4_engine* e, uint32_t* out, int cap) {
+    const std::vector<uint32_t>& h = e->e->expert_uses();
+    std::copy_n(h.begin(), std::min<size_t>(h.size(), (size_t)std::max(cap, 0)), out);
+    return (int)h.size();
+}
+int q4_experts_per_layer(const q4_engine*) {
+    return m5::geo::NE;
+}
+int q4_expert_tiers(const q4_engine* e, uint8_t* out, int cap) {
+    return e->e->expert_tiers(out, cap);
+}
+int64_t q4_expert_bytes(const q4_engine*) {
+    return (int64_t)m5::geo::SLOT;
+}
+int q4_expert_lookups(const q4_engine* e, uint64_t* out) {
+    const m5::StoreStats& s = e->e->store_stats();
+    out[0] = s.vram_hits;
+    out[1] = s.ram_hits + s.bank_ram;
+    out[2] = s.disk_reads;
     return 0;
 }
 int q4_vram_info(int* free_mib, int* total_mib) {
