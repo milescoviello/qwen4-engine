@@ -72,6 +72,8 @@ int main(int argc, char** argv) {
             o.q8 = std::atoi(next().c_str());
         else if (a == "--act8")
             o.act8 = true;
+        else if (a == "--int8")
+            o.act8 = o.int8 = true;
         else if (a == "--no-c12")
             o.c12 = false;
         else if (a == "--mtp-agreement")

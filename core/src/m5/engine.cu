@@ -420,6 +420,7 @@ void Engine::alloc_state() {
         vlogits_ = f(uint64_t(VMAX) * V);
         mtp_cache_ = cache();
     }
+    if (o_.int8 && !o_.act8) throw std::runtime_error("m5: int8 prompt matmuls take 8-bit activations (act8)");
     const uint64_t S = o_.span, M = o_.mix, TD = o_.chunk;
     // the workspaces a span's rows fill: reserved for the whole span, mapped for the decode-sized rows (span_fit maps
     // a prompt span's)
@@ -476,6 +477,14 @@ void Engine::alloc_state() {
     if (wide_bytes_) wide_ = static_cast<uint16_t*>(dalloc(wide_bytes_));
     latb_ = reinterpret_cast<uint16_t*>(ws(LAT * 4));
     hb_ = static_cast<uint16_t*>(dalloc(uint64_t(PMAX) * FE * 4));
+    if (o_.int8) {
+        x8_ = reinterpret_cast<int8_t*>(ws(SH, M * FD));
+        x8s_ = reinterpret_cast<float*>(ws(SH / 8, M * FD / 8));
+        lat8_ = reinterpret_cast<int8_t*>(ws(LAT));
+        lat8s_ = reinterpret_cast<float*>(ws(LAT / 8));
+        h8_ = static_cast<uint8_t*>(dalloc(uint64_t(PMAX) * FE));
+        h8s_ = static_cast<float*>(dalloc(uint64_t(PMAX) * FE / 8));
+    }
     emb_d_ = reinterpret_cast<uint16_t*>(ws(E * 2));
     slots_d_ = static_cast<const uint8_t**>(dalloc(TD * K * (sizeof(void*) + sizeof(int))));
     cpu_d_ = reinterpret_cast<int*>(slots_d_ + TD * K);

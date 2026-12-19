@@ -34,6 +34,10 @@ double Engine::sync_now() {
 
 void Engine::proj(const Mat& m, const float* x, int xs, float* y, int ys, int T) {
     if (T <= o_.mv_max) return mv(m, x, xs, y, ys, T, st_);
+    if (o_.int8 && m.fmt == Fmt::Q8) {
+        quant8(x, xs, x8_, x8s_, m.cols, T, st_);
+        return gemm8(GemmW{WFmt::Q8, m.rows, m.cols, m.w, m.s, m.f, 1}, x8_, x8s_, T, y, ys, st_);
+    }
     split_bf16(x, xs, xb_, m.cols, T, st_);
     // many tokens: decoding the 12.5 bits once beats decoding them in every token tile (a tile of 64 tokens each)
     if (m.fmt == Fmt::C12 && T > C12_WIDEN_T) {
@@ -278,6 +282,14 @@ void Engine::moe_grouped(const Block& b, int T) {
     ck_cuda(cudaMemcpyAsync(tok_d_, tok_h_, P * 4, cudaMemcpyHostToDevice, st_), "order");
     ck_cuda(cudaMemcpyAsync(pair_d_, pair_h_, P * 4, cudaMemcpyHostToDevice, st_), "order");
     ck_cuda(cudaMemcpyAsync(tiles_d_, tiles_h_, nt * sizeof(GemmTile), cudaMemcpyHostToDevice, st_), "tiles");
+    if (o_.int8) {
+        quant8(rl_ + NE, RX, lat8_, lat8s_, LAT, T, st_);
+        for (const Batch& bt : batches) {
+            gemm8_experts_up(lat8_, lat8s_, tok_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, h8_, h8s_, st_);
+            gemm8_experts_down(h8_, h8s_, pair_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, y_, st_);
+        }
+        return;
+    }
     split_bf16(rl_ + NE, RX, latb_, LAT, T, st_);
     const uint64_t hplane = uint64_t(PMAX) * FE;
     for (const Batch& bt : batches) {
