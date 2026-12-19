@@ -189,6 +189,7 @@ private:
     void capture(std::vector<cudaGraphExec_t>& out, int n, void (Engine::*seg)(int));
     void decode_tokens(const int32_t* toks, int T);
     void head(int T, bool verify);  // the output head's logits (forward.cu)
+    void route_span(const Block& b, int T);
     void moe_grouped(const Block& b, int T);
     void dense(const Block& b, int T);
     void forward(const int32_t* tokens, int T);
@@ -305,8 +306,10 @@ private:
     std::unique_ptr<CpuExperts> cpu_;
     float *lat_h_ = nullptr, *ycpu_h_ = nullptr;  // pinned: routed latents, the CPU's expert outputs
     cudaEvent_t routed_ = nullptr;                // a decode-sized step's routing is on the host side
-    std::vector<CpuJob> jobs_;                    // the CPU's jobs of the current step whose experts are in RAM
-    std::vector<CpuJob> late_;                    // and those whose experts are still being read (late_keys_: which)
+    std::vector<GemmBatch> batches_;  // a routed span's matmul batches (route_span), ntiles_ tiles; staged_ its layer
+    int ntiles_ = 0, staged_ = -1;
+    std::vector<CpuJob> jobs_;  // the CPU's jobs of the current step whose experts are in RAM
+    std::vector<CpuJob> late_;  // and those whose experts are still being read (late_keys_: which)
     std::vector<int> late_keys_;
     std::vector<int> miss_;  // the routed pairs the CPU computes in the current step
     Stats stats_;

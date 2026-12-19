@@ -238,7 +238,16 @@ void Engine::moe_tail(const Block& b, int T, bool cpu) {
 }
 
 // many tokens: the pairs grouped by expert, each expert loaded once and multiplied with all of its tokens
-void Engine::moe_grouped(const Block& b, int T) {
+// a prompt span's routing, from the residual before the mixer (rx_): its experts start coming into the bank (from RAM
+// or the checkpoint) while the mixer runs; moe_grouped multiplies them after it
+void Engine::route_span(const Block& b, int T) {
+    const MoeW& m = moe_[b.moe_i];
+    proj(m.rx, rx_, E, rl_, RX, T);
+    route(rl_, RX, m.bias, ids_, wts_, T, st_);
+    ck_cuda(cudaMemcpyAsync(ids_h_, ids_, uint64_t(T) * K * 4, cudaMemcpyDeviceToHost, st_), "ids");
+    double t0 = now_s();
+    ck_cuda(cudaStreamSynchronize(st_), "route");  // the previous layer's matmuls are done with the bank too
+    stats_.t_route += now_s() - t0;
     const int P = T * K;
     int count[NE] = {}, start[NE + 1];
     for (int p = 0; p < P; ++p) ++count[ids_h_[p]];
@@ -259,21 +268,28 @@ void Engine::moe_grouped(const Block& b, int T) {
         if (!w[e]) w[e] = store_->bank(b.moe_i * NE + e);
     }
     // at most PMAX pairs a batch (its hidden rows): a span past PMAX tokens can route more to one expert
-    std::vector<GemmBatch> batches;
-    const int nt = plan_batches(start, NE, w, PMAX, tiles_h_, batches);
+    ntiles_ = plan_batches(start, NE, w, PMAX, tiles_h_, batches_);
     // the next MoE layer's experts come in from the checkpoint while this one computes (a span this long routes to
     // nearly all of them)
     if (T >= PREFETCH_T && b.moe_i + 1 < int(moe_.size()))
         store_->prefetch_layer((b.moe_i + 1) * NE, (b.moe_i + 2) * NE);
+    staged_ = b.moe_i;
+}
+
+// many tokens: the pairs grouped by expert (route_span), each expert loaded once and multiplied with all of its tokens
+void Engine::moe_grouped(const Block& b, int T) {
+    if (staged_ != b.moe_i) throw std::runtime_error("moe_grouped: the span was not routed for this layer");
+    staged_ = -1;
+    const int P = T * K;
     double t0 = now_s();
     store_->wait(st_);
     stats_.t_bank += now_s() - t0;
     ck_cuda(cudaMemcpyAsync(tok_d_, tok_h_, P * 4, cudaMemcpyHostToDevice, st_), "order");
     ck_cuda(cudaMemcpyAsync(pair_d_, pair_h_, P * 4, cudaMemcpyHostToDevice, st_), "order");
-    ck_cuda(cudaMemcpyAsync(tiles_d_, tiles_h_, nt * sizeof(GemmTile), cudaMemcpyHostToDevice, st_), "tiles");
+    ck_cuda(cudaMemcpyAsync(tiles_d_, tiles_h_, ntiles_ * sizeof(GemmTile), cudaMemcpyHostToDevice, st_), "tiles");
     split_bf16(rl_ + NE, RX, latb_, LAT, T, st_);
     const uint64_t hplane = uint64_t(PMAX) * FE;
-    for (const GemmBatch& bt : batches) {
+    for (const GemmBatch& bt : batches_) {
         gemm_experts_up(latb_, T, tok_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, hb_, hplane, st_, planes());
         gemm_experts_down(hb_, hplane, pair_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, y_, st_, planes());
     }
@@ -288,11 +304,6 @@ void Engine::moe(const Block& b, int T) {
         double t0 = now_s();
         ck_cuda(cudaEventSynchronize(routed_), "route");
         stats_.t_route += now_s() - t0;
-    } else {
-        proj(m.rx, rx_, E, rl_, RX, T);
-        route(rl_, RX, m.bias, ids_, wts_, T, st_);
-        ck_cuda(cudaMemcpyAsync(ids_h_, ids_, uint64_t(T) * K * 4, cudaMemcpyDeviceToHost, st_), "ids");
-        ck_cuda(cudaStreamSynchronize(st_), "route");
     }
     // decoding's routing is what places the experts in the tiers (a prompt streams through the bank)
     if (small)
@@ -339,6 +350,7 @@ void Engine::forward(const int32_t* tokens, int T) {
             // the routed experts read the residual from before the mixer
             if (b.moe) read_rms(R_, moe_[b.moe_i].sc_read, moe_[b.moe_i].sc_norm, rx_, T, st_);
             if (b.moe && T <= o_.chunk) route_early(b, T);
+            if (b.moe && T > o_.chunk) route_span(b, T);
             for (int c0 = 0; c0 < T; c0 += o_.mix) {
                 int n = T - c0 < o_.mix ? T - c0 : o_.mix;
                 float* R = R_ + uint64_t(c0) * WR * E;
