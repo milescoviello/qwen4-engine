@@ -86,7 +86,8 @@ void attn_case(int pos, int T, bool window, int ring, std::mt19937& rng, bool sp
     float *part = nullptr, *out = nullptr;
     ck(cudaMalloc(&part, mg::attn_part_floats(T) * 4));
     ck(cudaMalloc(&out, (size_t)T * QD * 4));
-    mg::attention(dq, dk, dv, c, pos, T, window, part, out, nullptr);
+    int* dpos = dev(std::vector<int>{pos});
+    mg::attention(dq, dk, dv, c, dpos, T, window, mg::attn_splits(pos, T, window), part, out, nullptr);
     ck(cudaDeviceSynchronize());
     const std::vector<float> got = host(out, (size_t)T * QD);
     auto K = [&](int cc, int g, int i) {
@@ -133,7 +134,8 @@ void store_case(std::mt19937& rng) {
     ck(cudaMalloc(&c.k, (size_t)ring * KVD * 2));
     ck(cudaMalloc(&c.v, (size_t)ring * KVD * 2));
     __half *dk = dev(k), *dv = dev(v);
-    mg::kv_store(dk, dv, c, pos, T, nullptr);
+    int* dpos = dev(std::vector<int>{pos});
+    mg::kv_store(dk, dv, c, dpos, T, nullptr);
     ck(cudaDeviceSynchronize());
     const std::vector<__half> hk = host(c.k, (size_t)ring * KVD);
     bool same = true;
@@ -159,7 +161,8 @@ void prep_case(std::mt19937& rng) {
     ck(cudaMalloc(&vh, (size_t)T * KVD * 2));
     const double base = 500000.0;
     for (int rope = 0; rope < 2; ++rope) {
-        mg::qkv_prep(dqkg, dv, dqn, dkn, rope != 0, (float)base, pos, T, q, k, vh, nullptr);
+        int* dpos = dev(std::vector<int>{pos});
+        mg::qkv_prep(dqkg, dv, dqn, dkn, rope != 0, (float)base, dpos, T, q, k, vh, nullptr);
         ck(cudaDeviceSynchronize());
         const std::vector<__half> hq = host(q, (size_t)T * QD), hk = host(k, (size_t)T * KVD);
         double worst = 0;

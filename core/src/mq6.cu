@@ -301,6 +301,17 @@ void mmv_q6k(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cu
     const bool hi = a.T > 8;
     const uint4* nf = nullptr;
     const float4* ns = nullptr;
+    // a deep matrix of few rows (Muse Glimmer's FFN down): 16 rows a block, 8 warps over K, so the card fills
+    if (n_out < 16384 && K >= 8192) {
+        if (hi)
+            k_mmv_q6k<2, 8, true, 1>
+                <<<(unsigned)(n_out / 16), 256, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, nf, ns, 0, y, nullptr);
+        else
+            k_mmv_q6k<2, 8, false, 1>
+                <<<(unsigned)(n_out / 16), 256, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, nf, ns, 0, y, nullptr);
+        check("q6k");
+        return;
+    }
     if (n_out % 32 == 0 && hi)
         k_mmv_q6k<4, 4, true, 1>
             <<<(unsigned)(n_out / 32), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, nf, ns, 0, y, nullptr);

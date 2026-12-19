@@ -103,6 +103,9 @@ Engine::Engine(const Options& o) : o_(o) {
 
 Engine::~Engine() {
     dr_.reset();
+    for (cudaGraphExec_t g : graphs_)
+        if (g != nullptr) cudaGraphExecDestroy(g);
+    if (pos_h_) cudaFreeHost(pos_h_);
     for (auto& [id, s] : snaps_) cudaFreeHost(s.host);
     if (embd_pinned_) cudaFreeHost(embd_pinned_);
     for (void* p : hosts_) cudaFreeHost(p);
@@ -245,6 +248,8 @@ void Engine::alloc_state() {
     part_ = static_cast<float*>(dalloc(attn_part_floats(C) * 4));
     logits_ = static_cast<float*>(dalloc((uint64_t)MAXQT * V * 4));
     ids_ = static_cast<int32_t*>(dalloc(MAXQT * 4));
+    pos_d_ = static_cast<int*>(dalloc(4));
+    ck(cudaMallocHost(&pos_h_, 4), "pinned position");
     top_sv_ = static_cast<float*>(dalloc(topk_scratch(MAXQT) * 4));
     top_si_ = static_cast<int32_t*>(dalloc(topk_scratch(MAXQT) * 4));
     top_v_ = static_cast<float*>(dalloc(MAXQT * 32 * 4));
@@ -363,13 +368,13 @@ double Engine::sync_now() {
     return now_s();
 }
 
-void Engine::embed(const int32_t* tokens, int T) {
+void Engine::stage(const int32_t* tokens, int T) {
+    if (pos_ + T > o_.ctx) throw std::runtime_error("mg: the session is full (" + std::to_string(o_.ctx) + ")");
     for (int t = 0; t < T; ++t) {
         if (tokens[t] < 0 || tokens[t] >= V) throw std::runtime_error("mg: token id out of range");
         std::memcpy(emb_host_ + (int64_t)t * embd_row_, embd_ + (int64_t)tokens[t] * embd_row_, embd_row_);
     }
-    ck(cudaMemcpyAsync(emb_dev_, emb_host_, (uint64_t)T * embd_row_, cudaMemcpyHostToDevice, st_), "embedding rows");
-    embed_q8(emb_dev_, embd_row_, T, x_, st_);
+    *pos_h_ = pos_;
 }
 
 void Engine::ffn(const Block& b, int T) {
@@ -400,10 +405,13 @@ void Engine::block(int l, int T) {
     probe(qkg_, (uint64_t)T * QKG, l, "q k gate");
     probe(vp_, (uint64_t)T * KVD, l, "v");
     lap(stats_.t_proj);
-    qkv_prep(qkg_, vp_, b.qn, b.kn, !global(l), rope_base_, pos_, T, q16_, k16_, v16_, st_);
-    attention(q16_, k16_, v16_, b.kv, pos_, T, !global(l), part_, ao_, st_);
+    qkv_prep(qkg_, vp_, b.qn, b.kn, !global(l), rope_base_, pos_d_, T, q16_, k16_, v16_, st_);
+    // a decoding window's splits do not depend on the position (its pass is captured once); a prompt pass's do
+    const int splits =
+        T <= MAXQT ? (global(l) ? std::min(24, 512 / T) : attn_splits(WIN, T, true)) : attn_splits(pos_, T, !global(l));
+    attention(q16_, k16_, v16_, b.kv, pos_d_, T, !global(l), splits, part_, ao_, st_);
     probe(ao_, (uint64_t)T * QD, l, "attention");
-    kv_store(k16_, v16_, b.kv, pos_, T, st_);
+    kv_store(k16_, v16_, b.kv, pos_d_, T, st_);
     gate_mul(ao_, qkg_, T, st_);
     lap(stats_.t_attn);
     matmul(b.o, ao_, T, h_);
@@ -463,10 +471,32 @@ void Engine::draft(int32_t anchor, int32_t* drafts, float* probs) {
     dr_->read(drafts, probs);
 }
 
-void Engine::forward(const int32_t* tokens, int T) {
-    if (pos_ + T > o_.ctx) throw std::runtime_error("mg: the session is full (" + std::to_string(o_.ctx) + ")");
-    embed(tokens, T);
+void Engine::pass(int T) {
+    ck(cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, st_), "position");
+    ck(cudaMemcpyAsync(emb_dev_, emb_host_, (uint64_t)T * embd_row_, cudaMemcpyHostToDevice, st_), "embedding rows");
+    embed_q8(emb_dev_, embd_row_, T, x_, st_);
     for (int l = 0; l < NL; ++l) block(l, T);
+}
+
+void Engine::window(int T) {
+    auto run = [&] {
+        pass(T);
+        head(0, T, nullptr);
+        topk32(logits_, T, top_sv_, top_si_, top_v_, top_i_, st_);
+    };
+    // captured once a size and replayed (the kernels read the position from device memory); not while probing or
+    // profiling, which synchronize between ops
+    if (o_.profile || !o_.dump.empty()) return run();
+    cudaGraphExec_t& g = graphs_[T];
+    if (g == nullptr) {
+        cudaGraph_t gr;
+        ck(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal), "capture");
+        run();
+        ck(cudaStreamEndCapture(st_, &gr), "capture");
+        ck(cudaGraphInstantiate(&g, gr, 0), "instantiate");
+        cudaGraphDestroy(gr);
+    }
+    ck(cudaGraphLaunch(g, st_), "graph");
 }
 
 void Engine::head(int row0, int rows, float* host_logits) {
@@ -484,7 +514,8 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
     while (done < n) {
         const int T = std::min(o_.chunk, n - done);
         live_tick(true, n - done);
-        forward(tokens + done, T);
+        stage(tokens + done, T);
+        pass(T);
         if (dr_) context_rows(0, T, pos_);
         pos_ += T;
         hist_.insert(hist_.end(), tokens + done, tokens + done + T);
@@ -502,10 +533,11 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
 
 void Engine::verify(const int32_t* tokens, int T, float* logits) {
     if (T < 1 || T > MAXQT) throw std::runtime_error("mg verify: 1 to 16 tokens");
-    forward(tokens, T);
+    stage(tokens, T);
+    window(T);
     span_ = T;
     hist_.insert(hist_.end(), tokens, tokens + T);
-    head(0, T, logits);
+    ck(cudaMemcpyAsync(logits, logits_, (uint64_t)T * V * 4, cudaMemcpyDeviceToHost, st_), "logits");
     ck(cudaStreamSynchronize(st_), "verify");
 }
 
@@ -518,11 +550,13 @@ void Engine::top_rows(int rows, float* vals, int32_t* ids) {
 
 void Engine::verify_top(const int32_t* tokens, int T, float* vals, int32_t* ids) {
     if (T < 1 || T > MAXQT) throw std::runtime_error("mg verify: 1 to 16 tokens");
-    forward(tokens, T);
+    stage(tokens, T);
+    window(T);
     span_ = T;
     hist_.insert(hist_.end(), tokens, tokens + T);
-    head(0, T, nullptr);
-    top_rows(T, vals, ids);
+    ck(cudaMemcpyAsync(vals, top_v_, (uint64_t)T * 32 * 4, cudaMemcpyDeviceToHost, st_), "top");
+    ck(cudaMemcpyAsync(ids, top_i_, (uint64_t)T * 32 * 4, cudaMemcpyDeviceToHost, st_), "top");
+    ck(cudaStreamSynchronize(st_), "verify");
 }
 
 void Engine::feed_top(const int32_t* tokens, int n, float* vals, int32_t* ids) {

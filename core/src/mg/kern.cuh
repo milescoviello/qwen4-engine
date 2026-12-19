@@ -30,20 +30,24 @@ void rms_norm(const float* x, const float* w, float* y, int T, int n, float eps,
 /// x[t] += rms(y[t]) w (eps), rows of n: a post-norm and the residual add
 void post_add(float* x, const float* y, const float* w, int T, int n, float eps, cudaStream_t st);
 /// From the fused projection rows (qkg [T][QKG]: q | k | gate) and v ([T][KVD]): q and k RMS-normed per head (weights
-/// qn, kn), roped at positions pos + t when `rope` (adjacent pairs, theta_i = base^(-2i / HD)), as fp16 q [T][QH][HD],
-/// k [T][KVH][HD], and v as fp16 [T][KVH][HD]
-void qkv_prep(const float* qkg, const float* v, const float* qn, const float* kn, bool rope, float base, int pos, int T,
-              __half* q, __half* k, __half* vh, cudaStream_t st);
+/// qn, kn), roped at positions *pos + t (pos in device memory) when `rope` (adjacent pairs, theta_i = base^(-2i / HD)),
+/// as fp16 q [T][QH][HD], k [T][KVH][HD], and v as fp16 [T][KVH][HD]
+void qkv_prep(const float* qkg, const float* v, const float* qn, const float* kn, bool rope, float base, const int* pos,
+              int T, __half* q, __half* k, __half* vh, cudaStream_t st);
 /// The window's K and V (fp16 [T][KVH][HD], positions pos ..) into the cache (the newest `ring` of them into the ring,
 /// all of them into the host copy)
-void kv_store(const __half* k, const __half* v, const KvLayer& c, int pos, int T, cudaStream_t st);
+void kv_store(const __half* k, const __half* v, const KvLayer& c, const int* pos, int T, cudaStream_t st);
 /// Floats of attention's partials for T tokens.
 uint64_t attn_part_floats(int T);
 /// out[t][h * HD ..] = softmax(q_h . k_c / sqrt(HD)) . v_c over the keys position pos + t sees: c <= pos + t and, when
 /// `window`, c > pos + t - WIN. Keys from pos on are the window's own (k, v), the earlier ones the cache's (not yet
-/// holding the window's). part: attn_part_floats(T) of scratch.
-void attention(const __half* q, const __half* k, const __half* v, const KvLayer& c, int pos, int T, bool window,
-               float* part, float* out, cudaStream_t st);
+/// holding the window's). pos: device memory (the kernels read it, so a captured pass serves every position); the keys
+/// split `splits` ways (attn_splits for a pass whose position the host knows; splits * T at most 512); part:
+/// attn_part_floats(T) of scratch.
+void attention(const __half* q, const __half* k, const __half* v, const KvLayer& c, const int* pos, int T, bool window,
+               int splits, float* part, float* out, cudaStream_t st);
+/// how many ways a pass of T tokens from pos splits its keys
+int attn_splits(int pos, int T, bool window);
 /// o[t][i] *= sigmoid(gate_t[i]), the gate in qkg's last QD columns
 void gate_mul(float* o, const float* qkg, int T, cudaStream_t st);
 /// silu(gate) * up of each row of gu ([T][2 FF]: gate | up) as the fp16 activations of the prompt matmuls (prep_h's

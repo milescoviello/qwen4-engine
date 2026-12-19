@@ -114,10 +114,11 @@ private:
     void alloc_caches();
     void refill_rings();  // the global rings' newest positions from the host copy, after a restore
     void matmul(const Mat& m, const float* x, int T, float* y, bool swiglu = false);
-    void embed(const int32_t* tokens, int T);
+    void stage(const int32_t* tokens, int T);  // the tokens' embedding rows and the position, in pinned memory
+    void pass(int T);                          // the staged tokens through the blocks
+    void window(int T);  // a decoding window (T <= MAXQT): the pass, the head, each row's top 32, as a graph
     void block(int l, int T);
     void ffn(const Block& b, int T);
-    void forward(const int32_t* tokens, int T);
     void head(int row0, int rows, float* host_logits);
     void top_rows(int rows, float* vals, int32_t* ids);  // the head's rows' 32 largest to host
     void live_tick(bool busy, int reading);
@@ -147,6 +148,9 @@ private:
     float* taps_ = nullptr;  // with a drafter: each row's residual after the tap blocks, [row][tap][NE]
     int tap_of_[geo::NL];    // the tap a block's output is (-1: none)
     int32_t* ids_ = nullptr;
+    int* pos_d_ = nullptr;  // the position the kernels read (staged through pos_h_, pinned)
+    int* pos_h_ = nullptr;
+    cudaGraphExec_t graphs_[geo::MAXQT + 1] = {};
     float *top_sv_ = nullptr, *top_v_ = nullptr;  // topk32's scratch and its rows
     int32_t *top_si_ = nullptr, *top_i_ = nullptr;
     uint8_t* stage_ = nullptr;  // while loading: a matrix's raw rows

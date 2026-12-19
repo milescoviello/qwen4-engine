@@ -98,8 +98,8 @@ constexpr int kPrepHeads = QH + 2 * KVH;
 
 __global__ void __launch_bounds__(128)
     k_qkv_prep(const float* __restrict__ qkg, const float* __restrict__ v, const float* __restrict__ qn,
-               const float* __restrict__ kn, int rope, float base, int pos, int T, __half* __restrict__ q,
-               __half* __restrict__ k, __half* __restrict__ vh) {
+               const float* __restrict__ kn, int rope, float base, const int* __restrict__ posp, int T,
+               __half* __restrict__ q, __half* __restrict__ k, __half* __restrict__ vh) {
     const int gw = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (gw >= T * kPrepHeads) return;
     const int t = gw / kPrepHeads, hi = gw % kPrepHeads, d = 4 * lane;
@@ -119,7 +119,7 @@ __global__ void __launch_bounds__(128)
     const float s = rsqrtf(warp_sum(a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w) / HD + EPS);
     a.x *= s * w[d], a.y *= s * w[d + 1], a.z *= s * w[d + 2], a.w *= s * w[d + 3];
     if (rope) {
-        const double p = (double)(pos + t);
+        const double p = (double)(*posp + t);
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
             const int i = d / 2 + u;  // pair (2i, 2i + 1)
@@ -140,10 +140,11 @@ __global__ void __launch_bounds__(128)
 
 // 16-byte pieces: 2 x KVH x HD / 8 a position
 __global__ void k_kv_store(const __half* __restrict__ k, const __half* __restrict__ v, __half* __restrict__ ck,
-                           __half* __restrict__ cv, int ring, int pos, int first, int n) {
+                           __half* __restrict__ cv, int ring, const int* __restrict__ posp, int first, int n) {
     constexpr int per = KVD / 8;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * per) return;
+    const int pos = *posp;
     const int t = first + i / per, piece = i % per;
     const int64_t slot = (int64_t)((pos + t) % ring);
     reinterpret_cast<uint4*>(ck + slot * KVD)[piece] = reinterpret_cast<const uint4*>(k + (int64_t)t * KVD)[piece];
@@ -151,11 +152,12 @@ __global__ void k_kv_store(const __half* __restrict__ k, const __half* __restric
 }
 
 // every position of the window into the host copy
-__global__ void k_kv_host(const __half* __restrict__ k, const __half* __restrict__ v, __half* hk, __half* hv, int pos,
-                          int n) {
+__global__ void k_kv_host(const __half* __restrict__ k, const __half* __restrict__ v, __half* hk, __half* hv,
+                          const int* __restrict__ posp, int n) {
     constexpr int per = KVD / 8;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * per) return;
+    const int pos = *posp;
     const int t = i / per, piece = i % per;
     const int64_t at = (int64_t)(pos + t) * KVD;
     reinterpret_cast<uint4*>(hk + at)[piece] = reinterpret_cast<const uint4*>(k + (int64_t)t * KVD)[piece];
@@ -210,7 +212,8 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
 struct AttnArgs {
     const __half *q, *k, *v;
     const __half *ck, *cv, *hk, *hv;
-    int ring, pos, T, window, splits;
+    const int* posp;
+    int ring, T, window, splits;
     float scale;  // log2(e) / sqrt(HD)
     float *part, *out;
 };
@@ -241,11 +244,11 @@ __global__ void __launch_bounds__(kAttnThreads) k_attn(AttnArgs A) {
     __shared__ __align__(16) __half sK[BN][LDS];
     __shared__ __align__(16) __half sV[BN][LDS];
     const int g = blockIdx.y, z = blockIdx.z, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int gid = lane >> 2, tig = lane & 3;
+    const int gid = lane >> 2, tig = lane & 3, pos = *A.posp;
     const int nrows = A.T * GQ, R0 = blockIdx.x * BM;
     const int tlast = min(A.T - 1, (R0 + BM - 1) / GQ);
-    const int hi = A.pos + tlast;
-    const int lo = A.window ? max(0, A.pos + R0 / GQ - WIN + 1) : 0;
+    const int hi = pos + tlast;
+    const int lo = A.window ? max(0, pos + R0 / GQ - WIN + 1) : 0;
     const int t0 = lo / BN, ntiles = hi / BN - t0 + 1;
     const int per = (ntiles + A.splits - 1) / A.splits;
     const int ta = t0 + z * per, tb = min(t0 + ntiles, ta + per);
@@ -274,7 +277,7 @@ __global__ void __launch_bounds__(kAttnThreads) k_attn(AttnArgs A) {
     for (int u = 0; u < 2; ++u) {
         const int R = R0 + warp * 16 + gid + 8 * u;
         if (R < nrows) {
-            rp[u] = A.pos + R / GQ;
+            rp[u] = pos + R / GQ;
             rlo[u] = A.window ? rp[u] - WIN + 1 : 0;
         } else {
             rp[u] = -1, rlo[u] = 0;
@@ -285,9 +288,9 @@ __global__ void __launch_bounds__(kAttnThreads) k_attn(AttnArgs A) {
 
     for (int tile = ta; tile < tb; ++tile) {
         const int c0 = tile * BN;
-        load_tile(sK, A.k, A.ck, A.hk, A.ring, A.pos, c0, hi, g);
+        load_tile(sK, A.k, A.ck, A.hk, A.ring, pos, c0, hi, g);
         cp_commit();
-        load_tile(sV, A.v, A.cv, A.hv, A.ring, A.pos, c0, hi, g);
+        load_tile(sV, A.v, A.cv, A.hv, A.ring, pos, c0, hi, g);
         cp_commit();
         cp_wait<1>();
         __syncthreads();
@@ -562,14 +565,14 @@ void post_add(float* x, const float* y, const float* w, int T, int n, float eps,
     check("post_add");
 }
 
-void qkv_prep(const float* qkg, const float* v, const float* qn, const float* kn, bool rope, float base, int pos, int T,
-              __half* q, __half* k, __half* vh, cudaStream_t st) {
+void qkv_prep(const float* qkg, const float* v, const float* qn, const float* kn, bool rope, float base, const int* pos,
+              int T, __half* q, __half* k, __half* vh, cudaStream_t st) {
     k_qkv_prep<<<blocks((int64_t)T * kPrepHeads, 4), 128, 0, st>>>(qkg, v, qn, kn, rope ? 1 : 0, base, pos, T, q, k,
                                                                    vh);
     check("qkv_prep");
 }
 
-void kv_store(const __half* k, const __half* v, const KvLayer& c, int pos, int T, cudaStream_t st) {
+void kv_store(const __half* k, const __half* v, const KvLayer& c, const int* pos, int T, cudaStream_t st) {
     const int first = T > c.ring ? T - c.ring : 0, n = T - first;
     k_kv_store<<<blocks((int64_t)n * (KVD / 8), 256), 256, 0, st>>>(k, v, c.k, c.v, c.ring, pos, first, n);
     if (c.hk != nullptr) k_kv_host<<<blocks((int64_t)T * (KVD / 8), 256), 256, 0, st>>>(k, v, c.hk, c.hv, pos, T);
@@ -580,15 +583,20 @@ uint64_t attn_part_floats(int) {
     return (uint64_t)kMaxPartRows * QH * (HD + 2);
 }
 
-void attention(const __half* q, const __half* k, const __half* v, const KvLayer& c, int pos, int T, bool window,
-               float* part, float* out, cudaStream_t st) {
-    if (T < 1 || c.ring < (window ? WIN + MAXQT : c.hk != nullptr ? 2 * MAXQT : pos + T))
-        throw std::runtime_error("mg attention: the cache holds too few positions");
+int attn_splits(int pos, int T, bool window) {
     const int nrb = (T * GQ + BM - 1) / BM;
     const int span = window ? WIN + T : pos + T, ntiles = (span + BN - 1) / BN + 1;
-    int splits = std::max(1, 2 * 96 / (nrb * KVH));
-    splits = std::min({splits, std::max(1, ntiles / 4), std::max(1, kMaxPartRows / T)});
-    AttnArgs A{q,    k,  v, c.k, c.v, c.hk, c.hv, c.ring, pos, T, window ? 1 : 0, splits, kLog2e / sqrtf((float)HD),
+    const int splits = std::max(1, 2 * 96 / (nrb * KVH));
+    return std::min({splits, std::max(1, ntiles / 4), std::max(1, kMaxPartRows / T)});
+}
+
+void attention(const __half* q, const __half* k, const __half* v, const KvLayer& c, const int* pos, int T, bool window,
+               int splits, float* part, float* out, cudaStream_t st) {
+    if (T < 1 || splits < 1 || splits * T > kMaxPartRows || (window && c.ring < WIN + MAXQT) ||
+        (c.hk != nullptr && c.ring < 2 * MAXQT))
+        throw std::runtime_error("mg attention: bad window, splits or cache");
+    const int nrb = (T * GQ + BM - 1) / BM;
+    AttnArgs A{q,    k,  v, c.k, c.v, c.hk, c.hv, pos, c.ring, T, window ? 1 : 0, splits, kLog2e / sqrtf((float)HD),
                part, out};
     k_attn<<<dim3(nrb, KVH, splits), kAttnThreads, 0, st>>>(A);
     check("attention");
