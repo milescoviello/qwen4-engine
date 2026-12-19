@@ -348,6 +348,24 @@ static void test_grouped(const Checkpoint& c, int layer) {
     std::vector<float> y(size_t(T) * K * LAT);
     cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
     report(("grouped experts layer " + std::to_string(layer)).c_str(), rel(yref, y), 2e-3);
+    // the int8 path (8-bit activations: the latents int8, H uint8, a scale per 32): rounding-level of the exact sums
+    std::vector<float> latf(size_t(T) * LAT);
+    for (size_t i = 0; i < latf.size(); ++i) latf[i] = bf(lat[i]);
+    float* dlf = dev(latf);
+    int8_t* dl8;
+    float *dls, *dhs;
+    uint8_t* dh8;
+    cudaMalloc(&dl8, size_t(T) * LAT);
+    cudaMalloc(&dls, size_t(T) * LAT / 8);
+    cudaMalloc(&dh8, size_t(P) * FE);
+    cudaMalloc(&dhs, size_t(P) * FE / 8);
+    cudaMemset(dy, 0, size_t(T) * K * LAT * 4);
+    quant8(dlf, LAT, dl8, dls, LAT, T, nullptr);
+    gemm8_experts_up(dl8, dls, dtok, dt, int(tiles.size()), dh8, dhs, nullptr);
+    gemm8_experts_down(dh8, dhs, dpair, dt, int(tiles.size()), dy, nullptr);
+    cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+    report(("grouped experts int8 layer " + std::to_string(layer)).c_str(), rel(yref, y), 3e-2);
+    cudaFree(dlf), cudaFree(dl8), cudaFree(dls), cudaFree(dh8), cudaFree(dhs);
     cudaFree(r0), cudaFree(r1), cudaFree(dt), cudaFree(dtok), cudaFree(dpair), cudaFree(dl), cudaFree(dh), cudaFree(dy);
 }
 
@@ -484,6 +502,18 @@ static void test_q8(const Checkpoint& c, const std::string& name, int rows, int 
         cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
         std::string what = name + (T <= 8 ? " q8 matvec" : " q8 matmul") + (diff ? " (codes differ)" : "");
         report(what.c_str(), rel(ref, y) + double(diff), 1e-5);
+        if (T > 8) {
+            // the int8 path: the activations int8 a scale per 32, rounding-level of the exact sums
+            int8_t* dx8;
+            float* dxs;
+            cudaMalloc(&dx8, x.size());
+            cudaMalloc(&dxs, x.size() / 8);
+            quant8(dx, cols, dx8, dxs, cols, T, nullptr);
+            gemm8(GemmW{WFmt::Q8, rows, cols, dq, nullptr, ds, 1}, dx8, dxs, T, dy, rows, nullptr);
+            cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+            report((name + " q8 int8 matmul").c_str(), rel(ref, y), 2e-2);
+            cudaFree(dx8), cudaFree(dxs);
+        }
         cudaFree(dw), cudaFree(dq), cudaFree(ds), cudaFree(dx), cudaFree(dxb), cudaFree(dy);
     }
 }

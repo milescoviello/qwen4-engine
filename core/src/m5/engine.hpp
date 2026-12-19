@@ -37,6 +37,8 @@ struct Options {
     int mix = 512;                 // tokens a mixer chunk takes
     int span = 8192;               // tokens a forward pass takes, layer by layer (a layer's experts read once a span)
     bool act8 = false;  // a prompt's matmuls take each activation's BF16 rounding alone (8 bits), not the exact split
+    bool int8 = false;  // with act8: the int8 and MXFP4 prompt matmuls on the int8 tensor cores (activations int8, a
+                        // scale per 32)
     int heat_half_life = 1024;  // decoded tokens over which an expert's session heat halves
     double heat_margin = 1.15;  // the heat over the VRAM slot's expert a promotion needs
     int mv_max = 8;             // up to this many tokens a projection is a matvec, past it a tensor-core matmul
@@ -269,6 +271,9 @@ private:
     int *sel_, *ids_, *next_, *tok_d_, *pair_d_;
     float* next_p_ = nullptr;  // a draft's probability under the drafter
     uint16_t *xb_, *latb_, *hb_, *emb_d_, *emb_h_ = nullptr;
+    int8_t *x8_ = nullptr, *lat8_ = nullptr;  // int8: a prompt's activations and their scales (gemm.cuh quant8)
+    float *x8s_ = nullptr, *lat8s_ = nullptr, *h8s_ = nullptr;
+    uint8_t* h8_ = nullptr;
     uint16_t* wide_ = nullptr;  // a 12.5-bit matrix back in BF16, for a prompt's matmul
     uint64_t wide_bytes_ = 0;   // the largest 12.5-bit matrix in BF16
     GemmTile* tiles_d_;

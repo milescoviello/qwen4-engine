@@ -154,6 +154,9 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         if (const char* g = std::getenv("M5_HEAT_MARGIN")) mo.heat_margin = std::atof(g);
         // M5_ACT8=1: a prompt's matmuls take each activation's BF16 rounding alone (8 bits), not the exact split
         if (const char* a = std::getenv("M5_ACT8")) mo.act8 = std::strcmp(a, "0") != 0;
+        // M5_INT8=1 (with M5_ACT8): a prompt's int8 and MXFP4 matmuls on the int8 tensor cores (activations int8, a
+        // scale per 32)
+        if (const char* a = std::getenv("M5_INT8")) mo.int8 = std::strcmp(a, "0") != 0;
         // M5_SPAN: tokens a prompt span reads layer by layer (8192); its workspaces are mapped only while a prompt
         // reads
         if (const char* sp = std::getenv("M5_SPAN")) mo.span = std::max(std::atoi(sp), mo.mix);
