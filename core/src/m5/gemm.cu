@@ -49,13 +49,17 @@ __device__ __forceinline__ uint32_t pack(float a, float b) {
     return *reinterpret_cast<uint32_t*>(&v);
 }
 
+__constant__ float kE2M1[16] = {0.f,  .5f,  1.f,  1.5f,  2.f,  3.f,  4.f,  6.f,
+                                -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+
 __device__ __forceinline__ float e8m0(uint8_t e) {
     return __uint_as_float(e ? uint32_t(e) << 23 : 0x00400000u);
 }
 
 // 16 weights of row r from column k (k a multiple of 16) as BF16 pairs
 template <WFmt F>
-__device__ __forceinline__ void load_w16(const GemmW& w, int r, int k, uint32_t (&o)[8]) {
+__device__ __forceinline__ void load_w16(const GemmW& w, int r, int k, uint32_t (&o)[8],
+                                         [[maybe_unused]] const float* lut) {
     if constexpr (F == WFmt::BF16) {
         const uint4* p = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(w.w) + size_t(r) * w.cols + k);
         uint4 a = __ldg(p), b = __ldg(p + 1);
@@ -102,9 +106,8 @@ __device__ __forceinline__ void load_w16(const GemmW& w, int r, int k, uint32_t 
         for (int j = 0; j < 2; ++j)
 #pragma unroll
             for (int b = 0; b < 4; ++b) {
-                __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2(uint8_t(u[j] >> (8 * b)), __NV_E2M1);
-                float2 f = __half22float2(*reinterpret_cast<__half2*>(&hr));
-                o[4 * j + b] = pack(f.x * sc, f.y * sc);
+                const uint32_t c = (u[j] >> (8 * b)) & 255u;
+                o[4 * j + b] = pack(lut[c & 15u] * sc, lut[c >> 4] * sc);
             }
     }
 }
@@ -120,7 +123,11 @@ __global__ void __launch_bounds__(256)
     __shared__ alignas(16) uint16_t sW[BM * LDS];
     constexpr int BN = 16 * NT, XR = BN / 64;  // tokens a tile, X rows a thread loads
     __shared__ alignas(16) uint16_t sX[2][BN * LDS];
-    __shared__ float sS[BM];
+    __shared__ float sS[BM], lut[16];  // E2M1 values by code (MXFP4: the conversion intrinsic is integer emulation)
+    if constexpr (F == WFmt::MXFP4) {
+        if (threadIdx.x < 16) lut[threadIdx.x] = kE2M1[threadIdx.x];
+        __syncthreads();
+    }
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wr = warp & 3, wt = warp >> 2;
     int row0 = blockIdx.x * BM, tok0 = blockIdx.y * BN, ntok = T;
     if (tiles) {
@@ -140,7 +147,7 @@ __global__ void __launch_bounds__(256)
             int r = tid >> 1, kk = (tid & 1) * 16, gr = row0 + r;
             uint32_t o[8];
             if (gr < w.rows) {
-                load_w16<F>(w, gr, k0 + kk, o);
+                load_w16<F>(w, gr, k0 + kk, o, lut);
             } else {
 #pragma unroll
                 for (int j = 0; j < 8; ++j) o[j] = 0;
