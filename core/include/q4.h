@@ -60,8 +60,9 @@ int64_t q4_cell_host_bytes(const q4_engine* e);
 int q4_expert_hits(const q4_engine* e, uint32_t* out, int cap);
 /* the routed experts of a layer: the length of a layer's row in q4_expert_hits and q4_expert_tiers */
 int q4_experts_per_layer(const q4_engine* e);
-/* Where each expert is now, in q4_expert_hits' order: 0 VRAM, 2 host RAM, 3 only the model file; up to cap into out;
-   returns how many there are (-1 on failure). Call between steps, from the thread that runs them. */
+/* Where each expert is now, in q4_expert_hits' order: 0 VRAM, 1 VRAM with a copy in host RAM, 2 host RAM, 3 only the
+   model file; up to cap into out; returns how many there are (-1 on failure). Call between steps, from the thread that
+   runs them. */
 int q4_expert_tiers(const q4_engine* e, uint8_t* out, int cap);
 /* the bytes one routed expert takes; -1 when the engine does not report it */
 int64_t q4_expert_bytes(const q4_engine* e);
