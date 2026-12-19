@@ -16,6 +16,8 @@ static_assert(geo::V % MuseGeo::TOPP == 0 && geo::V / MuseGeo::TOPP <= 2048, "th
 
 }  // namespace
 
+static_assert(Drafter::kWindow == q4::df2::WIN && Drafter::kRing == q4::df2::RING, "the drafter's window and ring");
+
 struct Drafter::Impl : q4::df2::Core<MuseGeo> {
     using Core::Core;
 };
@@ -43,6 +45,12 @@ void Drafter::warm() {
 }
 uint64_t Drafter::session_bytes() const {
     return p_->session_bytes();
+}
+void Drafter::save_rings(void* host) const {
+    p_->save_rings(0, host);
+}
+void Drafter::load_rings(const void* host) {
+    p_->load_rings(0, host);
 }
 uint64_t Drafter::draft_bytes() const {
     return p_->draft_bytes();

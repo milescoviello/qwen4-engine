@@ -1,10 +1,12 @@
 // park.cpp - the session's checkpoints to a file and back (the server parks a conversation when the server stops or
 // another prompt needs the session): the tokens to the furthest checkpoint, the global blocks' cells to there (every
-// checkpoint's are a prefix of them), and each checkpoint's windowed cells (its newest WIN positions).
+// checkpoint's are a prefix of them), each checkpoint's windowed cells (its newest WIN positions), and with a drafter
+// its context rings (version 2: a conversation taken up again drafts from its own context, not the last one's).
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 
 #include "mg/engine.hpp"
 
@@ -14,7 +16,7 @@ using namespace geo;
 
 namespace {
 
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;  // 1: no drafter rings (still read)
 constexpr int kWindowed = NL - NL / 4;
 
 struct Head {
@@ -81,6 +83,14 @@ void Engine::park(const std::vector<int>& ids, const std::vector<int32_t>& pendi
         f.put(rec, sizeof rec);
         f.put(s.host, window_halves(s.pos) * 2);
     }
+    // the drafter's rings as they are at pos_ (-1: no drafter)
+    const int32_t ring_pos = dr_ ? pos_ : -1;
+    f.put(&ring_pos, sizeof ring_pos);
+    if (dr_) {
+        std::vector<uint8_t> rings(dr_->session_bytes());
+        dr_->save_rings(rings.data());
+        f.put(rings.data(), rings.size());
+    }
     f.close();
     if (std::rename((path + ".tmp").c_str(), path.c_str()) != 0)
         throw std::runtime_error("park: cannot rename " + path);
@@ -90,7 +100,8 @@ Engine::Unparked Engine::unpark(const std::string& path, int upto, const std::ve
     File f(path, "rb");
     Head h{};
     f.get(&h, sizeof h);
-    if (std::memcmp(h.magic, "MGPK", 4) != 0 || h.version != kVersion || h.checkpoints < 1 || h.cells < 0)
+    if (std::memcmp(h.magic, "MGPK", 4) != 0 || h.version < 1 || h.version > kVersion || h.checkpoints < 1 ||
+        h.cells < 0)
         throw std::runtime_error("unpark: " + path + " is not a Muse Glimmer park file");
     if (!ids.empty() && (int)ids.size() != h.checkpoints)
         throw std::runtime_error("unpark: one id a checkpoint of the file");
@@ -113,6 +124,9 @@ Engine::Unparked Engine::unpark(const std::string& path, int upto, const std::ve
         if (r.pos < 0 || r.pos > far) throw std::runtime_error("unpark: a checkpoint past the file's cells");
         f.skip(window_halves(r.pos) * 2);
     }
+    int32_t ring_pos = -1;
+    const long rings_at = std::ftell(f.f) + (long)sizeof ring_pos;
+    if (h.version >= 2) f.get(&ring_pos, sizeof ring_pos);
     int which = -1;
     for (int i = 0; i < h.checkpoints; ++i)
         if (recs[i].pos <= upto && (which < 0 || recs[i].pos > recs[which].pos)) which = i;
@@ -165,6 +179,13 @@ Engine::Unparked Engine::unpark(const std::string& path, int upto, const std::ve
         } else {
             snaps_[ids[i]] = std::move(s);
         }
+    }
+    // the drafter's rings back when they still hold every position a draft at pos reads
+    if (dr_ && ring_pos >= pos && ring_pos - pos <= Drafter::kRing - Drafter::kWindow) {
+        std::vector<uint8_t> rings(dr_->session_bytes());
+        std::fseek(f.f, rings_at, SEEK_SET);
+        f.get(rings.data(), rings.size());
+        dr_->load_rings(rings.data());
     }
     return u;
 }

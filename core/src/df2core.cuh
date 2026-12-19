@@ -577,6 +577,8 @@ struct Core {
     void open(int slot);
     void close(int slot);
     uint64_t session_bytes() const;
+    void save_rings(int slot, void* host);
+    void load_rings(int slot, const void* host);
     uint64_t draft_bytes() const;
     void warm();
     void context(const float* taps, int n, int pos0, cudaStream_t st, int slot);
@@ -816,6 +818,27 @@ void Core<Geo>::close(int slot) {
 template <class Geo>
 uint64_t Core<Geo>::session_bytes() const {
     return (uint64_t)L * 2 * NKV * RING * HD * sizeof(float);
+}
+// session slot's rings to host memory (session_bytes(): each layer's K ring then its V ring) and back, after the
+// drafter's queued work: a conversation parked and taken up again drafts from its own context
+template <class Geo>
+void Core<Geo>::save_rings(int slot, void* host) {
+    if (slot < 0 || slot >= sessions || Ls[0].rk[slot] == nullptr) throw std::runtime_error("drafter: no open session");
+    ck(cudaStreamSynchronize(ds), "save rings");
+    const size_t n = (size_t)NKV * RING * HD * sizeof(float);
+    auto* h = static_cast<uint8_t*>(host);
+    for (auto& y : Ls)
+        for (const float* r : {y.rk[slot], y.rv[slot]})
+            ck(cudaMemcpy(h, r, n, cudaMemcpyDeviceToHost), "save rings"), h += n;
+}
+template <class Geo>
+void Core<Geo>::load_rings(int slot, const void* host) {
+    if (slot < 0 || slot >= sessions || Ls[0].rk[slot] == nullptr) throw std::runtime_error("drafter: no open session");
+    ck(cudaStreamSynchronize(ds), "load rings");
+    const size_t n = (size_t)NKV * RING * HD * sizeof(float);
+    const auto* h = static_cast<const uint8_t*>(host);
+    for (auto& y : Ls)
+        for (float* r : {y.rk[slot], y.rv[slot]}) ck(cudaMemcpy(r, h, n, cudaMemcpyHostToDevice), "load rings"), h += n;
 }
 
 template <class Geo>

@@ -8,8 +8,11 @@
 //   --act8             prompt matmuls on the int8 tensor cores (8-bit activations)
 //   --dump DIR         diagnostic: each block's output rows to DIR/blk<l>.f32, NaN / Inf named by block and op
 //   --vram-cells N     diagnostic: at most N positions of the global caches in VRAM (the rest read from pinned RAM)
+//   --park-check FILE  with --drafter: the drafts after the tokens, parked to FILE, another conversation read, the
+//                      file taken up again: the same drafts (the drafter's context comes back with the file)
 // usage: mgrun MODEL.gguf [--ctx N] [--chunk N] [--profile] [--act8] [--drafter PACK] [--logits OUT] [--gen N]
-//        [--bench P] TOKEN...
+//        [--bench P] [--park-check FILE] TOKEN...
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -30,6 +33,31 @@ int argmax(const float* x, int n) {
     for (int i = 1; i < n; ++i)
         if (x[i] > x[b]) b = i;
     return b;
+}
+
+// the drafts after the tokens; then parked, the tokens reversed read in their place, unparked: the drafts again (equal
+// when the park file brings the drafter's context back); returns whether they match
+bool park_check(mg::Engine& e, const std::vector<int32_t>& toks, const std::string& path) {
+    if (!e.drafting() || toks.size() < 2) throw std::runtime_error("--park-check needs --drafter and tokens");
+    const int n = (int)toks.size();
+    int32_t a[mg::Drafter::kDrafts], b[mg::Drafter::kDrafts];
+    float pa[mg::Drafter::kDrafts], pb[mg::Drafter::kDrafts];
+    const int32_t next = e.feed(toks.data(), n);
+    e.save(1);
+    e.draft(next, a, pa);
+    e.park({1}, {next}, path);
+    e.reset();
+    const std::vector<int32_t> other(toks.rbegin(), toks.rend());
+    e.feed(other.data(), n);
+    const mg::Engine::Unparked u = e.unpark(path, n, {1});
+    if (u.position != n || u.pending[u.which] != next) throw std::runtime_error("--park-check: unparked elsewhere");
+    e.draft(next, b, pb);
+    int same = 0;
+    float dp = 0.0f;
+    for (int i = 0; i < mg::Drafter::kDrafts; ++i) same += a[i] == b[i], dp = std::max(dp, std::fabs(pa[i] - pb[i]));
+    std::printf("park-check: %d of %d drafts the same after unpark, largest probability difference %.2e\n", same,
+                mg::Drafter::kDrafts, dp);
+    return same == mg::Drafter::kDrafts && dp < 1e-4f;
 }
 
 // greedy decoding of n tokens from `next` (the pending token): one a step, or drafted rounds when the engine drafts;
@@ -97,7 +125,7 @@ int main(int argc, char** argv) {
     try {
         mg::Options o;
         o.gguf = argv[1];
-        std::string logits;
+        std::string logits, park;
         int gen = 0, bench = 0;
         std::vector<int32_t> toks;
         for (int i = 2; i < argc; ++i) {
@@ -126,6 +154,8 @@ int main(int argc, char** argv) {
                 gen = std::stoi(val());
             else if (a == "--bench")
                 bench = std::stoi(val());
+            else if (a == "--park-check")
+                park = val();
             else
                 toks.push_back(std::stoi(a));
         }
@@ -137,6 +167,7 @@ int main(int argc, char** argv) {
             logits_check(e, toks, logits);
             e.reset();
         }
+        if (!park.empty()) return park_check(e, toks, park) ? 0 : 1;
         if (bench > 0) {
             std::mt19937 rng(1);
             toks.resize(bench);

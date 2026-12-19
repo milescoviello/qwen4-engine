@@ -17,6 +17,8 @@ namespace mg {
 class Drafter {
 public:
     static constexpr int kBlock = 16, kDrafts = kBlock - 1, kMaxRows = 16;
+    static constexpr int kWindow = 2048,
+                         kRing = 4096;  // the context positions a draft reads; the positions a ring keeps
     using Q = q4::DraftQT<kDrafts>;
     /// the pack's weights and one session's rings; the target lends its embedding rows and its head
     Drafter(const std::string& pack, const q4::DrafterTarget& target);
@@ -35,6 +37,10 @@ public:
     /// every graph built now, before a timed run
     void warm();
     uint64_t session_bytes() const;
+    /// the session's context rings to host memory (session_bytes()) and back: a parked conversation keeps the context
+    /// its drafts read (the rings hold the newest positions read, RING of them)
+    void save_rings(void* host) const;
+    void load_rings(const void* host);
     uint64_t draft_bytes() const;
 
     struct Impl;
