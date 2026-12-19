@@ -138,7 +138,32 @@ static void bench_cpu_experts(int threads) {
     }
 }
 
+// the int8 prompt matmul at the GDP projection's shape: the pipelined kernel and the one-stage one
+static void bench_gemm8() {
+    const int R = GPROJ, C = E;
+    int8_t *w8, *x8;
+    float *wf, *xf, *yy;
+    cudaMalloc(&w8, size_t(R) * C), cudaMalloc(&wf, size_t(R) * C / 32 * 4);
+    cudaMalloc(&x8, size_t(4096) * C), cudaMalloc(&xf, size_t(4096) * C / 32 * 4);
+    cudaMalloc(&yy, size_t(4096) * R * 4);
+    cudaMemset(w8, 3, size_t(R) * C), cudaMemset(x8, 5, size_t(4096) * C);
+    cudaMemset(wf, 0, size_t(R) * C / 32 * 4), cudaMemset(xf, 0, size_t(4096) * C / 32 * 4);
+    const GemmW g{WFmt::Q8, R, C, w8, nullptr, wf, 1};
+    for (int t : {1024, 4096}) {
+        const double ops = 2.0 * R * C * t;
+        const double a = timed([&] { gemm8(g, x8, xf, t, yy, R, nullptr); }, 10);
+        const double b = timed([&] { gemm8_simple(g, x8, xf, t, yy, R, nullptr); }, 10);
+        std::printf("matmul q8 int8 %d x %d, T=%d: pipelined %7.1f us %6.1f TOPS, one-stage %7.1f us %6.1f TOPS\n", R,
+                    C, t, a * 1e6, ops / a / 1e12, b * 1e6, ops / b / 1e12);
+    }
+    cudaFree(w8), cudaFree(wf), cudaFree(x8), cudaFree(xf), cudaFree(yy);
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "gemm8") {
+        bench_gemm8();
+        return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "experts") {
         bench_experts();
         return 0;
@@ -240,6 +265,7 @@ int main(int argc, char** argv) {
             "hidden values nonzero)\n",
             sec * 1e6, K * (double(DOWN) + nz * double(DOWNB)) / sec / 1e9, 100 * nz);
     }
+    bench_gemm8();
     bench_experts();
     return 0;
 }

@@ -469,7 +469,7 @@ static void test_q8(const Checkpoint& c, const std::string& name, int rows, int 
         for (int i = 0; i < 32; ++i) q[b * 32 + i] = int8_t(m > 0.f ? code(v[i], best) : 0.f);
     }
     report((name + " q8 scale search no worse than max / 127").c_str(), double(worse), 0.5);
-    for (int T : {3, 50}) {
+    for (int T : {3, 50, 300}) {
         std::vector<float> x(size_t(T) * cols);
         std::vector<uint16_t> xb(2 * x.size(), 0);
         for (size_t i = 0; i < x.size(); ++i) xb[i] = to_bf(float(std::sin(0.37 * i))), x[i] = bf(xb[i]);
@@ -517,7 +517,12 @@ static void test_q8(const Checkpoint& c, const std::string& name, int rows, int 
             quant8(dx, cols, dx8, dxs, cols, T, nullptr);
             gemm8(GemmW{WFmt::Q8, rows, cols, dq, nullptr, ds, 1}, dx8, dxs, T, dy, rows, nullptr);
             cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
-            report((name + " q8 int8 matmul").c_str(), rel(ref, y), 2e-2);
+            report((name + " q8 int8 matmul T=" + std::to_string(T)).c_str(), rel(ref, y), 2e-2);
+            // the pipelined kernel sums as the one-stage one does: the same floats
+            std::vector<float> y1(y.size());
+            gemm8_simple(GemmW{WFmt::Q8, rows, cols, dq, nullptr, ds, 1}, dx8, dxs, T, dy, rows, nullptr);
+            cudaMemcpy(y1.data(), dy, y1.size() * 4, cudaMemcpyDeviceToHost);
+            report_exact(name + " q8 int8 pipelined = one-stage T=" + std::to_string(T), y1 != y);
             cudaFree(dx8), cudaFree(dxs);
         }
         cudaFree(dw), cudaFree(dq), cudaFree(ds), cudaFree(dx), cudaFree(dxb), cudaFree(dy);

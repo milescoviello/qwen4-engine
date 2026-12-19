@@ -76,6 +76,8 @@ void split_bf16(const float* x, int xs, uint16_t* y, int cols, int T, cudaStream
 void quant8(const float* x, int xs, int8_t* y, float* s, int cols, int T, cudaStream_t st);
 /// Y[t][r] = sum_c W[r][c] X[t][c] for t < T, W int8 (Q8), X from quant8 ([T][cols] and its scales)
 void gemm8(const GemmW& w, const int8_t* X, const float* XS, int T, float* Y, int ys, cudaStream_t st);
+/// gemm8 by the one-stage kernel (the experts' tiles use it): the pipelined kernel's reference in tests and benchmarks
+void gemm8_simple(const GemmW& w, const int8_t* X, const float* XS, int T, float* Y, int ys, cudaStream_t st);
 /// gemm_experts_up on int8 latents (quant8 of [T][768]): H[i] = sqrelu(W1 . lat[token_of[i]]) as uint8 [i][4096] with
 /// a scale per 32 (HS [i][128], s = amax / 255)
 void gemm8_experts_up(const int8_t* lat, const float* lats, const int* token_of, const GemmTile* tiles, int ntiles,
