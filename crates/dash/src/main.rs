@@ -30,9 +30,14 @@ pub struct App {
 impl App {
     /// the first of the engine addresses that answers: its /v1/status
     pub async fn status(&self) -> Option<Value> {
+        self.engine_at().await.map(|x| x.1)
+    }
+
+    /// the first of the engine addresses that answers, and its /v1/status
+    pub async fn engine_at(&self) -> Option<(String, Value)> {
         for addr in self.engine.split(',') {
             if let Some(st) = engine_status(addr.trim()).await {
-                return Some(st);
+                return Some((addr.trim().to_string(), st));
             }
         }
         None
@@ -140,6 +145,7 @@ async fn main() {
             post(|State(a): State<Arc<App>>, Json(b): Json<Value>| basalt::control(a, false, b)),
         )
         .route("/v1/status", get(status))
+        .route("/v1/chat/completions", post(basalt::chat))
         .with_state(app);
     let (host, port) = (env("Q4_DASH_HOST", "127.0.0.1"), env("Q4_DASH_PORT", "8090"));
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))

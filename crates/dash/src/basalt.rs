@@ -386,6 +386,87 @@ async fn run(app: Arc<App>, cmd: String, what: String, model: String) {
     }
 }
 
+/// POST v1/chat/completions (the console's chat and Bench): passed to the engine that answers, its reply streamed back
+pub async fn chat(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Response {
+    let Some((addr, _)) = app.engine_at().await else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "no model is running: load one first");
+    };
+    match forward(&addr, "/v1/chat/completions", &body).await {
+        Ok(r) => r,
+        Err(e) => fail(StatusCode::BAD_GATEWAY, &format!("the engine at {addr}: {e}")),
+    }
+}
+
+/// one POST to the engine over HTTP/1.0 (it closes the connection at the end of its reply): its status and content
+/// type, and the body streamed back as it comes
+async fn forward(addr: &str, path: &str, body: &[u8]) -> std::io::Result<Response> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await?;
+    let head = format!(
+        "POST {path} HTTP/1.0\r\nHost: engine\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).await?;
+    s.write_all(body).await?;
+    let mut buf = Vec::new();
+    let at = loop {
+        let mut b = [0u8; 4096];
+        let n = s.read(&mut b).await?;
+        if n == 0 {
+            return Err(std::io::Error::other("closed before its reply's headers"));
+        }
+        buf.extend_from_slice(&b[..n]);
+        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..at]).to_string();
+    let code = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(502);
+    let kind = head
+        .lines()
+        .find_map(|l| {
+            l.split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|x| x.1.trim())
+        })
+        .unwrap_or("application/json")
+        .to_string();
+    let rest = buf[at + 4..].to_vec();
+    let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(16);
+    tokio::spawn(async move {
+        if !rest.is_empty() && tx.send(Ok(rest)).await.is_err() {
+            return;
+        }
+        loop {
+            let mut b = vec![0u8; 16384];
+            match s.read(&mut b).await {
+                Ok(0) => return,
+                Ok(n) => {
+                    b.truncate(n);
+                    if tx.send(Ok(b)).await.is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            }
+        }
+    });
+    let body = axum::body::Body::from_stream(ReceiverStream::new(rx));
+    Ok(Response::builder()
+        .status(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY))
+        .header(header::CONTENT_TYPE, kind)
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(body)
+        .unwrap_or_else(|e| fail(StatusCode::BAD_GATEWAY, &e.to_string())))
+}
+
 pub async fn no_sleep() -> Response {
     fail(
         StatusCode::NOT_IMPLEMENTED,

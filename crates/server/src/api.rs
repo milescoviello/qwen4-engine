@@ -1,4 +1,4 @@
-//! Anthropic Messages requests as the chat template's input.
+//! Anthropic Messages requests as the chat template's input (the OpenAI chat format: `openai.rs`).
 
 use q4sys::Sampling;
 use q4tok::template::{Effort, Message, Role, ToolCall};
@@ -16,7 +16,7 @@ pub struct Request {
 }
 
 /// What the model reads in place of an image (the vision tower is not in yet).
-const NO_IMAGES: &str = "[an image was attached here; this server cannot see images]";
+pub const NO_IMAGES: &str = "[an image was attached here; this server cannot see images]";
 
 fn text_of(v: &Value) -> String {
     match v {
@@ -37,7 +37,7 @@ fn text_of(v: &Value) -> String {
 /// effort: output_config.effort (Claude Code sends low, medium, high or max); off when thinking is disabled, or left out
 /// by a client that states an effort (Claude Code's side requests, such as the session title); the template takes off,
 /// low, high and xhigh
-fn effort(body: &Value) -> Effort {
+pub fn effort(body: &Value) -> Effort {
     let stated = body["output_config"]["effort"].as_str();
     if body["thinking"]["type"] == "disabled" || (stated.is_some() && body["thinking"].is_null()) {
         return Effort::Off;
@@ -65,6 +65,22 @@ fn system_of(v: &Value) -> String {
         )),
         Value::String(s) if s.starts_with(BILLING) => s.split_once('\n').map_or("", |x| x.1).to_string(),
         _ => text_of(v),
+    }
+}
+
+/// the request's sampling (temperature, top_k, top_p; the server's defaults where it says nothing)
+pub fn sampling(body: &Value, seed: u64) -> Sampling {
+    Sampling {
+        temperature: body["temperature"].as_f64().unwrap_or(1.0) as f32,
+        top_k: body["top_k"].as_i64().unwrap_or(20).clamp(1, 32) as i32,
+        top_p: body["top_p"].as_f64().unwrap_or(0.95) as f32,
+        seed,
+        think_end: -1,
+        think_begin: -1,
+        filler: [-1; 8],
+        n_filler: 0,
+        stop: [-1; 2],
+        n_stop: 0,
     }
 }
 
@@ -135,24 +151,12 @@ pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
         tools.push(serde_json::json!({"type": "function", "function": {
             "name": name, "description": t["description"].as_str().unwrap_or(""), "parameters": schema}}));
     }
-    let sampling = Sampling {
-        temperature: body["temperature"].as_f64().unwrap_or(1.0) as f32,
-        top_k: body["top_k"].as_i64().unwrap_or(20).clamp(1, 32) as i32,
-        top_p: body["top_p"].as_f64().unwrap_or(0.95) as f32,
-        seed,
-        think_end: -1,
-        think_begin: -1,
-        filler: [-1; 8],
-        n_filler: 0,
-        stop: [-1; 2],
-        n_stop: 0,
-    };
     Ok(Request {
         messages,
         tools,
         schemas,
         effort: effort(body),
-        sampling,
+        sampling: sampling(body, seed),
         max_tokens: body["max_tokens"].as_u64().unwrap_or(4096) as usize,
         stream: body["stream"].as_bool().unwrap_or(false),
         model: body["model"].as_str().unwrap_or("").to_string(),
