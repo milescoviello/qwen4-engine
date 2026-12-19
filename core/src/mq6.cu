@@ -5,6 +5,8 @@
 #include <string>
 
 #include "mma.cuh"
+#include "mmh.cuh"
+#include "mmq.cuh"
 #include "mq6.cuh"
 
 namespace q4 {
@@ -200,7 +202,88 @@ __global__ void __launch_bounds__(32 * KS)
     q6_out<NT, KS, H>(red, tile0, n_out, T, y);
 }
 
+// Q6_K for the fp16 chunk matmul (mmh.cuh): row lane >> 2's codes q - 32 of 32-block ib (exact in fp16), each
+// 16-step scaled by its own 16 values' d * scale (F::kSplit)
+struct HQ6 {
+    template <int NT>
+    using Slab = Q6Slab<NT>;
+    static constexpr bool kMin = false, kSplit = true;
+    template <int NT>
+    __device__ __forceinline__ static void load(Slab<NT>& s, const uint8_t* W, int64_t tile0, int nsb, int sb,
+                                                int lane) {
+        load_q6<NT>(s, W, tile0, nsb, sb, lane);
+    }
+    template <int NT>
+    __device__ __forceinline__ static void codes(const Slab<NT>& s, int j, int ib, uint32_t (&b)[4]) {
+        const uint32_t lo = pick(ib < 4 ? s.lo[j][0] : s.lo[j][1], ib);
+        const uint32_t h = pick(s.hi[j], ib >> 1) >> (4 * (ib & 1));
+        const uint32_t w0 = (lo & 0x0F0F0F0Fu) | ((h & 0x03030303u) << 4);
+        const uint32_t w1 = ((lo >> 4) & 0x0F0F0F0Fu) | (((h >> 2) & 0x03030303u) << 4);
+        hgemm::s8_h2(__vsub4(w0, 0x20202020u), b[0], b[1]);
+        hgemm::s8_h2(__vsub4(w1, 0x20202020u), b[2], b[3]);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 group(const Slab<NT>& s, int j, int g) {
+        const float dA = __half2float(__ushort_as_half((unsigned short)(s.d[j] & 0xFFFFu)));
+        const float dB = __half2float(__ushort_as_half((unsigned short)(s.d[j] >> 16)));
+        return make_float2(dA * sc8(s.sc[j][0], g), dB * sc8(s.sc[j][1], g));
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 scale(const Slab<NT>& s, int j, int ib) {
+        return group<NT>(s, j, 2 * ib);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 scale_hi(const Slab<NT>& s, int j, int ib) {
+        return group<NT>(s, j, 2 * ib + 1);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 min(const Slab<NT>&, int, int) {
+        return make_float2(0.0f, 0.0f);
+    }
+};
+
+// Q6_K for the int8 chunk matmul (mmq.cuh): codes q - 32 as int8, each 16's d * scale
+struct Q6I {
+    template <int NT>
+    using Slab = Q6Slab<NT>;
+    static constexpr bool kMin = false, kSplit = true;
+    template <int NT>
+    __device__ __forceinline__ static void load(Slab<NT>& s, const uint8_t* W, int64_t tile0, int nsb, int sb,
+                                                int lane) {
+        load_q6<NT>(s, W, tile0, nsb, sb, lane);
+    }
+    template <int NT>
+    __device__ __forceinline__ static int2 codes8(const Slab<NT>& s, int j, int ib) {
+        const uint32_t lo = pick(ib < 4 ? s.lo[j][0] : s.lo[j][1], ib);
+        const uint32_t h = pick(s.hi[j], ib >> 1) >> (4 * (ib & 1));
+        const uint32_t w0 = (lo & 0x0F0F0F0Fu) | ((h & 0x03030303u) << 4);
+        const uint32_t w1 = ((lo >> 4) & 0x0F0F0F0Fu) | (((h >> 2) & 0x03030303u) << 4);
+        return make_int2((int)__vsub4(w0, 0x20202020u), (int)__vsub4(w1, 0x20202020u));
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 scale(const Slab<NT>& s, int j, int ib) {
+        return HQ6::group<NT>(s, j, 2 * ib);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 scale_hi(const Slab<NT>& s, int j, int ib) {
+        return HQ6::group<NT>(s, j, 2 * ib + 1);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 min(const Slab<NT>&, int, int) {
+        return make_float2(0.0f, 0.0f);
+    }
+};
+
 }  // namespace
+
+void mmq_q6k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, const float2* sc, int nwin, float* y,
+             cudaStream_t st) {
+    i8q::launch<Q6I, 8>(W, n_out, K, frag, sc, nwin, y, st, "mmq q6k");
+}
+
+void mmh_q6k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, int nwin, float* y, cudaStream_t st) {
+    hgemm::launch<HQ6, 8>(W, n_out, K, frag, nwin, y, st, "mmh q6k");
+}
 
 uint64_t tiled_q6k_bytes(int64_t n_out, int K) {
     return (uint64_t)((n_out + 7) / 8) * (K / 256) * kTile;

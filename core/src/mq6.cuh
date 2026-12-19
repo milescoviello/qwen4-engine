@@ -18,4 +18,12 @@ void mmv_q6k(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cu
 void mmv_q6k_pair(const uint8_t* W, int64_t n_out, int K, const QAct& a, const QAct& b, float* ya, float* yb,
                   cudaStream_t st);
 
+/// mmv_q6k over nwin 16-token windows on the fp16 tensor cores (activations from prep_h, see mmg.cuh): equal up to
+/// rounding, the weights read once a block of 8 windows.
+void mmh_q6k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, int nwin, float* y, cudaStream_t st);
+
+/// The int8 chunk matmul (activations from prep_q8, see mmq.cuh).
+void mmq_q6k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, const float2* sc, int nwin, float* y,
+             cudaStream_t st);
+
 }  // namespace q4

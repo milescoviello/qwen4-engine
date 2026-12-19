@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "int8mm.cuh"
 
@@ -110,10 +111,41 @@ struct HIq4Nl {
 
 // one 32-block of NT tiles against one window: its two 16-steps' activations (a[st]) times the codes, scaled per
 // row into acc (less the minimums times the activation sums sx, act_sums_h's, when the format has them)
+// formats whose scales cover 16 values (F::kSplit): F::scale gives the 32-block's first 16-step's, F::scale_hi its
+// second's
+template <class F, class = void>
+struct Split16 : std::false_type {};
+template <class F>
+struct Split16<F, std::void_t<decltype(F::kSplit)>> : std::bool_constant<F::kSplit> {};
+
+template <class F, int NT>
+__device__ __forceinline__ void scales(const typename F::template Slab<NT>& s, int j, int ib, float2& lo, float2& hi) {
+    lo = F::scale(s, j, ib);
+    if constexpr (Split16<F>::value)
+        hi = F::scale_hi(s, j, ib);
+    else
+        hi = lo;
+}
+
 template <class F, int NT>
 __device__ __forceinline__ void block_sums(const uint32_t (&a)[2][4], const uint32_t (&b)[NT][4],
-                                           const float2 (&sc)[NT], const float2 (&mn)[NT], const float (&sx)[4],
-                                           float (&acc)[NT][4]) {
+                                           const float2 (&sc)[NT], const float2 (&sh)[NT], const float2 (&mn)[NT],
+                                           const float (&sx)[4], float (&acc)[NT][4]) {
+    if constexpr (Split16<F>::value) {
+        float p[2][NT][4] = {};
+#pragma unroll
+        for (int st = 0; st < 2; ++st)
+#pragma unroll
+            for (int j = 0; j < NT; ++j) mma_f16(p[st][j], a[st], b[j][2 * st], b[j][2 * st + 1]);
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                acc[j][u] = fmaf(p[0][j][u], (u & 1) ? sc[j].y : sc[j].x, acc[j][u]);
+                acc[j][u] = fmaf(p[1][j][u], (u & 1) ? sh[j].y : sh[j].x, acc[j][u]);
+            }
+        return;
+    }
     float p[NT][4] = {};
 #pragma unroll
     for (int st = 0; st < 2; ++st)
@@ -147,11 +179,11 @@ __device__ __forceinline__ void tile_sums_h(const uint8_t* __restrict__ W, int64
 #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
             uint32_t b[NT][4];
-            float2 sc[NT], mn[NT];
+            float2 sc[NT], sh[NT], mn[NT];
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
                 F::codes(cur, j, ib, b[j]);
-                sc[j] = F::scale(cur, j, ib);
+                scales<F, NT>(cur, j, ib, sc[j], sh[j]);
                 mn[j] = F::min(cur, j, ib);
             }
 #pragma unroll
@@ -163,7 +195,7 @@ __device__ __forceinline__ void tile_sums_h(const uint8_t* __restrict__ W, int64
                     act.load(m, sb * 16 + ib * 2 + st, p0, p1);
                     a[st][0] = p0.x, a[st][1] = p1.x, a[st][2] = p0.y, a[st][3] = p1.y;
                 }
-                block_sums<F, NT>(a, b, sc, mn, no_sums, acc[m]);
+                block_sums<F, NT>(a, b, sc, sh, mn, no_sums, acc[m]);
             }
         }
         if (sb + 1 < nsb) cur = nxt;
@@ -185,8 +217,8 @@ __global__ void __launch_bounds__(256)
     extern __shared__ uint2 sm[];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int nsb = K / 256, ns = K / 16, nh = 2 * nsb;
-    const int64_t tile0 = ((int64_t)blockIdx.x * kWarps + warp) * NT;
-    const int w0 = blockIdx.y * G, nw = min(G, nwin - w0);
+    const int64_t tile0 = ((int64_t)blockIdx.y * kWarps + warp) * NT;
+    const int w0 = blockIdx.x * G, nw = min(G, nwin - w0);
     const bool mine = tile0 * 8 < n_out;
     // stage h: [g][plane][step of the half super-block][lane]
     auto stage = [&](int h) {
@@ -227,11 +259,11 @@ __global__ void __launch_bounds__(256)
                 for (int i = 0; i < kHalf; ++i) {
                     const int ib = half * kHalf + i;
                     uint32_t b[NT][4];
-                    float2 sc[NT], mn[NT];
+                    float2 sc[NT], sh[NT], mn[NT];
 #pragma unroll
                     for (int j = 0; j < NT; ++j) {
                         F::codes(cur, j, ib, b[j]);
-                        sc[j] = F::scale(cur, j, ib);
+                        scales<F, NT>(cur, j, ib, sc[j], sh[j]);
                         mn[j] = F::min(cur, j, ib);
                     }
 #pragma unroll
@@ -250,7 +282,7 @@ __global__ void __launch_bounds__(256)
                             sx[0] = sx[1] = __ldg(sg);
                             sx[2] = sx[3] = __ldg(sg + 8);
                         }
-                        block_sums<F, NT>(a, b, sc, mn, sx, acc[g]);
+                        block_sums<F, NT>(a, b, sc, sh, mn, sx, acc[g]);
                     }
                 }
             __syncthreads();
@@ -283,8 +315,10 @@ void launch(const uint8_t* W, int64_t rows, int K, const uint2* frag, int nwin, 
         cudaFuncSetAttribute(k_mmh<F, NT, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem<G>);
         sized = true;
     }
+    // the windows' groups along x: blocks running together read the same weight tiles, which L2 then serves (the
+    // weights come from memory about once a call, not once a group)
     const int64_t tiles = rows / 8, per = (int64_t)kWarps * NT;
-    const dim3 grid((unsigned)((tiles + per - 1) / per), (unsigned)((nwin + G - 1) / G));
+    const dim3 grid((unsigned)((nwin + G - 1) / G), (unsigned)((tiles + per - 1) / per));
     k_mmh<F, NT, G><<<grid, 256, kSmem<G>, st>>>(W, rows, K, frag, nwin, sums, y);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
