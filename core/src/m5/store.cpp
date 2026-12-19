@@ -216,11 +216,27 @@ const uint8_t* Store::vram(int key) {
 }
 
 // a RAM slot for the expert (the least recently used one nothing in flight refers to), marked busy and not read
+// a copy in RAM of an expert in a stable resident slot is worth nothing until that slot gives it up: such slots go
+// first (scanned on from where the last search stopped; none found, none sought until the next promotion)
+int Store::copy_victim() {
+    if (dry_) return -1;
+    for (int i = 0; i < nram_; ++i) {
+        scan_ = scan_ + 1 < nram_ ? scan_ + 1 : 0;
+        const int r = scan_, k = rlru_.owner[r];
+        if (k >= 0 && rbusy_[r] == 0 && rlru_.stamp[r] != step_ && vram_of_[k] >= 0 && vram_of_[k] < stable_ &&
+            vram_of_[k] < nres_)
+            return r;
+    }
+    dry_ = true;
+    return -1;
+}
+
 int Store::alloc_ram(int key) {
     int r;
     {
         std::lock_guard<std::mutex> g(mu_);
-        r = rlru_.pick(step_, rbusy_, [&](int k) { return vram_of_[k] >= 0 ? -1.0 : heat_[k]; });
+        r = copy_victim();
+        if (r < 0) r = rlru_.pick(step_, rbusy_, [&](int k) { return vram_of_[k] >= 0 ? -1.0 : heat_[k]; });
         if (r >= 0) rlru_.touch(r);
         if (r < 0) throw std::runtime_error("expert store: every RAM slot is in use");
         rbusy_[r] = 1;
@@ -325,6 +341,7 @@ bool Store::promote(int key) {
     vlru_.stamp[s] = step_;
     vready_[s].store(false, std::memory_order_relaxed);
     upload_when_read(ram_slot(key), res_ptr(s), &vready_[s], s);
+    dry_ = false;  // its RAM copy is one to drop first
     return true;
 }
 
