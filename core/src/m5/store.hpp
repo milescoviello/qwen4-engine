@@ -30,6 +30,8 @@ int64_t meminfo_mib(const char* field);
 
 struct StoreStats {
     uint64_t vram_hits = 0, ram_hits = 0, disk_reads = 0, uploads = 0, demotions = 0, ram_given_back = 0;
+    uint64_t bank_ram = 0;  // a prompt's experts uploaded to the bank from RAM (ram_hits: the CPU's at decode)
+    uint64_t ahead = 0, ahead_used = 0;  // a prompt's checkpoint reads ahead of their layer, and those its layer used
 };
 
 class Store {
@@ -130,6 +132,7 @@ private:
     std::vector<uint8_t*> chunks_;                             // a GiB of RAM slots each, nullptr when given back
     std::atomic<int> live_{0};                                 // RAM slots in pinned chunks
     std::vector<int> vram_of_, ram_of_;
+    std::vector<char> ahead_;  // experts read ahead of their layer and not used yet
     Lru vlru_, rlru_;
     std::unique_ptr<std::atomic<bool>[]> vready_, rready_;
     std::vector<int> rbusy_,
