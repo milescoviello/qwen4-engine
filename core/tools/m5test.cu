@@ -488,6 +488,80 @@ static void test_q8(const Checkpoint& c, const std::string& name, int rows, int 
     }
 }
 
+static double e4m3(uint8_t c) {
+    const int e = (c >> 3) & 15, m = c & 7;
+    const double v = e ? std::ldexp(1 + m / 8.0, e - 7) : std::ldexp(m / 8.0, -6);
+    return c & 0x80 ? -v : v;
+}
+
+// attention over a cache of E4M3 keys and values with a power-of-two scale per 128-value half (the halves' scales
+// differ), against double-precision softmax attention over the dequantized cache: queries with every key (position
+// 1000) and with TOPK selected keys (3000), one and several tokens a call
+static void test_attn() {
+    const int cap = 4096;
+    uint32_t seed = 12345;
+    auto rnd = [&] { return seed = seed * 1664525u + 1013904223u, seed >> 8; };
+    std::vector<uint8_t> k(size_t(cap) * AD), v(size_t(cap) * AD);
+    std::vector<float> ks(size_t(cap) * 2), vs(size_t(cap) * 2);
+    for (auto& x : k) x = uint8_t(rnd() % 127) | uint8_t(rnd() & 0x80);  // no NaN codes
+    for (auto& x : v) x = uint8_t(rnd() % 127) | uint8_t(rnd() & 0x80);
+    for (auto& x : ks) x = std::ldexp(1.f, -int(rnd() % 6) - 4);
+    for (auto& x : vs) x = std::ldexp(1.f, -int(rnd() % 6) - 4);
+    AttnCache c{dev(k), dev(v), nullptr, dev(ks), dev(vs), nullptr, cap};
+    for (int pos : {1000, 3000})
+        for (int T : {2, 6}) {
+            std::vector<float> ax(size_t(T) * AXR);
+            for (size_t i = 0; i < ax.size(); ++i) ax[i] = float(std::sin(0.37 * i + pos));
+            std::vector<int> sel(size_t(T) * TOPK);
+            for (int t = 0; t < T; ++t) {
+                const int n = pos + t + 1;
+                if (n <= TOPK) continue;
+                std::vector<int> all(n);
+                for (int j = 0; j < n; ++j) all[j] = j;
+                for (int j = 0; j < TOPK; ++j) std::swap(all[j], all[j + rnd() % (n - j)]);
+                std::sort(all.begin(), all.begin() + TOPK);
+                std::copy(all.begin(), all.begin() + TOPK, sel.begin() + size_t(t) * TOPK);
+            }
+            std::vector<double> want(size_t(T) * AQ);
+            for (int t = 0; t < T; ++t)
+                for (int h = 0; h < AH; ++h) {
+                    const int n = std::min(pos + t + 1, TOPK);
+                    const float* q = ax.data() + size_t(t) * AXR + h * AD;
+                    std::vector<double> sc(n);
+                    double mx = -1e300, z = 0;
+                    for (int s = 0; s < n; ++s) {
+                        const int j = pos + t + 1 <= TOPK ? s : sel[size_t(t) * TOPK + s];
+                        double d = 0;
+                        for (int i = 0; i < AD; ++i)
+                            d += q[i] * e4m3(k[size_t(j) * AD + i]) * ks[size_t(j) * 2 + i / 128];
+                        sc[s] = d / std::sqrt(double(AD)), mx = std::max(mx, sc[s]);
+                    }
+                    for (auto& x : sc) x = std::exp(x - mx), z += x;
+                    for (int i = 0; i < AD; ++i) {
+                        double o = 0;
+                        for (int s = 0; s < n; ++s) {
+                            const int j = pos + t + 1 <= TOPK ? s : sel[size_t(t) * TOPK + s];
+                            o += sc[s] * e4m3(v[size_t(j) * AD + i]) * vs[size_t(j) * 2 + i / 128];
+                        }
+                        want[size_t(t) * AQ + h * AD + i] = o / z;
+                    }
+                }
+            if (perturb) ax[3] += 1.f;
+            float* dax = dev(ax);
+            int* dsel = dev(sel);
+            int* dpos = dev(std::vector<int>{pos});
+            float* dout;
+            cudaMalloc(&dout, size_t(T) * AQ * 4);
+            attn(dax, c, dsel, dpos, T, dout, nullptr);
+            std::vector<float> got(size_t(T) * AQ);
+            cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
+            report(("attention at " + std::to_string(pos) + ", " + std::to_string(T) + " tokens").c_str(),
+                   rel(want, got), 1e-5);
+            cudaFree(dax), cudaFree(dsel), cudaFree(dpos), cudaFree(dout);
+        }
+    cudaFree(c.k), cudaFree(c.v), cudaFree(c.ks), cudaFree(c.vs);
+}
+
 static void test_expert(const Checkpoint& c, int layer, int e) {
     static const float lut[16] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6};
     std::string pre = "layers." + std::to_string(layer) + ".experts." + std::to_string(e);
@@ -649,6 +723,7 @@ int main(int argc, char** argv) {
         test_mv(c, "layers.5.attention.wq", AQ, E, 5);
         test_mv(c, "layers.5.shared_experts.w2", E, SH, 2);
         test_mv(c, "layers.1.ffn.ffn.w2", E, FD, 1);
+        test_attn();
         test_expert(c, 5, 0);
         test_expert(c, 41, 311);
         test_gemm(c, "layers.5.shared_experts.w2", E, SH, 100);

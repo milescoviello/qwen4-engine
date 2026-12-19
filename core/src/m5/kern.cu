@@ -578,8 +578,8 @@ __global__ void __launch_bounds__(256) k_attn(const float* ax, AttnCache c, cons
         float2 cc = fp8x2(uint16_t(u.y & 0xffff)), d = fp8x2(uint16_t(u.y >> 16));
         float dot = qv[0] * a.x + qv[1] * a.y + qv[2] * b.x + qv[3] * b.y + qv[4] * cc.x + qv[5] * cc.y + qv[6] * d.x +
                     qv[7] * d.y;
-        dot = warp_sum(dot);
-        if (lane == 0) sc[s] = dot * ks * scale;
+        dot = warp_sum(dot * ks);  // each 128-value half of a key carries its own scale
+        if (lane == 0) sc[s] = dot * scale;
     }
     __syncthreads();
     float m = -FLT_MAX;
