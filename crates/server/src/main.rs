@@ -423,6 +423,10 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
             again,
             evicted,
             lookups,
+            path: match kind {
+                Api::Messages => "/v1/messages",
+                Api::Chat => "/v1/chat/completions",
+            },
         });
         let finish = done.map(|s| openai::finish_reason(s, parser.tools).to_string());
         (blocks, chunks, input, cached, output, reason, finish, usage, timings)

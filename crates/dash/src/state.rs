@@ -373,7 +373,8 @@ fn requests(rs: &Value) -> Value {
             let all = l.as_ref().map_or(0, |l| l.iter().sum::<u64>());
             let share = |k: usize| l.as_ref().filter(|_| all > 0).map(|l| l[k] as f64 / all as f64);
             json!({"id": r["id"], "time": u(&r["at_ms"]) as f64 / 1000.0 - pre - dec, "slot": r["session"],
-                   "api": "anthropic", "path": "/v1/messages", "output_tokens": out,
+                   "api": if r["path"] == "/v1/chat/completions" { "openai" } else { "anthropic" },
+                   "path": r["path"].as_str().unwrap_or("/v1/messages"), "output_tokens": out,
                    "decode_tok_s": (dec > 0.0 && out > 0).then(|| out as f64 / dec),
                    "duration_s": pre + dec, "finish": finish(r["stop"].as_str().unwrap_or_default()),
                    "prompt_tokens": r["input"], "reused": r["cached"], "prompt_ms": pre * 1000.0, "ttft_s": pre,
