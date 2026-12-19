@@ -74,15 +74,10 @@ struct q4_engine {
         while (n < drafts && p[n] >= draft_p) t[n + 1] = d[n], ++n;
         const int T = n + 1;
         e->verify_top(t, T, tv.data(), ti.data());
-        int kept = 1;
-        int32_t next = -1;
-        for (int i = 0; i + 1 < T && next < 0; ++i) {
-            next = q4::verify_fixed(dist(i, s), t[i + 1], rng);
-            if (next < 0) out[kept++ - 1] = t[i + 1];
-        }
-        if (next < 0) next = q4::draw(dist(T - 1, s), rng);
+        const int kept = q4::settle_round(
+            t, T, s.stop, s.n_stop, [&](int i) { return q4::verify_fixed(dist(i, s), t[i + 1], rng); },
+            [&] { return q4::draw(dist(T - 1, s), rng); }, out);
         e->accept(kept);
-        out[kept - 1] = next;
         return kept;
     }
     int32_t draw(const q4_sampling& s) { return q4::draw(dist(0, s), rng); }
