@@ -85,6 +85,12 @@ public:
     /// the bank's slots lent to the resident set (decoding: more experts in VRAM) or taken back for a prompt span
     /// (their experts leave VRAM, copied down to RAM unless it holds them). Between steps, after wait()
     void lend(bool on);
+    /// the experts in resident slots [from, to), remembered before those slots are given up, so that reinstate() puts
+    /// the same experts back
+    void hold(int from, int to);
+    /// the remembered experts back into their slots, those slots that are in use again (uploaded from RAM, read first
+    /// if RAM gave them up); the rest stay remembered until their slots are. Between steps
+    void reinstate();
     bool lent() const { return lent_; }
     /// resident VRAM slots in use, the lent bank's included
     int vram_slots() const { return live_res_ + (lent_ ? nbank_ : 0); }
@@ -135,6 +141,7 @@ private:
     int nres_, nbank_, nram_, per_chunk_ = 0, bank_next_ = 0;  // nram_: RAM slots there is room for
     int live_res_ = 0;                                         // resident slots in use (nres_: the pool's)
     bool lent_ = false;                                        // the bank's slots serve as resident slots
+    std::vector<std::pair<int, int>> held_;                    // (slot, expert) given up for a prompt (hold)
     std::vector<uint8_t*> chunks_;                             // a GiB of RAM slots each, nullptr when given back
     std::atomic<int> live_{0};                                 // RAM slots in pinned chunks
     std::vector<int> vram_of_, ram_of_;
