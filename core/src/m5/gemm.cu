@@ -296,46 +296,19 @@ __device__ __forceinline__ void mma_i8(int (&c)[4], const uint32_t (&a)[4], cons
 constexpr int kMagicBits8 = 0x4B400000;  // an int32 sum started here reads as 1.5 * 2^23 + sum (|sum| < 2^22)
 constexpr float kMagic8 = 12582912.0f;
 
-// 16 int8 weights of row r from column k and the row's scale for k's 32-block (MXFP4: E8M0 / 2, Q8: its fp32 scale)
-template <WFmt F>
-__device__ __forceinline__ void load_w16_i8(const GemmW& w, int r, int k, uint4& o, float& sc, const int8_t* lut) {
-    if constexpr (F == WFmt::Q8) {
-        o = __ldg(reinterpret_cast<const uint4*>(static_cast<const int8_t*>(w.w) + size_t(r) * w.cols + k));
-        sc = w.f[size_t(r) * (w.cols / 32) + k / 32];
-    } else {
-        const uint8_t* base = static_cast<const uint8_t*>(w.w);
-        const uint2 q = __ldg(reinterpret_cast<const uint2*>(base + size_t(r) * (w.cols / 2) + k / 2));
-        sc = 0.5f * e8m0(base[size_t(w.rows) * (w.cols / 2) + size_t(r) * (w.cols / 32) + k / 32]);
-        uint32_t u[4];
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const uint32_t x = j ? q.y : q.x;
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                uint32_t v = 0;
-#pragma unroll
-                for (int b = 0; b < 2; ++b) {
-                    const uint32_t c = (x >> (16 * h + 8 * b)) & 255u;
-                    v |= (uint32_t(uint8_t(lut[c & 15u])) | (uint32_t(uint8_t(lut[c >> 4])) << 8)) << (16 * b);
-                }
-                u[2 * j + h] = v;
-            }
-        }
-        o = make_uint4(u[0], u[1], u[2], u[3]);
-    }
-}
-
 // block tile: BM weight rows x 64 tokens; 8 warps, 4 along the rows (32 each) by 2 along the tokens (32 each). X: int8
-// (U8: uint8) rows of xs bytes with scales XS rows of xs / 32; x_of / y_of as k_gemm's
+// (U8: uint8) rows of xs bytes with scales XS rows of xs / 32; x_of / y_of as k_gemm's. Two stages: a 32-block's
+// weights and tokens fetched into registers while the one before computes, then decoded (MXFP4: twice the E2M1 values)
+// into the other shared buffer
 template <WFmt F, Epi EP, bool U8>
 __global__ void __launch_bounds__(256)
     k_gemm8(GemmW w, const uint8_t* __restrict__ X, const float* __restrict__ XS, int xs, int T,
             const int* __restrict__ x_of, const int* __restrict__ y_of, const GemmTile* __restrict__ tiles,
             uint64_t woff, void* __restrict__ Y, int ys, float* __restrict__ YS) {
     constexpr int NT = 4, BN = 64;
-    __shared__ alignas(16) uint8_t sW[BM * LDB];
-    __shared__ alignas(16) uint8_t sX[BN * LDB];
-    __shared__ float sWS[BM], sXS[BN];
+    __shared__ alignas(16) uint8_t sW[2][BM * LDB];
+    __shared__ alignas(16) uint8_t sX[2][BN * LDB];
+    __shared__ float sWS[2][BM], sXS[2][BN];
     __shared__ int8_t lut[16];
     if (threadIdx.x < 16) lut[threadIdx.x] = kE2M1x2[threadIdx.x];
     __syncthreads();
@@ -348,56 +321,104 @@ __global__ void __launch_bounds__(256)
     float acc[2][NT][4] = {};
     // the X row this thread loads (thread pairs: a token's two 16-byte halves), -1 past the tile
     const int xt = tok0 + (tid >> 1), xrow = tid < 2 * BN && xt < ntok ? (x_of ? x_of[xt] : xt) : -1;
-    for (int k0 = 0; k0 < w.cols; k0 += BK) {
+    // the weight piece this thread loads: grouped, 16 rows of column j; else half (kk) of row r's 32 columns
+    const int j = tid & 31, gr16 = (tid >> 5) * 16, r = tid >> 1, kk = (tid & 1) * 16, gr = row0 + r;
+    // a 32-block's global data in registers, fetched a block ahead of its decode into shared memory
+    uint4 fw = make_uint4(0, 0, 0, 0), fx = make_uint4(0, 0, 0, 0);
+    uint32_t fs[4] = {};
+    float fxs = 0.f;
+    auto fetch = [&](int k0) {
         if constexpr (F == WFmt::MXFP4G) {
-            const int j = tid & 31, r = (tid >> 5) * 16;
-            uint32_t q[2], sc[4];
-            group_tile_load(w, row0 + r, k0, j, q, sc);
+            uint32_t q[2];
+            group_tile_load(w, row0 + gr16, k0, j, q, fs);
+            fw.x = q[0], fw.y = q[1];
+        } else if (gr < w.rows) {
+            if constexpr (F == WFmt::Q8) {
+                fw = __ldg(
+                    reinterpret_cast<const uint4*>(static_cast<const int8_t*>(w.w) + size_t(gr) * w.cols + k0 + kk));
+                fs[0] = __float_as_uint(w.f[size_t(gr) * (w.cols / 32) + k0 / 32]);
+            } else {
+                const uint8_t* base = static_cast<const uint8_t*>(w.w);
+                const uint2 q = __ldg(reinterpret_cast<const uint2*>(base + size_t(gr) * (w.cols / 2) + (k0 + kk) / 2));
+                fw.x = q.x, fw.y = q.y;
+                fs[0] = base[size_t(w.rows) * (w.cols / 2) + size_t(gr) * (w.cols / 32) + k0 / 32];
+            }
+        }
+        if (xrow >= 0) {
+            fx = __ldg(reinterpret_cast<const uint4*>(X + size_t(xrow) * xs + k0 + (tid & 1) * 16));
+            fxs = XS[size_t(xrow) * (xs / 32) + k0 / 32];
+        }
+    };
+    auto put = [&](int b) {
+        if constexpr (F == WFmt::MXFP4G) {
 #pragma unroll
             for (int i = 0; i < 16; ++i)
-                sW[(r + i) * LDB + j] = uint8_t(lut[(q[i / 8] >> (8 * (i / 2 % 4) + 4 * (i & 1))) & 15u]);
+                sW[b][(gr16 + i) * LDB + j] =
+                    uint8_t(lut[((i < 8 ? fw.x : fw.y) >> (8 * (i / 2 % 4) + 4 * (i & 1))) & 15u]);
             if (j == 0)
 #pragma unroll
-                for (int i = 0; i < 16; ++i) sWS[r + i] = 0.5f * e8m0(uint8_t(sc[i / 4] >> (8 * (i % 4))));
+                for (int i = 0; i < 16; ++i) sWS[b][gr16 + i] = 0.5f * e8m0(uint8_t(fs[i / 4] >> (8 * (i % 4))));
         } else {
-            const int r = tid >> 1, kk = (tid & 1) * 16, gr = row0 + r;
             uint4 o = make_uint4(0, 0, 0, 0);
             float sc = 0.f;
-            if (gr < w.rows) load_w16_i8<F>(w, gr, k0 + kk, o, sc, lut);
-            *reinterpret_cast<uint4*>(&sW[r * LDB + kk]) = o;
-            if ((tid & 1) == 0) sWS[r] = sc;
+            if (gr < w.rows) {
+                if constexpr (F == WFmt::Q8) {
+                    o = fw, sc = __uint_as_float(fs[0]);
+                } else {
+                    uint32_t u[4];
+#pragma unroll
+                    for (int q = 0; q < 2; ++q) {
+                        const uint32_t x = q ? fw.y : fw.x;
+#pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            uint32_t v = 0;
+#pragma unroll
+                            for (int bb = 0; bb < 2; ++bb) {
+                                const uint32_t c = (x >> (16 * h + 8 * bb)) & 255u;
+                                v |= (uint32_t(uint8_t(lut[c & 15u])) | (uint32_t(uint8_t(lut[c >> 4])) << 8))
+                                     << (16 * bb);
+                            }
+                            u[2 * q + h] = v;
+                        }
+                    }
+                    o = make_uint4(u[0], u[1], u[2], u[3]), sc = 0.5f * e8m0(uint8_t(fs[0]));
+                }
+            }
+            *reinterpret_cast<uint4*>(&sW[b][r * LDB + kk]) = o;
+            if ((tid & 1) == 0) sWS[b][r] = sc;
         }
         if (tid < 2 * BN) {
-            const int kk = (tid & 1) * 16;
-            uint4 v = make_uint4(0, 0, 0, 0);
-            float sc = 0.f;
-            if (xrow >= 0) {
-                v = __ldg(reinterpret_cast<const uint4*>(X + size_t(xrow) * xs + k0 + kk));
-                sc = XS[size_t(xrow) * (xs / 32) + k0 / 32];
-            }
-            *reinterpret_cast<uint4*>(&sX[(tid >> 1) * LDB + kk]) = v;
-            if ((tid & 1) == 0) sXS[tid >> 1] = sc;
+            *reinterpret_cast<uint4*>(&sX[b][(tid >> 1) * LDB + (tid & 1) * 16]) = fx;
+            if ((tid & 1) == 0) sXS[b][tid >> 1] = fxs;
         }
-        __syncthreads();
-        uint32_t a[2][4], b[NT][2];
+    };
+    const int nkb = w.cols / BK;
+    fetch(0);
+    put(0);
+    __syncthreads();
+    for (int kb = 0; kb < nkb; ++kb) {
+        const int b = kb & 1;
+        if (kb + 1 < nkb) fetch((kb + 1) * BK);
+        uint32_t a[2][4], bf[NT][2];
 #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) ldsm4(a[mi], &sW[(wr * 32 + mi * 16 + (lane & 15)) * LDB + (lane >> 4) * 16]);
+        for (int mi = 0; mi < 2; ++mi) ldsm4(a[mi], &sW[b][(wr * 32 + mi * 16 + (lane & 15)) * LDB + (lane >> 4) * 16]);
 #pragma unroll
         for (int ni = 0; ni < NT; ++ni)
-            ldsm2(b[ni], &sX[(wt * 32 + ni * 8 + (lane & 7)) * LDB + ((lane >> 3) & 1) * 16]);
+            ldsm2(bf[ni], &sX[b][(wt * 32 + ni * 8 + (lane & 7)) * LDB + ((lane >> 3) & 1) * 16]);
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
             for (int ni = 0; ni < NT; ++ni) {
                 int c[4] = {kMagicBits8, kMagicBits8, kMagicBits8, kMagicBits8};
-                mma_i8<U8>(c, a[mi], b[ni]);
+                mma_i8<U8>(c, a[mi], bf[ni]);
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    const float ws = sWS[wr * 32 + mi * 16 + (lane >> 2) + (e >> 1) * 8];
-                    const float xsc = sXS[wt * 32 + ni * 8 + (lane & 3) * 2 + (e & 1)];
+                    const float ws = sWS[b][wr * 32 + mi * 16 + (lane >> 2) + (e >> 1) * 8];
+                    const float xsc = sXS[b][wt * 32 + ni * 8 + (lane & 3) * 2 + (e & 1)];
                     acc[mi][ni][e] = fmaf((__int_as_float(c[e]) - kMagic8) * ws, xsc, acc[mi][ni][e]);
                 }
             }
+        if (kb + 1 < nkb) put(b ^ 1);
         __syncthreads();
     }
     if constexpr (EP == Epi::SqReluU8) {
