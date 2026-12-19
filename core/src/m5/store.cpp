@@ -154,6 +154,29 @@ void Store::set_resident(int n) {
     live_res_ = n;
 }
 
+void Store::hold(int from, int to) {
+    for (int s = from; s < to; ++s)
+        if (vlru_.owner[s] >= 0) held_.push_back({s, vlru_.owner[s]});
+}
+
+void Store::reinstate() {
+    std::vector<std::pair<int, int>> later;
+    for (auto [s, key] : held_) {
+        if (s >= live_res_) {
+            later.push_back({s, key});
+            continue;
+        }
+        if (vlru_.owner[s] >= 0 || vram_of_[key] >= 0 || vbusy_[s] != 0) continue;  // taken meanwhile
+        vlru_.touch(s);
+        vlru_.owner[s] = key;
+        vram_of_[key] = s;
+        vlru_.stamp[s] = step_;
+        vready_[s].store(false, std::memory_order_relaxed);
+        upload_when_read(ram_slot(key), res_ptr(s), &vready_[s], s);
+    }
+    held_ = std::move(later);
+}
+
 void Store::begin_step() {
     ++step_;
     bank_next_ = 0;
