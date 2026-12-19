@@ -1,7 +1,8 @@
 //! Basalt's console page on this server: its files from Q4_BASALT_WEB (Basalt's serve/web), and the calls its console
 //! view makes: the state and log streams, the model controls (Q4_DASH_CONTROL load|unload NAME for the models in
-//! Q4_DASH_MODELS, refused while a request runs or waits), and the routes it reads that this engine has nothing behind
-//! (request transcripts: none are kept; pricing and sleep: refused with the reason).
+//! Q4_DASH_MODELS, refused while a request runs or waits or another server holds the GPU), and the routes it reads that
+//! this engine has nothing behind (request transcripts: none are kept; pricing and sleep: refused with the reason).
+//! Lines appended to Q4_DASH_TESTLOG (test runs' results) join the log as `test` lines and stay across engines.
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -33,6 +34,7 @@ pub struct Live {
     logs: Mutex<Logs>,
     followers: AtomicUsize,
     wake: Notify,
+    testlog: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -41,6 +43,7 @@ struct Logs {
     next: u64,
     instance: String,
     seen: (u64, Vec<String>), // the newest engine line's time (ms) and the texts at that time already taken
+    test_at: Option<u64>,     // how far the test log has been read
 }
 
 impl Logs {
@@ -64,7 +67,7 @@ impl Logs {
     fn take(&mut self, st: &Value, instance: String) {
         if instance != self.instance {
             (self.instance, self.seen) = (instance, (0, Vec::new()));
-            self.lines.clear();
+            self.lines.retain(|l| l["src"] != "eng");
         }
         let Some(lines) = st["lines"].as_array() else { return };
         for l in lines.iter().rev() {
@@ -78,6 +81,33 @@ impl Logs {
             self.seen.1.push(text.to_string());
             self.add(t, "eng", text);
         }
+    }
+
+    /// the test log's lines written since the last read (at the first, its last 16 KiB); a file written anew is read from
+    /// its start
+    fn tests(&mut self, path: &std::path::Path) {
+        let Ok(text) = std::fs::read(path) else { return };
+        let len = text.len() as u64;
+        let from = match self.test_at {
+            Some(at) if at <= len => at,
+            Some(_) => 0,
+            None => len.saturating_sub(16 << 10),
+        };
+        let mut chunk = &text[from as usize..];
+        if self.test_at.is_none() && from > 0 {
+            chunk = chunk
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(&[][..], |i| &chunk[i + 1..]);
+        }
+        let done = chunk.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        for l in String::from_utf8_lossy(&chunk[..done])
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+        {
+            self.add(now_ms(), "test", l);
+        }
+        self.test_at = Some(len - (chunk.len() - done) as u64);
     }
 
     fn since(&self, after: Option<u64>, limit: usize) -> (Vec<Value>, u64) {
@@ -121,6 +151,10 @@ impl Live {
             logs: Mutex::new(Logs::default()),
             followers: AtomicUsize::new(0),
             wake: Notify::new(),
+            testlog: std::env::var("Q4_DASH_TESTLOG")
+                .ok()
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from),
         }
     }
 }
@@ -146,11 +180,17 @@ pub async fn sample(app: Arc<App>) {
             }
             s.frame(st.as_ref(), gpu.as_ref(), &ctl)
         };
-        if let Some(st) = &st {
-            let instance = frame["started"]
-                .as_u64()
-                .map_or_else(String::new, |t| format!("{}-{t}", st["model"]));
-            app.live.logs.lock().unwrap().take(st, instance);
+        {
+            let mut logs = app.live.logs.lock().unwrap();
+            if let Some(st) = &st {
+                let instance = frame["started"]
+                    .as_u64()
+                    .map_or_else(String::new, |t| format!("{}-{t}", st["model"]));
+                logs.take(st, instance);
+            }
+            if let Some(p) = &app.live.testlog {
+                logs.tests(p);
+            }
         }
         app.live.frame.send_replace(Arc::new(frame.to_string()));
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -320,6 +360,18 @@ pub async fn control(app: Arc<App>, load: bool, body: Value) -> Response {
     }
     let st = app.status().await;
     let served = st.as_ref().and_then(|s| s["model"].as_str()).map(String::from);
+    if served
+        .as_ref()
+        .is_some_and(|m| !app.live.ctl.lock().unwrap().names.contains(m))
+    {
+        return fail(
+            StatusCode::CONFLICT,
+            &format!(
+                "{} holds the GPU (a test run): it stops by itself",
+                served.unwrap_or_default()
+            ),
+        );
+    }
     if let Some(s) = &st {
         let c = &s["concurrency"];
         if c["busy"].as_u64().unwrap_or(0) > 0 || c["queued"].as_u64().unwrap_or(0) > 0 {
@@ -419,6 +471,24 @@ pub async fn monitor_clear() -> Json<Value> {
 mod tests {
     use super::Logs;
     use serde_json::json;
+
+    #[test]
+    fn test_lines_are_read_once_whole_and_stay_across_engines() {
+        let p = std::env::temp_dir().join(format!("q4dash-testlog-{}", std::process::id()));
+        std::fs::write(&p, "run a: 61 tok/s\nrun b: 6").unwrap();
+        let mut l = Logs::default();
+        l.tests(&p);
+        assert_eq!(l.lines.len(), 1);
+        std::fs::write(&p, "run a: 61 tok/s\nrun b: 63 tok/s\n").unwrap();
+        l.tests(&p);
+        assert_eq!(l.lines.len(), 2);
+        assert_eq!(l.lines[1]["msg"], "run b: 63 tok/s");
+        assert_eq!(l.lines[1]["src"], "test");
+        l.take(&json!({"lines": [{"at_ms": 1, "text": "x"}]}), "m-1".into());
+        l.take(&json!({"lines": []}), "m-2".into());
+        assert_eq!(l.lines.len(), 2);
+        std::fs::remove_file(&p).unwrap();
+    }
 
     #[test]
     fn engine_lines_are_taken_once_and_a_restart_starts_over() {
