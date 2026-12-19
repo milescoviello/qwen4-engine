@@ -779,6 +779,62 @@ static void test_store(const Checkpoint& c) {
     cudaFree(pool);
 }
 
+// the GDP recurrence over a few tokens (state in, outputs and state out) against the same math in double
+static void test_gdp() {
+    const int T = 7;
+    std::vector<float> conv(size_t(T) * GCONV), proj(size_t(T) * GPROJ), a_log(GH), dtb(GH), S(size_t(GH) * GK * GV);
+    for (size_t i = 0; i < conv.size(); ++i) conv[i] = float(std::sin(0.37 * i + 0.1));
+    for (size_t i = 0; i < proj.size(); ++i) proj[i] = float(std::sin(0.23 * i + 0.7));
+    for (int h = 0; h < GH; ++h) a_log[h] = float(-1.0 + 0.1 * h), dtb[h] = float(0.05 * h - 0.5);
+    for (size_t i = 0; i < S.size(); ++i) S[i] = float(0.01 * std::sin(0.11 * i));
+    std::vector<double> Sr(S.begin(), S.end()), oref(size_t(T) * GO);
+    auto sig = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+    for (int h = 0; h < GH; ++h) {
+        double* Sh = Sr.data() + size_t(h) * GK * GV;
+        for (int t = 0; t < T; ++t) {
+            const float* c = conv.data() + size_t(t) * GCONV;
+            const float* p = proj.data() + size_t(t) * GPROJ + GCONV + GO;
+            auto unit = [&](const float* x, double scale) {
+                double ss = 0;
+                for (int i = 0; i < GK; ++i) ss += double(x[i]) * x[i];
+                std::vector<double> u(GK);
+                for (int i = 0; i < GK; ++i) u[i] = x[i] / std::sqrt(ss + IEPS) * scale;
+                return u;
+            };
+            const std::vector<double> q = unit(c + h * GK, 1.0 / std::sqrt(double(GK)));
+            const double d = p[GH * NHH + h] + dtb[h], sp = d > 20 ? d : std::log1p(std::exp(d));
+            const double g = std::exp(-std::exp(double(a_log[h])) * sp);
+            for (int i = 0; i < GK * GV; ++i) Sh[i] *= g;
+            for (int u = 0; u < NHH; ++u) {
+                const std::vector<double> k = unit(c + GQ + (h * NHH + u) * GK, 1.0);
+                const float* v = c + GQ + GKD + (h * NHH + u) * GV;
+                const double beta = sig(p[h * NHH + u]);
+                for (int jj = 0; jj < GV; ++jj) {
+                    double pred = 0;
+                    for (int r = 0; r < GK; ++r) pred += Sh[r * GV + jj] * k[r];
+                    const double diff = beta * (v[jj] - pred);
+                    for (int r = 0; r < GK; ++r) Sh[r * GV + jj] += k[r] * diff;
+                }
+            }
+            for (int jj = 0; jj < GV; ++jj) {
+                double a = 0;
+                for (int r = 0; r < GK; ++r) a += Sh[r * GV + jj] * q[r];
+                oref[size_t(t) * GO + h * GV + jj] = a;
+            }
+        }
+    }
+    if (perturb) conv[5] += 1.f;
+    float *dc = dev(conv), *dp = dev(proj), *da = dev(a_log), *dd = dev(dtb), *dS = dev(S), *dout;
+    cudaMalloc(&dout, size_t(T) * GO * 4);
+    gdp_step(dc, dp, da, dd, dS, dout, T, nullptr, nullptr);
+    std::vector<float> o(size_t(T) * GO), S1(S.size());
+    cudaMemcpy(o.data(), dout, o.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(S1.data(), dS, S1.size() * 4, cudaMemcpyDeviceToHost);
+    report("gdp recurrence outputs", rel(oref, o), 1e-4);
+    report("gdp recurrence state", rel(Sr, S1), 1e-4);
+    cudaFree(dc), cudaFree(dp), cudaFree(da), cudaFree(dd), cudaFree(dS), cudaFree(dout);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: m5test CHECKPOINT_DIR\n");
@@ -791,6 +847,7 @@ int main(int argc, char** argv) {
         test_mv(c, "layers.5.shared_experts.w2", E, SH, 2);
         test_mv(c, "layers.1.ffn.ffn.w2", E, FD, 1);
         test_attn();
+        test_gdp();
         test_batches();
         test_expert(c, 5, 0);
         test_expert(c, 41, 311);
