@@ -10,6 +10,7 @@ namespace m5 {
 
 /// what a live document says (the engine fills it when one is due)
 struct LiveState {
+    std::string service = "m5";  // the engine, as the console names it
     std::string model;
     int max_ctx = 0, pos = 0, reading = 0;  // reading: prompt tokens of the current call not read yet
     bool busy = false;

@@ -8,6 +8,7 @@
 #include "int8mm.cuh"
 #include "mmg.cuh"
 #include "mmh.cuh"
+#include "mmq.cuh"
 
 namespace q4 {
 namespace {
@@ -24,7 +25,50 @@ __global__ void k_prep_h(const float* __restrict__ x, int T, int nwin, int K, ui
     frag[i] = make_uint2(hgemm::h2(v.x, v.y), hgemm::h2(v.z, v.w));
 }
 
+// a warp per (token, 32-block): the int8 codes (round to nearest of value / d, d = amax / 127) into the lanes' bytes
+// of its window's fragment, d and d * sum of the codes into the scales
+template <bool SWIGLU>
+__global__ void __launch_bounds__(256) k_prep_q8(const float* __restrict__ x, int T, int K, int ntok,
+                                                 uint8_t* __restrict__ frag, float2* __restrict__ sc) {
+    const int nkb = K / 32, w = blockIdx.x * 8 + (threadIdx.x >> 5), k = threadIdx.x & 31;
+    if (w >= ntok * nkb) return;
+    const int t = w / nkb, kb = w % nkb;
+    float v = 0.0f;
+    if (t < T) {
+        if (SWIGLU) {
+            const float g = x[(int64_t)t * 2 * K + kb * 32 + k], u = x[(int64_t)t * 2 * K + K + kb * 32 + k];
+            v = g / (1.0f + expf(-g)) * u;
+        } else {
+            v = x[(int64_t)t * K + kb * 32 + k];
+        }
+    }
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = amax / 127.0f;
+    const int q = amax > 0.0f ? (int)rintf(v / d) : 0;
+    int sq = q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    const int win = t >> 4, plane = (t >> 3) & 1, lane = 4 * (t & 7) + ((k & 15) >> 2);
+    frag[((((int64_t)win * nkb + kb) * 2 + plane) * 32 + lane) * 8 + 4 * (k >> 4) + (k & 3)] = (uint8_t)(int8_t)q;
+    if (k == 0) sc[((int64_t)win * nkb + kb) * 16 + (t & 15)] = make_float2(d, d * (float)sq);
+}
+
 }  // namespace
+
+void prep_q8(const float* x, int T, int K, bool swiglu, uint2* frag, float2* sc, cudaStream_t st) {
+    if (K % 32 != 0) throw std::runtime_error("prep_q8: K a multiple of 32");
+    const int ntok = (T + 15) / 16 * 16;
+    const int64_t n = (int64_t)ntok * (K / 32);
+    uint8_t* f = reinterpret_cast<uint8_t*>(frag);
+    if (swiglu)
+        k_prep_q8<true><<<(unsigned)((n + 7) / 8), 256, 0, st>>>(x, T, K, ntok, f, sc);
+    else
+        k_prep_q8<false><<<(unsigned)((n + 7) / 8), 256, 0, st>>>(x, T, K, ntok, f, sc);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("prep_q8: ") + cudaGetErrorString(e));
+}
 
 namespace hgemm {
 namespace {

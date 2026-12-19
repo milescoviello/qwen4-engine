@@ -20,6 +20,9 @@ struct DrafterTarget {
     uint64_t embd_row_bytes = 0;
     const GgufFile* gguf = nullptr;
     std::string vocab_file;  // int32 token ids: the head rows the drafter scores
+    // or the target's whole output head as tiled Q8_0 on the device (head_rows rows, every token a candidate)
+    const uint8_t* head_q8 = nullptr;
+    int head_rows = 0;
 };
 
 /// How a draft's tokens are chosen: seed 0 the selector's best (greedy), else a draw from its scores' softmax at this
@@ -29,14 +32,17 @@ struct DraftSampling {
     int top_k = 16;
     uint32_t seed = 0;
 };
-/// A draft's distributions, for speculative sampling: q of each draft and each draft row's 16 candidates with their q.
-struct DraftQ {
-    float of[7];
-    int32_t tok[7][16];
-    float q[7][16];
-    int32_t best[7];  // the greedy walk's drafts and their probs: what does not depend on the draws
-    float best_p[7];
+/// A draft's distributions, for speculative sampling: q of each of its ND drafts and each draft row's 16 candidates
+/// with their q.
+template <int ND>
+struct DraftQT {
+    float of[ND];
+    int32_t tok[ND][16];
+    float q[ND][16];
+    int32_t best[ND];  // the greedy walk's drafts and their probs: what does not depend on the draws
+    float best_p[ND];
 };
+using DraftQ = DraftQT<7>;
 
 class Drafter {
 public:

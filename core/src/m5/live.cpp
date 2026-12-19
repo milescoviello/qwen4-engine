@@ -76,8 +76,9 @@ std::string live_json(const LiveState& s, const std::string& program, int pid) {
         t[3] += x == 1 || x == 2;
     }
     const std::string busy = s.busy ? "true" : "false";
-    std::string o = "{\"service\":\"m5\",\"program\":" + quoted(program) + ",\"pid\":" + std::to_string(pid) +
-                    ",\"model\":" + quoted(program + " " + s.model) + ",\"max_context\":" + std::to_string(s.max_ctx);
+    std::string o = "{\"service\":" + quoted(s.service) + ",\"program\":" + quoted(program) +
+                    ",\"pid\":" + std::to_string(pid) + ",\"model\":" + quoted(program + " " + s.model) +
+                    ",\"max_context\":" + std::to_string(s.max_ctx);
     char up[32];
     std::snprintf(up, sizeof up, "%.1f", s.uptime_s);
     o += ",\"uptime_s\":" + std::string(up) + ",\"generated\":" + std::to_string(s.generated) +

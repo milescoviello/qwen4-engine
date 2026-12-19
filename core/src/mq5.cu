@@ -6,6 +6,7 @@
 
 #include "mma.cuh"
 #include "mmh.cuh"
+#include "mmq.cuh"
 #include "mq5.cuh"
 
 namespace q4 {
@@ -208,7 +209,39 @@ struct HQ5 {
     }
 };
 
+// Q5_K for the int8 chunk matmul (mmq.cuh): codes 0..31 as int8, d * sc and dmin * m per row
+struct Q5I {
+    template <int NT>
+    using Slab = Q5Slab<NT>;
+    static constexpr bool kMin = true;
+    template <int NT>
+    __device__ __forceinline__ static void load(Slab<NT>& s, const uint8_t* W, int64_t tile0, int nsb, int sb,
+                                                int lane) {
+        load_q5<NT>(s, W, tile0, nsb, sb, lane);
+    }
+    template <int NT>
+    __device__ __forceinline__ static int2 codes8(const Slab<NT>& s, int j, int ib) {
+        const uint32_t w = pick(ib < 4 ? s.q[j][0] : s.q[j][1], ib);
+        const uint32_t hb = ((ib < 4 ? s.hb[j].x : s.hb[j].y) >> (8 * (ib & 3))) & 0xFFu;
+        return make_int2((int)((w & 0x0F0F0F0Fu) | spread4(hb & 0xFu)),
+                         (int)(((w >> 4) & 0x0F0F0F0Fu) | spread4(hb >> 4)));
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 scale(const Slab<NT>& s, int j, int ib) {
+        return HQ5::scale<NT>(s, j, ib);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 min(const Slab<NT>& s, int j, int ib) {
+        return HQ5::min<NT>(s, j, ib);
+    }
+};
+
 }  // namespace
+
+void mmq_q5k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, const float2* sc, int nwin, float* y,
+             cudaStream_t st) {
+    i8q::launch<Q5I, 8>(W, n_out, K, frag, sc, nwin, y, st, "mmq q5k");
+}
 
 void mmh_q5k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, int nwin, float* sums, float* y,
              cudaStream_t st) {

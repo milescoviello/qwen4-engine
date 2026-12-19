@@ -23,6 +23,8 @@ These come from the owner and override any other rule or measurement here. A cha
   floor (the output head), else only with no hard-benchmark loss; the rest stay at their shipped precision or a lossless
   form of it (the 12.5-bit format); the routed experts stay as shipped (MXFP4). MTP drafting, which keeps the model's
   own distribution, is not held behind the hard benchmark: the fastest measured number of drafts serves.
+- Every model serves its full 1M-token window (Qwen4, Mistral 5 Nano, Muse Glimmer): past what VRAM holds, the
+  cache lives in pinned RAM; the window is never shrunk to fit.
 - Real use is long interactive Claude Code sessions (many turns, tool calls, a growing context, compaction): real-use
   checks replay or drive those, not one-shot prompts.
 - Qwen4 (paused): 600 tok/s in one session with a 1M window, at full quality and deep context; 1000 tok/s in all
@@ -91,6 +93,12 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   tokens (`mtp.cu`): `M5_DRAFT=N`
   makes N drafts a decoding round, verified in one pass and each kept with the model's own probability (off by
   default); `m5draft` holds drafted greedy decoding to plain greedy decoding.
+- `core/src/mg/`: Muse Glimmer 1.5 30B (dense, #382) from its GGUF (Q5_K / Q6_K blocks resident as shipped, the Q8_0
+  head; the embedding in pinned host memory): `mgrun` runs it (`--logits`, `--gen`, `--bench`, `--act8` int8 prompt
+  matmuls, `--drafter` its DFlash2 pack from `train/df2_pack.py`), `mgtest` holds its kernels to CPU math, `mgref` is
+  its exact CPU reference; `capi.cpp` its `q4.h` as `core/build/mg/libq4.so` (one session; checkpoints keep the
+  windowed blocks' newest 2,048 cells). Its 1M window: the global blocks keep the newest positions that fit in VRAM
+  (`Q4_VRAM_FREE_MIB` left free) and every position in pinned RAM, read from there when older than the VRAM ring. The DFlash2 drafter's kernels serve both models' geometries (`df2core.cuh`).
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
   `core/build/q4rows`); `train/check.py` holds it to the engine's drafter. Its prompts come from `crates/prompts`:
   `q4prompts` (tasks and files), `q4agentprompts` (agent sessions shaped like a captured request) and

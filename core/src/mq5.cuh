@@ -20,4 +20,8 @@ void mmv_q5k(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cu
 void mmh_q5k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, int nwin, float* sums, float* y,
              cudaStream_t st);
 
+/// The int8 chunk matmul (activations from prep_q8, see mmq.cuh): nwin windows, the weights read about once a call.
+void mmq_q5k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, const float2* sc, int nwin, float* y,
+             cudaStream_t st);
+
 }  // namespace q4

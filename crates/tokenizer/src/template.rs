@@ -1,6 +1,9 @@
 //! The chat templates (Qwen4's, the GGUF's tokenizer.chat_template; Mistral 5's, as mistral-common's tokenizer v15
 //! lays a request out), rendered to tokens: the structure as control tokens, each run of text between two of them
-//! tokenized whole, message text never read as control tokens.
+//! tokenized whole, message text never read as control tokens. Muse Glimmer's (the GGUF's tokenizer.chat_template) is
+//! in `muse`.
+
+mod muse;
 
 use serde_json::Value;
 
@@ -47,7 +50,8 @@ pub struct Message {
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
-    /// an assistant reply as the model generated it, its end token last: the Mistral 5 template renders it as is
+    /// an assistant reply as the model generated it, its end token last: the Mistral 5 and Muse templates render it
+    /// as is
     pub raw: Option<Vec<u32>>,
 }
 
@@ -126,18 +130,41 @@ fn write_json(v: &Value, s: &mut String) {
     }
 }
 
+/// Today's date (UTC) as YYYY-MM-DD.
+fn today() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let z = (secs / 86400) as i64 + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 enum Piece {
     Special(&'static str),
     Text(String),
     Ids(Vec<u32>),
 }
 
-struct Out<'a> {
+pub(crate) struct Out<'a> {
     tok: &'a Tokenizer,
     pieces: Vec<Piece>,
 }
 
 impl Out<'_> {
+    pub(crate) fn new(tok: &Tokenizer) -> Out<'_> {
+        Out {
+            tok,
+            pieces: Vec::new(),
+        }
+    }
     fn sp(&mut self, t: &'static str) {
         self.pieces.push(Piece::Special(t));
     }
@@ -307,6 +334,12 @@ pub fn render(
             return Err(Error("the loop guard is not implemented for Mistral 5".into()));
         }
         return render_mistral5(tok, messages, tools, effort);
+    }
+    if tok.family == Family::Muse {
+        if trim_loops {
+            return Err(Error("the loop guard is not implemented for Muse Glimmer".into()));
+        }
+        return muse::render(tok, messages, tools, effort, generate, today());
     }
     let mut o = Out {
         tok,
