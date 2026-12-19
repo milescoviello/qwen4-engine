@@ -655,6 +655,7 @@ void Engine::span_fit(int rows) {
         while (res >= NE && pool_bytes(store_->resident_slots()) - pool_bytes(res) < more) --res;
         for (;;) {
             if (res < NE) throw std::runtime_error("no VRAM for a span of " + std::to_string(rows) + " tokens");
+            store_->hold(res, store_->resident_slots());  // the experts it takes, put back when it ends
             store_->set_resident(res);
             pool_mem_->resize(pool_bytes(res));
             if (map(rows)) break;
@@ -664,6 +665,7 @@ void Engine::span_fit(int rows) {
         map(rows);
         if (span_res_ > res && pool_mem_->resize(pool_bytes(span_res_))) store_->set_resident(span_res_);
         span_res_ = -1;
+        store_->reinstate();
     }
     span_rows_ = rows;
 }

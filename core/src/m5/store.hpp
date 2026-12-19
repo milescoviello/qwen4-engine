@@ -87,6 +87,12 @@ public:
     /// the bank's slots lent to the resident set (decoding: more experts in VRAM) or taken back for a prompt span
     /// (their experts leave VRAM, copied down to RAM unless it holds them). Between steps, after wait()
     void lend(bool on);
+    /// the experts in resident slots [from, to), remembered before those slots are given up (set_resident), so that
+    /// reinstate() puts the same experts back
+    void hold(int from, int to);
+    /// the remembered experts back into their slots, those slots that are in use again (uploaded from RAM, read first
+    /// if RAM gave them up); the rest stay remembered until their slots are. Between steps
+    void reinstate();
     bool lent() const { return lent_; }
     /// resident slots below n are stable (no prompt takes them back): RAM drops their experts' copies first, keeping
     /// room for experts that are not in VRAM (all the pool's slots until set)
@@ -147,6 +153,7 @@ private:
     int stable_ = 1 << 30;                                     // resident slots below it are stable (set_stable)
     int scan_ = 0;                                             // where the last search for a copy to drop stopped
     bool dry_ = false;                                         // that search found none (until a promotion)
+    std::vector<std::pair<int, int>> held_;                    // (slot, expert) given up for a prompt (hold)
     std::vector<uint8_t*> chunks_;                             // a GiB of RAM slots each, nullptr when given back
     std::atomic<int> live_{0};                                 // RAM slots in pinned chunks
     std::vector<int> vram_of_, ram_of_;
