@@ -1,12 +1,16 @@
 // m5bench - the Mistral 5 kernels' speed on this card: decode matvecs (GB/s, % of 862) and prompt matmuls (TFLOPS),
 // on checkpoint-sized random weights (four copies of each matrix, taken in turn, so that L2 holds none of them).
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <tuple>
 #include <vector>
 
 #include "m5/c12.cuh"
+#include "m5/cpuexp.hpp"
 #include "m5/gemm.cuh"
 #include "m5/geo.hpp"
 #include "m5/kern.cuh"
@@ -69,9 +73,50 @@ static void bench_experts() {
     cudaFree(pool), cudaFree(dp), cudaFree(lat), cudaFree(h), cudaFree(yy);
 }
 
+// routed experts on the CPU as a decoding step runs them: J jobs of n tokens each, experts from a pool too big for the
+// last-level cache, the engine's thread count; time a run and GB/s of the experts read
+static void bench_cpu_experts(int threads) {
+    const int POOL = 96;
+    std::vector<uint8_t> pool(size_t(POOL) * SLOT);
+    for (size_t i = 0; i < pool.size(); ++i) pool[i] = uint8_t(i * 2654435761u >> 13);
+    for (int e = 0; e < POOL; ++e) {  // scales in a sane range
+        uint8_t* b = pool.data() + size_t(e) * SLOT;
+        std::memset(b + W1B, 120, S1B);
+        std::memset(b + W1B + S1B + W2B, 120, S2B);
+    }
+    std::vector<float> lat(4 * LAT), y(16 * 4 * LAT);
+    for (size_t i = 0; i < lat.size(); ++i) lat[i] = float(std::sin(0.1 * i));
+    CpuExperts cpu(threads);
+    for (auto [j_, n_] : {std::pair{1, 1}, {2, 1}, {3, 1}, {4, 1}, {3, 2}}) {
+        const int J = j_, n = n_;
+        int next = 0;
+        auto jobs = [&] {
+            std::vector<CpuJob> v;
+            for (int j = 0; j < J; ++j) {
+                const uint8_t* r = pool.data() + size_t(next++ % POOL) * SLOT;
+                CpuJob c{{r, r + W1B, r + W1B + S1B, r + W1B + S1B + W2B}, n, {}, {}};
+                for (int t = 0; t < n; ++t) c.lat[t] = lat.data() + t * LAT, c.y[t] = y.data() + (j * 4 + t) * LAT;
+                v.push_back(c);
+            }
+            return v;
+        };
+        for (int w = 0; w < 20; ++w) cpu.run(jobs());
+        const int reps = 400;
+        double t0 = now();
+        for (int r = 0; r < reps; ++r) cpu.run(jobs());
+        double sec = (now() - t0) / reps;
+        std::printf("cpu experts, %d jobs of %d token%s, %d threads: %7.1f us  %6.1f GB/s\n", J, n, n > 1 ? "s" : "",
+                    threads, sec * 1e6, J * double(SLOT) / sec / 1e9);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "experts") {
         bench_experts();
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "cpu") {
+        bench_cpu_experts(argc > 2 ? std::atoi(argv[2]) : 12);
         return 0;
     }
     const int R = GPROJ, C = E, T = 2048, COPIES = 4;
