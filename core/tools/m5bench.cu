@@ -50,7 +50,7 @@ int main() {
                                     {Fmt::FP8, "fp8", 1.03125},
                                     {Fmt::Q8, "int8", 1.125}}) {
         const Fmt mf = fmt;
-        for (int t : {1, 4}) {
+        for (int t : {1, 2, 3, 4}) {
             int it = 0;
             double sec = timed(
                 [&] {
