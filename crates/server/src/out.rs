@@ -291,9 +291,36 @@ impl Parser {
     }
 
     // "<atem:function_calls>\n<atem:invoke name=\"NAME\">\n<atem:parameter name=\"P\">VALUE</atem:parameter>\n...
-    // </atem:invoke>\n</atem:function_calls>" (names as HTML attributes). The tool is the invoke tag's last name="..."
-    // or, when the model garbled that tag (seen: `name name="Bash"`, `name actions="Agent"`), the message's recipient.
+    // </atem:invoke>\n</atem:function_calls>" (names as HTML attributes), or a JSON object for the message's recipient.
+    // The tool is the invoke tag's last name="..." or, when the model garbled that tag (seen: `name name="Bash"`,
+    // `name actions="Agent"`), the recipient; either way the request's declared tool it means (declared).
     fn parse_atem(&self, t: &str) -> Option<(String, Value)> {
+        let Some((raw, mut params)) = self.atem_raw(t) else {
+            return self.json_call(t);
+        };
+        let name = match self.declared(&raw) {
+            Some(n) => n,
+            // a generic recipient whose parameters name the tool (seen: `functions.call` with name="Bash")
+            None => match params
+                .iter()
+                .position(|(k, v)| k == "name" && self.declared(v).is_some())
+            {
+                Some(i) => self.declared(&params.remove(i).1)?,
+                None => raw,
+            },
+        };
+        let input = params
+            .into_iter()
+            .map(|(k, v)| {
+                let typed = self.typed(&name, &k, &v);
+                (k, typed)
+            })
+            .collect::<Map<_, _>>();
+        Some((name, Value::Object(input)))
+    }
+
+    // the invoke tag's tool name (or the recipient) and its parameters as written, once the invoke is whole
+    fn atem_raw(&self, t: &str) -> Option<(String, Vec<(String, String)>)> {
         let unattr = |s: &str| {
             s.replace("&quot;", "\"")
                 .replace("&#39;", "'")
@@ -316,7 +343,7 @@ impl Parser {
         if name.is_empty() {
             return None;
         }
-        let mut input = Map::new();
+        let mut params = Vec::new();
         let mut rest = &t[b..];
         while let Some(p) = rest.find(PARAM) {
             let k0 = p + PARAM.len();
@@ -325,12 +352,43 @@ impl Parser {
             let body = &rest[k1..];
             let body = &body[body.find('>')? + 1..];
             let end = body.find(PEND)?;
-            input.insert(key.clone(), self.typed(&name, &key, &body[..end]));
+            params.push((key, body[..end].to_string()));
             rest = &body[end + PEND.len()..];
         }
-        t[b..]
-            .contains("</atem:invoke>")
-            .then_some((name, Value::Object(input)))
+        t[b..].contains("</atem:invoke>").then_some((name, params))
+    }
+
+    // a JSON object as the call's text (seen with recipients like `functions.Bash`): the recipient's declared tool, or a
+    // generic recipient's tool named in the object (its "name" taken out)
+    fn json_call(&self, t: &str) -> Option<(String, Value)> {
+        let Ok(Value::Object(mut input)) = serde_json::from_str::<Value>(t.trim()) else {
+            return None;
+        };
+        let name = match self.declared(&self.recipient) {
+            Some(n) => n,
+            None => match input.get("name").and_then(Value::as_str).and_then(|n| self.declared(n)) {
+                Some(n) => {
+                    input.remove("name");
+                    n
+                }
+                None if !self.recipient.is_empty() => self.recipient.clone(),
+                None => return None,
+            },
+        };
+        Some((name, Value::Object(input)))
+    }
+
+    // the request's declared tool a name means: itself, else one equal to it or to its last dotted part ignoring case
+    // (seen: `default.bash`, `builtin.bash`, `functions.Bash`); None when the request declares none of them
+    fn declared(&self, n: &str) -> Option<String> {
+        if self.schemas.contains_key(n) {
+            return Some(n.to_string());
+        }
+        let last = n.rsplit('.').next().unwrap_or(n);
+        self.schemas
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(n) || k.eq_ignore_ascii_case(last))
+            .cloned()
     }
 
     // "\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n...</function>\n"
@@ -476,6 +534,71 @@ mod tests {
             "{out:?}"
         );
         assert_eq!(p.tools, 2);
+    }
+
+    // tool names as Muse has written them in agent sessions, each meant for a declared tool (Claude Code refused them
+    // as written: "No such tool available")
+    #[test]
+    fn muse_calls_map_to_declared_tools() {
+        let schema = serde_json::json!({"Bash": {"properties": {"command": {"type": "string"}}}, "Read": {}});
+        let mut p = Parser::new(MUSE, true, schema.as_object().unwrap().clone(), 3);
+        let atem = |name: &str, params: &str| {
+            format!(
+                "<atem:function_calls>\n<atem:invoke name=\"{name}\">\n{params}</atem:invoke>\n</atem:function_calls>"
+            )
+        };
+        let cmd = |c: &str| format!("<atem:parameter name=\"command\">{c}</atem:parameter>\n");
+        let a = atem(
+            "functions.invoke",
+            &format!("<atem:parameter name=\"name\">Bash</atem:parameter>\n{}", cmd("ls")),
+        );
+        let b = atem("default.bash", &cmd("pwd"));
+        let out = run(
+            &mut p,
+            &[
+                (9, " to=functions.invoke"),
+                (21, ""),
+                (9, &a),
+                (22, ""),
+                (20, ""),
+                (9, "assistant to=default.bash"),
+                (21, ""),
+                (9, &b),
+                (22, ""),
+                (20, ""),
+                (9, "assistant to=functions.Bash"),
+                (21, ""),
+                (9, "{\"command\": \"id\"}"),
+                (22, ""),
+                (20, ""),
+                (9, "assistant to=functions.call"),
+                (21, ""),
+                (9, "{\"name\": \"Bash\", \"command\": \"ls /work\"}"),
+                (22, ""),
+                (20, ""),
+                (9, "assistant to=functions.Nope"),
+                (21, ""),
+                (9, &atem("functions.Nope", &cmd("x"))),
+                (4, ""),
+            ],
+        );
+        let tools: Vec<(String, Value)> = out
+            .iter()
+            .filter_map(|e| match e {
+                Ev::Tool(_, n, v) => Some((n.clone(), v.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools.len(), 5, "{out:?}");
+        assert_eq!(tools[0], ("Bash".to_string(), serde_json::json!({"command": "ls"})));
+        assert_eq!(tools[1], ("Bash".to_string(), serde_json::json!({"command": "pwd"})));
+        assert_eq!(tools[2], ("Bash".to_string(), serde_json::json!({"command": "id"})));
+        assert_eq!(
+            tools[3],
+            ("Bash".to_string(), serde_json::json!({"command": "ls /work"}))
+        );
+        // a name meaning no declared tool goes out as written
+        assert_eq!(tools[4].0, "functions.Nope");
     }
 
     #[test]
