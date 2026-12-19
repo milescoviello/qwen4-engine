@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <vector>
 
 namespace m5 {
 
@@ -27,6 +28,31 @@ struct GemmTile {
     const void* w;
     int tok0, end;
 };
+
+/// A grouped matmul's batch of tiles: its pairs from base on (at most max_rows of them), its tiles from tile0.
+struct GemmBatch {
+    int base, tile0, ntiles;
+};
+
+/// The pairs sorted by expert (expert e's from start[e] to start[e + 1], w[e] its weights, null when none is routed to
+/// it) cut into tiles of up to 64 pairs and the tiles into batches of at most max_rows pairs: an expert with more pairs
+/// than that spans batches. Returns the number of tiles written to tiles.
+inline int plan_batches(const int* start, int ne, const void* const* w, int max_rows, GemmTile* tiles,
+                        std::vector<GemmBatch>& batches) {
+    batches.clear();
+    int nt = 0;
+    for (int e = 0; e < ne; ++e) {
+        if (start[e + 1] == start[e]) continue;
+        for (int t0 = start[e]; t0 < start[e + 1]; t0 += 64) {
+            const int t1 = t0 + 64 < start[e + 1] ? t0 + 64 : start[e + 1];
+            if (batches.empty() || t1 - batches.back().base > max_rows) batches.push_back({t0, nt, 0});
+            GemmBatch& bt = batches.back();
+            tiles[nt++] = {w[e], t0 - bt.base, t1 - bt.base};
+            ++bt.ntiles;
+        }
+    }
+    return nt;
+}
 
 /// Activations as two BF16 planes, each [T][cols]: the rounding of each value, then the rest (split_bf16).
 /// Y[t][r] = sum_c W[r][c] X[t][c] for t < T (X split rows of xs, Y fp32 rows of ys)
