@@ -81,11 +81,13 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
     per_chunk_ = int(kChunk / rstride_);
     nram_ = int(ram_bytes / rstride_);
     chunks_.assign((nram_ + per_chunk_ - 1) / per_chunk_, nullptr);
-    vlru_.init(nres_);
+    vlru_.init(nres_ + nbank_);
     rlru_.init(nram_);
-    vready_ = std::make_unique<std::atomic<bool>[]>(nres_);
-    for (int i = 0; i < nres_; ++i) vready_[i] = false;
-    vbusy_.assign(nres_, 0);
+    vready_ = std::make_unique<std::atomic<bool>[]>(nres_ + nbank_);
+    for (int i = 0; i < nres_ + nbank_; ++i) vready_[i] = false;
+    vbusy_.assign(nres_ + nbank_, 0);
+    for (int s = nres_; s < nres_ + nbank_; ++s) vbusy_[s] = -1;  // the bank's, until lent
+    lend(true);
     live_res_ = nres_;
     rready_ = std::make_unique<std::atomic<bool>[]>(nram_);
     for (int i = 0; i < nram_; ++i) rready_[i] = false;
@@ -153,6 +155,25 @@ void Store::set_resident(int n) {
         vlru_.order.splice(vlru_.order.begin(), vlru_.order, vlru_.pos[s]);  // empty slots are picked first
     }
     live_res_ = n;
+}
+
+void Store::lend(bool on) {
+    if (on == lent_) return;
+    for (int s = nres_; s < nres_ + nbank_; ++s) {
+        if (on) {
+            vlru_.owner[s] = -1;
+            vlru_.stamp[s] = 0;
+            vbusy_[s] = 0;
+            vlru_.order.splice(vlru_.order.begin(), vlru_.order, vlru_.pos[s]);  // empty slots are picked first
+            continue;
+        }
+        if (vbusy_[s] > 0) throw std::runtime_error("expert store: a lent slot taken back while an upload waits");
+        if (vlru_.owner[s] >= 0) demote(vlru_.owner[s], s);
+        vlru_.owner[s] = -1;
+        vready_[s].store(false, std::memory_order_relaxed);
+        vbusy_[s] = -1;
+    }
+    lent_ = on;
 }
 
 void Store::begin_step() {
@@ -290,6 +311,7 @@ bool Store::promote(int key) {
 }
 
 const uint8_t* Store::bank(int key) {
+    if (lent_) throw std::runtime_error("expert store: the bank is lent to the resident set (lend(false) first)");
     if (bank_next_ >= nbank_) throw std::runtime_error("expert store: more experts in a step than bank slots");
     uint8_t* dst = vram_ + uint64_t(bank_next_++) * slot_;
     if (ram_of_[key] >= 0) ++stats_.bank_ram;

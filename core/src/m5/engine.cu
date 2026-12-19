@@ -506,9 +506,11 @@ void Engine::alloc_state() {
                                      LOAD_THREADS, uses_.data());
     store_->set_heat(o_.heat_half_life, o_.heat_margin);
     preload();
-    std::fprintf(stderr,
-                 "m5: %d experts resident in VRAM, %d in pinned RAM, the attention caches mapped for %d positions\n",
-                 store_->resident_slots(), store_->ram_slots(), kv_cap_);
+    std::fprintf(
+        stderr,
+        "m5: %d experts resident in VRAM (%d in the bank's slots while decoding), %d in pinned RAM, the attention "
+        "caches mapped for %d positions\n",
+        store_->vram_slots(), store_->vram_slots() - store_->resident_slots(), store_->ram_slots(), kv_cap_);
     reset();
 }
 
@@ -563,7 +565,7 @@ void Engine::preload() {
         !f.read(reinterpret_cast<char*>(h.data()), std::min<uint64_t>(bytes, h.size() * 4)))
         throw std::runtime_error(o_.hits + ": not this model's hit counts");
     uses_ = h;
-    const int n = int(uses_.size() / NE), nv = store_->resident_slots() / n, nr = (store_->ram_slots() - NE) / n;
+    const int n = int(uses_.size() / NE), nv = store_->vram_slots() / n, nr = (store_->ram_slots() - NE) / n;
     for (int m = 0; m < n; ++m) {
         std::vector<int> e(NE);
         for (int i = 0; i < NE; ++i) e[i] = i;

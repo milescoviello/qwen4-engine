@@ -552,6 +552,11 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
         if (!verifying_) live_gen_ += n, live_since_ += n;  // a verification's tokens count once accepted
     } else {
         live_since_ = 0;
+        if (n > o_.chunk && store_->lent()) {  // a span streams experts through the bank: its slots come back
+            store_->wait(st_);
+            ck_cuda(cudaStreamSynchronize(st_), "bank");
+            store_->lend(false);
+        }
         for (int i = 0; i < n; i += o_.span) {
             int T = n - i < o_.span ? n - i : o_.span;
             live_left_ = n - i;
@@ -559,6 +564,11 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
             pos_ += T;
         }
         live_read_ += n;
+        if (!store_->lent()) {  // decoding next: the bank's slots serve as resident slots again
+            store_->wait(st_);
+            ck_cuda(cudaStreamSynchronize(st_), "bank");
+            store_->lend(true);
+        }
     }
     live_tick();
     int next = 0;
