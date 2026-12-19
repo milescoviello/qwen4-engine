@@ -4,6 +4,8 @@
 
 #include <cstdint>
 
+#include "geo.hpp"
+
 namespace m5 {
 
 enum class Fmt : uint8_t { BF16, FP8, Q8, C12, Q4 };
@@ -71,8 +73,12 @@ void index_scores(const float* qi, const float* wi, AttnCache c, const int* posp
 /// sel[t][:TOPK] = the TOPK highest scores' key indices of query t (ascending index order), for queries with more
 /// than TOPK keys
 void topk(const float* scores, int sstride, const int* posp, int T, int* sel, cudaStream_t st);
-/// o[t][h] = softmax attention of query head h over the selected keys (all keys 0 .. pos+t while that is <= TOPK)
-void attn(const float* ax, AttnCache c, const int* sel, const int* posp, int T, float* o, cudaStream_t st);
+constexpr int ATTN_SPLIT_T = 4, ATTN_S = 8;
+constexpr uint64_t ATTN_PART_FLOATS = uint64_t(ATTN_SPLIT_T) * geo::AH * ATTN_S * (geo::AD + 2);
+/// o[t][h] = softmax attention of query head h over the selected keys (all keys 0 .. pos+t while that is <= TOPK);
+/// decoding's (T <= ATTN_SPLIT_T) splits each head's keys ATTN_S ways, part (ATTN_PART_FLOATS) holding the splits' sums
+void attn(const float* ax, AttnCache c, const int* sel, const int* posp, int T, float* o, float* part,
+          cudaStream_t st);
 void set_int(int* p, int v, cudaStream_t st);
 /// the index query's per-head E4M3 rounding: qi rounded in place, w[t][h] = proj w[t][h] scale_h / sqrt(512)
 void index_query(float* qi, const float* ax, float* wi, int T, cudaStream_t st);
