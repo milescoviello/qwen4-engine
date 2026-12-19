@@ -60,11 +60,6 @@ __device__ __forceinline__ float2 fp8x2(uint16_t c) {
     return __half22float2(*reinterpret_cast<__half2*>(&h));
 }
 
-__device__ __forceinline__ float2 fp4x2(uint8_t c) {
-    __half2_raw h = __nv_cvt_fp4x2_to_halfraw2(c, __NV_E2M1);
-    return __half22float2(*reinterpret_cast<__half2*>(&h));
-}
-
 __device__ __forceinline__ float fp8(uint8_t c) {
     __half_raw h = __nv_cvt_fp8_to_halfraw(c, __NV_E4M3);
     return __half2float(*reinterpret_cast<__half*>(&h));
@@ -651,15 +646,20 @@ __global__ void __launch_bounds__(512) k_route(const float* logits, int ls, cons
     }
 }
 
-__device__ __forceinline__ float fp4_dot32(uint4 q, const float* x) {
+// E2M1 values by code; the conversion intrinsic is integer emulation on this card (about 16 instructions a weight in
+// the expert kernels, which were bound by it), a 16-entry table in shared memory is one conflict-free load a code
+__constant__ float kFp4[16] = {0.f,  .5f,  1.f,  1.5f,  2.f,  3.f,  4.f,  6.f,
+                               -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+
+__device__ __forceinline__ float fp4_dot32(uint4 q, const float* x, const float* lut) {
     const uint32_t u[4] = {q.x, q.y, q.z, q.w};
     float a = 0.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j)
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
-            float2 f = fp4x2(uint8_t(u[j] >> (8 * b)));
-            a += f.x * x[8 * j + 2 * b] + f.y * x[8 * j + 2 * b + 1];
+            const uint32_t c = (u[j] >> (8 * b)) & 255u;
+            a += lut[c & 15u] * x[8 * j + 2 * b] + lut[c >> 4] * x[8 * j + 2 * b + 1];
         }
     return a;
 }
@@ -673,7 +673,8 @@ __global__ void __launch_bounds__(256) k_expert_up(const uint8_t* const* slots, 
     int p = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, sub = lane >> 3, q = lane & 7;
     const uint8_t* e = slots[p];
     if (!e) return;  // computed elsewhere (on the CPU)
-    __shared__ float x[LAT / 32 * 33];
+    __shared__ float x[LAT / 32 * 33], lut[16];
+    if (tid < 16) lut[tid] = kFp4[tid];
     for (int i = tid; i < LAT; i += 256) x[i / 32 * 33 + i % 32] = lat[size_t(p / K) * ls + i];
     __syncthreads();
 #pragma unroll
@@ -686,7 +687,7 @@ __global__ void __launch_bounds__(256) k_expert_up(const uint8_t* const* slots, 
         for (int j = 0; j < 3; ++j) {
             int piece = q + 8 * j;
             uint4 w = __ldg(reinterpret_cast<const uint4*>(codes + piece * 16));
-            a += fp4_dot32(w, x + piece * 33) * e8m0(__ldg(sc + piece));
+            a += fp4_dot32(w, x + piece * 33, lut) * e8m0(__ldg(sc + piece));
         }
         a += __shfl_xor_sync(0xffffffffu, a, 1);
         a += __shfl_xor_sync(0xffffffffu, a, 2);
@@ -700,7 +701,8 @@ __global__ void __launch_bounds__(256) k_expert_down(const uint8_t* const* slots
     int p = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     if (!slots[p]) return;
     const uint8_t* e = slots[p] + W1B + S1B;
-    __shared__ float x[FE / 32 * 33];
+    __shared__ float x[FE / 32 * 33], lut[16];
+    if (tid < 16) lut[tid] = kFp4[tid];
     for (int i = tid; i < FE; i += 256) x[i / 32 * 33 + i % 32] = h[size_t(p) * FE + i];
     __syncthreads();
 #pragma unroll
@@ -713,7 +715,7 @@ __global__ void __launch_bounds__(256) k_expert_down(const uint8_t* const* slots
         for (int j = 0; j < 4; ++j) {
             int piece = lane + 32 * j;
             uint4 w = __ldg(reinterpret_cast<const uint4*>(codes + piece * 16));
-            a += fp4_dot32(w, x + piece * 33) * e8m0(__ldg(sc + piece));
+            a += fp4_dot32(w, x + piece * 33, lut) * e8m0(__ldg(sc + piece));
         }
         a = warp_sum(a);
         if (lane == 0) y[size_t(p) * LAT + row] = a;
