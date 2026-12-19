@@ -221,6 +221,35 @@ void norm_case(std::mt19937& rng) {
     cudaFree(dx), cudaFree(dy), cudaFree(dw), cudaFree(o);
 }
 
+// topk32 against a sort on the CPU, rows with ties
+void topk_case(std::mt19937& rng) {
+    const int rows = 3;
+    std::uniform_int_distribution<int> ud(-5000, 5000);
+    std::vector<float> x((size_t)rows * V);
+    for (auto& v : x) v = 0.01f * (float)ud(rng);  // many equal values
+    float *dx = dev(x), *sv, *vals;
+    int32_t *si, *ids;
+    ck(cudaMalloc(&sv, mg::topk_scratch(rows) * 4));
+    ck(cudaMalloc(&si, mg::topk_scratch(rows) * 4));
+    ck(cudaMalloc(&vals, rows * 32 * 4));
+    ck(cudaMalloc(&ids, rows * 32 * 4));
+    mg::topk32(dx, rows, sv, si, vals, ids, nullptr);
+    ck(cudaDeviceSynchronize());
+    const std::vector<float> hv = host(vals, rows * 32);
+    const std::vector<int32_t> hi = host(ids, rows * 32);
+    bool same = true;
+    for (int r = 0; r < rows; ++r) {
+        std::vector<int> o(V);
+        for (int i = 0; i < V; ++i) o[i] = i;
+        const float* xr = &x[(size_t)r * V];
+        std::partial_sort(o.begin(), o.begin() + 32, o.end(),
+                          [&](int a, int b) { return xr[a] > xr[b] || (xr[a] == xr[b] && a < b); });
+        for (int j = 0; j < 32; ++j) same &= hi[r * 32 + j] == o[j] && hv[r * 32 + j] == xr[o[j]];
+    }
+    ok(same, "topk32: each row's 32 largest, ties to the lower index");
+    cudaFree(dx), cudaFree(sv), cudaFree(si), cudaFree(vals), cudaFree(ids);
+}
+
 // a matrix of the model (its first `rows` rows) times T random activations: the window matmul (T <= 16 at a time) and
 // the prompt matmul against fp64 sums of its dequantized rows
 void matmul_case(const q4::GgufFile& g, const std::string& name, int rows, int T, std::mt19937& rng) {
@@ -308,6 +337,7 @@ int main(int argc, char** argv) {
         norm_case(rng);
         prep_case(rng);
         store_case(rng);
+        topk_case(rng);
         attn_case(0, 1, true, 2112, rng);
         attn_case(37, 1, false, 4096, rng);
         attn_case(5000, 1, true, 2112, rng);    // the ring wrapped

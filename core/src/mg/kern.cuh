@@ -53,5 +53,9 @@ void prep_h_swiglu(const float* gu, int T, uint2* frag, cudaStream_t st);
 void softcap(float* y, int64_t n, float scale, float cap, cudaStream_t st);
 /// out[r] = the index of the largest of x[r][0..n) (ties to the lower index)
 void argmax_rows(const float* x, int n, int rows, int32_t* out, cudaStream_t st);
+/// Floats (and as many ints) of scratch topk32 needs for `rows` rows.
+uint64_t topk_scratch(int rows);
+/// The 32 largest logits of each of `rows` rows of V (ties to the lower index), largest first: vals[r][32], ids[r][32]
+void topk32(const float* x, int rows, float* sv, int32_t* si, float* vals, int32_t* ids, cudaStream_t st);
 
 }  // namespace mg

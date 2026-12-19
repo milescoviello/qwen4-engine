@@ -245,6 +245,10 @@ void Engine::alloc_state() {
     part_ = static_cast<float*>(dalloc(attn_part_floats(C) * 4));
     logits_ = static_cast<float*>(dalloc((uint64_t)MAXQT * V * 4));
     ids_ = static_cast<int32_t*>(dalloc(MAXQT * 4));
+    top_sv_ = static_cast<float*>(dalloc(topk_scratch(MAXQT) * 4));
+    top_si_ = static_cast<int32_t*>(dalloc(topk_scratch(MAXQT) * 4));
+    top_v_ = static_cast<float*>(dalloc(MAXQT * 32 * 4));
+    top_i_ = static_cast<int32_t*>(dalloc(MAXQT * 32 * 4));
     const uint64_t fe = std::max((uint64_t)C * NE, (uint64_t)F * FF);
     if (o_.act8) {
         qfrag_ = static_cast<uint2*>(dalloc(fe));
@@ -503,6 +507,27 @@ void Engine::verify(const int32_t* tokens, int T, float* logits) {
     hist_.insert(hist_.end(), tokens, tokens + T);
     head(0, T, logits);
     ck(cudaStreamSynchronize(st_), "verify");
+}
+
+void Engine::top_rows(int rows, float* vals, int32_t* ids) {
+    topk32(logits_, rows, top_sv_, top_si_, top_v_, top_i_, st_);
+    ck(cudaMemcpyAsync(vals, top_v_, (uint64_t)rows * 32 * 4, cudaMemcpyDeviceToHost, st_), "top");
+    ck(cudaMemcpyAsync(ids, top_i_, (uint64_t)rows * 32 * 4, cudaMemcpyDeviceToHost, st_), "top");
+    ck(cudaStreamSynchronize(st_), "top");
+}
+
+void Engine::verify_top(const int32_t* tokens, int T, float* vals, int32_t* ids) {
+    if (T < 1 || T > MAXQT) throw std::runtime_error("mg verify: 1 to 16 tokens");
+    forward(tokens, T);
+    span_ = T;
+    hist_.insert(hist_.end(), tokens, tokens + T);
+    head(0, T, nullptr);
+    top_rows(T, vals, ids);
+}
+
+void Engine::feed_top(const int32_t* tokens, int n, float* vals, int32_t* ids) {
+    feed(tokens, n, nullptr);
+    top_rows(1, vals, ids);
 }
 
 void Engine::accept(int k) {

@@ -53,6 +53,10 @@ public:
     /// logits (host, T rows of V); then accept(k): the first k of them stay read (the rest as if never read)
     void verify(const int32_t* tokens, int T, float* logits);
     void accept(int k);
+    /// feed and verify with each row's 32 largest logits instead of all of them (vals / ids [rows][32], largest
+    /// first): what the sampler reads, picked on the GPU
+    void feed_top(const int32_t* tokens, int n, float* vals, int32_t* ids);
+    void verify_top(const int32_t* tokens, int T, float* vals, int32_t* ids);
     /// with a drafter: the tokens after `anchor` (the pending token, at the position) it proposes, Drafter::kDrafts
     /// of them with how sure it is of each
     bool drafting() const { return dr_ != nullptr; }
@@ -115,6 +119,7 @@ private:
     void ffn(const Block& b, int T);
     void forward(const int32_t* tokens, int T);
     void head(int row0, int rows, float* host_logits);
+    void top_rows(int rows, float* vals, int32_t* ids);  // the head's rows' 32 largest to host
     void live_tick(bool busy, int reading);
     void probe(const float* d, uint64_t n, int l, const char* op);  // with o_.dump
     double sync_now();
@@ -142,6 +147,8 @@ private:
     float* taps_ = nullptr;  // with a drafter: each row's residual after the tap blocks, [row][tap][NE]
     int tap_of_[geo::NL];    // the tap a block's output is (-1: none)
     int32_t* ids_ = nullptr;
+    float *top_sv_ = nullptr, *top_v_ = nullptr;  // topk32's scratch and its rows
+    int32_t *top_si_ = nullptr, *top_i_ = nullptr;
     uint8_t* stage_ = nullptr;  // while loading: a matrix's raw rows
     uint2* frag_ = nullptr;
     uint2* qfrag_ = nullptr;  // act8: the int8 prompt activations and their scales

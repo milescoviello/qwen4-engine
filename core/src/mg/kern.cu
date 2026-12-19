@@ -457,6 +457,88 @@ __global__ void __launch_bounds__(1024) k_argmax(const float* __restrict__ x, in
     if (l == 0) out[blockIdx.x] = bi;
 }
 
+// ---- the 32 largest of a row: 128 parts of a row to 32 each, then the 4,096 candidates to 32 ----
+
+constexpr int kTop = 32, kParts = 128, kPart = (V + kParts - 1) / kParts;
+
+__device__ __forceinline__ bool better(float a, int ia, float b, int ib) {
+    return a > b || (a == b && ia < ib);
+}
+
+template <int P>
+__device__ __forceinline__ void insert(float (&v)[P], int (&ix)[P], float x, int xi) {
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+        if (better(x, xi, v[j], ix[j])) {
+            const float tv = v[j];
+            const int ti = ix[j];
+            v[j] = x, ix[j] = xi;
+            x = tv, xi = ti;
+        }
+}
+
+// the warp's 32 best of its lanes' sorted lists (each lane's best first) to ov / oi: 32 times the best head, which its
+// lane drops
+template <int P>
+__device__ __forceinline__ void warp_top32(float (&v)[P], int (&ix)[P], int lane, float* ov, int* oi) {
+    for (int k = 0; k < kTop; ++k) {
+        float bv = v[0];
+        int bi = ix[0], bl = lane;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float xv = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int xi = __shfl_xor_sync(0xffffffffu, bi, o), xl = __shfl_xor_sync(0xffffffffu, bl, o);
+            if (better(xv, xi, bv, bi)) bv = xv, bi = xi, bl = xl;
+        }
+        if (lane == 0) ov[k] = bv, oi[k] = bi;
+        if (lane == bl) {
+#pragma unroll
+            for (int j = 0; j + 1 < P; ++j) v[j] = v[j + 1], ix[j] = ix[j + 1];
+            v[P - 1] = -INFINITY, ix[P - 1] = 0x7fffffff;
+        }
+    }
+}
+
+// a block's 32 best of n values (v[i] with index idx[i], or base + i when idx is null) to ov / oi; W warps, each
+// thread holding at most P of them
+template <int W, int P>
+__device__ void block_top32(const float* v, const int32_t* idx, int base, int n, float* ov, int32_t* oi) {
+    __shared__ float cv[W * kTop];
+    __shared__ int ci[W * kTop];
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    float lv[P];
+    int li[P];
+#pragma unroll
+    for (int j = 0; j < P; ++j) lv[j] = -INFINITY, li[j] = 0x7fffffff;
+#pragma unroll
+    for (int u = 0; u < P; ++u) {
+        const int i = t + 32 * W * u;
+        if (i < n) insert(lv, li, v[i], idx != nullptr ? idx[i] : base + i);
+    }
+    warp_top32(lv, li, lane, cv + w * kTop, ci + w * kTop);
+    __syncthreads();
+    if (w != 0) return;
+    float bv[W];
+    int bi[W];
+#pragma unroll
+    for (int j = 0; j < W; ++j) bv[j] = -INFINITY, bi[j] = 0x7fffffff;
+#pragma unroll
+    for (int u = 0; u < W; ++u) insert(bv, bi, cv[lane + kTop * u], ci[lane + kTop * u]);
+    warp_top32(bv, bi, lane, ov, oi);
+}
+
+__global__ void __launch_bounds__(256) k_top_parts(const float* __restrict__ x, float* sv, int32_t* si) {
+    const int r = blockIdx.x, p = blockIdx.y, a = p * kPart, n = min(kPart, V - a);
+    block_top32<8, (kPart + 255) / 256>(x + (int64_t)r * V + a, nullptr, a, n, sv + ((int64_t)r * kParts + p) * kTop,
+                                        si + ((int64_t)r * kParts + p) * kTop);
+}
+
+__global__ void __launch_bounds__(512) k_top_join(const float* sv, const int32_t* si, float* vals, int32_t* ids) {
+    const int r = blockIdx.x;
+    block_top32<16, kParts * kTop / 512>(sv + (int64_t)r * kParts * kTop, si + (int64_t)r * kParts * kTop, 0,
+                                         kParts * kTop, vals + (int64_t)r * kTop, ids + (int64_t)r * kTop);
+}
+
 unsigned blocks(int64_t n, int per) {
     return (unsigned)((n + per - 1) / per);
 }
@@ -536,6 +618,16 @@ void softcap(float* y, int64_t n, float scale, float cap, cudaStream_t st) {
 void argmax_rows(const float* x, int n, int rows, int32_t* out, cudaStream_t st) {
     k_argmax<<<rows, 1024, 0, st>>>(x, n, out);
     check("argmax");
+}
+
+uint64_t topk_scratch(int rows) {
+    return (uint64_t)rows * kParts * kTop;
+}
+
+void topk32(const float* x, int rows, float* sv, int32_t* si, float* vals, int32_t* ids, cudaStream_t st) {
+    k_top_parts<<<dim3(rows, kParts), 256, 0, st>>>(x, sv, si);
+    k_top_join<<<rows, 512, 0, st>>>(sv, si, vals, ids);
+    check("topk32");
 }
 
 }  // namespace mg

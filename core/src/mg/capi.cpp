@@ -10,7 +10,6 @@
 #include <cstring>
 #include <map>
 #include <memory>
-#include <numeric>
 #include <stdexcept>
 #include <vector>
 
@@ -46,9 +45,8 @@ struct q4_engine {
     bool seeded = false;
     int32_t pending = -1;
     std::map<int, int32_t> saved;
-    std::vector<float> logits = std::vector<float>(mg::geo::V);
-    std::vector<int32_t> order = std::vector<int32_t>(mg::geo::V);
-    std::vector<float> vlog;
+    std::vector<float> tv = std::vector<float>(mg::geo::MAXQT * 32);  // each verified row's 32 largest logits
+    std::vector<int32_t> ti = std::vector<int32_t>(mg::geo::MAXQT * 32);
     int drafts = 0;        // MG_DRAFT: the most drafts a round verifies (0: none)
     float draft_p = 0.0f;  // MG_DRAFT_P: the drafter's probability a draft needs (lower ones end the round's drafts)
 
@@ -60,13 +58,10 @@ struct q4_engine {
             throw std::runtime_error("Muse Glimmer: the loop guard is not implemented (Q4_LOOP_GUARD=0)");
         if (!seeded) rng.seed(s.seed), seeded = true;
     }
-    q4::Dist dist(const float* lg, const q4_sampling& s) {
-        std::iota(order.begin(), order.end(), 0);
-        std::partial_sort(order.begin(), order.begin() + TOPN, order.end(),
-                          [&](int32_t a, int32_t b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
-        float v[TOPN];
-        for (int i = 0; i < TOPN; ++i) v[i] = lg[order[i]];
-        return q4::top_dist(v, order.data(), TOPN, s.temperature, s.top_k, s.top_p, nullptr, -1, nullptr, 0);
+    // row i's distribution from its 32 largest logits (picked on the GPU)
+    q4::Dist dist(int i, const q4_sampling& s) const {
+        return q4::top_dist(&tv[(size_t)i * TOPN], &ti[(size_t)i * TOPN], TOPN, s.temperature, s.top_k, s.top_p,
+                            nullptr, -1, nullptr, 0);
     }
     // a round with drafts: the drafter's tokens after the pending one while it is sure enough of each, read with it in
     // one pass; each kept with the model's own probability of it (else the token drawn in its place ends the round),
@@ -78,20 +73,19 @@ struct q4_engine {
         int n = 0;
         while (n < drafts && p[n] >= draft_p) t[n + 1] = d[n], ++n;
         const int T = n + 1;
-        vlog.resize(size_t(T) * mg::geo::V);
-        e->verify(t, T, vlog.data());
+        e->verify_top(t, T, tv.data(), ti.data());
         int kept = 1;
         int32_t next = -1;
         for (int i = 0; i + 1 < T && next < 0; ++i) {
-            next = q4::verify_fixed(dist(vlog.data() + size_t(i) * mg::geo::V, s), t[i + 1], rng);
+            next = q4::verify_fixed(dist(i, s), t[i + 1], rng);
             if (next < 0) out[kept++ - 1] = t[i + 1];
         }
-        if (next < 0) next = q4::draw(dist(vlog.data() + size_t(T - 1) * mg::geo::V, s), rng);
+        if (next < 0) next = q4::draw(dist(T - 1, s), rng);
         e->accept(kept);
         out[kept - 1] = next;
         return kept;
     }
-    int32_t draw(const q4_sampling& s) { return q4::draw(dist(logits.data(), s), rng); }
+    int32_t draw(const q4_sampling& s) { return q4::draw(dist(0, s), rng); }
 };
 
 extern "C" {
@@ -197,7 +191,7 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
         if (n < 1 || tokens == nullptr || s == nullptr || next == nullptr)
             throw std::runtime_error("q4_feed: tokens, a sampler and next are needed");
         E->sampler(*s);
-        E->e->feed(tokens, n, E->logits.data());
+        E->e->feed_top(tokens, n, E->tv.data(), E->ti.data());
         E->pending = E->draw(*s);
         *next = E->pending;
     });
@@ -215,7 +209,7 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             nout[0] = E->drafted(s[0], out);
             E->pending = out[nout[0] - 1];
         } else {
-            E->e->verify(&E->pending, 1, E->logits.data());
+            E->e->verify_top(&E->pending, 1, E->tv.data(), E->ti.data());
             E->e->accept(1);
             E->pending = E->draw(s[0]);
             out[0] = E->pending;
