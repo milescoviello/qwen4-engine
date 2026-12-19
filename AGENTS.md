@@ -24,6 +24,11 @@ These come from the owner and override any other rule or measurement here. A cha
   lossless form of it (the 12.5-bit format). Speed changes serve at once, not held behind the hard benchmark; the hard
   benchmark still runs on what serves, and a loss it measures goes to the owner. MTP drafting, which keeps the model's
   own distribution: the fastest measured number of drafts serves.
+- Muse Glimmer 1.5 30B (dense, an uncensored checkpoint, GGUF; `core/src/mg/`, #382), worked on side by side with
+  Mistral 5 Nano: 300 tok/s decode, 10,000 tok/s prompt reading, at the highest quant that fits the card.
+- The benchmark is the agent benchmark (re-agent-bench, its own repository: 20 generated reverse-engineering tasks in
+  one interactive Claude Code session of one hour, no network but the model): it judges quality for every model and
+  leads every report. `bench/hard.py` (no longer hard enough) stays a quick check.
 - Real use is long interactive Claude Code sessions (many turns, tool calls, a growing context, compaction): real-use
   checks replay or drive those, not one-shot prompts.
 - Qwen4 (paused): 600 tok/s in one session with a 1M window, at full quality and deep context; 1000 tok/s in all
@@ -31,10 +36,10 @@ These come from the owner and override any other rule or measurement here. A cha
 - Performance is useful work per second. A reply that loops, runs on to max_tokens, or makes the engine read a
   conversation again counts against speed; a change that is faster but loops more or answers worse is not faster.
   Speed reports include the loop rate, the replies cut at max_tokens and the time spent reading context again.
-- Quality is never traded for speed, and nothing slower is merged, unless it does better on the hard benchmark: a
-  change that gains items beyond chance is wanted even if it is slower.
-- Quality is judged by how well the engine does on the benchmark (the hard benchmark, [bench/BENCH.md](bench/BENCH.md)),
-  not by matching another implementation's numbers: the engine is our own design, not a clone.
+- Quality is never traded for speed, and nothing slower is merged, unless it does better on the benchmark: a change
+  that gains tasks beyond chance is wanted even if it is slower.
+- Quality is judged by how well the engine does on the benchmark (the agent benchmark), not by matching another
+  implementation's numbers: the engine is our own design, not a clone.
 - The PLE table is served at full precision (BF16, as the base model ships it).
 - What the owner asks to be installed, kept or used stays in service. A measurement that disagrees goes to the owner;
   it does not remove it.
@@ -48,7 +53,7 @@ These come from the owner and override any other rule or measurement here. A cha
 
 ## From a change to service
 
-The owner's process. Every report leads with the hard benchmark, the main benchmark.
+The owner's process. Every report leads with the agent benchmark, the main benchmark.
 
 - **Pull request:** CI passes.
 - **Merge into main:** `tools/check.sh` passes, and `tools/speed.sh MAIN_TREE CHANGE_TREE` shows no replay (one
