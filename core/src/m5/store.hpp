@@ -99,10 +99,10 @@ private:
     struct Read {
         int key, ram, piece, pieces;
     };
-    // a decoding step's read is split into PIECES parallel reads: on this disk (behind dm-crypt) one expert comes in
-    // 1.35 ms so, 2.32 ms whole; streamed reads (a prompt's) stay whole, which the disk serves fastest in bulk (5.2
-    // GiB/s with 12 or more in flight, 4.2-4.8 in pieces)
-    static constexpr int PIECES = 4;
+    // a decoding step's read is split into PIECES parallel reads: through the filesystem one expert comes in 1.44 ms
+    // so (1.68 ms in 4, 2.52 ms whole); streamed reads (a prompt's) stay whole, which the disk serves fastest in bulk
+    // (5.2 GiB/s with 12 or more in flight, 4.2-4.8 in pieces)
+    static constexpr int PIECES = 8;
 
     // a RAM slot holds the page-aligned stretch of the checkpoint around its expert (read with O_DIRECT); the expert
     // starts at the slot plus its offset within a page
