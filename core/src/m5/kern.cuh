@@ -82,8 +82,8 @@ void route(const float* logits, int ls, const float* bias, int* ids, float* wts,
 void expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h, int P, cudaStream_t st);
 /// y[p] = W2 of slot[p] . h[p]
 void expert_down(const uint8_t* const* slots, const float* h, float* y, int P, cudaStream_t st);
-/// acc[t] = sum_k wts[t][k] y[t * 10 + k]
-void moe_sum(const float* y, const float* wts, float* acc, int T, cudaStream_t st);
+/// acc[t] = sum_k wts[t][k] y[t * 10 + k], a pair p the CPU computed (cpu[p] >= 0, cpu may be null) from ycpu[cpu[p]]
+void moe_sum(const float* y, const int* cpu, const float* ycpu, const float* wts, float* acc, int T, cudaStream_t st);
 
 /// FP8 E4M3 codes and per-32 exponents of a BF16 matrix with the checkpoint's power-of-two scales [rows][cols/32]
 void to_fp8(const uint16_t* w, const float* qs, uint8_t* out, int8_t* se, int64_t rows, int cols, cudaStream_t st);

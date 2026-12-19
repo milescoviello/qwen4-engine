@@ -169,8 +169,7 @@ private:
                    int T);  // a decode-sized step's routed experts of MoE layer `layer` (the MTP block's: the last)
     void experts_gpu(int T);
     void shared_expert(const MoeW& m, int T);
-    void upload_cpu();
-    void moe_tail(const Block& b, int T);
+    void moe_tail(const Block& b, int T, bool cpu);
     void plain_block(size_t bi);
     void seg_pre(int i);
     void seg_post(int i);
@@ -247,6 +246,8 @@ private:
     GemmTile* tiles_h_ = nullptr;
     const uint8_t** slots_h_ = nullptr;
     const uint8_t** slots_d_;
+    int *cpu_h_ = nullptr, *cpu_d_ = nullptr;  // pair -> its row of ycpu_h_ when the CPU computed it, else -1 (copied
+                                               // with the slots, which they follow in the same buffer)
 
     // routed experts: VRAM resident set + prompt bank, pinned RAM, the checkpoint
     uint8_t* pool_ = nullptr;
