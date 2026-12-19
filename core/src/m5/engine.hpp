@@ -223,7 +223,9 @@ private:
     static constexpr int LOAD_THREADS = 16;  // threads reading experts from the checkpoint into RAM (8: 2.5 GiB/s)
     static constexpr int CPU_THREADS = 12;   // routed experts computed on the CPU
     static constexpr int PMAX = 8192;        // routed (token, expert) pairs one grouped matmul takes
-    static constexpr int PREFETCH_T = 512;   // from this many tokens a span reads the next layer's experts ahead
+    // from this many tokens a span reads the next layer's experts ahead (shorter spans use too few of them: a 672-token
+    // prompt used 899 of 4,360 read ahead; a 6,501-token one is faster with them)
+    static constexpr int PREFETCH_T = 4096;
     // past this many tokens a 12.5-bit matmul widens its matrix to BF16 first (18528 x 3072: 256 tokens 0.94 ms direct,
     // 1.14 widened; 1024 tokens 4.06 direct, 3.93 widened)
     static constexpr int C12_WIDEN_T = 768;
