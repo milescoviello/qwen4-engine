@@ -141,7 +141,8 @@ impl Sampler {
         for (q, r) in self.slots.iter_mut().zip(&slot_rates) {
             push(q, Some(*r));
         }
-        let state = if ctl.pending.as_ref().is_some_and(|p| p.load && p.error.is_none()) && st.is_none() {
+        let starting = ctl.pending.as_ref().is_some_and(|p| p.load && p.error.is_none()) || ctl.test.is_some();
+        let state = if starting && st.is_none() {
             "loading"
         } else if st.is_none() {
             "unloaded"
@@ -205,6 +206,8 @@ impl Sampler {
 pub struct Ctl {
     pub names: Vec<String>,
     pub pending: Option<Pending>,
+    /// a test running now (its name, from the test log), shown as loading while no server answers
+    pub test: Option<String>,
 }
 
 impl Ctl {
@@ -213,11 +216,16 @@ impl Ctl {
         if let Some(m) = served.filter(|m| !m.is_empty() && !names.iter().any(|n| n == m)) {
             names.insert(0, m.to_string());
         }
+        let testing = self.test.as_ref().filter(|_| served.is_none());
+        if let Some(t) = testing {
+            names.insert(0, t.clone());
+        }
         let rows: Vec<Value> = names
             .iter()
             .map(|n| {
                 let p = self.pending.as_ref().filter(|p| &p.model == n);
                 let status = match (p, served == Some(n.as_str())) {
+                    _ if testing == Some(n) => json!({"value": "loading"}),
                     (Some(Pending { error: Some(e), .. }), _) => json!({"value": "failed", "error": e}),
                     (Some(Pending { load: true, .. }), false) => json!({"value": "loading"}),
                     (_, true) => json!({"value": "loaded"}),
@@ -438,6 +446,7 @@ mod tests {
         let ctl = Ctl {
             names: vec!["m".into(), "other".into()],
             pending: None,
+            test: None,
         };
         let mut s = Sampler::default();
         let st = status();
@@ -469,6 +478,7 @@ mod tests {
         let mut ctl = Ctl {
             names: vec!["m".into()],
             pending: None,
+            test: None,
         };
         let mut s = Sampler::default();
         let fr = s.frame(None, None, &ctl);
@@ -483,5 +493,16 @@ mod tests {
         let fr = s.frame(None, None, &ctl);
         assert_eq!(fr["live"]["state"], "loading");
         assert_eq!(fr["models"][0]["status"]["value"], "loading");
+        ctl.pending = None;
+        ctl.test = Some("test-x".into());
+        let fr = s.frame(None, None, &ctl);
+        assert_eq!(fr["live"]["state"], "loading");
+        assert_eq!(
+            (
+                fr["models"][0]["id"].as_str(),
+                fr["models"][0]["status"]["value"].as_str()
+            ),
+            (Some("test-x"), Some("loading"))
+        );
     }
 }
