@@ -277,7 +277,7 @@ void Engine::moe_grouped(const Block& b, int T) {
     ck_cuda(cudaMemcpyAsync(tiles_d_, tiles_h_, nt * sizeof(GemmTile), cudaMemcpyHostToDevice, st_), "tiles");
     if (o_.int8) {
         quant8(rl_ + NE, RX, lat8_, lat8s_, LAT, T, st_);
-        for (const Batch& bt : batches) {
+        for (const GemmBatch& bt : batches) {
             gemm8_experts_up(lat8_, lat8s_, tok_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, h8_, h8s_, st_);
             gemm8_experts_down(h8_, h8s_, pair_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, y_, st_);
         }
