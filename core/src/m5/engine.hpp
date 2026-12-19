@@ -245,10 +245,20 @@ private:
     // o_.ctx positions, memory mapped for kv_cap_ of them in o_.kv_step blocks, taken from the resident expert slots
     std::vector<std::pair<std::unique_ptr<Vmem>, uint64_t>> kv_mem_;  // each array and its bytes a position
     std::unique_ptr<Vmem> pool_mem_;
+    struct SpanWs {
+        std::unique_ptr<Vmem> m;
+        uint64_t per, floor;  // bytes a row; bytes it keeps mapped at least
+    };
+    std::vector<SpanWs> span_mem_;   // the workspaces a prompt span's rows fill (mapped for the rows in use)
+    int span_rows_ = 0;              // rows they map now
+    int span_res_ = -1;              // resident slots before a span took room from the pool (-1: none taken)
     int kv_cap_ = 0, pool_res_ = 0;  // positions the caches hold; resident slots the pool was made with
     std::map<int, int> res_at_;      // resident slots the pool had at each cache size it grew from
     uint64_t kv_bytes(int cap) const;
     void kv_fit(int need);
+    /// the span workspaces mapped for `rows` (at least the decode-sized steps'): more taken from the expert pool's top
+    /// (its experts leave VRAM first), the room given back when they shrink to the decode-sized rows
+    void span_fit(int rows);
     void drop_graphs();
     float *R_, *rx_, *xn_, *u_, *u2_, *sh_, *rl_, *acc_, *accn_, *wts_, *y_;
     float* jit_ = nullptr;

@@ -562,12 +562,14 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
             ck_cuda(cudaStreamSynchronize(st_), "bank");
             store_->lend(false);
         }
+        span_fit(std::min(n, o_.span));  // a span's rows mapped (the room from the expert pool), given back after
         for (int i = 0; i < n; i += o_.span) {
             int T = n - i < o_.span ? n - i : o_.span;
             live_left_ = n - i;
             forward(tokens + i, T);
             pos_ += T;
         }
+        span_fit(o_.chunk);
         live_read_ += n;
         if (!store_->lent()) {  // decoding next: the bank's slots serve as resident slots again
             store_->wait(st_);
