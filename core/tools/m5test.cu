@@ -409,7 +409,7 @@ static double e4m3(uint8_t c) {
 
 // attention over a cache of E4M3 keys and values with a power-of-two scale per 128-value half (the halves' scales
 // differ), against double-precision softmax attention over the dequantized cache: queries with every key (position
-// 1000) and with TOPK selected keys (3000), one and several tokens a call
+// 1000) and with TOPK selected keys (3000), decoding-sized calls (keys split) and longer ones (one pass)
 static void test_attn() {
     const int cap = 4096;
     uint32_t seed = 12345;
@@ -463,14 +463,15 @@ static void test_attn() {
             float* dax = dev(ax);
             int* dsel = dev(sel);
             int* dpos = dev(std::vector<int>{pos});
-            float* dout;
+            float *dout, *dpart;
             cudaMalloc(&dout, size_t(T) * AQ * 4);
-            attn(dax, c, dsel, dpos, T, dout, nullptr);
+            cudaMalloc(&dpart, ATTN_PART_FLOATS * 4);
+            attn(dax, c, dsel, dpos, T, dout, dpart, nullptr);
             std::vector<float> got(size_t(T) * AQ);
             cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
             report(("attention at " + std::to_string(pos) + ", " + std::to_string(T) + " tokens").c_str(),
                    rel(want, got), 1e-5);
-            cudaFree(dax), cudaFree(dsel), cudaFree(dpos), cudaFree(dout);
+            cudaFree(dax), cudaFree(dsel), cudaFree(dpos), cudaFree(dout), cudaFree(dpart);
         }
     cudaFree(c.k), cudaFree(c.v), cudaFree(c.ks), cudaFree(c.vs);
 }

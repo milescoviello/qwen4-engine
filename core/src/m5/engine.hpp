@@ -237,7 +237,7 @@ private:
     void drop_graphs();
     float *R_, *rx_, *xn_, *u_, *u2_, *sh_, *rl_, *acc_, *accn_, *wts_, *y_;
     float* jit_ = nullptr;
-    float *xm_, *um_, *proj_, *conv_, *og_, *ax_, *xq_, *qi_, *wi_, *ao_, *ff_, *scores_, *h_, *logits_;
+    float *xm_, *um_, *proj_, *conv_, *og_, *ax_, *xq_, *qi_, *wi_, *ao_, *attn_part_, *ff_, *scores_, *h_, *logits_;
     int *sel_, *ids_, *next_, *tok_d_, *pair_d_;
     uint16_t *xb_, *latb_, *hb_, *emb_d_, *emb_h_ = nullptr;
     uint16_t* wide_ = nullptr;  // a 12.5-bit matrix back in BF16, for a prompt's matmul
