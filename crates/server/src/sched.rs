@@ -219,8 +219,11 @@ const ACTIVE: Duration = Duration::from_secs(300);
 // tokens a request may cost rather than wait for a busy session that would cost fewer
 const WAIT_OVER: usize = 8192;
 // a conversation whose last reply called a tool keeps its idle session this long from a job that does not go on from it
-// (the client comes back in a moment; a side request such as Claude Code's session title runs once it has not)
+// (the client comes back in a moment; a side request such as Claude Code's session title runs once it has not); with a
+// park store only long enough for a quick tool's result, since the conversation is parked and resumed without being
+// read again (a subagent's first request comes while its parent's last reply is the call that started it)
 const BACK_HOLD: Duration = Duration::from_secs(30);
+const PARKED_HOLD: Duration = Duration::from_secs(3);
 // a request that reads everything waits this long for another before it is placed (Claude Code sends its title request
 // just before the turn); one that goes on from a held or parked conversation starts at once
 const BURST: Duration = Duration::from_millis(300);
@@ -375,12 +378,10 @@ impl Sched {
         let fit = |i: usize| self.fit(i, job, body, &keeps, parked);
         let key = |i: usize| (cost(fit(i)), std::cmp::Reverse(self.e.session_ctx(i).1));
         // an idle session whose client comes back in a moment is not taken by a job that does not go on from it
+        let hold = if self.park.is_some() { PARKED_HOLD } else { BACK_HOLD };
         let held = |i: usize| {
             let s = &self.s[i];
-            s.tool
-                && s.used.elapsed() < BACK_HOLD
-                && self.own(i, &keeps) <= s.body
-                && !self.over(i, job, body, &keeps, true)
+            s.tool && s.used.elapsed() < hold && self.own(i, &keeps) <= s.body && !self.over(i, job, body, &keeps, true)
         };
         let idle = holds
             .iter()
