@@ -462,9 +462,11 @@ void Engine::alloc_state() {
     store_ = std::make_unique<Store>(int(src.size()), std::move(src), pool_, slots - NE, NE, ram, o_.ram_keep_mib,
                                      LOAD_THREADS, uses_.data());
     preload();
-    std::fprintf(stderr,
-                 "m5: %d experts resident in VRAM, %d in pinned RAM, the attention caches mapped for %d positions\n",
-                 store_->resident_slots(), store_->ram_slots(), kv_cap_);
+    std::fprintf(
+        stderr,
+        "m5: %d experts resident in VRAM (%d in the bank's slots while decoding), %d in pinned RAM, the attention "
+        "caches mapped for %d positions\n",
+        store_->vram_slots(), store_->vram_slots() - store_->resident_slots(), store_->ram_slots(), kv_cap_);
     reset();
 }
 
@@ -519,7 +521,7 @@ void Engine::preload() {
         !f.read(reinterpret_cast<char*>(h.data()), std::min<uint64_t>(bytes, h.size() * 4)))
         throw std::runtime_error(o_.hits + ": not this model's hit counts");
     uses_ = h;
-    const int n = int(uses_.size() / NE), nv = store_->resident_slots() / n, nr = (store_->ram_slots() - NE) / n;
+    const int n = int(uses_.size() / NE), nv = store_->vram_slots() / n, nr = (store_->ram_slots() - NE) / n;
     for (int m = 0; m < n; ++m) {
         std::vector<int> e(NE);
         for (int i = 0; i < NE; ++i) e[i] = i;
