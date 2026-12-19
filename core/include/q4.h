@@ -54,9 +54,21 @@ int q4_vram_cells(const q4_engine* e); /* the K/V cells the first session keeps 
 int q4_session_ctx(const q4_engine* e, int session, int* vram);
 /* the pinned host bytes one K/V cell takes over the attention layers (the copy a cell past the VRAM ring lives in) */
 int64_t q4_cell_host_bytes(const q4_engine* e);
-/* Tokens routed to each expert since load, [layer][256]: up to cap counters into out; returns how many there are
-   (-1 on a CUDA error). Call between steps, from the thread that runs them. */
+/* Tokens routed to each expert, [layer][q4_experts_per_layer], since load (Mistral 5: counted on from its hits file):
+   up to cap counters into out; returns how many there are (-1 on a CUDA error). Call between steps, from the thread
+   that runs them. */
 int q4_expert_hits(const q4_engine* e, uint32_t* out, int cap);
+/* the routed experts of a layer: the length of a layer's row in q4_expert_hits and q4_expert_tiers */
+int q4_experts_per_layer(const q4_engine* e);
+/* Where each expert is now, in q4_expert_hits' order: 0 VRAM, 1 VRAM with a copy in host RAM, 2 host RAM, 3 only the
+   model file; up to cap into out; returns how many there are (-1 on failure). Call between steps, from the thread that
+   runs them. */
+int q4_expert_tiers(const q4_engine* e, uint8_t* out, int cap);
+/* the bytes one routed expert takes; -1 when the engine does not report it */
+int64_t q4_expert_bytes(const q4_engine* e);
+/* Expert lookups since load: out[0] served from VRAM, out[1] from host RAM, out[2] read from the model file; 0, or -1
+   when the engine keeps every expert in VRAM and does not count them. Call between steps. */
+int q4_expert_lookups(const q4_engine* e, uint64_t* out);
 /* free and total VRAM of the device in MiB; 0, or -1 on a CUDA error */
 int q4_vram_info(int* free_mib, int* total_mib);
 /* Bytes free to an unprivileged writer on the filesystem that holds path; -1 when it cannot be read. */

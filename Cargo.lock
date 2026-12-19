@@ -305,6 +305,7 @@ dependencies = [
  "q4nvml",
  "serde_json",
  "tokio",
+ "tokio-stream",
 ]
 
 [[package]]

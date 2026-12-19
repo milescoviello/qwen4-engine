@@ -1,0 +1,4 @@
+[submodule "third_party/basalt"]
+	path = third_party/basalt
+	url = https://github.com/jesdga95/basalt.git
+	shallow = true

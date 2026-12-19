@@ -55,6 +55,10 @@ extern "C" {
     fn q4_session_ctx(e: *const RawEngine, session: c_int, vram: *mut c_int) -> c_int;
     fn q4_cell_host_bytes(e: *const RawEngine) -> i64;
     fn q4_expert_hits(e: *const RawEngine, out: *mut u32, cap: c_int) -> c_int;
+    fn q4_experts_per_layer(e: *const RawEngine) -> c_int;
+    fn q4_expert_tiers(e: *const RawEngine, out: *mut u8, cap: c_int) -> c_int;
+    fn q4_expert_bytes(e: *const RawEngine) -> i64;
+    fn q4_expert_lookups(e: *const RawEngine, out: *mut u64) -> c_int;
     fn q4_vram_info(free_mib: *mut c_int, total_mib: *mut c_int) -> c_int;
     fn q4_disk_free(path: *const c_char) -> i64;
     fn q4_sessions(e: *const RawEngine) -> c_int;
@@ -135,6 +139,8 @@ pub struct Config<'a> {
 }
 
 const ERR: usize = 512;
+/// room for the expert counters of every model served: up to 64 layers of 512 routed experts
+const EXPERT_CAP: usize = 64 * 512;
 /// Q4_DECODE_MAX in q4.h: the most tokens one session gets from a decode round.
 pub const DECODE_MAX: usize = 16;
 
@@ -222,9 +228,10 @@ impl Engine {
         // SAFETY: p is a live engine.
         unsafe { q4_sessions(self.p) as usize }
     }
-    /// Tokens routed to each expert since load, [layer][256]; call between steps.
+    /// Tokens routed to each expert, [layer][experts_per_layer], since load (Mistral 5: on from its hits file); call
+    /// between steps.
     pub fn expert_hits(&self) -> Result<Vec<u32>, String> {
-        let mut v = vec![0u32; 64 * 256];
+        let mut v = vec![0u32; EXPERT_CAP];
         // SAFETY: p is a live engine and v holds the cap counters passed.
         let n = unsafe { q4_expert_hits(self.p, v.as_mut_ptr(), v.len() as c_int) };
         if n < 0 || n as usize > v.len() {
@@ -232,6 +239,36 @@ impl Engine {
         }
         v.truncate(n as usize);
         Ok(v)
+    }
+    /// The routed experts of a layer (a layer's row in expert_hits and expert_tiers).
+    pub fn experts_per_layer(&self) -> usize {
+        // SAFETY: p is a live engine.
+        unsafe { q4_experts_per_layer(self.p).max(1) as usize }
+    }
+    /// Where each expert is now, in expert_hits' order: 0 VRAM, 1 VRAM with a copy in host RAM, 2 host RAM, 3 only the
+    /// model file; call between steps.
+    pub fn expert_tiers(&self) -> Result<Vec<u8>, String> {
+        let mut v = vec![0u8; EXPERT_CAP];
+        // SAFETY: p is a live engine and v holds the cap entries passed.
+        let n = unsafe { q4_expert_tiers(self.p, v.as_mut_ptr(), v.len() as c_int) };
+        if n < 0 || n as usize > v.len() {
+            return Err("q4_expert_tiers failed".to_string());
+        }
+        v.truncate(n as usize);
+        Ok(v)
+    }
+    /// The bytes one routed expert takes, when the engine reports it.
+    pub fn expert_bytes(&self) -> Option<u64> {
+        // SAFETY: p is a live engine.
+        let b = unsafe { q4_expert_bytes(self.p) };
+        (b > 0).then_some(b as u64)
+    }
+    /// Expert lookups since load served from VRAM, host RAM and the model file; None when the engine does not count
+    /// them (every expert in VRAM). Call between steps.
+    pub fn expert_lookups(&self) -> Option<[u64; 3]> {
+        let mut v = [0u64; 3];
+        // SAFETY: p is a live engine and v holds the three counters the call writes.
+        (unsafe { q4_expert_lookups(self.p, v.as_mut_ptr()) } == 0).then_some(v)
     }
     /// Whether the loop guard ended the session's current reply's reasoning, stuck in a loop.
     pub fn loop_closed(&self, session: usize) -> bool {
