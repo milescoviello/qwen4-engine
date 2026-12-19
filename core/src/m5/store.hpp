@@ -82,6 +82,12 @@ public:
     /// holds them; the copy stream must be done before that memory is taken); more: empty slots come back. Between
     /// steps, after wait()
     void set_resident(int n);
+    /// the bank's slots lent to the resident set (decoding: more experts in VRAM) or taken back for a prompt span
+    /// (their experts leave VRAM, copied down to RAM unless it holds them). Between steps, after wait()
+    void lend(bool on);
+    bool lent() const { return lent_; }
+    /// resident VRAM slots in use, the lent bank's included
+    int vram_slots() const { return live_res_ + (lent_ ? nbank_ : 0); }
     int ram_slots() const { return live_.load(std::memory_order_relaxed); }
     const StoreStats& stats() const { return stats_; }
 
@@ -118,7 +124,8 @@ private:
     void upload(int r, uint8_t* dst, std::atomic<bool>* flag);
     void upload_when_read(int r, uint8_t* dst, std::atomic<bool>* flag, int vslot);
     void work();
-    uint8_t* res_ptr(int s) const { return vram_ + uint64_t(nbank_ + s) * slot_; }
+    // resident slot s: the pool's past the bank, then (from nres_) the bank's own slots while they are lent
+    uint8_t* res_ptr(int s) const { return vram_ + uint64_t(s < nres_ ? nbank_ + s : s - nres_) * slot_; }
     void read_piece(const Read& j);
 
     std::vector<std::array<Part, 4>> src_;
@@ -127,6 +134,7 @@ private:
     uint8_t* vram_;
     int nres_, nbank_, nram_, per_chunk_ = 0, bank_next_ = 0;  // nram_: RAM slots there is room for
     int live_res_ = 0;                                         // resident slots in use (nres_: the pool's)
+    bool lent_ = false;                                        // the bank's slots serve as resident slots
     std::vector<uint8_t*> chunks_;                             // a GiB of RAM slots each, nullptr when given back
     std::atomic<int> live_{0};                                 // RAM slots in pinned chunks
     std::vector<int> vram_of_, ram_of_;
