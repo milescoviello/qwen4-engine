@@ -501,6 +501,7 @@ void Engine::alloc_state() {
     uses_.assign(src.size(), 0);
     store_ = std::make_unique<Store>(int(src.size()), std::move(src), pool_, slots - NE, NE, ram, o_.ram_keep_mib,
                                      LOAD_THREADS, uses_.data());
+    store_->set_heat(o_.heat_half_life, o_.heat_margin);
     preload();
     std::fprintf(stderr,
                  "m5: %d experts resident in VRAM, %d in pinned RAM, the attention caches mapped for %d positions\n",

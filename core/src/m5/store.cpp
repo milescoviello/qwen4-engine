@@ -124,7 +124,7 @@ Store::~Store() {
 }
 
 void Store::tick(int n) {
-    gain_ *= std::exp2(double(n) / HALF_LIFE);
+    gain_ *= std::exp2(double(n) / half_life_);
     if (gain_ < 1e100) return;
     for (double& h : heat_) h /= gain_;
     gain_ = 1;
@@ -270,7 +270,7 @@ bool Store::promote(int key) {
     }
     if (s < 0) throw std::runtime_error("expert store: every resident VRAM slot is in use");
     const int old = vlru_.owner[s];
-    if (old >= 0 && (heat_[key] < 2 * gain_ || heat_[key] <= 1.15 * heat_[old])) return false;
+    if (old >= 0 && (heat_[key] < 2 * gain_ || heat_[key] <= margin_ * heat_[old])) return false;
     vlru_.touch(s);
     if (vlru_.owner[s] >= 0) demote(vlru_.owner[s], s);
     vlru_.owner[s] = key;
