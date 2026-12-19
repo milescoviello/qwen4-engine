@@ -592,7 +592,7 @@ int attn_splits(int pos, int T, bool window) {
 
 void attention(const __half* q, const __half* k, const __half* v, const KvLayer& c, const int* pos, int T, bool window,
                int splits, float* part, float* out, cudaStream_t st) {
-    if (T < 1 || splits < 1 || splits * T > kMaxPartRows || (window && c.ring < WIN + MAXQT) ||
+    if (T < 1 || splits < 1 || (splits > 1 && splits * T > kMaxPartRows) || (window && c.ring < WIN + MAXQT) ||
         (c.hk != nullptr && c.ring < 2 * MAXQT))
         throw std::runtime_error("mg attention: bad window, splits or cache");
     const int nrb = (T * GQ + BM - 1) / BM;

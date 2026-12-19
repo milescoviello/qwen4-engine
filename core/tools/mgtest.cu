@@ -347,9 +347,11 @@ int main(int argc, char** argv) {
         attn_case(5000, 16, true, 2112, rng);   // a verification window
         attn_case(3000, 16, false, 3016, rng);  // global, splits
         attn_case(2100, 9, false, 4096, rng);
-        attn_case(4500, 300, true, 4096, rng);        // a prompt chunk over the window
-        attn_case(700, 300, false, 1000, rng);        // a prompt chunk, global
-        attn_case(0, 200, true, 2112, rng);           // a first chunk
+        attn_case(4500, 300, true, 4096, rng);  // a prompt chunk over the window
+        attn_case(700, 300, false, 1000, rng);  // a prompt chunk, global
+        attn_case(0, 200, true, 2112, rng);     // a first chunk
+        attn_case(100, 520, true, 2112, rng);   // past 512 rows: one split, no partial rows (a regression: refused)
+        attn_case(100, 520, false, 1024, rng);  // the same, global
         attn_case(6000, 16, false, 1024, rng, true);  // global past the VRAM ring: the oldest from the host copy
         attn_case(5000, 300, false, 1024, rng, true);
         if (argc > 1) {
