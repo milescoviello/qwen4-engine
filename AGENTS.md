@@ -23,6 +23,10 @@ These come from the owner and override any other rule or measurement here. A cha
   floor (the output head), else only with no hard-benchmark loss; the rest stay at their shipped precision or a lossless
   form of it (the 12.5-bit format); the routed experts stay as shipped (MXFP4). MTP drafting, which keeps the model's
   own distribution, is not held behind the hard benchmark: the fastest measured number of drafts serves.
+- Speed goals are averages over real use: output tokens over decoding seconds and new prompt tokens over reading
+  seconds, across a whole agent session or benchmark run; a best single request is never the measure.
+- Every served model sees the images a client sends: its vision encoder loads only when a request carries an image and
+  is freed afterwards, so it costs nothing otherwise.
 - Real use is long interactive Claude Code sessions (many turns, tool calls, a growing context, compaction): real-use
   checks replay or drive those, not one-shot prompts.
 - Qwen4 (paused): 600 tok/s in one session with a 1M window, at full quality and deep context; 1000 tok/s in all
