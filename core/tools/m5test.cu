@@ -593,6 +593,37 @@ static void test_attn() {
     cudaFree(c.k), cudaFree(c.v), cudaFree(c.ks), cudaFree(c.vs);
 }
 
+// a grouped matmul's batches stay within PMAX pairs when one expert has more (a span past PMAX tokens): every pair in
+// exactly one tile, in order, each tile within one expert and 64 pairs, each batch's tiles within max_rows of its base
+static void test_batches() {
+    const int ne = 16, max_rows = 8192;
+    const int counts[ne] = {100, 0, 9000, 37, 8192, 1, 0, 64, 65, 300, 8191, 2, 0, 0, 5000, 3};
+    std::vector<int> start(ne + 1, 0);
+    std::vector<const void*> w(ne, nullptr);
+    for (int e = 0; e < ne; ++e) {
+        start[e + 1] = start[e] + counts[e];
+        if (counts[e]) w[e] = reinterpret_cast<const void*>(uintptr_t(4096) * (e + 1));
+    }
+    std::vector<GemmTile> tiles(start[ne] / 64 + ne);
+    std::vector<GemmBatch> batches;
+    const int nt = plan_batches(start.data(), ne, w.data(), max_rows, tiles.data(), batches);
+    uint64_t bad = 0;
+    int next = 0, seen = 0;
+    for (const GemmBatch& b : batches) {
+        bad += b.tile0 != seen;
+        for (int i = 0; i < b.ntiles; ++i) {
+            const GemmTile& g = tiles[b.tile0 + i];
+            const int lo = b.base + g.tok0, hi = b.base + g.end;
+            const int e = int(std::upper_bound(start.begin(), start.end(), lo) - start.begin()) - 1;
+            bad += lo != next || hi <= lo || hi - lo > 64 || g.end > max_rows || hi > start[e + 1] || g.w != w[e];
+            next = hi;
+        }
+        seen += b.ntiles;
+    }
+    bad += next != start[ne] || seen != nt;
+    report_exact("grouped matmul batches within PMAX pairs", bad);
+}
+
 static void test_expert(const Checkpoint& c, int layer, int e) {
     static const float lut[16] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6};
     std::string pre = "layers." + std::to_string(layer) + ".experts." + std::to_string(e);
@@ -755,6 +786,7 @@ int main(int argc, char** argv) {
         test_mv(c, "layers.5.shared_experts.w2", E, SH, 2);
         test_mv(c, "layers.1.ffn.ffn.w2", E, FD, 1);
         test_attn();
+        test_batches();
         test_expert(c, 5, 0);
         test_expert(c, 41, 311);
         test_gemm(c, "layers.5.shared_experts.w2", E, SH, 100);

@@ -256,22 +256,15 @@ void Engine::moe_grouped(const Block& b, int T) {
     }
     store_->begin_step();
     stats_.expert_uses += P;
-    struct Batch {
-        int base, tile0, ntiles;
-    };
-    std::vector<Batch> batches;
-    int nt = 0;
+    const void* w[NE] = {};
     for (int e = 0; e < NE; ++e) {
         if (count[e] == 0) continue;
-        const uint8_t* w = store_->vram(b.moe_i * NE + e);
-        if (!w) w = store_->bank(b.moe_i * NE + e);
-        if (batches.empty() || start[e + 1] - batches.back().base > PMAX) batches.push_back({start[e], nt, 0});
-        Batch& bt = batches.back();
-        for (int t0 = start[e]; t0 < start[e + 1]; t0 += 64) {
-            tiles_h_[nt++] = {w, t0 - bt.base, (t0 + 64 < start[e + 1] ? t0 + 64 : start[e + 1]) - bt.base};
-            ++bt.ntiles;
-        }
+        w[e] = store_->vram(b.moe_i * NE + e);
+        if (!w[e]) w[e] = store_->bank(b.moe_i * NE + e);
     }
+    // at most PMAX pairs a batch (its hidden rows): a span past PMAX tokens can route more to one expert
+    std::vector<GemmBatch> batches;
+    const int nt = plan_batches(start, NE, w, PMAX, tiles_h_, batches);
     // the next MoE layer's experts come in from the checkpoint while this one computes (a span this long routes to
     // nearly all of them)
     if (T >= PREFETCH_T && b.moe_i + 1 < int(moe_.size()))
@@ -292,7 +285,7 @@ void Engine::moe_grouped(const Block& b, int T) {
     }
     split_bf16(rl_ + NE, RX, latb_, LAT, T, st_);
     const uint64_t hplane = uint64_t(PMAX) * FE;
-    for (const Batch& bt : batches) {
+    for (const GemmBatch& bt : batches) {
         gemm_experts_up(latb_, T, tok_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, hb_, hplane, st_, planes());
         gemm_experts_down(hb_, hplane, pair_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, y_, st_, planes());
     }
