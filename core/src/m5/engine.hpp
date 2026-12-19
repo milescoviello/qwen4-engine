@@ -188,6 +188,7 @@ private:
     void seg_post(int i);
     void capture(std::vector<cudaGraphExec_t>& out, int n, void (Engine::*seg)(int));
     void decode_tokens(const int32_t* toks, int T);
+    void head(int T, bool verify);  // the output head's logits (forward.cu)
     void moe_grouped(const Block& b, int T);
     void dense(const Block& b, int T);
     void forward(const int32_t* tokens, int T);

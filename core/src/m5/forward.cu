@@ -348,16 +348,27 @@ void Engine::forward(const int32_t* tokens, int T) {
         if (b.dense) dense(b, T);
         if (o_.profile) (b.moe ? stats_.t_moe : stats_.t_dense) += sync_now() - t0;
     }
-    const float* last = xn_;
     if (drafting_) {
         read_rms(R_, readout_, final_norm_, xn_, T, st_);  // every token's hidden, for the MTP block's cells
         mtp_after(T);
-        last = xn_ + uint64_t(T - 1) * E;
-        if (verifying_) mv(out_, xn_, E, vlogits_, V, T, st_);
+        head(T, verifying_ != 0);
     } else {
         read_rms(R_ + uint64_t(T - 1) * WR * E, readout_, final_norm_, xn_, 1, st_);
+        head(1, false);
     }
-    mv(out_, last, E, logits_, V, 1, st_);
+}
+
+// the output head over xn_'s T rows: a verification's logits of each token, the head read once (the multi-row matvec
+// sums each row in the same order as one row alone), its last row the next token's logits; else the last row's alone
+void Engine::head(int T, bool verify) {
+    if (verify && T > 1) {
+        mv(out_, xn_, E, vlogits_, V, T, st_);
+        ck_cuda(
+            cudaMemcpyAsync(logits_, vlogits_ + uint64_t(T - 1) * V, uint64_t(V) * 4, cudaMemcpyDeviceToDevice, st_),
+            "logits");
+    } else {
+        mv(out_, xn_ + uint64_t(T - 1) * E, E, logits_, V, 1, st_);
+    }
     argmax(logits_, V, next_, st_);
 }
 
@@ -406,9 +417,7 @@ void Engine::seg_pre(int i) {
     } else {
         // every token's hidden (the MTP block's cells, a verification's logits of each)
         read_rms(R_, readout_, final_norm_, xn_, gt_, st_);
-        mv(out_, xn_ + uint64_t(gt_ - 1) * E, E, logits_, V, 1, st_);
-        argmax(logits_, V, next_, st_);
-        if (gt_ > 1) mv(out_, xn_, E, vlogits_, V, gt_, st_);
+        head(gt_, gt_ > 1);
     }
 }
 
