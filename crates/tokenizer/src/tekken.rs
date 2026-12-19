@@ -3,7 +3,9 @@
 //! `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|
 //!  [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|
 //!  \p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-//! tried in order at each position, written out by hand for the lookarounds.
+//! tried in order at each position, written out by hand for the lookarounds. `split_o200k` is the GPT-4o / Llama 4
+//! pre-tokenizer (Muse Glimmer's): the same alternatives with the contractions `(?i:'s|'t|'re|'ve|'m|'ll|'d)?` after
+//! each word form, and `\p{N}{1,3}` taken from the left.
 
 use unicode_general_category::{get_general_category, GeneralCategory as G};
 
@@ -78,26 +80,44 @@ fn upper_then_lower(s: &[char], k: usize) -> Option<usize> {
     Some(j)
 }
 
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)? after a word ending at e
+fn contraction(s: &[char], e: usize) -> usize {
+    if e >= s.len() || s[e] != '\'' {
+        return e;
+    }
+    let low = |k: usize| s.get(k).map(|c| c.to_ascii_lowercase());
+    match (low(e + 1), low(e + 2)) {
+        (Some('s' | 't' | 'm' | 'd'), _) => e + 2,
+        (Some('r'), Some('e')) | (Some('v'), Some('e')) | (Some('l'), Some('l')) => e + 3,
+        _ => e,
+    }
+}
+
 /// The end (char index) of the match at `i`, of the first alternative that matches there.
-fn piece_end(s: &[char], i: usize) -> usize {
+fn piece_end(s: &[char], i: usize, o200k: bool) -> usize {
     let n = s.len();
+    let word = |e: usize| if o200k { contraction(s, e) } else { e };
     for alt in [upper_lower as fn(&[char], usize) -> Option<usize>, upper_then_lower] {
         if prefix(s[i]) {
             if let Some(e) = alt(s, i + 1) {
-                return e;
+                return word(e);
             }
         }
         if let Some(e) = alt(s, i) {
-            return e;
+            return word(e);
         }
     }
-    // \p{N}{1,3} leaving a multiple of 3 digits
+    // \p{N}{1,3}: Tekken's leaves a multiple of 3 digits, o200k's takes them from the left
     if is_n(s[i]) {
         let mut d = i;
         while d < n && is_n(s[d]) {
             d += 1;
         }
-        return i + (d - i - 1) % 3 + 1;
+        return if o200k {
+            i + (d - i).min(3)
+        } else {
+            i + (d - i - 1) % 3 + 1
+        };
     }
     // ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
     let other = |c: char| !c.is_whitespace() && !is_l(c) && !is_n(c);
@@ -132,22 +152,40 @@ fn piece_end(s: &[char], i: usize) -> usize {
     }
 }
 
-/// The pieces of `text`, in order.
-pub fn split(text: &str) -> Vec<String> {
+fn split_with(text: &str, o200k: bool) -> Vec<String> {
     let s: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < s.len() {
-        let e = piece_end(&s, i);
+        let e = piece_end(&s, i, o200k);
         out.push(s[i..e].iter().collect());
         i = e;
     }
     out
 }
 
+/// The pieces of `text`, in order.
+pub fn split(text: &str) -> Vec<String> {
+    split_with(text, false)
+}
+
+/// The pieces of `text` under the GPT-4o / Llama 4 pre-tokenizer, in order.
+pub fn split_o200k(text: &str) -> Vec<String> {
+    split_with(text, true)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::split;
+    use super::{split, split_o200k};
+
+    #[test]
+    fn o200k_pieces() {
+        assert_eq!(split_o200k("Hello world"), ["Hello", " world"]);
+        assert_eq!(split_o200k("1234567"), ["123", "456", "7"]);
+        assert_eq!(split_o200k("I'm don't YOU'LL"), ["I'm", " don't", " YOU'LL"]);
+        assert_eq!(split_o200k("it's'x"), ["it's", "'x"]);
+        assert_eq!(split_o200k("path/to//\nz"), ["path", "/to", "//\n", "z"]);
+    }
 
     #[test]
     fn pieces() {

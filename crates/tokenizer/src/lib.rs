@@ -1,5 +1,5 @@
-//! The Qwen4 tokenizer from the GGUF (byte-level BPE: GPT-2 byte map, Qwen4's pre-tokenizer, a piece found whole in
-//! the vocabulary taken as it is) or Mistral 5's from tekken.json (tiktoken-style BPE, Tekken's pre-tokenizer), and the
+//! The Qwen4 and Muse Glimmer tokenizers from the GGUF (byte-level BPE: GPT-2 byte map, Qwen4's or the GPT-4o / Llama 4
+//! pre-tokenizer, a piece found whole in the vocabulary taken as it is) or Mistral 5's from tekken.json (tiktoken-style BPE, Tekken's pre-tokenizer), and the
 //! special tokens; plus the chat templates (`template`).
 
 pub mod gguf;
@@ -45,6 +45,7 @@ fn byte_chars() -> [char; 256] {
 pub enum Family {
     Qwen4,
     Mistral5,
+    Muse,
 }
 
 pub struct Tokenizer {
@@ -99,13 +100,15 @@ fn base64(s: &str) -> Result<Vec<u8>, Error> {
 }
 
 impl Tokenizer {
-    /// From a GGUF file's tokenizer.ggml.* metadata (model gpt2, pre qwen4).
+    /// From a GGUF file's tokenizer.ggml.* metadata (model gpt2, pre qwen4 or llama4).
     pub fn from_gguf(path: &str) -> Result<Tokenizer, Error> {
         let kv = gguf::metadata(path).map_err(|e| Error(format!("{path}: {e}")))?;
         let s = |k: &str| kv.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        if s("tokenizer.ggml.model") != "gpt2" || s("tokenizer.ggml.pre") != "qwen4" {
-            return Err(err("not a Qwen4 tokenizer (model gpt2, pre qwen4)"));
-        }
+        let family = match (s("tokenizer.ggml.model").as_str(), s("tokenizer.ggml.pre").as_str()) {
+            ("gpt2", "qwen4") => Family::Qwen4,
+            ("gpt2", "llama4") => Family::Muse,
+            _ => return Err(err("not a Qwen4 or Muse tokenizer (model gpt2, pre qwen4 or llama4)")),
+        };
         let arr = |k: &str| {
             kv.get(k)
                 .and_then(|v| v.as_array())
@@ -152,7 +155,7 @@ impl Tokenizer {
             })
             .collect();
         Ok(Tokenizer {
-            family: Family::Qwen4,
+            family,
             tokens,
             ids,
             ranks,
@@ -257,7 +260,7 @@ impl Tokenizer {
     /// The id of a token's exact text (a special token, say).
     pub fn id(&self, text: &str) -> Option<u32> {
         match self.family {
-            Family::Qwen4 => self.ids.get(text).copied(),
+            Family::Qwen4 | Family::Muse => self.ids.get(text).copied(),
             Family::Mistral5 => self.specials.iter().find(|s| s.0 == text).map(|s| s.1),
         }
     }
@@ -274,7 +277,7 @@ impl Tokenizer {
             for i in 0..sym.len() - 1 {
                 // Qwen4: the GGUF's merge ranks; Tekken: the rank of the bytes the pair makes (its id)
                 let rank = match self.family {
-                    Family::Qwen4 => self.ranks.get(&(sym[i].clone(), sym[i + 1].clone())).copied(),
+                    Family::Qwen4 | Family::Muse => self.ranks.get(&(sym[i].clone(), sym[i + 1].clone())).copied(),
                     Family::Mistral5 => self.ids.get(&format!("{}{}", sym[i], sym[i + 1])).copied(),
                 };
                 if let Some(r) = rank {
@@ -341,6 +344,7 @@ impl Tokenizer {
         let pieces = match self.family {
             Family::Qwen4 => pretok::split(text),
             Family::Mistral5 => tekken::split(text),
+            Family::Muse => tekken::split_o200k(text),
         };
         for piece in pieces {
             self.bpe(&piece, &mut out);
