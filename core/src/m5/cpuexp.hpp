@@ -1,4 +1,4 @@
-// cpuexp.hpp - routed experts on the CPU (AVX2, fp32 sums) from the checkpoint's mapping, for the experts a decoding
+// cpuexp.hpp - routed experts on the CPU (AVX2 and AVX-VNNI) from the checkpoint's mapping, for the experts a decoding
 // step routes to that are not in VRAM: the GPU goes on with the mixer meanwhile, and nothing crosses the bus but the
 // results.
 #pragma once
@@ -11,7 +11,18 @@
 #include <thread>
 #include <vector>
 
+#include "geo.hpp"
+
 namespace m5 {
+
+/// a token's latent for the CPU's int8 dot products: per 32 values one scale (max / 127); each pair of 32-blocks' even
+/// and odd values (the order of the codes' low and high nibbles), the pair's scales 4 lanes a block, and 12 times the
+/// lanes' code sums (the weights go in as twice their E2M1 value plus 12, unsigned)
+struct QLat {
+    alignas(32) int8_t e[geo::LAT / 64][32], o[geo::LAT / 64][32];
+    alignas(32) float s[geo::LAT / 64][8];
+    alignas(32) int32_t corr[geo::LAT / 64][8];
+};
 
 /// a RAM copy's down projection (w2 codes | scales, geo::DOWNB bytes) into the grouped order, in place
 void group_down_host(uint8_t* down);
@@ -43,6 +54,7 @@ private:
 
     std::vector<std::thread> threads_;
     std::vector<float> h_;
+    std::vector<QLat> qlat_;      // each job's tokens' latents, CpuJob::MAX apart
     std::vector<uint32_t> mask_;  // each job's hidden columns nonzero for one of its tokens: a bit each, a word a group
     const std::vector<CpuJob>* jobs_ = nullptr;
     std::mutex mu_;

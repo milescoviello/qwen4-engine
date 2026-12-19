@@ -641,20 +641,26 @@ static void test_expert(const Checkpoint& c, int layer, int e) {
     };
     std::vector<float> x(size_t(K) * LAT);
     for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.11 * i + 0.5);
-    std::vector<double> href(size_t(K) * FE), yref(size_t(K) * LAT);
-    for (int p = 0; p < K; ++p) {
-        for (int r = 0; r < FE; ++r) {
-            double a = 0;
-            for (int k = 0; k < LAT; ++k) a += deq(t[0]->data, t[1]->data, LAT, r, k) * x[size_t(p / K) * LAT + k];
-            double v = CLAMP * std::tanh(a / CLAMP);
-            href[size_t(p) * FE + r] = v > 0 ? v * v : 0;
+    auto expert_ref = [&](const std::vector<float>& xin, std::vector<double>& href, std::vector<double>& yref) {
+        href.assign(size_t(K) * FE, 0), yref.assign(size_t(K) * LAT, 0);
+        for (int p = 0; p < K; ++p) {
+            for (int r = 0; r < FE; ++r) {
+                double a = 0;
+                for (int k = 0; k < LAT; ++k)
+                    a += deq(t[0]->data, t[1]->data, LAT, r, k) * xin[size_t(p / K) * LAT + k];
+                double v = CLAMP * std::tanh(a / CLAMP);
+                href[size_t(p) * FE + r] = v > 0 ? v * v : 0;
+            }
+            for (int r = 0; r < LAT; ++r) {
+                double a = 0;
+                for (int k = 0; k < FE; ++k) a += deq(t[2]->data, t[3]->data, FE, r, k) * href[size_t(p) * FE + k];
+                yref[size_t(p) * LAT + r] = a;
+            }
         }
-        for (int r = 0; r < LAT; ++r) {
-            double a = 0;
-            for (int k = 0; k < FE; ++k) a += deq(t[2]->data, t[3]->data, FE, r, k) * href[size_t(p) * FE + k];
-            yref[size_t(p) * LAT + r] = a;
-        }
-    }
+    };
+    std::vector<double> href, yref;
+    expert_ref(x, href, yref);
+    const std::vector<float> x0(x);  // before the negative control's change
     uint8_t* ds = dev(slot);
     std::vector<const uint8_t*> ptrs(K, ds);
     const uint8_t** dp = dev(ptrs);
@@ -698,7 +704,17 @@ static void test_expert(const Checkpoint& c, int layer, int e) {
         j.y[j.n++] = yc.data() + size_t(p) * LAT;
     }
     CpuExperts(8).run(jobs);
-    report(("cpu expert " + pre).c_str(), rel(yref, yc), 1e-5);
+    // the CPU's up projection takes the latents as int8 per 32 values (max / 127): against the reference on those
+    std::vector<float> xq(x0);
+    for (size_t b = 0; b < xq.size(); b += 32) {
+        float m = 0;
+        for (size_t i = b; i < b + 32; ++i) m = std::max(m, std::fabs(xq[i]));
+        for (size_t i = b; i < b + 32; ++i) xq[i] = m > 0 ? std::lrintf(xq[i] * (127.f / m)) * (m / 127.f) : 0.f;
+    }
+    std::vector<double> hq, yq;
+    expert_ref(xq, hq, yq);
+    report(("cpu expert " + pre + " (int8 latents)").c_str(), rel(yq, yc), 1e-5);
+    std::printf("cpu expert %s: int8 latents vs fp32 rel err %.2e\n", pre.c_str(), rel(yref, yc));
     cudaFree(ds), cudaFree(dp), cudaFree(dx), cudaFree(dh), cudaFree(dy);
 }
 
