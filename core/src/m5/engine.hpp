@@ -36,8 +36,10 @@ struct Options {
     int mix = 512;                 // tokens a mixer chunk takes
     int span = 8192;               // tokens a forward pass takes, layer by layer (a layer's experts read once a span)
     bool act8 = false;  // a prompt's matmuls take each activation's BF16 rounding alone (8 bits), not the exact split
-    int mv_max = 8;     // up to this many tokens a projection is a matvec, past it a tensor-core matmul
-    float jitter = 0;   // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
+    int heat_half_life = 1024;  // decoded tokens over which an expert's session heat halves
+    double heat_margin = 1.15;  // the heat over the VRAM slot's expert a promotion needs
+    int mv_max = 8;             // up to this many tokens a projection is a matvec, past it a tensor-core matmul
+    float jitter = 0;       // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
     bool bf16_all = false;  // keep the projections that ship FP8 scales in BF16 too
     bool graphs = true;     // single-token steps in captured CUDA graphs
     bool profile = false;   // diagnostic: time each kind of block (the stream synchronized around each)

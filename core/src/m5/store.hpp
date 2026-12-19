@@ -58,7 +58,7 @@ public:
     /// the expert into a resident VRAM slot in the background (from RAM, once read), if it is hotter than the one it
     /// would push out (see hit); whether it is resident (or on its way) now
     bool promote(int key);
-    /// a decoding token routed to the expert: its heat, a count that halves every HALF_LIFE decoded tokens, goes up by
+    /// a decoding token routed to the expert: its heat, a count that halves every half_life decoded tokens, goes up by
     /// one. An expert takes a resident VRAM slot once it has two hits' worth and 15% more than the slot's expert; RAM
     /// gives up its coldest first (after what VRAM holds)
     void hit(int key) { heat_[key] += gain_; }
@@ -66,7 +66,8 @@ public:
     void tick(int n);
     /// heat at start from the long-term counts (uses), the most used worth one hit: the session's own hits soon decide
     void seed_heat();
-    static constexpr int HALF_LIFE = 1024;
+    /// heat halving every half_life decoded tokens (1024); a promotion needs margin times the slot's expert's (1.15)
+    void set_heat(int half_life, double margin) { half_life_ = half_life, margin_ = margin; }
     /// a bank slot holding the expert for this step (uploaded from RAM, read from the checkpoint first if needed)
     const uint8_t* bank(int key);
     /// st waits for the uploads queued so far
@@ -150,8 +151,10 @@ private:
     std::vector<uint8_t> failed_;           // RAM slot -> a piece of its read failed
     std::vector<cudaEvent_t> rev_;          // a RAM slot's last upload
     uint64_t step_ = 1;
-    std::vector<double> heat_;  // in units of gain_ (a hit now adds gain_, which doubles every HALF_LIFE tokens)
+    std::vector<double> heat_;  // in units of gain_ (a hit now adds gain_, which doubles every half_life tokens)
     double gain_ = 1;
+    int half_life_ = 1024;
+    double margin_ = 1.15;
     cudaStream_t copy_ = nullptr;
     std::vector<std::thread> threads_;
     std::mutex mu_;
