@@ -542,11 +542,13 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
         decode_tokens(tokens, n);
         pos_ += n;
     } else {
+        span_fit(std::min(n, o_.span));  // a span's rows mapped (the room from the expert pool), given back after
         for (int i = 0; i < n; i += o_.span) {
             int T = n - i < o_.span ? n - i : o_.span;
             forward(tokens + i, T);
             pos_ += T;
         }
+        span_fit(o_.chunk);
     }
     int next = 0;
     ck_cuda(cudaMemcpyAsync(&next, next_, 4, cudaMemcpyDeviceToHost, st_), "next");
