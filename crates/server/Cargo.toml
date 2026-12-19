@@ -8,6 +8,7 @@ build = "build.rs"
 
 [dependencies]
 axum = "0.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 q4sys = { path = "../q4sys" }
 q4tok = { path = "../tokenizer" }
 serde_json = { version = "1", features = ["preserve_order"] }

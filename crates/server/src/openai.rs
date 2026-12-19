@@ -1,30 +1,38 @@
 //! OpenAI chat completions: requests as the chat template's input (the same Request the Messages API makes), and the
 //! reply as chat.completion.chunk deltas (reasoning_content, content, tool_calls) or one chat.completion.
 
-use q4tok::template::{Message, Role, ToolCall};
+use q4tok::template::{Message, Role, ToolCall, IMAGE_MARK};
 use serde_json::{json, Map, Value};
 
 use crate::api::{self, Request};
 use crate::{out, sched};
 
-fn text_of(v: &Value) -> String {
+/// a content's text, an IMAGE_MARK where each image is (pushed to `images` as a data_url source)
+fn text_of(v: &Value, images: &mut Vec<Value>) -> String {
     match v {
-        Value::String(s) => s.clone(),
-        Value::Array(a) => a
-            .iter()
-            .filter_map(|p| match p["type"].as_str() {
-                Some("text") => p["text"].as_str(),
-                Some("image_url") => Some(api::NO_IMAGES),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Value::String(s) => api::clean(s),
+        Value::Array(a) => api::join(
+            &a.iter()
+                .filter_map(|p| match p["type"].as_str() {
+                    Some("text") => Some(api::clean(p["text"].as_str().unwrap_or(""))),
+                    Some("image_url") => {
+                        let url = p["image_url"]["url"].as_str().or(p["image_url"].as_str()).unwrap_or("");
+                        images.push(json!({"type": "data_url", "url": url}));
+                        Some(IMAGE_MARK.to_string())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        ),
         _ => String::new(),
     }
 }
 
 fn assistant(m: &Value) -> Result<Message, String> {
-    let mut a = Message::new(Role::Assistant, text_of(&m["content"]));
+    let mut a = Message::new(
+        Role::Assistant,
+        text_of(&m["content"], &mut Vec::new()).replace(IMAGE_MARK, ""),
+    );
     a.reasoning = m["reasoning_content"].as_str().unwrap_or_default().to_string();
     for c in m["tool_calls"].as_array().into_iter().flatten() {
         let f = &c["function"];
@@ -45,7 +53,7 @@ fn assistant(m: &Value) -> Result<Message, String> {
 }
 
 pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
-    let mut messages = Vec::new();
+    let (mut messages, mut images) = (Vec::new(), Vec::new());
     for (i, m) in body["messages"]
         .as_array()
         .ok_or("messages: an array is needed")?
@@ -54,11 +62,16 @@ pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
     {
         match m["role"].as_str().ok_or("a message without a role")? {
             // a system message after the start is a user turn of its own, as in the Messages API
-            "system" | "developer" if i == 0 => messages.push(Message::new(Role::System, text_of(&m["content"]))),
-            "system" | "developer" | "user" => messages.push(Message::new(Role::User, text_of(&m["content"]))),
+            "system" | "developer" if i == 0 => messages.push(Message::new(
+                Role::System,
+                text_of(&m["content"], &mut Vec::new()).replace(IMAGE_MARK, api::NO_IMAGES),
+            )),
+            "system" | "developer" | "user" => {
+                messages.push(Message::new(Role::User, text_of(&m["content"], &mut images)))
+            }
             "assistant" => messages.push(assistant(m)?),
             "tool" => {
-                let mut t = Message::new(Role::Tool, text_of(&m["content"]));
+                let mut t = Message::new(Role::Tool, text_of(&m["content"], &mut images));
                 t.tool_call_id = m["tool_call_id"].as_str().map(str::to_string);
                 messages.push(t);
             }
@@ -97,6 +110,7 @@ pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
             .unwrap_or(4096) as usize,
         stream: body["stream"].as_bool().unwrap_or(false),
         model: body["model"].as_str().unwrap_or("").to_string(),
+        images,
     })
 }
 

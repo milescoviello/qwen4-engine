@@ -468,5 +468,12 @@ int q4_wait(q4_engine* E, char* err, size_t len) {
         if (cudaStreamSynchronize(E->e.stream()) != cudaSuccess) throw std::runtime_error("q4_wait: the stream failed");
     });
 }
+int q4_has_vision(const q4_engine*) {
+    return 0;
+}
+int q4_image(q4_engine*, int, const float*, int, int, int, char* err, size_t len) {
+    set_err(err, len, "Qwen4: no vision encoder in this engine yet");
+    return -1;
+}
 
 }  // extern "C"

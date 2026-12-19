@@ -271,6 +271,12 @@ __global__ void k_embed(const uint16_t* emb, float* R) {
     }
 }
 
+__global__ void k_image_rows(const float* rows, const int* pos, uint16_t* emb) {
+    const int i = blockIdx.x;
+    for (int j = threadIdx.x; j < E; j += blockDim.x)
+        emb[size_t(pos[i]) * E + j] = __bfloat16_as_ushort(__float2bfloat16_rn(rows[size_t(i) * E + j]));
+}
+
 __global__ void k_read_rms(const float* R, const float* l, const float* w, float* out) {
     int t = blockIdx.x;
     float g0 = sigm(l[0]), g1 = sigm(l[1]), g2 = sigm(l[2]);
@@ -952,6 +958,9 @@ void mv(const Mat& m, const float* x, int xs, float* y, int ys, int T, cudaStrea
     }
 }
 
+void image_rows(const float* rows, const int* pos, int n, uint16_t* emb, cudaStream_t st) {
+    if (n > 0) k_image_rows<<<n, 256, 0, st>>>(rows, pos, emb);
+}
 void embed(const uint16_t* emb, int T, float* R, cudaStream_t st) {
     k_embed<<<T, 256, 0, st>>>(emb, R);
 }

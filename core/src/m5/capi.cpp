@@ -314,6 +314,7 @@ int q4_restore(q4_engine* E, int session, int id, char* err, size_t len) {
         auto it = E->saved.find(id);
         if (it == E->saved.end()) throw std::runtime_error("q4_restore: no such checkpoint");
         E->e->restore(id);
+        E->e->drop_images();
         E->pending = it->second;
     });
 }
@@ -344,6 +345,7 @@ int q4_unpark(q4_engine* E, int session, const char* path, int upto, const int* 
             throw std::runtime_error("q4_unpark: a path, position and n ids are needed");
         const std::vector<int> want(ids, ids + n);
         const m5::Engine::Unparked u = E->e->unpark(path, upto, want);
+        E->e->drop_images();
         E->saved.clear();
         for (int i = 0; i < n; ++i)
             if (want[i] >= 0 && E->e->has_checkpoint(want[i])) E->saved[want[i]] = u.pending[i];
@@ -365,6 +367,18 @@ int q4_reset(q4_engine* E, int session, char* err, size_t len) {
 }
 int q4_wait(q4_engine*, char*, size_t) {
     return 0;
+}
+int q4_has_vision(const q4_engine* E) {
+    return E->e->has_vision() ? 1 : 0;
+}
+int q4_image(q4_engine* E, int session, const float* pixels, int h, int w, int skip, char* err, size_t len) {
+    int rows = -1;
+    const int r = guard(err, len, [&] {
+        E->check(session);
+        if (pixels == nullptr) throw std::runtime_error("q4_image: no pixels");
+        rows = E->e->encode_image(pixels, h, w, skip);
+    });
+    return r < 0 ? -1 : rows;
 }
 
 }  // extern "C"

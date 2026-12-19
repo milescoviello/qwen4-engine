@@ -88,6 +88,17 @@ extern "C" {
     fn q4_restore(e: *mut RawEngine, s: c_int, id: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_reset(e: *mut RawEngine, s: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_wait(e: *mut RawEngine, err: *mut c_char, len: usize) -> c_int;
+    fn q4_has_vision(e: *const RawEngine) -> c_int;
+    fn q4_image(
+        e: *mut RawEngine,
+        s: c_int,
+        pixels: *const f32,
+        h: c_int,
+        w: c_int,
+        skip: c_int,
+        err: *mut c_char,
+        len: usize,
+    ) -> c_int;
     fn q4_copy(e: *mut RawEngine, src: c_int, id: c_int, dst: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_layout(e: *mut RawEngine, cells: *const c_int, hot: *const c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_park(
@@ -280,6 +291,34 @@ impl Engine {
         unsafe { q4_position(self.p, session as c_int).max(0) as usize }
     }
 
+    /// Whether the engine reads images (its model has a vision encoder).
+    pub fn has_vision(&self) -> bool {
+        // SAFETY: p is a live engine.
+        unsafe { q4_has_vision(self.p) == 1 }
+    }
+    /// Encodes an image (3 x h x w preprocessed floats) for the session's next feeds, its rows from `skip` on; returns
+    /// the rows kept.
+    pub fn image(&mut self, session: usize, pixels: &[f32], h: usize, w: usize, skip: usize) -> Result<usize, String> {
+        if pixels.len() != 3 * h * w {
+            return Err(format!("image: {} floats for 3 x {h} x {w}", pixels.len()));
+        }
+        let mut rows = 0;
+        // SAFETY: pixels holds 3 h w floats for the call; the error buffer is ERR bytes.
+        call(|e| unsafe {
+            rows = q4_image(
+                self.p,
+                session as c_int,
+                pixels.as_ptr(),
+                h as c_int,
+                w as c_int,
+                skip as c_int,
+                e,
+                ERR,
+            );
+            rows.min(0)
+        })?;
+        Ok(rows as usize)
+    }
     /// Reads tokens into the session and returns the sampled token after them (pending).
     pub fn feed(&mut self, session: usize, tokens: &[i32], s: &Sampling) -> Result<i32, String> {
         let mut next = 0i32;
