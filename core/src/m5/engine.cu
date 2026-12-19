@@ -517,6 +517,12 @@ void Engine::alloc_state() {
     store_ = std::make_unique<Store>(int(src.size()), std::move(src), pool_, slots - NE, NE, ram, o_.ram_keep_mib,
                                      LOAD_THREADS, uses_.data());
     store_->set_heat(o_.heat_half_life, o_.heat_margin);
+    {  // the top resident slots a full span's workspaces borrow are not stable: their experts keep their RAM copies
+        uint64_t take = 0;
+        for (const SpanWs& w : span_mem_)
+            take += std::max(uint64_t(o_.span) * w.per, w.floor) - std::max(uint64_t(o_.chunk) * w.per, w.floor);
+        store_->set_stable(std::max(0, store_->resident_slots() - int(take / SLOT) - 1));
+    }
     preload();
     std::fprintf(
         stderr,
