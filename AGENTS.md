@@ -25,6 +25,11 @@ These come from the owner and override any other rule or measurement here. A cha
   own distribution, is not held behind the hard benchmark: the fastest measured number of drafts serves.
 - Every model serves its full 1M-token window (Qwen4, Mistral 5 Nano, Muse Glimmer): past what VRAM holds, the
   cache lives in pinned RAM; the window is never shrunk to fit.
+- Speed goals are averages over real use: output tokens over decoding seconds and new prompt tokens over reading
+  seconds, across a whole agent session or benchmark run; a best single request is never the measure.
+- Every served model sees the images a client sends: its vision encoder loads only when a request carries an image and
+  is freed afterwards, so it costs nothing otherwise.
+- Muse Glimmer (Q5_K_L, the highest quant, in this engine): 300 tok/s decode and 10,000 tok/s prompt reading.
 - Real use is long interactive Claude Code sessions (many turns, tool calls, a growing context, compaction): real-use
   checks replay or drive those, not one-shot prompts.
 - Qwen4 (paused): 600 tok/s in one session with a 1M window, at full quality and deep context; 1000 tok/s in all
