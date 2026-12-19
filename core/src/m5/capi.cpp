@@ -133,6 +133,9 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         // M5_HITS: the file of expert hit counts that warms the expert tiers at start and is kept up to date
         if (const char* h = std::getenv("M5_HITS")) mo.hits = h;
         if (const char* k = std::getenv("M5_RAM_KEEP_MIB")) mo.ram_keep_mib = std::atoll(k);
+        // M5_SPAN: tokens a prompt span reads layer by layer (8192); its workspaces are mapped only while a prompt
+        // reads
+        if (const char* sp = std::getenv("M5_SPAN")) mo.span = std::max(std::atoi(sp), mo.mix);
         // M5_PROFILE=1: every prompt read reports where its time went (the blocks synchronized, a little slower)
         const char* pf = std::getenv("M5_PROFILE");
         mo.profile = pf != nullptr && std::strcmp(pf, "0") != 0;
