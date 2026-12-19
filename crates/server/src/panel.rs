@@ -31,6 +31,7 @@ pub struct Record {
     pub again: usize,              // prompt tokens read again that a cache or a parked file held
     pub evicted: usize,            // other conversations whose cache it took (parked to a file first when they can be)
     pub lookups: Option<[u64; 3]>, // its expert lookups served from VRAM, host RAM, the model file (when counted)
+    pub path: &'static str,        // the API route it came by
 }
 
 /// Totals since the server started, the best single request's speeds (64+ tokens out; 512+ read), and what counts
@@ -131,7 +132,7 @@ impl Log {
                     json!({"id": r.id, "session": r.session, "at_ms": r.at_ms, "input": r.input, "cached": r.cached,
                            "output": r.output, "rounds": r.rounds, "prefill_s": r.prefill_s, "decode_s": r.decode_s,
                            "stop": r.stop, "looped": r.looped, "again": r.again, "evicted": r.evicted,
-                           "lookups": r.lookups})
+                           "lookups": r.lookups, "path": r.path})
                 })
                 .collect(),
         )
