@@ -767,12 +767,7 @@ int Engine::encode_image(const float* pixels, int h, int w, int skip) {
     }
     float* rows_d = reinterpret_cast<float*>(img_mem_->ptr()) + uint64_t(img_n_) * E;
     vision_->encode(pixels, h, w, vis_mem_->ptr(), rows_d, st_);
-    for (int k = skip; k < cells; k += skip) {  // the kept rows down, in pieces that do not overlap
-        const int m = std::min(skip, cells - k);
-        ck_cuda(cudaMemcpyAsync(rows_d + uint64_t(k - skip) * E, rows_d + uint64_t(k) * E, uint64_t(m) * E * 4,
-                                cudaMemcpyDeviceToDevice, st_),
-                "image rows");
-    }
+    drop_rows(rows_d, cells, skip, E, st_);
     ck_cuda(cudaStreamSynchronize(st_), "image");
     img_n_ += cells - skip;
     vis_mem_->resize(0);

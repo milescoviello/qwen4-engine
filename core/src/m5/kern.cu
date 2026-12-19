@@ -958,6 +958,17 @@ void mv(const Mat& m, const float* x, int xs, float* y, int ys, int T, cudaStrea
     }
 }
 
+void drop_rows(float* rows, int n, int skip, int width, cudaStream_t st) {
+    if (skip < 0 || skip > n) throw std::runtime_error("drop_rows: skip out of range");
+    // in pieces of `skip` rows, which do not overlap the rows they move over
+    for (int k = skip; skip > 0 && k < n; k += skip) {
+        const int m = std::min(skip, n - k);
+        if (cudaMemcpyAsync(rows + uint64_t(k - skip) * width, rows + uint64_t(k) * width, uint64_t(m) * width * 4,
+                            cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+            throw std::runtime_error("drop_rows: copy failed");
+    }
+}
+
 void image_rows(const float* rows, const int* pos, int n, uint16_t* emb, cudaStream_t st) {
     if (n > 0) k_image_rows<<<n, 256, 0, st>>>(rows, pos, emb);
 }

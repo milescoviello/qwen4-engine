@@ -838,6 +838,26 @@ static void test_gdp() {
 
 // the vision encoder's first two blocks, its norm, merge and adapter on a 56 x 56 image against the same math in double
 // (the GPU rounds activations to BF16, the model's own precision)
+// image rows read from inside an image: the kept rows moved to the front, for every skip (0: as is; a regression,
+// skip 0 looped forever)
+static void test_drop_rows() {
+    const int n = 10, w = 3;
+    uint64_t wrong = 0;
+    for (int skip = 0; skip <= n; ++skip) {
+        std::vector<float> h(n * w);
+        for (int i = 0; i < n * w; ++i) h[i] = float(i);
+        float* d = nullptr;
+        cudaMalloc(&d, h.size() * 4);
+        cudaMemcpy(d, h.data(), h.size() * 4, cudaMemcpyHostToDevice);
+        m5::drop_rows(d, n, skip, w, nullptr);
+        std::vector<float> got(h.size());
+        cudaMemcpy(got.data(), d, got.size() * 4, cudaMemcpyDeviceToHost);
+        cudaFree(d);
+        for (int i = 0; i < (n - skip) * w; ++i) wrong += got[i] != float(i + skip * w);
+    }
+    report_exact("image rows dropped, every skip", wrong);
+}
+
 static void test_vision(const Checkpoint& c) {
     const int H = 56, Wd = 56, L = 2, P = Vision::P, D = Vision::D, NH = Vision::NH, HD = Vision::HD, FF = Vision::FF;
     const int ph = H / P, pw = Wd / P, n = ph * pw, cells = n / 4;
@@ -971,6 +991,7 @@ int main(int argc, char** argv) {
         test_attn();
         test_gdp();
         test_vision(c);
+        test_drop_rows();
         test_batches();
         test_expert(c, 5, 0);
         test_expert(c, 41, 311);

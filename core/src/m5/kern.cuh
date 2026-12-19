@@ -31,6 +31,8 @@ void mv(const Mat& m, const float* x, int xs, float* y, int ys, int T, cudaStrea
 void embed(const uint16_t* emb, int T, float* R, cudaStream_t st);
 /// emb[pos[i]] = rows[i] as BF16 (the image tokens' rows in place of their embeddings), n rows of E
 void image_rows(const float* rows, const int* pos, int n, uint16_t* emb, cudaStream_t st);
+/// rows (n of `width` floats, device) without the first `skip` of them: rows skip.. moved to the front (skip 0: as is)
+void drop_rows(float* rows, int n, int skip, int width, cudaStream_t st);
 /// out[t] = rms(sum_k sigmoid(l[k]) R[t][k]) * w
 void read_rms(const float* R, const float* l, const float* w, float* out, int T, cudaStream_t st);
 /// R[t][k] = (1 - 0.1 sigmoid(-retain[k])) R[t][k] + 2 sigmoid(write[k]) u[t]
@@ -79,8 +81,7 @@ constexpr int ATTN_SPLIT_T = 4, ATTN_S = 8;
 constexpr uint64_t ATTN_PART_FLOATS = uint64_t(ATTN_SPLIT_T) * geo::AH * ATTN_S * (geo::AD + 2);
 /// o[t][h] = softmax attention of query head h over the selected keys (all keys 0 .. pos+t while that is <= TOPK);
 /// decoding's (T <= ATTN_SPLIT_T) splits each head's keys ATTN_S ways, part (ATTN_PART_FLOATS) holding the splits' sums
-void attn(const float* ax, AttnCache c, const int* sel, const int* posp, int T, float* o, float* part,
-          cudaStream_t st);
+void attn(const float* ax, AttnCache c, const int* sel, const int* posp, int T, float* o, float* part, cudaStream_t st);
 void set_int(int* p, int v, cudaStream_t st);
 /// the index query's per-head E4M3 rounding: qi rounded in place, w[t][h] = proj w[t][h] scale_h / sqrt(512)
 void index_query(float* qi, const float* ax, float* wi, int T, cudaStream_t st);
