@@ -361,55 +361,75 @@ __global__ void k_gdp_conv(const float* proj, float* hist, const float* w, float
 __global__ void __launch_bounds__(256) k_gdp_step(const float* conv, const float* proj, const float* a_log,
                                                   const float* dt_bias, float* S, float* o, int T, float* snap) {
     int h = blockIdx.x, tid = threadIdx.x, j = tid & 63, ig = tid >> 6, w = tid >> 5, lane = tid & 31;
-    __shared__ float q[GK], k[NHH][GK], v[NHH][GV], red[4][GV], gb[1 + NHH];
+    __shared__ float q[2][GK], k[2][NHH][GK], v[2][NHH][GV], red[4][GV], gb[2][1 + NHH];
     float* Sh = S + size_t(h) * GK * GV;
     float s[32];
 #pragma unroll
     for (int r = 0; r < 32; ++r) s[r] = Sh[(ig * 32 + r) * GV + j];
     float aneg = -__expf(a_log[h]), dtb = dt_bias[h];
-    for (int t = 0; t < T; ++t) {
+    // a token's inputs fetched into registers a token ahead (warp 0 the query, 1-3 the keys, 4-6 the values, 7 the
+    // gates), then normalized into the other buffer
+    float fx[4] = {}, fv[2] = {}, fg = 0.f;
+    auto fetch = [&](int t) {
         const float* c = conv + size_t(t) * GCONV;
         const float* p = proj + size_t(t) * GPROJ + GCONV + GO;
         if (w < 4) {
             const float* src = w == 0 ? c + h * GK : c + GQ + (h * NHH + w - 1) * GK;
-            float x[4], ss = 0.f;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) x[i] = src[lane + 32 * i], ss += x[i] * x[i];
-            float inv = rsqrtf(warp_sum(ss) + IEPS) * (w == 0 ? rsqrtf(float(GK)) : 1.f);
-            float* dst = w == 0 ? q : k[w - 1];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) dst[lane + 32 * i] = x[i] * inv;
+            for (int i = 0; i < 4; ++i) fx[i] = src[lane + 32 * i];
         } else if (w < 7) {
-            int u = w - 4;
-            for (int i = lane; i < GV; i += 32) v[u][i] = c[GQ + GKD + (h * NHH + u) * GV + i];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) fv[i] = c[GQ + GKD + (h * NHH + w - 4) * GV + lane + 32 * i];
+        } else if (lane <= NHH) {
+            fg = lane == 0 ? p[GH * NHH + h] : p[h * NHH + lane - 1];
+        }
+    };
+    auto put = [&](int b) {
+        if (w < 4) {
+            float ss = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ss += fx[i] * fx[i];
+            float inv = rsqrtf(warp_sum(ss) + IEPS) * (w == 0 ? rsqrtf(float(GK)) : 1.f);
+            float* dst = w == 0 ? q[b] : k[b][w - 1];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) dst[lane + 32 * i] = fx[i] * inv;
+        } else if (w < 7) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) v[b][w - 4][lane + 32 * i] = fv[i];
         } else if (lane <= NHH) {
             if (lane == 0) {
-                float d = p[GH * NHH + h] + dtb;
+                float d = fg + dtb;
                 float sp = d > 20.f ? d : log1pf(__expf(d));
-                gb[0] = __expf(aneg * sp);
+                gb[b][0] = __expf(aneg * sp);
             } else {
-                gb[lane] = sigm(p[h * NHH + lane - 1]);
+                gb[b][lane] = sigm(fg);
             }
         }
-        __syncthreads();
-        float g = gb[0];
+    };
+    fetch(0);
+    put(0);
+    __syncthreads();
+    for (int t = 0; t < T; ++t) {
+        const int b = t & 1;
+        if (t + 1 < T) fetch(t + 1);
+        float g = gb[b][0];
 #pragma unroll
         for (int r = 0; r < 32; ++r) s[r] *= g;
         for (int u = 0; u < NHH; ++u) {
             float part = 0.f;
 #pragma unroll
-            for (int r = 0; r < 32; ++r) part += s[r] * k[u][ig * 32 + r];
+            for (int r = 0; r < 32; ++r) part += s[r] * k[b][u][ig * 32 + r];
             red[ig][j] = part;
             __syncthreads();
             float pred = red[0][j] + red[1][j] + red[2][j] + red[3][j];
-            float diff = gb[1 + u] * (v[u][j] - pred);
+            float diff = gb[b][1 + u] * (v[b][u][j] - pred);
 #pragma unroll
-            for (int r = 0; r < 32; ++r) s[r] += k[u][ig * 32 + r] * diff;
+            for (int r = 0; r < 32; ++r) s[r] += k[b][u][ig * 32 + r] * diff;
             __syncthreads();
         }
         float part = 0.f;
 #pragma unroll
-        for (int r = 0; r < 32; ++r) part += s[r] * q[ig * 32 + r];
+        for (int r = 0; r < 32; ++r) part += s[r] * q[b][ig * 32 + r];
         red[ig][j] = part;
         __syncthreads();
         if (ig == 0) o[size_t(t) * GO + h * GV + j] = red[0][j] + red[1][j] + red[2][j] + red[3][j];
@@ -418,6 +438,7 @@ __global__ void __launch_bounds__(256) k_gdp_step(const float* conv, const float
 #pragma unroll
             for (int r = 0; r < 32; ++r) d[(ig * 32 + r) * GV + j] = s[r];
         }
+        if (t + 1 < T) put(b ^ 1);
         __syncthreads();
     }
 #pragma unroll
