@@ -110,6 +110,22 @@ impl Logs {
         self.test_at = Some(len - (chunk.len() - done) as u64);
     }
 
+    /// the test running now: the newest test line's name ("HH:MM:SS name: ...") when it is under 15 minutes old and
+    /// does not say the test ended
+    fn active_test(&self) -> Option<String> {
+        let l = self.lines.iter().rev().find(|l| l["src"] == "test")?;
+        let msg = l["msg"].as_str()?;
+        let age = now_ms() as f64 / 1000.0 - l["t"].as_f64()?;
+        let ended = [
+            "done", "finished", "failed", "MISMATCH", "stopping", "served:", "console:",
+        ];
+        if age > 900.0 || ended.iter().any(|w| msg.contains(w)) {
+            return None;
+        }
+        let name = msg.split_once(' ').map_or(msg, |x| x.1).split(':').next()?.trim();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+
     fn since(&self, after: Option<u64>, limit: usize) -> (Vec<Value>, u64) {
         let fresh: Vec<Value> = self
             .lines
@@ -146,6 +162,7 @@ impl Live {
                     .map(String::from)
                     .collect(),
                 pending: None,
+                test: None,
             }),
             frame: watch::channel(Arc::new(String::new())).0,
             logs: Mutex::new(Logs::default()),
@@ -168,8 +185,10 @@ pub async fn sample(app: Arc<App>) {
         }
         let st = app.status().await;
         let gpu = app.gpu.as_ref().and_then(|g| g.read().ok());
+        let test = app.live.logs.lock().unwrap().active_test();
         let frame = {
             let mut ctl = app.live.ctl.lock().unwrap();
+            ctl.test = test;
             let served = st.as_ref().and_then(|s| s["model"].as_str());
             let done = ctl
                 .pending
@@ -440,9 +459,16 @@ async fn run(app: Arc<App>, cmd: String, what: String, model: String) {
 
 /// POST v1/chat/completions (the console's chat and Bench): passed to the engine that answers, its reply streamed back
 pub async fn chat(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Response {
-    let Some((addr, _)) = app.engine_at().await else {
+    let Some((addr, st)) = app.engine_at().await else {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "no model is running: load one first");
     };
+    if addr == "live" {
+        let msg = format!(
+            "{} runs without a server: no chat until it ends",
+            st["model"].as_str().unwrap_or("a program")
+        );
+        return fail(StatusCode::SERVICE_UNAVAILABLE, &msg);
+    }
     match forward(&addr, "/v1/chat/completions", &body).await {
         Ok(r) => r,
         Err(e) => fail(StatusCode::BAD_GATEWAY, &format!("the engine at {addr}: {e}")),
@@ -564,10 +590,14 @@ mod tests {
         l.tests(&p);
         assert_eq!(l.lines.len(), 2);
         assert_eq!(l.lines[1]["msg"], "run b: 63 tok/s");
+        l.add(super::now_ms(), "test", "20:01:02 test-a: replay started");
+        assert_eq!(l.active_test().as_deref(), Some("test-a"));
+        l.add(super::now_ms(), "test", "20:05:00 test-a: done");
+        assert_eq!(l.active_test(), None);
         assert_eq!(l.lines[1]["src"], "test");
         l.take(&json!({"lines": [{"at_ms": 1, "text": "x"}]}), "m-1".into());
         l.take(&json!({"lines": []}), "m-2".into());
-        assert_eq!(l.lines.len(), 2);
+        assert_eq!(l.lines.len(), 4); // the four test lines stay; the engine's line went with its engine
         std::fs::remove_file(&p).unwrap();
     }
 

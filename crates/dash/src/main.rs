@@ -2,9 +2,11 @@
 //! Q4_ENGINE's comma-separated addresses that answers, 127.0.0.1:8092 by default) when an engine answers, else an empty one marked "engine": "down"; both carry the GPU's reading
 //! (NVML). It never loads CUDA or the model: a few MB, and idle while no page asks. Q4_DASH_HOST (127.0.0.1) and
 //! Q4_DASH_PORT (8090) set where it listens. With Q4_BASALT_WEB (Basalt's serve/web, from its submodule) its page is
-//! Basalt's console (`basalt.rs`) and this panel moves to /classic.
+//! Basalt's console (`basalt.rs`) and this panel moves to /classic. With no server answering, it follows the live
+//! document an engine run by any other program writes (Q4_LIVE_DIR, `live.rs`).
 
 mod basalt;
+mod live;
 mod state;
 mod sys;
 
@@ -23,6 +25,7 @@ const PAGE: &str = include_str!("../../server/src/panel.html");
 
 pub struct App {
     engine: String,
+    live_dir: Option<std::path::PathBuf>,
     pub gpu: Option<q4nvml::Gpu>,
     pub live: basalt::Live,
 }
@@ -33,14 +36,18 @@ impl App {
         self.engine_at().await.map(|x| x.1)
     }
 
-    /// the first of the engine addresses that answers, and its /v1/status
+    /// the first of the engine addresses that answers, and its /v1/status; else the live document of an engine that a
+    /// program without a server runs (Q4_LIVE_DIR), with the address "live"
     pub async fn engine_at(&self) -> Option<(String, Value)> {
         for addr in self.engine.split(',') {
             if let Some(st) = engine_status(addr.trim()).await {
                 return Some((addr.trim().to_string(), st));
             }
         }
-        None
+        self.live_dir
+            .as_deref()
+            .and_then(live::newest)
+            .map(|st| ("live".to_string(), st))
     }
 }
 
@@ -117,6 +124,10 @@ async fn main() {
     };
     let app = Arc::new(App {
         engine: env("Q4_ENGINE", "127.0.0.1:8092"),
+        live_dir: std::env::var("Q4_LIVE_DIR")
+            .ok()
+            .filter(|d| !d.is_empty())
+            .map(Into::into),
         gpu,
         live: basalt::Live::new(),
     });

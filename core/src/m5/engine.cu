@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -208,6 +209,8 @@ Engine::Engine(const Options& o) : o_(o) {
     blocks_ = blocks_of(p.at("hybrid_layer_pattern").str);
     load();
     alloc_state();
+    live_ = std::make_unique<Live>();
+    live_t0_ = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     watch_ = std::thread([this] { watch(); });
 }
 
