@@ -524,7 +524,12 @@ void Store::work() {
             ok = !failed_[j.ram];
         }
         // the whole expert is in: its down projection into the grouped order (the kernels' and the CPU's) before
-        // anything reads it; a decoding read's by GPARTS workers from a staging copy, first in the queue
+        // anything reads it, unless the source (an expert file) holds it so; a decoding read's by GPARTS workers from a
+        // staging copy, first in the queue
+        if (ok && grouped_src_) {
+            read_done(j, true);
+            continue;
+        }
         if (ok && j.pieces > 1) {
             uint8_t* st;
             {

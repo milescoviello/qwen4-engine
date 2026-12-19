@@ -90,6 +90,8 @@ int main(int argc, char** argv) {
             repeat = std::atoi(next().c_str());
         else if (a == "--hits-db")
             o.hits = next();
+        else if (a == "--experts")
+            o.experts = next();
         else if (a == "--hits")
             hits_file = next();
         else if (a == "--check-proj")
@@ -100,7 +102,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                          "usage: m5run --model DIR (--ids 1,2,3 | --ids-file F) [-n N] [--ctx N] [--chunk N] "
                          "[--keep-mib N] [--logits OUT.f32] [--force IDS] [--bf16] [--q8 MASK] [--no-c12] [--stepwise] "
-                         "[--mv-max N] [--mix N]\n");
+                         "[--mv-max N] [--mix N] [--hits-db F] [--experts FILE]\n");
             return 2;
         }
     }

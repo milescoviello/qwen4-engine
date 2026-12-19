@@ -143,6 +143,8 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         if (o->vram_free_mib > 0) mo.vram_keep_mib = o->vram_free_mib;
         // M5_HITS: the file of expert hit counts that warms the expert tiers at start and is kept up to date
         if (const char* h = std::getenv("M5_HITS")) mo.hits = h;
+        // M5_EXPERTS: the expert file (m5repack) to read the routed experts from
+        if (const char* x = std::getenv("M5_EXPERTS")) mo.experts = x;
         if (const char* k = std::getenv("M5_RAM_KEEP_MIB")) mo.ram_keep_mib = std::atoll(k);
         // M5_Q8: the BF16 projections as int8 with a scale per 32 (Options::q8 bits: 1 GDP q k v gate, 2 GDP out, 4 the
         // output head)

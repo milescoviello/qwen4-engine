@@ -11,6 +11,7 @@
 
 #include "c12.cuh"
 #include "engine.hpp"
+#include "experts.hpp"
 #include "json.hpp"
 
 namespace m5 {
@@ -292,14 +293,6 @@ void Engine::load() {
         m.lat_norm = vec(p + "routed_expert_norm.weight", LAT);
         m.sc_norm = vec(p + "shortcut_moe_pre_norm.weight", E);
         m.sc_read = reader ? vec(p + "shortcut_moe_reader.read_logit", WR) : nullptr;
-        for (int e = 0; e < NE; ++e) {
-            std::string pre = p + "experts." + std::to_string(e);
-            const Tensor* t[4] = {&c.get(pre + ".w1.weight", DType::U8, {FE, LAT / 2}),
-                                  &c.get(pre + ".w1.weight_scale", DType::U8, {FE, LAT / 32}),
-                                  &c.get(pre + ".w2.weight", DType::U8, {LAT, FE / 2}),
-                                  &c.get(pre + ".w2.weight_scale", DType::U8, {LAT, FE / 32})};
-            for (int i = 0; i < 4; ++i) m.src[e][i] = t[i]->data, m.part[e][i] = {t[i]->dfd, t[i]->off, t[i]->bytes};
-        }
         return m;
     };
     bw_.resize(blocks_.size());
@@ -512,12 +505,9 @@ void Engine::alloc_state() {
     if (!pool_mem_->resize(uint64_t(slots) * SLOT)) throw std::runtime_error("no VRAM for the expert pool");
     pool_ = pool_mem_->ptr();
     pool_res_ = slots - NE;
-    std::vector<std::array<Part, 4>> src;
-    for (const MoeW& m : moe_)
-        for (int e = 0; e < NE; ++e) src.push_back({m.part[e][0], m.part[e][1], m.part[e][2], m.part[e][3]});
-    if (o_.mtp)
-        for (int e = 0; e < NE; ++e)
-            src.push_back({mtp_.m.part[e][0], mtp_.m.part[e][1], mtp_.m.part[e][2], mtp_.m.part[e][3]});
+    std::vector<std::array<Part, 4>> src = expert_parts(*ck_, blocks_, o_.mtp);
+    // with an expert file (m5repack): the experts read from it, aligned and their down projections grouped already
+    if (!o_.experts.empty()) src = expert_file_parts(o_.experts, src);
     // room for as much pinned RAM as the system could ever spare; the store pins what is spare now, then follows
     int64_t ram_mib = meminfo_mib("MemTotal");
     if (ram_mib < 0) throw std::runtime_error("cannot read the RAM size (/proc/meminfo)");
@@ -527,6 +517,7 @@ void Engine::alloc_state() {
     store_ = std::make_unique<Store>(int(src.size()), std::move(src), pool_, slots - NE, NE, ram, o_.ram_keep_mib,
                                      LOAD_THREADS, uses_.data());
     store_->set_heat(o_.heat_half_life, o_.heat_margin);
+    if (!o_.experts.empty()) store_->set_grouped_source();
     {  // the top resident slots a full span's workspaces borrow are not stable: their experts keep their RAM copies
         uint64_t take = 0;
         for (const SpanWs& w : span_mem_)

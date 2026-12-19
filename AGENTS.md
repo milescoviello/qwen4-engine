@@ -89,7 +89,8 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   the kernels and the CPU read only the hidden columns its squared ReLU left nonzero): VRAM, pinned RAM (as much as leaves `M5_RAM_KEEP_MIB`
   available, 4096 by default: given back within a second when the system needs it, taken back while idle) and the
   checkpoint (16 reader threads; a decoding step's reads in eight parallel pieces); a decoding step's experts that are not in VRAM run on the CPU
-  (`cpuexp.hpp`, AVX-VNNI with int8 latents, an expert's tokens of a step together); `M5_HITS` names the file of hit counts that places them at
+  (`cpuexp.hpp`, AVX-VNNI with int8 latents, an expert's tokens of a step together); `M5_EXPERTS` names the expert file `m5repack` writes (every expert's blob aligned, its down projection grouped:
+  reads take it as it is) to read them from instead of the checkpoint; `M5_HITS` names the file of hit counts that places them at
   start, and a decaying count of the session's own routes moves them after; `M5_PROFILE=1` reports where each prompt read's and decoding's time went. Its BF16 projections are kept in 12.5 bits a weight
   and decoded exactly (`c12.cuh`; `m5run --no-c12` keeps BF16); `M5_Q8` (`m5run --q8`) a mask of those served as int8
   (1 the GDP q k v gate, 2 the GDP out, 4 the output head, 8 / 16 / 32 / 64 a GDP part alone). Its MTP block drafts

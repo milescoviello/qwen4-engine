@@ -33,6 +33,7 @@ struct Options {
     int64_t vram_keep_mib = 2560;  // VRAM left free after the expert cache
     int64_t ram_keep_mib = 4096;   // system RAM left available after the pinned expert cache
     std::string hits;              // file of how often each expert is routed to (read at start, written back), or ""
+    std::string experts;           // the expert file (m5repack) the routed experts are read from, or "": the checkpoint
     int chunk = 64;                // the most tokens decode-sized steps take (routed experts one token at a time)
     int mix = 512;                 // tokens a mixer chunk takes
     int span = 8192;               // tokens a forward pass takes, layer by layer (a layer's experts read once a span)
@@ -138,8 +139,6 @@ private:
     struct MoeW {
         Mat rx, up, sh1, sh2;
         float *bias, *lat_norm, *sc_norm, *sc_read;
-        const uint8_t* src[geo::NE][4];
-        Part part[geo::NE][4];
     };
     struct DenseW {
         Mat w1, w2;

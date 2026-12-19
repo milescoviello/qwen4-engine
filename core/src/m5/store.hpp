@@ -72,6 +72,9 @@ public:
     void seed_heat();
     /// heat halving every half_life decoded tokens (1024); a promotion needs margin times the slot's expert's (1.15)
     void set_heat(int half_life, double margin) { half_life_ = half_life, margin_ = margin; }
+    /// the sources (an expert file) hold each down projection in the grouped order: reads take it as it is (call
+    /// before the first read)
+    void set_grouped_source() { grouped_src_ = true; }
     /// a bank slot holding the expert for this step (uploaded from RAM, read from the checkpoint first if needed)
     const uint8_t* bank(int key);
     /// st waits for the uploads queued so far
@@ -180,6 +183,7 @@ private:
                                             // behind it waits for nothing)
     std::vector<int> left_;                 // RAM slot -> pieces of its read not yet in
     std::vector<uint8_t> failed_;           // RAM slot -> a piece of its read failed
+    bool grouped_src_ = false;              // the sources hold each down projection grouped already
     std::vector<uint8_t*> staged_;          // RAM slot -> the staging copy its regrouping reads, while it runs
     std::vector<std::unique_ptr<uint8_t[]>> stages_;  // staging copies (DOWNB each), stages_free_ the idle ones
     std::vector<uint8_t*> stages_free_;
