@@ -2,6 +2,7 @@
 // on checkpoint-sized random weights (four copies of each matrix, taken in turn, so that L2 holds none of them).
 #include <chrono>
 #include <cstdio>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -27,7 +28,52 @@ static double timed(F f, int reps) {
     return (now() - t0) / reps;
 }
 
-int main() {
+// routed experts for a step of T tokens (T * 10 pairs) whose tokens share `shared` of their 10 experts, slots from a
+// pool too big for L2, the slot tables uploaded beforehand: kernel time, and GB/s of the distinct experts read
+static void bench_experts() {
+    const int slots = 256, TABLES = 64, MAXT = 4;
+    uint8_t* pool;
+    cudaMalloc(&pool, size_t(slots) * SLOT);
+    cudaMemset(pool, 0x11, size_t(slots) * SLOT);
+    const uint8_t** dp;
+    cudaMalloc(&dp, size_t(TABLES) * MAXT * K * sizeof(void*));
+    float *lat, *h, *yy;
+    cudaMalloc(&lat, MAXT * K * RX * 4);
+    cudaMalloc(&h, MAXT * K * FE * 4);
+    cudaMalloc(&yy, MAXT * K * LAT * 4);
+    cudaMemset(lat, 0, MAXT * K * RX * 4);
+    for (auto [t_, sh_] : {std::pair{1, 0}, {2, 0}, {2, 3}, {2, 5}, {2, 10}, {4, 5}}) {
+        const int T = t_, shared = sh_;
+        std::vector<const uint8_t*> tab(size_t(TABLES) * MAXT * K);
+        int next = 0, distinct = 0;
+        for (int i = 0; i < TABLES; ++i) {
+            const uint8_t** row = tab.data() + size_t(i) * MAXT * K;
+            for (int k = 0; k < K; ++k) row[k] = pool + size_t(next++ % slots) * SLOT;
+            for (int t = 1; t < T; ++t)
+                for (int k = 0; k < K; ++k) row[t * K + k] = k < shared ? row[k] : pool + size_t(next++ % slots) * SLOT;
+            if (i == 0) distinct = K + (T - 1) * (K - shared);
+        }
+        cudaMemcpy(dp, tab.data(), tab.size() * sizeof(void*), cudaMemcpyHostToDevice);
+        int it = 0;
+        double sec = timed(
+            [&] {
+                const uint8_t* const* d = dp + size_t(it++ % TABLES) * MAXT * K;
+                expert_up(d, lat + NE, RX, h, T * K, nullptr);
+                expert_down(d, h, yy, T * K, nullptr);
+            },
+            200);
+        std::printf("routed experts, T=%d sharing %2d of 10: %7.1f us  %6.1f GB/s  %5.1f%% of 862 (%d distinct)\n", T,
+                    shared, sec * 1e6, distinct * double(SLOT) / sec / 1e9,
+                    100 * distinct * double(SLOT) / sec / 1e9 / 862, distinct);
+    }
+    cudaFree(pool), cudaFree(dp), cudaFree(lat), cudaFree(h), cudaFree(yy);
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "experts") {
+        bench_experts();
+        return 0;
+    }
     const int R = GPROJ, C = E, T = 2048, COPIES = 4;
     void *w[COPIES], *x, *y, *xs;
     int8_t* s[COPIES];
@@ -121,5 +167,6 @@ int main() {
         std::printf("routed experts, 10 for one token: %7.1f us  %6.1f GB/s (with a 80-byte upload of slots)\n",
                     sec * 1e6, K * double(SLOT) / sec / 1e9);
     }
+    bench_experts();
     return 0;
 }
