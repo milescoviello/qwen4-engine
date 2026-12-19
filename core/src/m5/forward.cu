@@ -178,7 +178,7 @@ void Engine::moe_pairs(int layer, int T) {
         if (k == jobs_.size()) {
             bool in_ram;
             const uint8_t* r = store_->ram_at(key, in_ram);
-            jobs_.push_back({{r, r + W1B, r + W1B + S1B, r + W1B + S1B + W2B}, 0, {}, {}});
+            jobs_.push_back({{r, r + W1B, r + DOWN}, 0, {}, {}});
             keys.push_back(key);
             ready.push_back(in_ram);
         }
@@ -211,6 +211,8 @@ void Engine::experts_cpu() {
     for (int key : late_keys_) store_->ram_wait(key);
     const double t2 = now_s();
     cpu_->run(late_);
+    stats_.cpu_cols += uint64_t(jobs_.size() + late_.size()) * FE;
+    stats_.cpu_cols_read = cpu_->cols_read();
     stats_.t_ram += t2 - t1;
     stats_.t_cpu += (t1 - t0) + (now_s() - t2);
 }

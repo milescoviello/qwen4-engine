@@ -77,8 +77,7 @@ constexpr int ATTN_SPLIT_T = 4, ATTN_S = 8;
 constexpr uint64_t ATTN_PART_FLOATS = uint64_t(ATTN_SPLIT_T) * geo::AH * ATTN_S * (geo::AD + 2);
 /// o[t][h] = softmax attention of query head h over the selected keys (all keys 0 .. pos+t while that is <= TOPK);
 /// decoding's (T <= ATTN_SPLIT_T) splits each head's keys ATTN_S ways, part (ATTN_PART_FLOATS) holding the splits' sums
-void attn(const float* ax, AttnCache c, const int* sel, const int* posp, int T, float* o, float* part,
-          cudaStream_t st);
+void attn(const float* ax, AttnCache c, const int* sel, const int* posp, int T, float* o, float* part, cudaStream_t st);
 void set_int(int* p, int v, cudaStream_t st);
 /// the index query's per-head E4M3 rounding: qi rounded in place, w[t][h] = proj w[t][h] scale_h / sqrt(512)
 void index_query(float* qi, const float* ax, float* wi, int T, cudaStream_t st);
@@ -90,6 +89,9 @@ void route(const float* logits, int ls, const float* bias, int* ids, float* wts,
 void expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h, int P, cudaStream_t st);
 /// y[p] = W2 of slot[p] . h[p]
 void expert_down(const uint8_t* const* slots, const float* h, float* y, int P, cudaStream_t st);
+/// a down projection (w2 codes | scales) between the checkpoint's row order and the 32-column groups of RAM copies
+void ungroup_down(const uint8_t* grouped, uint8_t* rows, cudaStream_t st);
+void group_down(const uint8_t* rows, uint8_t* grouped, cudaStream_t st);
 /// acc[t] = sum_k wts[t][k] y[t * 10 + k], a pair p the CPU computed (cpu[p] >= 0, cpu may be null) from ycpu[cpu[p]]
 void moe_sum(const float* y, const int* cpu, const float* ycpu, const float* wts, float* acc, int T, cudaStream_t st);
 

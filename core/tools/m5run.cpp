@@ -210,6 +210,15 @@ int main(int argc, char** argv) {
             if (o.profile)
                 std::fprintf(stderr, "decode graphs (GPU): %.2f s before routing, %.2f s after, %.2f s between\n",
                              s1.g_pre - s0.g_pre, s1.g_post - s0.g_post, s1.g_gap - s0.g_gap);
+            std::fprintf(
+                stderr,
+                "decode: CPU experts %.2f s, RAM reads %.2f s; %llu of %llu experts on the CPU (%.0f%% of their "
+                "hidden columns read)\n",
+                s1.t_cpu - s0.t_cpu, s1.t_ram - s0.t_ram, (unsigned long long)(s1.cpu_experts - s0.cpu_experts),
+                (unsigned long long)(s1.expert_uses - s0.expert_uses),
+                s1.cpu_cols > s0.cpu_cols
+                    ? 100.0 * double(s1.cpu_cols_read - s0.cpu_cols_read) / double(s1.cpu_cols - s0.cpu_cols)
+                    : 0.0);
             if (o.profile)
                 std::fprintf(stderr, "prompt blocks: GDP %.2f s, attention %.2f s, MoE %.2f s, dense %.2f s\n",
                              s0.t_gdp, s0.t_attn, s0.t_moe, s0.t_dense);

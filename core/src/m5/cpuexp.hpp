@@ -13,10 +13,13 @@
 
 namespace m5 {
 
+/// a RAM copy's down projection (w2 codes | scales, geo::DOWNB bytes) into the grouped order, in place
+void group_down_host(uint8_t* down);
+
 /// one expert for up to MAX tokens (its weights read once for all of them)
 struct CpuJob {
     static constexpr int MAX = 4;
-    const uint8_t* src[4];  // w1 codes, w1 scales, w2 codes, w2 scales
+    const uint8_t* src[3];  // w1 codes, w1 scales, the grouped down projection
     int n = 0;              // tokens
     const float* lat[MAX];  // each token's latent, 768
     float* y[MAX];          // W2 . sqrelu(W1 . lat), 768
@@ -31,6 +34,8 @@ public:
 
     /// computes every job, the rows split over the threads; returns when all are done
     void run(const std::vector<CpuJob>& jobs);
+    /// hidden columns read by the down projections so far (nonzero for a token of their job)
+    uint64_t cols_read() const { return cols_read_.load(std::memory_order_relaxed); }
 
 private:
     void work();
@@ -38,11 +43,13 @@ private:
 
     std::vector<std::thread> threads_;
     std::vector<float> h_;
+    std::vector<uint32_t> mask_;  // each job's hidden columns nonzero for one of its tokens: a bit each, a word a group
     const std::vector<CpuJob>* jobs_ = nullptr;
     std::mutex mu_;
     std::condition_variable cv_;
     std::atomic<uint64_t> gen_{0};
     std::atomic<int> left_{0}, next_{0};
+    std::atomic<uint64_t> cols_read_{0};
     std::unique_ptr<std::atomic<int>[]> up_done_;  // each job's up-row chunks done
     int done_cap_ = 0;
     std::atomic<bool> stop_{false};

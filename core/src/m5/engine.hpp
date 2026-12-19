@@ -55,6 +55,7 @@ struct Options {
 
 struct Stats {
     uint64_t expert_uses = 0, cpu_experts = 0;
+    uint64_t cpu_cols = 0, cpu_cols_read = 0;  // the CPU experts' hidden columns, and those nonzero (read in down)
     double t_route = 0, t_ram = 0, t_cpu = 0;  // decode steps: waiting for routing, for RAM reads, CPU experts (s)
     double t_bank = 0;                         // prompt spans: waiting for the experts a layer streams (s)
     double t_gdp = 0, t_attn = 0, t_moe = 0, t_dense = 0;  // with o.profile: each kind of block, synchronized (s)

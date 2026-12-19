@@ -1003,6 +1003,45 @@ void expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h, 
 void expert_down(const uint8_t* const* slots, const float* h, float* y, int P, cudaStream_t st) {
     k_expert_down<<<dim3(P, LAT / DN_ROWS), 256, 0, st>>>(slots, h, y);
 }
+// a thread per group and row pair: the pair's 16 code bytes of the group in each row, its 32 column bytes, 2 scales
+template <bool TO_ROWS>
+__global__ void k_regroup_down(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst) {
+    const int rp = blockIdx.x * blockDim.x + threadIdx.x, g = blockIdx.y;
+    if (rp >= LAT / 2) return;
+    const uint8_t* G = TO_ROWS ? src + uint64_t(g) * GROUPB : nullptr;
+    uint8_t* D = TO_ROWS ? dst : dst + uint64_t(g) * GROUPB;
+    const uint8_t* R = TO_ROWS ? nullptr : src;
+    uint4 av, bv;
+    uint8_t *a = reinterpret_cast<uint8_t*>(&av), *b = reinterpret_cast<uint8_t*>(&bv);
+    if constexpr (TO_ROWS) {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const uint8_t x = G[LAT + (2 * i) * (LAT / 2) + rp], y = G[LAT + (2 * i + 1) * (LAT / 2) + rp];
+            a[i] = uint8_t((x & 15) | (y << 4)), b[i] = uint8_t((x >> 4) | (y & 0xf0));
+        }
+        *reinterpret_cast<uint4*>(D + uint64_t(2 * rp) * (FE / 2) + g * 16) = av;
+        *reinterpret_cast<uint4*>(D + uint64_t(2 * rp + 1) * (FE / 2) + g * 16) = bv;
+        D[W2B + uint64_t(2 * rp) * DG + g] = G[2 * rp];
+        D[W2B + uint64_t(2 * rp + 1) * DG + g] = G[2 * rp + 1];
+    } else {
+        av = *reinterpret_cast<const uint4*>(R + uint64_t(2 * rp) * (FE / 2) + g * 16);
+        bv = *reinterpret_cast<const uint4*>(R + uint64_t(2 * rp + 1) * (FE / 2) + g * 16);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            D[LAT + (2 * i) * (LAT / 2) + rp] = uint8_t((a[i] & 15) | (b[i] << 4));
+            D[LAT + (2 * i + 1) * (LAT / 2) + rp] = uint8_t((a[i] >> 4) | (b[i] & 0xf0));
+        }
+        D[2 * rp] = R[W2B + uint64_t(2 * rp) * DG + g];
+        D[2 * rp + 1] = R[W2B + uint64_t(2 * rp + 1) * DG + g];
+    }
+}
+
+void ungroup_down(const uint8_t* grouped, uint8_t* rows, cudaStream_t st) {
+    k_regroup_down<true><<<dim3((LAT / 2 + 127) / 128, DG), 128, 0, st>>>(grouped, rows);
+}
+void group_down(const uint8_t* rows, uint8_t* grouped, cudaStream_t st) {
+    k_regroup_down<false><<<dim3((LAT / 2 + 127) / 128, DG), 128, 0, st>>>(rows, grouped);
+}
 void moe_sum(const float* y, const int* cpu, const float* ycpu, const float* wts, float* acc, int T, cudaStream_t st) {
     k_moe_sum<<<T, 256, 0, st>>>(y, cpu, ycpu, wts, acc);
 }

@@ -58,11 +58,14 @@ struct q4_engine {
         std::fprintf(
             stderr,
             "m5: decoded %d tokens in %.2f s (%.1f tok/s): waiting for routing %.2f s, RAM reads %.2f s, CPU "
-            "experts %.2f s; %llu of %llu experts on the CPU, %llu disk reads; GPU busy %.2f s before routing, "
-            "%.2f s after, idle %.2f s between\n",
+            "experts %.2f s; %llu of %llu experts on the CPU (%.0f%% of their hidden columns read), %llu disk reads; "
+            "GPU busy %.2f s before routing, %.2f s after, idle %.2f s between\n",
             dec_n, dec_s, dec_n / dec_s, b.t_route - dec_a.t_route, b.t_ram - dec_a.t_ram, b.t_cpu - dec_a.t_cpu,
             (unsigned long long)(b.cpu_experts - dec_a.cpu_experts),
             (unsigned long long)(b.expert_uses - dec_a.expert_uses),
+            b.cpu_cols > dec_a.cpu_cols
+                ? 100.0 * double(b.cpu_cols_read - dec_a.cpu_cols_read) / double(b.cpu_cols - dec_a.cpu_cols)
+                : 0.0,
             (unsigned long long)(sb.disk_reads - dec_sa.disk_reads), b.g_pre - dec_a.g_pre, b.g_post - dec_a.g_post,
             b.g_gap - dec_a.g_gap);
         dec_n = 0, dec_s = 0;
