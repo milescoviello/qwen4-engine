@@ -400,6 +400,7 @@ void Engine::alloc_state() {
     qi_ = f(M * IH * ID);
     wi_ = f(M * IH);
     ao_ = f(M * AQ);
+    attn_part_ = f(ATTN_PART_FLOATS);
     ff_ = f(M * FD);
     scores_ = reinterpret_cast<float*>(grow(uint64_t(SCORE_Q) * 4));
     kv_cap_ = std::min(C, o_.kv_step);

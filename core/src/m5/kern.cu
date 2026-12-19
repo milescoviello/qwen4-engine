@@ -584,6 +584,83 @@ __global__ void __launch_bounds__(256) k_attn(const float* ax, AttnCache c, cons
     o[size_t(t) * AQ + h * AD + tid] = acc / z;
 }
 
+// decoding's attention (up to ATTN_SPLIT_T query tokens): each head's selected keys in ATTN_S splits, a block a split
+// (8 times the blocks, a serial value sum an eighth as long), each writing its max, sum and value sums, then joined
+__global__ void __launch_bounds__(256)
+    k_attn_part(const float* ax, AttnCache c, const int* sel, const int* posp, float* part) {
+    constexpr int PER = TOPK / ATTN_S;
+    const int h = blockIdx.x, t = blockIdx.y, sp = blockIdx.z, p = *posp + t, tid = threadIdx.x, w = tid >> 5,
+              lane = tid & 31;
+    const int n = min(p + 1, TOPK), s0 = sp * PER, cnt = min(n, s0 + PER) - s0;
+    const bool all = p + 1 <= TOPK;
+    float* out = part + (size_t(t * AH + h) * ATTN_S + sp) * (AD + 2);
+    if (cnt <= 0) {  // no keys in this split
+        if (tid == 0) out[0] = -FLT_MAX, out[1] = 0.f;
+        out[2 + tid] = 0.f;
+        return;
+    }
+    __shared__ float sc[PER];
+    __shared__ int key[PER];
+    const float* q = ax + size_t(t) * AXR + h * AD;
+    float qv[8];
+    for (int i = 0; i < 8; ++i) qv[i] = q[lane * 8 + i];
+    for (int s = tid; s < cnt; s += blockDim.x) key[s] = all ? s0 + s : sel[size_t(t) * TOPK + s0 + s];
+    __syncthreads();
+    const float scale = rsqrtf(float(AD));
+    for (int s = w; s < cnt; s += 8) {
+        const int j = key[s];
+        uint2 u = *reinterpret_cast<const uint2*>(c.k + size_t(j) * AD + lane * 8);
+        float ks = c.ks[size_t(j) * 2 + (lane >> 4)];
+        float2 a = fp8x2(uint16_t(u.x & 0xffff)), b = fp8x2(uint16_t(u.x >> 16));
+        float2 cc = fp8x2(uint16_t(u.y & 0xffff)), d = fp8x2(uint16_t(u.y >> 16));
+        float dot = qv[0] * a.x + qv[1] * a.y + qv[2] * b.x + qv[3] * b.y + qv[4] * cc.x + qv[5] * cc.y + qv[6] * d.x +
+                    qv[7] * d.y;
+        dot = warp_sum(dot * ks);  // each 128-value half of a key carries its own scale
+        if (lane == 0) sc[s] = dot * scale;
+    }
+    __syncthreads();
+    float m = -FLT_MAX;
+    for (int s = tid; s < cnt; s += blockDim.x) m = fmaxf(m, sc[s]);
+    __shared__ float mx[8];
+    m = warp_max(m);
+    if (lane == 0) mx[w] = m;
+    __syncthreads();
+    m = mx[0];
+    for (int i = 1; i < 8; ++i) m = fmaxf(m, mx[i]);
+    float z = 0.f;
+    for (int s = tid; s < cnt; s += blockDim.x) {
+        const float e = __expf(sc[s] - m);
+        sc[s] = e;
+        z += e;
+    }
+    z = block_sum(z);
+    __syncthreads();
+    float acc = 0.f;
+    const int half = tid >> 7;
+    for (int s = 0; s < cnt; ++s) {
+        const int j = key[s];
+        acc += sc[s] * fp8(c.v[size_t(j) * AD + tid]) * c.vs[size_t(j) * 2 + half];
+    }
+    out[2 + tid] = acc;
+    if (tid == 0) out[0] = m, out[1] = z;
+}
+
+__global__ void __launch_bounds__(256) k_attn_join(const float* part, float* o) {
+    const int h = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
+    const float* pp = part + size_t(t * AH + h) * ATTN_S * (AD + 2);
+    float m = -FLT_MAX;
+    for (int sp = 0; sp < ATTN_S; ++sp) m = fmaxf(m, pp[sp * (AD + 2)]);
+    float z = 0.f, acc = 0.f;
+    for (int sp = 0; sp < ATTN_S; ++sp) {
+        const float zs = pp[sp * (AD + 2) + 1];
+        if (zs == 0.f) continue;
+        const float f = __expf(pp[sp * (AD + 2)] - m);
+        z += zs * f;
+        acc += pp[sp * (AD + 2) + 2 + tid] * f;
+    }
+    o[size_t(t) * AQ + h * AD + tid] = acc / z;
+}
+
 __global__ void __launch_bounds__(512) k_route(const float* logits, int ls, const float* bias, int* ids, float* wts) {
     int t = blockIdx.x, e = threadIdx.x, w = e >> 5, lane = e & 31;
     float lg = logits[size_t(t) * ls + e];
@@ -826,7 +903,13 @@ void index_scores(const float* qi, const float* wi, AttnCache c, const int* posp
 void topk(const float* scores, int sstride, const int* posp, int T, int* sel, cudaStream_t st) {
     k_topk<<<T, 1024, 0, st>>>(scores, sstride, posp, sel);
 }
-void attn(const float* ax, AttnCache c, const int* sel, const int* posp, int T, float* o, cudaStream_t st) {
+void attn(const float* ax, AttnCache c, const int* sel, const int* posp, int T, float* o, float* part,
+          cudaStream_t st) {
+    if (T <= ATTN_SPLIT_T) {
+        k_attn_part<<<dim3(AH, T, ATTN_S), 256, 0, st>>>(ax, c, sel, posp, part);
+        k_attn_join<<<dim3(AH, T), 256, 0, st>>>(part, o);
+        return;
+    }
     k_attn<<<dim3(AH, T), 256, 0, st>>>(ax, c, sel, posp, o);
 }
 __global__ void k_set_int(int* p, int v) {

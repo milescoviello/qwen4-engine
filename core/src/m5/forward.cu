@@ -130,7 +130,7 @@ void Engine::attn_layer(const AttnW& a, const AttnCache& c, int pos, int T, bool
         index_scores(qi_ + uint64_t(s0) * IH * ID, wi_ + s0 * IH, c, p, pos_max + s0, n, scores_, kv_cap_, st_);
         topk(scores_, kv_cap_, p, n, sel_ + uint64_t(s0) * TOPK, st_);
     }
-    attn(ax_, c, sel_, pos_d_, T, ao_, st_);
+    attn(ax_, c, sel_, pos_d_, T, ao_, attn_part_, st_);
     proj(a.wo, ao_, AQ, um_, E, T);
 }
 
