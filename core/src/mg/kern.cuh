@@ -59,10 +59,10 @@ uint64_t attn_part_floats(int T);
 /// attn_part_floats(T) of scratch.
 void attention(const __half* q, const __half* k, const __half* v, const KvLayer& c, const int* pos, int T, bool window,
                int splits, float* part, float* out, cudaStream_t st);
-/// attention for a prompt pass (T > MAXQT, pos known on the host) of a global block whose ring no longer holds every
-/// key: the keys older than the ring keeps copied from the host copy into the staging buffers a piece at a time (each
-/// key over the bus once a pass, not once a block of rows) and attended piece by piece, then the ring's; the same
-/// result as attention()
+/// attention for a pass (pos known on the host: a prompt pass, or a decoding window run outside the captured graphs) of
+/// a global block whose ring no longer holds every key: the keys older than the ring keeps copied from the host copy
+/// into the staging buffers a piece at a time (each key over the bus once a pass, not once a block of rows) and
+/// attended piece by piece, then the ring's; the same result as attention()
 void attention_staged(const __half* q, const __half* k, const __half* v, const KvLayer& c, const Staging& sg,
                       const int* posd, int pos, int T, float* out, cudaStream_t st);
 /// how many ways a pass of T tokens from pos splits its keys

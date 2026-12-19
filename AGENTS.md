@@ -103,7 +103,9 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   matmuls, `--drafter` its DFlash2 pack from `train/df2_pack.py`), `mgtest` holds its kernels to CPU math, `mgref` is
   its exact CPU reference; `capi.cpp` its `q4.h` as `core/build/mg/libq4.so` (one session; checkpoints keep the
   windowed blocks' newest 2,048 cells). Its 1M window: the global blocks keep the newest positions that fit in VRAM
-  (`Q4_VRAM_FREE_MIB` left free) and every position in pinned RAM, read from there when older than the VRAM ring. The DFlash2 drafter's kernels serve both models' geometries (`df2core.cuh`).
+  (`Q4_VRAM_FREE_MIB` left free) and every position in pinned RAM: a pass that reads keys older than the VRAM ring copies
+  them to the card in pieces, each once a pass (prompt passes, and decoding windows past the ring, which then run
+  outside the captured graphs). The DFlash2 drafter's kernels serve both models' geometries (`df2core.cuh`).
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
   `core/build/q4rows`); `train/check.py` holds it to the engine's drafter. Its prompts come from `crates/prompts`:
   `q4prompts` (tasks and files), `q4agentprompts` (agent sessions shaped like a captured request) and

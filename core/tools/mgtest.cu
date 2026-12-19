@@ -381,6 +381,8 @@ int main(int argc, char** argv) {
         attn_case(5000, 300, false, 1024, rng, true, 700);
         attn_case(2500, 40, false, 1024, rng, true, 1000);
         attn_case(3000, 600, false, 1024, rng, true, 4096);
+        attn_case(6000, 16, false, 1024, rng, true, 1000);  // a decoding window past the ring, its pieces split
+        attn_case(9000, 1, false, 1024, rng, true, 4096);
         if (argc > 1) {
             q4::GgufFile g(argv[1]);
             matmul_case(g, "blk.10.attn_q.weight", 256, 40, rng);

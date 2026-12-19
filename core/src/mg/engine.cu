@@ -433,8 +433,9 @@ void Engine::block(int l, int T) {
     // a decoding window's splits do not depend on the position (its pass is captured once); a prompt pass's do
     const int splits =
         T <= MAXQT ? (global(l) ? std::min(24, 512 / T) : attn_splits(WIN, T, true)) : attn_splits(pos_, T, !global(l));
-    // a prompt pass of a global block that reads keys older than its ring: those staged once a pass
-    if (global(l) && b.kv.hk != nullptr && T > MAXQT && pos_ > b.kv.ring - MAXQT)
+    // a pass of a global block that reads keys older than its ring (a prompt pass, or a decoding window run outside
+    // the captured graphs): those staged once a pass
+    if (global(l) && b.kv.hk != nullptr && (T > MAXQT || graphless_) && pos_ > b.kv.ring - MAXQT)
         attention_staged(q16_, k16_, v16_, b.kv, older_, pos_d_, pos_, T, ao_, st_);
     else
         attention(q16_, k16_, v16_, b.kv, pos_d_, T, !global(l), splits, part_, ao_, st_);
@@ -513,8 +514,10 @@ void Engine::window(int T) {
         topk32(logits_, T, top_sv_, top_si_, top_v_, top_i_, st_);
     };
     // captured once a size and replayed (the kernels read the position from device memory); not while probing or
-    // profiling, which synchronize between ops
-    if (o_.profile || !o_.dump.empty()) return run();
+    // profiling, which synchronize between ops, nor past the global blocks' VRAM rings: there the older keys are staged
+    // by copies the host sizes for the position (each crosses the bus once a window, not once a block of rows)
+    graphless_ = older_.positions > 0 && pos_ > vram_cells_ - MAXQT;
+    if (o_.profile || !o_.dump.empty() || graphless_) return run();
     cudaGraphExec_t& g = graphs_[T];
     if (g == nullptr) {
         cudaGraph_t gr;

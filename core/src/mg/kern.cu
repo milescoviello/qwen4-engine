@@ -395,20 +395,24 @@ __global__ void __launch_bounds__(kAttnThreads) k_attn(AttnArgs A) {
     }
 }
 
-// one block of HD threads a (token, head) row: a piece's partial (m, l, o) folded into the row's running one (first:
-// taken as it is); a piece with no keys for the row (m = -inf) changes nothing
-__global__ void __launch_bounds__(HD) k_attn_fold(float* __restrict__ acc, const float* __restrict__ part, int first) {
+// one block of HD threads a (token, head) row: a piece's partials (m, l, o; `splits` of them, `rows` rows apart) folded
+// into the row's running one (first: none yet); a partial with no keys for the row (m = -inf) changes nothing
+__global__ void __launch_bounds__(HD)
+    k_attn_fold(float* __restrict__ acc, const float* __restrict__ part, int splits, int64_t rows, int first) {
     const int64_t row = blockIdx.x;
     const int d = threadIdx.x;
     float* a = acc + row * (HD + 2);
-    const float* p = part + row * (HD + 2);
-    const float pm = p[0], pl = p[1], po = p[2 + d];
-    const float am = first ? -INFINITY : a[0], al = first ? 0.0f : a[1], ao = first ? 0.0f : a[2 + d];
-    const float M = fmaxf(am, pm);
-    const float wa = am == -INFINITY ? 0.0f : exp2f(am - M), wp = pm == -INFINITY ? 0.0f : exp2f(pm - M);
+    float M = first ? -INFINITY : a[0], L = first ? 0.0f : a[1], O = first ? 0.0f : a[2 + d];
+    for (int z = 0; z < splits; ++z) {
+        const float* p = part + ((int64_t)z * rows + row) * (HD + 2);
+        const float pm = p[0];
+        if (pm == -INFINITY) continue;
+        const float m = fmaxf(M, pm), wa = M == -INFINITY ? 0.0f : exp2f(M - m), wp = exp2f(pm - m);
+        L = L * wa + p[1] * wp, O = O * wa + p[2 + d] * wp, M = m;
+    }
     __syncthreads();
-    a[2 + d] = ao * wa + po * wp;
-    if (d == 0) a[0] = M, a[1] = al * wa + pl * wp;
+    a[2 + d] = O;
+    if (d == 0) a[0] = M, a[1] = L;
 }
 
 __global__ void __launch_bounds__(HD) k_attn_finish(const float* __restrict__ acc, float* __restrict__ out) {
@@ -642,15 +646,19 @@ void attention(const __half* q, const __half* k, const __half* v, const KvLayer&
 void attention_staged(const __half* q, const __half* k, const __half* v, const KvLayer& c, const Staging& sg,
                       const int* posd, int pos, int T, float* out, cudaStream_t st) {
     const int oldest = pos - (c.ring - MAXQT);
-    if (c.hk == nullptr || oldest <= 0 || T <= MAXQT || T * QH > sg.rows)
-        throw std::runtime_error("mg attention_staged: a prompt pass over keys older than the ring, at most rows");
+    if (c.hk == nullptr || oldest <= 0 || T * QH > sg.rows)
+        throw std::runtime_error("mg attention_staged: a pass over keys older than the ring, at most rows");
     const int nrb = (T * GQ + BM - 1) / BM;
+    // a piece's keys split among enough blocks to fill the card (a decoding window has only a few row blocks)
     auto pass = [&](const __half* sk, const __half* sv, int klo, int khi, bool first) {
-        AttnArgs A{q, k, v, c.k, c.v, nullptr, nullptr, posd, c.ring, T, 0, 1, kLog2e / sqrtf((float)HD), sg.part, out};
+        const int ntiles = (std::min(khi, pos + T - 1) - klo) / BN + 2;
+        const int splits = std::max(1, std::min({192 / (nrb * KVH), sg.rows / (T * QH), ntiles / 4}));
+        AttnArgs A{q,       k,  v, c.k, c.v, nullptr, nullptr, posd, c.ring, T, 0, splits, kLog2e / sqrtf((float)HD),
+                   sg.part, out};
         A.sk = sk, A.sv = sv, A.s0 = klo, A.klo = klo, A.khi = khi;
-        k_attn<<<dim3(nrb, KVH, 1), kAttnThreads, 0, st>>>(A);
+        k_attn<<<dim3(nrb, KVH, splits), kAttnThreads, 0, st>>>(A);
         check("attention piece");
-        k_attn_fold<<<T * QH, HD, 0, st>>>(sg.acc, sg.part, first ? 1 : 0);
+        k_attn_fold<<<T * QH, HD, 0, st>>>(sg.acc, sg.part, splits, (int64_t)T * QH, first ? 1 : 0);
         check("attention fold");
     };
     if (cudaEventRecord(sg.ready, st) != cudaSuccess || cudaStreamWaitEvent(sg.copy, sg.ready, 0) != cudaSuccess)
