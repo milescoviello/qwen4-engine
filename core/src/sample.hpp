@@ -243,6 +243,24 @@ inline int32_t verify_fixed(const Dist& p, int32_t d, Rng& r) {
     return r.uniform() < p.of(d) ? -1 : draw(p, r, d);
 }
 
+/// A verified round, t[0] the pending token and t[1 .. T) drafts: kept(i) is -1 when draft t[i + 1] is kept, else the
+/// token drawn in its place, which ends the round; after every draft kept, last() draws one more. A kept stop token
+/// ends the round as the new pending token, nothing after it read (q4.h). out gets the kept drafts, then the new
+/// pending token; returns how many tokens the round reads (the pending one and the kept drafts), out's count.
+template <class Kept, class Last>
+int settle_round(const int32_t* t, int T, const int32_t* stop, int n_stop, Kept kept, Last last, int32_t* out) {
+    int n = 1;
+    for (int i = 0; i + 1 < T; ++i) {
+        const int32_t o = kept(i);
+        const bool ends = o >= 0 || std::find(stop, stop + n_stop, t[i + 1]) != stop + n_stop;
+        out[n - 1] = o >= 0 ? o : t[i + 1];
+        if (ends) return n;
+        ++n;
+    }
+    out[n - 1] = last();
+    return n;
+}
+
 /// The token at draft d drawn from q (its nq candidates qt with probabilities qp, q(d) = qd): -1 when d is kept, else
 /// the token drawn in its place.
 inline int32_t verify_drawn(const Dist& p, const int32_t* qt, const float* qp, int nq, int32_t d, float qd, Rng& r) {

@@ -119,15 +119,11 @@ struct q4_engine {
         const int T = n + 1;
         vlog.resize(size_t(T) * m5::geo::V);
         e->verify(t, T, vlog.data());
-        int kept = 1, i = 0;
-        int32_t next = -1;
-        for (; i + 1 < T && next < 0; ++i) {
-            next = q4::verify_fixed(dist(vlog.data() + size_t(i) * m5::geo::V, s), t[i + 1], rng);
-            if (next < 0) out[kept++ - 1] = t[i + 1];
-        }
-        if (next < 0) next = q4::draw(dist(vlog.data() + size_t(T - 1) * m5::geo::V, s), rng);
+        const int kept = q4::settle_round(
+            t, T, s.stop, s.n_stop,
+            [&](int i) { return q4::verify_fixed(dist(vlog.data() + size_t(i) * m5::geo::V, s), t[i + 1], rng); },
+            [&] { return q4::draw(dist(vlog.data() + size_t(T - 1) * m5::geo::V, s), rng); }, out);
         e->accept(kept);
-        out[kept - 1] = next;
         drafted_tokens += n, kept_tokens += kept - 1;
         return kept;
     }

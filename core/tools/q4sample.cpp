@@ -5,6 +5,7 @@
 // and leave one that says a phrase, a stretch or a block again (once more, or straight after itself); it must drop a
 // filler word past two in the reply's last 64 reasoning tokens; Q4_PERTURB skips both, which must fail.
 //   q4sample
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -152,6 +153,29 @@ bool filler_cap(bool perturb) {
 
 }  // namespace
 
+// a drafted round ends at a kept stop token, which becomes the pending token (nothing after it read): the rounds of a
+// fixed verifier, with Q4_PERTURB the stop tokens not passed (it fails)
+static bool round_stops(bool perturb) {
+    const int32_t t[4] = {5, 6, 7, 8};
+    struct Case {
+        int32_t stop;
+        int reject;  // the draft index rejected (drawn as 9), -1 none
+        int n;
+        int32_t out[4];
+    };
+    const Case cases[] = {
+        {7, -1, 2, {6, 7}}, {99, -1, 4, {6, 7, 8, 42}}, {99, 1, 2, {6, 9}}, {6, -1, 1, {6}}, {8, 1, 2, {6, 9}}};
+    int bad = 0;
+    for (const Case& c : cases) {
+        int32_t out[4] = {};
+        const int n = q4::settle_round(
+            t, 4, &c.stop, perturb ? 0 : 1, [&](int i) { return i == c.reject ? 9 : -1; }, [] { return 42; }, out);
+        bad += n != c.n || !std::equal(out, out + n, c.out);
+    }
+    std::printf("%-28s %d of %d rounds wrong\n", "rounds end at a stop", bad, int(sizeof cases / sizeof cases[0]));
+    return bad == 0;
+}
+
 int main() {
     const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
     q4::Rng r;
@@ -209,6 +233,7 @@ int main() {
     failures += !loop_guard(perturb);
     failures += !loop_close(perturb);
     failures += !filler_cap(perturb);
+    failures += !round_stops(perturb);
     std::printf("%s\n", failures ? "FAIL" : "pass");
     return failures != 0;
 }
