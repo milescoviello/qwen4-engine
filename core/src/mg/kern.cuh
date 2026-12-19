@@ -11,11 +11,16 @@
 namespace mg {
 
 /// A block's attention cache: K and V as fp16 [slot][KVH][HD]; position c at slot c % ring (a windowed block's ring
-/// keeps the newest positions; a global block's ring is its whole capacity).
+/// keeps the newest positions; a global block's ring is its whole capacity). With hk / hv (device pointers to mapped
+/// pinned host memory, fp16 [position][KVH][HD], every position) the ring keeps only the newest: a pass from pos reads
+/// position c from the ring when c >= pos - (ring - MAXQT) (a verification cut short wrote at most MAXQT past it),
+/// else from the host copy.
 struct KvLayer {
     __half* k = nullptr;
     __half* v = nullptr;
     int ring = 0;
+    __half* hk = nullptr;
+    __half* hv = nullptr;
 };
 
 /// x[t] = token t's embedding row (Q8_0 blocks, raw[t] row_bytes apart) RMS-normed without a weight
@@ -29,7 +34,8 @@ void post_add(float* x, const float* y, const float* w, int T, int n, float eps,
 /// k [T][KVH][HD], and v as fp16 [T][KVH][HD]
 void qkv_prep(const float* qkg, const float* v, const float* qn, const float* kn, bool rope, float base, int pos, int T,
               __half* q, __half* k, __half* vh, cudaStream_t st);
-/// The window's K and V (fp16 [T][KVH][HD], positions pos ..) into the cache (the newest `ring` of them)
+/// The window's K and V (fp16 [T][KVH][HD], positions pos ..) into the cache (the newest `ring` of them into the ring,
+/// all of them into the host copy)
 void kv_store(const __half* k, const __half* v, const KvLayer& c, int pos, int T, cudaStream_t st);
 /// Floats of attention's partials for T tokens.
 uint64_t attn_part_floats(int T);

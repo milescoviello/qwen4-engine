@@ -7,6 +7,7 @@
 //                      its own token): tokens a round
 //   --act8             prompt matmuls on the int8 tensor cores (8-bit activations)
 //   --dump DIR         diagnostic: each block's output rows to DIR/blk<l>.f32, NaN / Inf named by block and op
+//   --vram-cells N     diagnostic: at most N positions of the global caches in VRAM (the rest read from pinned RAM)
 // usage: mgrun MODEL.gguf [--ctx N] [--chunk N] [--profile] [--act8] [--drafter PACK] [--logits OUT] [--gen N]
 //        [--bench P] TOKEN...
 #include <chrono>
@@ -117,6 +118,8 @@ int main(int argc, char** argv) {
                 o.act8 = true;
             else if (a == "--dump")
                 o.dump = val();
+            else if (a == "--vram-cells")
+                o.max_vram_cells = std::stoi(val());
             else if (a == "--logits")
                 logits = val();
             else if (a == "--gen")
@@ -150,8 +153,10 @@ int main(int argc, char** argv) {
             const double c = now();
             const int rounds = decode(e, next, 128, out);
             const double d = now();
-            std::printf("decode: 128 tokens at depth %d in %.3f s, %.1f tok/s, %.2f tokens a round\n", bench, d - c,
-                        128 / (d - c), 128.0 / rounds);
+            uint64_t hash = 1469598103934665603ull;
+            for (int32_t t : out) hash = (hash ^ (uint64_t)t) * 1099511628211ull;
+            std::printf("decode: 128 tokens at depth %d in %.3f s, %.1f tok/s, %.2f tokens a round (tokens %016llx)\n",
+                        bench, d - c, 128 / (d - c), 128.0 / rounds, (unsigned long long)hash);
             return 0;
         }
         if (!toks.empty() && gen > 0) {

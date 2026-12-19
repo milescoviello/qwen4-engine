@@ -60,7 +60,7 @@ std::vector<__half> randh(size_t n, std::mt19937& rng, float scale) {
 
 // a cache of `ring` slots holding positions [0, pos) (position c at c % ring), the window's T new tokens, and the
 // attention of every (token, head) against the CPU's
-void attn_case(int pos, int T, bool window, int ring, std::mt19937& rng) {
+void attn_case(int pos, int T, bool window, int ring, std::mt19937& rng, bool spill = false) {
     const std::vector<__half> q = randh((size_t)T * QD, rng, 1.0f), k = randh((size_t)T * KVD, rng, 1.0f),
                               v = randh((size_t)T * KVD, rng, 1.0f);
     // every position's K and V; the cache gets the ones before pos in their slots
@@ -73,6 +73,15 @@ void attn_case(int pos, int T, bool window, int ring, std::mt19937& rng) {
         }
     mg::KvLayer c;
     c.k = dev(ck_), c.v = dev(cv_), c.ring = ring;
+    __half *hk = nullptr, *hv = nullptr;
+    if (spill) {  // every position in mapped pinned memory, the ring only the newest
+        ck(cudaHostAlloc(&hk, (size_t)pos * KVD * 2 + 16, cudaHostAllocMapped));
+        ck(cudaHostAlloc(&hv, (size_t)pos * KVD * 2 + 16, cudaHostAllocMapped));
+        std::copy(kall.begin(), kall.end(), hk);
+        std::copy(vall.begin(), vall.end(), hv);
+        ck(cudaHostGetDevicePointer((void**)&c.hk, hk, 0));
+        ck(cudaHostGetDevicePointer((void**)&c.hv, hv, 0));
+    }
     __half *dq = dev(q), *dk = dev(k), *dv = dev(v);
     float *part = nullptr, *out = nullptr;
     ck(cudaMalloc(&part, mg::attn_part_floats(T) * 4));
@@ -109,10 +118,11 @@ void attn_case(int pos, int T, bool window, int ring, std::mt19937& rng) {
             }
         }
     char name[160];
-    std::snprintf(name, sizeof name, "attention pos %d T %d %s ring %d: largest difference %.2e", pos, T,
-                  window ? "window" : "global", ring, worst);
+    std::snprintf(name, sizeof name, "attention pos %d T %d %s ring %d%s: largest difference %.2e", pos, T,
+                  window ? "window" : "global", ring, spill ? " + host copy" : "", worst);
     ok(worst < 4e-3, name);
     cudaFree(c.k), cudaFree(c.v), cudaFree(dq), cudaFree(dk), cudaFree(dv), cudaFree(part), cudaFree(out);
+    if (spill) cudaFreeHost(hk), cudaFreeHost(hv);
 }
 
 void store_case(std::mt19937& rng) {
@@ -304,9 +314,11 @@ int main(int argc, char** argv) {
         attn_case(5000, 16, true, 2112, rng);   // a verification window
         attn_case(3000, 16, false, 3016, rng);  // global, splits
         attn_case(2100, 9, false, 4096, rng);
-        attn_case(4500, 300, true, 4096, rng);  // a prompt chunk over the window
-        attn_case(700, 300, false, 1000, rng);  // a prompt chunk, global
-        attn_case(0, 200, true, 2112, rng);     // a first chunk
+        attn_case(4500, 300, true, 4096, rng);        // a prompt chunk over the window
+        attn_case(700, 300, false, 1000, rng);        // a prompt chunk, global
+        attn_case(0, 200, true, 2112, rng);           // a first chunk
+        attn_case(6000, 16, false, 1024, rng, true);  // global past the VRAM ring: the oldest from the host copy
+        attn_case(5000, 300, false, 1024, rng, true);
         if (argc > 1) {
             q4::GgufFile g(argv[1]);
             matmul_case(g, "blk.10.attn_q.weight", 256, 40, rng);

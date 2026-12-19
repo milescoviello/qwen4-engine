@@ -22,10 +22,12 @@ namespace mg {
 
 struct Options {
     std::string gguf;
-    int ctx = 65536;       // positions the session holds
-    int chunk = 2048;      // tokens a prompt pass takes
-    int ffn_rows = 512;    // a prompt pass's FFN takes its tokens this many at a time
-    int ring = 4096;       // positions a windowed block's cache keeps (at least WIN + MAXQT)
+    int ctx = 1048576;             // positions the session holds (the model's window; past VRAM, in pinned RAM)
+    int64_t vram_free_mib = 1024;  // VRAM left free after the global blocks' caches
+    int max_vram_cells = 0;        // diagnostic: at most this many positions of the global caches in VRAM (0: no cap)
+    int chunk = 2048;              // tokens a prompt pass takes
+    int ffn_rows = 512;            // a prompt pass's FFN takes its tokens this many at a time
+    int ring = 4096;               // positions a windowed block's cache keeps (at least WIN + MAXQT)
     bool profile = false;  // diagnostic: each prompt pass's time by kind of op (the stream synchronized around each)
     std::string drafter;   // the DFlash2 pack (train/df2_pack.py), or "" for none
     bool act8 = false;     // prompt matmuls on the int8 tensor cores, each activation as int8 a scale per 32 (mmq.cuh)
@@ -64,6 +66,8 @@ public:
     void drop_checkpoint(int id) { snaps_.erase(id); }
     int position() const { return pos_; }
     int max_ctx() const { return o_.ctx; }
+    /// the newest positions the global blocks keep in VRAM (all of them when it is the window)
+    int vram_cells() const { return vram_cells_; }
     const std::vector<int32_t>& history() const { return hist_; }
     const Stats& stats() const { return stats_; }
     /// the cells of every block to the position, and the tokens: for tests
@@ -103,6 +107,8 @@ private:
     float* upload_f32(const std::string& name, int n);
     void* dalloc(uint64_t bytes);
     void alloc_state();
+    void alloc_caches();
+    void refill_rings();  // the global rings' newest positions from the host copy, after a restore
     void matmul(const Mat& m, const float* x, int T, float* y, bool swiglu = false);
     void embed(const int32_t* tokens, int T);
     void block(int l, int T);
@@ -145,6 +151,9 @@ private:
     int pos_ = 0, span_ = 0;
     std::vector<int32_t> hist_;
     std::map<int, Snap> snaps_;
+    int vram_cells_ = 0;
+    std::vector<void*> hosts_;                        // pinned host copies of the global blocks' caches
+    std::pair<__half*, __half*> host_[geo::NL] = {};  // block l's host copy (host addresses), K and V
     Stats stats_;
 
     std::unique_ptr<Drafter> dr_;

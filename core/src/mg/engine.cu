@@ -57,6 +57,17 @@ void tile(TensorType t, const uint8_t* src, int64_t rows, int K, uint8_t* dst, c
 
 constexpr uint64_t kStage = 64ull << 20;  // device staging for a matrix's raw rows
 
+uint64_t mem_available() {
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    uint64_t kb = 0;
+    while (f >> key >> kb) {
+        if (key == "MemAvailable:") return kb << 10;
+        f.ignore(256, '\n');
+    }
+    throw std::runtime_error("mg: no MemAvailable in /proc/meminfo");
+}
+
 }  // namespace
 
 Engine::Engine(const Options& o) : o_(o) {
@@ -84,6 +95,7 @@ Engine::Engine(const Options& o) : o_(o) {
         }
         taps_ = static_cast<float*>(dalloc((uint64_t)o_.chunk * taps.size() * NE * 4));
     }
+    alloc_caches();
     live_ = std::make_unique<m5::Live>();
     t0_ = now_s();
     live_tick(false, 0);
@@ -93,6 +105,7 @@ Engine::~Engine() {
     dr_.reset();
     for (auto& [id, s] : snaps_) cudaFreeHost(s.host);
     if (embd_pinned_) cudaFreeHost(embd_pinned_);
+    for (void* p : hosts_) cudaFreeHost(p);
     if (emb_host_) cudaFreeHost(emb_host_);
     for (void* p : allocs_) cudaFree(p);
     if (st_) cudaStreamDestroy(st_);
@@ -242,11 +255,52 @@ void Engine::alloc_state() {
     sums_ = static_cast<float*>(dalloc(std::max((uint64_t)C / 16 * NE / 2, (uint64_t)F / 16 * FF / 2) * 4));
     qa_.frag = static_cast<uint4*>(dalloc(q4::qact_frag_bytes(FF)));
     qa_.scale = static_cast<float4*>(dalloc(q4::qact_scale_bytes(FF)));
+}
+
+void Engine::alloc_caches() {
+    // windowed blocks: a ring of the newest positions
     for (int l = 0; l < NL; ++l) {
+        if (global(l)) continue;
         KvLayer& c = blocks_[l].kv;
-        c.ring = global(l) ? o_.ctx : o_.ring;
+        c.ring = o_.ring;
         c.k = static_cast<__half*>(dalloc((uint64_t)c.ring * KVD * 2));
         c.v = static_cast<__half*>(dalloc((uint64_t)c.ring * KVD * 2));
+    }
+    // global blocks: as many of the newest positions in VRAM as leave vram_free_mib free; when that is short of the
+    // window, every position in pinned host memory too
+    size_t freeb = 0, total = 0;
+    ck(cudaMemGetInfo(&freeb, &total), "cudaMemGetInfo");
+    const uint64_t per = (uint64_t)(NL / 4) * KVD * 2 * 2;  // a position's K and V over the global blocks
+    const int64_t room = (int64_t)freeb - o_.vram_free_mib * (1ll << 20);
+    const int64_t cells = room > 0 ? room / (int64_t)per / 64 * 64 : 0;
+    vram_cells_ = (int)std::min<int64_t>(o_.ctx, cells);
+    if (o_.max_vram_cells > 0) vram_cells_ = std::min(vram_cells_, o_.max_vram_cells);
+    const bool spill = vram_cells_ < o_.ctx;
+    if (vram_cells_ < (spill ? std::max(o_.chunk, 4096) : MAXQT))
+        throw std::runtime_error("mg: no VRAM for the global blocks' caches (" + std::to_string(vram_cells_) +
+                                 " positions)");
+    if (spill) {
+        const uint64_t need = (uint64_t)o_.ctx * per;
+        if (mem_available() < need + (4ull << 30))
+            throw std::runtime_error("mg: the " + std::to_string(o_.ctx) + "-position window's cache needs " +
+                                     std::to_string(need >> 20) + " MiB of pinned RAM with 4 GiB left available");
+    }
+    for (int l = 0; l < NL; ++l) {
+        if (!global(l)) continue;
+        KvLayer& c = blocks_[l].kv;
+        c.ring = vram_cells_;
+        c.k = static_cast<__half*>(dalloc((uint64_t)c.ring * KVD * 2));
+        c.v = static_cast<__half*>(dalloc((uint64_t)c.ring * KVD * 2));
+        if (!spill) continue;
+        for (__half** h : {&c.hk, &c.hv}) {
+            void* p = nullptr;
+            ck(cudaHostAlloc(&p, (uint64_t)o_.ctx * KVD * 2, cudaHostAllocMapped), "pinned cache");
+            hosts_.push_back(p);
+            void* d = nullptr;
+            ck(cudaHostGetDevicePointer(&d, p, 0), "mapped cache");
+            *h = static_cast<__half*>(d);
+        }
+        host_[l] = {static_cast<__half*>(hosts_[hosts_.size() - 2]), static_cast<__half*>(hosts_.back())};
     }
 }
 
@@ -470,6 +524,12 @@ void Engine::reset() {
 
 void Engine::cells_to_host(int l, int a, int b, __half* k, __half* v) {
     const KvLayer& c = blocks_[l].kv;
+    if (c.hk != nullptr) {
+        ck(cudaStreamSynchronize(st_), "cells to host");
+        std::memcpy(k, host_[l].first + (int64_t)a * KVD, (size_t)(b - a) * KVD * 2);
+        std::memcpy(v, host_[l].second + (int64_t)a * KVD, (size_t)(b - a) * KVD * 2);
+        return;
+    }
     for (int p = a; p < b;) {
         const int slot = p % c.ring, n = std::min(b - p, c.ring - slot);
         ck(cudaMemcpyAsync(k + (int64_t)(p - a) * KVD, c.k + (int64_t)slot * KVD, (uint64_t)n * KVD * 2,
@@ -484,6 +544,12 @@ void Engine::cells_to_host(int l, int a, int b, __half* k, __half* v) {
 
 void Engine::cells_from_host(int l, int a, int b, const __half* k, const __half* v) {
     const KvLayer& c = blocks_[l].kv;
+    if (c.hk != nullptr) {
+        ck(cudaStreamSynchronize(st_), "cells from host");
+        std::memcpy(host_[l].first + (int64_t)a * KVD, k, (size_t)(b - a) * KVD * 2);
+        std::memcpy(host_[l].second + (int64_t)a * KVD, v, (size_t)(b - a) * KVD * 2);
+        return;  // the ring is refilled from the host copy where the session lands (refill_rings)
+    }
     for (int p = a; p < b;) {
         const int slot = p % c.ring, n = std::min(b - p, c.ring - slot);
         ck(cudaMemcpyAsync(c.k + (int64_t)slot * KVD, k + (int64_t)(p - a) * KVD, (uint64_t)n * KVD * 2,
@@ -538,6 +604,26 @@ void Engine::restore(int id) {
     pos_ = s.pos;
     hist_ = s.hist;
     span_ = 0;
+    refill_rings();
+}
+
+void Engine::refill_rings() {
+    for (int l = 0; l < NL; ++l) {
+        const KvLayer& c = blocks_[l].kv;
+        if (c.hk == nullptr) continue;
+        const int a = std::max(0, pos_ - (c.ring - MAXQT));
+        for (int p = a; p < pos_;) {
+            const int slot = p % c.ring, n = std::min(pos_ - p, c.ring - slot);
+            ck(cudaMemcpyAsync(c.k + (int64_t)slot * KVD, host_[l].first + (int64_t)p * KVD, (uint64_t)n * KVD * 2,
+                               cudaMemcpyHostToDevice, st_),
+               "refill");
+            ck(cudaMemcpyAsync(c.v + (int64_t)slot * KVD, host_[l].second + (int64_t)p * KVD, (uint64_t)n * KVD * 2,
+                               cudaMemcpyHostToDevice, st_),
+               "refill");
+            p += n;
+        }
+    }
+    ck(cudaStreamSynchronize(st_), "refill");
 }
 
 uint64_t Engine::state_hash() {

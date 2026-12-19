@@ -150,6 +150,18 @@ __global__ void k_kv_store(const __half* __restrict__ k, const __half* __restric
     reinterpret_cast<uint4*>(cv + slot * KVD)[piece] = reinterpret_cast<const uint4*>(v + (int64_t)t * KVD)[piece];
 }
 
+// every position of the window into the host copy
+__global__ void k_kv_host(const __half* __restrict__ k, const __half* __restrict__ v, __half* hk, __half* hv, int pos,
+                          int n) {
+    constexpr int per = KVD / 8;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * per) return;
+    const int t = i / per, piece = i % per;
+    const int64_t at = (int64_t)(pos + t) * KVD;
+    reinterpret_cast<uint4*>(hk + at)[piece] = reinterpret_cast<const uint4*>(k + (int64_t)t * KVD)[piece];
+    reinterpret_cast<uint4*>(hv + at)[piece] = reinterpret_cast<const uint4*>(v + (int64_t)t * KVD)[piece];
+}
+
 // ---- attention: 64 rows (4 tokens x 16 heads of one KV head) a block, 4 warps of 16 rows, keys in tiles of 64 ----
 
 constexpr int BM = 64, BN = 64, LDS = HD + 8, kAttnThreads = 128, kMaxPartRows = 512;
@@ -197,27 +209,30 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
 
 struct AttnArgs {
     const __half *q, *k, *v;
-    const __half *ck, *cv;
+    const __half *ck, *cv, *hk, *hv;
     int ring, pos, T, window, splits;
     float scale;  // log2(e) / sqrt(HD)
     float *part, *out;
 };
 
-// key c's K (or V) row of KV head g: the window's own from pos on, else the cache's
-__device__ __forceinline__ const __half* key_row(const __half* own, const __half* cache, int ring, int pos, int c,
-                                                 int g) {
-    return c >= pos ? own + ((int64_t)(c - pos) * KVH + g) * HD : cache + ((int64_t)(c % ring) * KVH + g) * HD;
-}
-
-// a tile of BN keys from c0 into s (keys past hi zero)
-__device__ __forceinline__ void load_tile(__half (*s)[LDS], const __half* own, const __half* cache, int ring, int pos,
-                                          int c0, int hi, int g) {
+// a tile of BN keys from c0 into s (keys past hi zero): the window's own from pos on, the ring's, or (older than the
+// ring keeps) the host copy's, read plainly (cp.async takes device memory)
+__device__ __forceinline__ void load_tile(__half (*s)[LDS], const __half* own, const __half* cache, const __half* host,
+                                          int ring, int pos, int c0, int hi, int g) {
+    const int oldest = host != nullptr ? pos - (ring - MAXQT) : 0;
 #pragma unroll
     for (int j = 0; j < BN * HD / 8 / kAttnThreads; ++j) {
         const int i = threadIdx.x + j * kAttnThreads, r = i / (HD / 8), piece = i % (HD / 8);
         const int c = c0 + r;
         const bool ok = c <= hi && c >= 0;
-        const __half* src = ok ? key_row(own, cache, ring, pos, c, g) + 8 * piece : own;
+        if (ok && c < oldest) {
+            *reinterpret_cast<uint4*>(&s[r][8 * piece]) =
+                *reinterpret_cast<const uint4*>(host + ((int64_t)c * KVH + g) * HD + 8 * piece);
+            continue;
+        }
+        const __half* src = !ok        ? own
+                            : c >= pos ? own + ((int64_t)(c - pos) * KVH + g) * HD + 8 * piece
+                                       : cache + ((int64_t)(c % ring) * KVH + g) * HD + 8 * piece;
         cp16(&s[r][8 * piece], src, ok);
     }
 }
@@ -270,9 +285,9 @@ __global__ void __launch_bounds__(kAttnThreads) k_attn(AttnArgs A) {
 
     for (int tile = ta; tile < tb; ++tile) {
         const int c0 = tile * BN;
-        load_tile(sK, A.k, A.ck, A.ring, A.pos, c0, hi, g);
+        load_tile(sK, A.k, A.ck, A.hk, A.ring, A.pos, c0, hi, g);
         cp_commit();
-        load_tile(sV, A.v, A.cv, A.ring, A.pos, c0, hi, g);
+        load_tile(sV, A.v, A.cv, A.hv, A.ring, A.pos, c0, hi, g);
         cp_commit();
         cp_wait<1>();
         __syncthreads();
@@ -475,6 +490,7 @@ void qkv_prep(const float* qkg, const float* v, const float* qn, const float* kn
 void kv_store(const __half* k, const __half* v, const KvLayer& c, int pos, int T, cudaStream_t st) {
     const int first = T > c.ring ? T - c.ring : 0, n = T - first;
     k_kv_store<<<blocks((int64_t)n * (KVD / 8), 256), 256, 0, st>>>(k, v, c.k, c.v, c.ring, pos, first, n);
+    if (c.hk != nullptr) k_kv_host<<<blocks((int64_t)T * (KVD / 8), 256), 256, 0, st>>>(k, v, c.hk, c.hv, pos, T);
     check("kv_store");
 }
 
@@ -484,13 +500,14 @@ uint64_t attn_part_floats(int) {
 
 void attention(const __half* q, const __half* k, const __half* v, const KvLayer& c, int pos, int T, bool window,
                float* part, float* out, cudaStream_t st) {
-    if (T < 1 || c.ring < (window ? WIN + MAXQT : pos + T))
+    if (T < 1 || c.ring < (window ? WIN + MAXQT : c.hk != nullptr ? 2 * MAXQT : pos + T))
         throw std::runtime_error("mg attention: the cache holds too few positions");
     const int nrb = (T * GQ + BM - 1) / BM;
     const int span = window ? WIN + T : pos + T, ntiles = (span + BN - 1) / BN + 1;
     int splits = std::max(1, 2 * 96 / (nrb * KVH));
     splits = std::min({splits, std::max(1, ntiles / 4), std::max(1, kMaxPartRows / T)});
-    AttnArgs A{q, k, v, c.k, c.v, c.ring, pos, T, window ? 1 : 0, splits, kLog2e / sqrtf((float)HD), part, out};
+    AttnArgs A{q,    k,  v, c.k, c.v, c.hk, c.hv, c.ring, pos, T, window ? 1 : 0, splits, kLog2e / sqrtf((float)HD),
+               part, out};
     k_attn<<<dim3(nrb, KVH, splits), kAttnThreads, 0, st>>>(A);
     check("attention");
     if (splits > 1) {

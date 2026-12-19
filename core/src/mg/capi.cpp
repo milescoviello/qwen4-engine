@@ -106,6 +106,7 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         mg::Options mo;
         mo.gguf = o->model;
         mo.ctx = o->max_ctx;
+        if (o->vram_free_mib > 0) mo.vram_free_mib = o->vram_free_mib;
         // MG_CHUNK: tokens a prompt pass reads (2048)
         if (const char* c = std::getenv("MG_CHUNK")) mo.chunk = std::max(16, std::atoi(c) / 16 * 16);
         // MG_PROFILE=1: each prompt read's time by kind of op, to stderr
@@ -142,15 +143,15 @@ int q4_prompt_chunk(const q4_engine* e) {
     return e->chunk;
 }
 int q4_vram_cells(const q4_engine* e) {
-    return e->ctx;
+    return e->e->vram_cells();
 }
 int q4_session_ctx(const q4_engine* e, int session, int* vram) {
     if (session != 0) return -1;
-    *vram = e->ctx;
+    *vram = e->e->vram_cells();
     return e->ctx;
 }
-int64_t q4_cell_host_bytes(const q4_engine*) {
-    return 0;
+int64_t q4_cell_host_bytes(const q4_engine* e) {
+    return e->e->vram_cells() < e->ctx ? (int64_t)(mg::geo::NL / 4) * mg::geo::KVD * 2 * 2 : 0;
 }
 int q4_expert_hits(const q4_engine*, uint32_t*, int) {
     return 0;
