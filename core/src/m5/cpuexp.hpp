@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -41,7 +42,9 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::atomic<uint64_t> gen_{0};
-    std::atomic<int> left_{0}, next_{0}, phase_{0};
+    std::atomic<int> left_{0}, next_{0};
+    std::unique_ptr<std::atomic<int>[]> up_done_;  // each job's up-row chunks done
+    int done_cap_ = 0;
     std::atomic<bool> stop_{false};
 };
 
