@@ -91,27 +91,32 @@ CpuExperts::~CpuExperts() {
     for (auto& t : threads_) t.join();
 }
 
-// rows of the current phase taken in chunks as each thread is free (the cores differ in speed): phase 0 the jobs' up
-// rows, phase 1 their down rows (which need every up row of their job)
+// rows taken in chunks as each thread is free (the cores differ in speed): every job's up rows, then their down rows,
+// a job's down rows as soon as all of its own up rows are in (no barrier between the two)
 void CpuExperts::part() {
-    const int phase = phase_.load(std::memory_order_acquire), rows = phase == 0 ? FE : LAT,
-              chunk = phase == 0 ? 128 : 32;
-    const int total = int(jobs_->size()) * rows;
-    for (int c = next_.fetch_add(chunk); c < total; c = next_.fetch_add(chunk)) {
-        const CpuJob& job = (*jobs_)[c / rows];
-        float* h = h_.data() + size_t(c / rows) * CpuJob::MAX * FE;  // each token's up rows, FE apart
-        const float* hs[CpuJob::MAX];
-        for (int t = 0; t < job.n; ++t) hs[t] = h + size_t(t) * FE;
+    constexpr int UP = 128, DN = 32, UPC = FE / UP, DNC = LAT / DN;
+    const int J = int(jobs_->size()), total = J * (UPC + DNC);
+    for (int c = next_.fetch_add(1); c < total; c = next_.fetch_add(1)) {
+        const bool up = c < J * UPC;
+        const int j = up ? c / UPC : (c - J * UPC) / DNC, r0 = up ? c % UPC * UP : (c - J * UPC) % DNC * DN;
+        const CpuJob& job = (*jobs_)[j];
+        float* h = h_.data() + size_t(j) * CpuJob::MAX * FE;  // each token's up rows, FE apart
         float v[CpuJob::MAX];
-        for (int r = c % rows; r < c % rows + chunk; ++r) {
-            if (phase == 0) {
+        if (up) {
+            for (int r = r0; r < r0 + UP; ++r) {
                 row_dots(job.src[0] + size_t(r) * (LAT / 2), job.src[1] + size_t(r) * (LAT / 32), job.lat, job.n, LAT,
                          v);
                 for (int t = 0; t < job.n; ++t) {
                     const float u = CLAMP * std::tanh(v[t] / CLAMP);
                     h[size_t(t) * FE + r] = u > 0.f ? u * u : 0.f;
                 }
-            } else {
+            }
+            up_done_[j].fetch_add(1, std::memory_order_release);
+        } else {
+            while (up_done_[j].load(std::memory_order_acquire) < UPC) _mm_pause();
+            const float* hs[CpuJob::MAX];
+            for (int t = 0; t < job.n; ++t) hs[t] = h + size_t(t) * FE;
+            for (int r = r0; r < r0 + DN; ++r) {
                 row_dots(job.src[2] + size_t(r) * (FE / 2), job.src[3] + size_t(r) * (FE / 32), hs, job.n, FE, v);
                 for (int t = 0; t < job.n; ++t) job.y[t][r] = v[t];
             }
@@ -142,18 +147,18 @@ void CpuExperts::work() {
 void CpuExperts::run(const std::vector<CpuJob>& jobs) {
     if (jobs.empty()) return;
     jobs_ = &jobs;
+    const int J = int(jobs.size());
     if (h_.size() < jobs.size() * CpuJob::MAX * FE) h_.resize(jobs.size() * CpuJob::MAX * FE);
-    for (int phase = 0; phase < 2; ++phase) {
-        phase_.store(phase, std::memory_order_relaxed);
-        next_.store(0, std::memory_order_relaxed);
-        left_.store(int(threads_.size()), std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> g(mu_);
-            gen_.fetch_add(1, std::memory_order_release);
-        }
-        cv_.notify_all();
-        while (left_.load(std::memory_order_acquire) > 0) _mm_pause();
+    if (done_cap_ < J) up_done_ = std::make_unique<std::atomic<int>[]>(size_t(J)), done_cap_ = J;
+    for (int j = 0; j < J; ++j) up_done_[j].store(0, std::memory_order_relaxed);
+    next_.store(0, std::memory_order_relaxed);
+    left_.store(int(threads_.size()), std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        gen_.fetch_add(1, std::memory_order_release);
     }
+    cv_.notify_all();
+    while (left_.load(std::memory_order_acquire) > 0) _mm_pause();
 }
 
 }  // namespace m5
