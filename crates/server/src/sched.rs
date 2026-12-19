@@ -36,6 +36,8 @@ pub enum Gen {
         again: usize,
         /// other conversations whose cache the job took (each parked to a file first when it can be)
         evicted: usize,
+        /// seconds it waited for a session (not reading: other conversations had it)
+        waited: f64,
     },
     Tokens(Vec<u32>),
     /// the prompt does not fit beside the other sessions (before Start): the API's prompt-too-long error
@@ -61,6 +63,8 @@ pub struct Job {
     /// who sent it (the API's metadata.user_id): one client's conversations, one after another
     pub client: Option<String>,
     pub tx: UnboundedSender<Gen>,
+    /// when it was sent to the scheduler (how long it waits for a session)
+    pub at: Instant,
 }
 
 /// What the engine thread is sent: a job, or the server stopping (its sessions are parked first).
@@ -276,6 +280,10 @@ const WAIT_OVER: usize = 8192;
 // a conversation whose last reply called a tool keeps its idle session this long from a job that does not go on from it
 // (the client comes back in a moment; a side request such as Claude Code's session title runs once it has not)
 const BACK_HOLD: Duration = Duration::from_secs(30);
+// a job that waited this long goes before any other (the oldest first) and takes a held session: the queue's order
+// (the most reused first) must not keep a conversation out while two others take turns (12-19: four subagents of one
+// agent waited minutes behind it and a fifth)
+const AGED: Duration = Duration::from_secs(60);
 // with one session, a request that reads everything waits this long for another before it is placed (Claude Code sends
 // its title request just before the turn, and the title would take the only session); one that goes on from a held or
 // parked conversation starts at once, and with several sessions every request does (the title runs beside the turn)
@@ -466,6 +474,7 @@ impl Sched {
         let held = |i: usize| {
             let s = &self.s[i];
             s.tool
+                && job.at.elapsed() < AGED
                 && s.used.elapsed() < BACK_HOLD
                 && self.own(i, &keeps) <= s.body
                 && !self.over(i, job, body, &keeps, true)
@@ -700,6 +709,7 @@ impl Sched {
     }
 
     fn start(&mut self, i: usize, job: Job, plan: Option<(Vec<usize>, Vec<usize>)>) {
+        let waited = job.at.elapsed().as_secs_f64();
         let n = job.prompt.len();
         let keeps = self.keeps(&job.prompt);
         let from = self.s[i]
@@ -787,6 +797,7 @@ impl Sched {
                     session: i,
                     again,
                     evicted,
+                    waited,
                 });
                 let mut marks = marks(&job.prompt, self.t.open);
                 let opens = (1..n).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(n - 1);
@@ -1163,11 +1174,13 @@ pub fn run(
         }
         // queued jobs, the one that reads the least first (the earliest of equals), each to the session that saves the
         // most reading (or waiting for one); looked at again only when a job came in or one ended
-        if seen != s.ended || waiting != queue.len() {
+        // (a queued job whose client went away is not read)
+        queue.retain(|j| !j.tx.is_closed());
+        let aged = s.s.iter().any(|x| x.job.is_none()) && queue.iter().any(|j| j.at.elapsed() >= AGED);
+        if seen != s.ended || waiting != queue.len() || aged {
             while !queue.is_empty() {
-                let k = (0..queue.len())
-                    .max_by_key(|&k| (s.reuse(&queue[k]), std::cmp::Reverse(k)))
-                    .unwrap();
+                let waits: Vec<Duration> = queue.iter().map(|j| j.at.elapsed()).collect();
+                let k = next_job(&waits, |k| s.reuse(&queue[k]));
                 let first = queue.remove(k).unwrap();
                 queue.push_front(first);
                 let job = &queue[0];
@@ -1296,12 +1309,39 @@ fn chunk_end(fed: usize, feed: usize, n: usize, marks: [usize; 4]) -> usize {
     }
 }
 
+/// The queued job placed next, of jobs that waited `waits`: the one that waited longest of those waiting AGED or more,
+/// else the one that reads the least (`reuse(k)` tokens it reads from a cache or a parked file at best), the earliest
+/// of equals.
+fn next_job(waits: &[Duration], reuse: impl Fn(usize) -> usize) -> usize {
+    match (0..waits.len())
+        .filter(|&k| waits[k] >= AGED)
+        .max_by_key(|&k| (waits[k], std::cmp::Reverse(k)))
+    {
+        Some(k) => k,
+        None => (0..waits.len())
+            .max_by_key(|&k| (reuse(k), std::cmp::Reverse(k)))
+            .unwrap(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        align, body, chunk_end, company_wait, conversation_start, learned_mark, marks, ram_budget, Cells, Turns, BACK,
-        BURST, CELLS,
+        align, body, chunk_end, company_wait, conversation_start, learned_mark, marks, next_job, ram_budget, Cells,
+        Turns, AGED, BACK, BURST, CELLS,
     };
+
+    // the most reused job goes first, until another waited AGED: then the longest waiting does (a conversation that
+    // reuses little is not kept out by two that take turns)
+    #[test]
+    fn a_job_that_waited_long_goes_before_the_most_reused() {
+        let s = Duration::from_secs;
+        let reuse = [10_000, 45_000, 30_000, 10_000];
+        assert_eq!(next_job(&[s(5), s(1), s(0), s(5)], |k| reuse[k]), 1);
+        assert_eq!(next_job(&[s(5), s(5), s(5), s(5)], |k| [7, 7, 7, 7][k]), 0);
+        assert_eq!(next_job(&[AGED, s(1), s(0), AGED + s(3)], |k| reuse[k]), 3);
+        assert_eq!(next_job(&[AGED + s(3), s(1), s(0), AGED + s(3)], |k| reuse[k]), 0);
+    }
     use std::time::Duration;
 
     // a slice's tier is the slowest one holding a quarter of its routes (each expert's plus one)
