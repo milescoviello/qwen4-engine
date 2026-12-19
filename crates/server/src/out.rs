@@ -291,7 +291,8 @@ impl Parser {
     }
 
     // "<atem:function_calls>\n<atem:invoke name=\"NAME\">\n<atem:parameter name=\"P\">VALUE</atem:parameter>\n...
-    // </atem:invoke>\n</atem:function_calls>" (names as HTML attributes)
+    // </atem:invoke>\n</atem:function_calls>" (names as HTML attributes). The tool is the invoke tag's last name="..."
+    // or, when the model garbled that tag (seen: `name name="Bash"`, `name actions="Agent"`), the message's recipient.
     fn parse_atem(&self, t: &str) -> Option<(String, Value)> {
         let unattr = |s: &str| {
             s.replace("&quot;", "\"")
@@ -300,12 +301,21 @@ impl Parser {
                 .replace("&gt;", ">")
                 .replace("&amp;", "&")
         };
-        const INVOKE: &str = "<atem:invoke name=\"";
         const PARAM: &str = "<atem:parameter name=\"";
         const PEND: &str = "</atem:parameter>";
-        let a = t.find(INVOKE)? + INVOKE.len();
-        let b = a + t[a..].find('"')?;
-        let name = unattr(&t[a..b]);
+        let a = t.find("<atem:invoke")?;
+        let b = a + t[a..].find('>')?;
+        let tag = &t[a..b];
+        let name = match tag.rfind("name=\"") {
+            Some(n) => {
+                let v = &tag[n + 6..];
+                unattr(&v[..v.find('"')?])
+            }
+            None => self.recipient.clone(),
+        };
+        if name.is_empty() {
+            return None;
+        }
         let mut input = Map::new();
         let mut rest = &t[b..];
         while let Some(p) = rest.find(PARAM) {
@@ -430,6 +440,42 @@ mod tests {
             e => panic!("not a tool call: {e:?}"),
         }
         assert_eq!((out.len(), p.tools), (7, 1));
+    }
+
+    #[test]
+    fn muse_garbled_invoke_tag() {
+        let mut p = Parser::new(MUSE, true, Map::new(), 3);
+        let out = run(
+            &mut p,
+            &[
+                (9, " to=Bash"),
+                (21, ""),
+                (9, "<atem:function_calls>\n<atem:invoke name name=\"Bash\">\n"),
+                (
+                    9,
+                    "<atem:parameter name=\"command\">ls</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+                ),
+                (22, ""),
+                (20, ""),
+                (9, "assistant to=Agent"),
+                (21, ""),
+                (9, "<atem:function_calls>\n<atem:invoke name actions=\"Agent\">\n"),
+                (
+                    9,
+                    "<atem:parameter name=\"prompt\">go</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+                ),
+                (4, ""),
+            ],
+        );
+        assert!(
+            matches!(&out[0], Ev::Tool(_, n, v) if n == "Bash" && v["command"] == "ls"),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[1], Ev::Tool(_, n, v) if n == "Agent" && v["prompt"] == "go"),
+            "{out:?}"
+        );
+        assert_eq!(p.tools, 2);
     }
 
     #[test]
