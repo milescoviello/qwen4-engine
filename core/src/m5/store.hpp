@@ -84,8 +84,8 @@ public:
     /// steps, after wait()
     void set_resident(int n);
     int ram_slots() const { return live_.load(std::memory_order_relaxed); }
-    /// where each expert is now: 0 a resident VRAM slot, 2 a RAM slot, 3 only the checkpoint; up to cap of them into
-    /// out, by key; how many keys there are
+    /// where each expert is now: 0 a resident VRAM slot, 1 that and a RAM slot, 2 a RAM slot, 3 only the checkpoint;
+    /// up to cap of them into out, by key; how many keys there are
     int tiers(uint8_t* out, int cap) const;
     const StoreStats& stats() const { return stats_; }
 

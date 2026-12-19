@@ -171,7 +171,8 @@ const uint8_t* Store::vram(int key) {
 
 int Store::tiers(uint8_t* out, int cap) const {
     const int n = (int)vram_of_.size();
-    for (int k = 0; k < std::min(n, cap); ++k) out[k] = vram_of_[k] >= 0 ? 0 : ram_of_[k] >= 0 ? 2 : 3;
+    for (int k = 0; k < std::min(n, cap); ++k)
+        out[k] = vram_of_[k] >= 0 ? (ram_of_[k] >= 0 ? 1 : 0) : ram_of_[k] >= 0 ? 2 : 3;
     return n;
 }
 

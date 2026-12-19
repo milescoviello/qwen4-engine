@@ -1,6 +1,7 @@
 //! The host's readings from /proc: RAM, CPU load, disk reads, the CPU's name.
 
-/// RAM in bytes: total, in use (total less available) and the page cache
+/// RAM in bytes: total, in use (total less available) and the page cache (cached files, not shared memory such as
+/// pinned buffers)
 pub struct Ram {
     pub total: u64,
     pub used: u64,
@@ -14,7 +15,8 @@ pub fn ram() -> Option<Ram> {
         let kb: u64 = line[name.len()..].trim().trim_end_matches("kB").trim().parse().ok()?;
         Some(kb << 10)
     };
-    let (total, avail, cached) = (field("MemTotal:")?, field("MemAvailable:")?, field("Cached:")?);
+    let (total, avail) = (field("MemTotal:")?, field("MemAvailable:")?);
+    let cached = field("Cached:")?.saturating_sub(field("Shmem:")?);
     Some(Ram {
         total,
         used: total.saturating_sub(avail),

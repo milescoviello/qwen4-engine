@@ -345,7 +345,7 @@ impl Frame<'_> {
             .collect();
         let ram = sys::ram();
         let ram_parts = ram.as_ref().filter(|_| bytes > 0 && self.st).map(|r| {
-            let experts = u(&t["ram"]) * bytes;
+            let experts = u(&t["in_ram"]) * bytes;
             json!({"experts": experts, "other": r.used.saturating_sub(experts), "page_cache": r.cached})
         });
         json!({"gpus": gpus, "cpu": self.cpu, "cpu_ccd": [],
@@ -424,7 +424,7 @@ mod tests {
                "concurrency": {"serving": 1, "busy": 1, "queued": 0}, "budget": 0,
                "sessions": [{"busy": true, "position": 420, "reading": 0, "generated": 20, "cells": 1000}],
                "expert_cells": {"total": 1152, "uses": [5, 7], "tier": [0, 3]},
-               "expert_tiers": {"vram": 10, "ram": 5, "file": 2}, "expert_bytes": 100,
+               "expert_tiers": {"vram": 10, "ram": 5, "file": 2, "in_ram": 8}, "expert_bytes": 100,
                "requests": [{"id": 3, "session": 0, "at_ms": 20_000, "input": 400, "cached": 100, "output": 60,
                              "prefill_s": 1.0, "decode_s": 2.0, "stop": "max_tokens", "lookups": [6, 2, 2]}],
                "totals": {"requests": 4, "input": 900, "cached": 100, "output": 200, "prefill_s": 2.0, "decode_s": 4.0,
@@ -449,6 +449,7 @@ mod tests {
         assert!(f(&fr["live"]["tok_s"]) > 0.0);
         assert_eq!(fr["engine"]["spill"]["experts"], 2);
         assert_eq!(fr["engine"]["spill"]["bytes"], 200);
+        assert_eq!(fr["hardware"]["ram_parts"]["experts"], 800);
         assert_eq!(fr["slots"][0]["state"], "decoding");
         assert_eq!(fr["requests"][0]["finish"], "length");
         assert_eq!(fr["requests"][0]["hit_rate"], 0.6);

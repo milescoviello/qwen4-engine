@@ -137,7 +137,7 @@ async fn status(State(a): State<Arc<App>>) -> Json<Value> {
         "sessions": ses, "requests": a.log.json(), "totals": a.log.totals(), "lines": a.log.lines(),
         "experts": st.experts, "vram_mib": {"free": st.vram_mib.0, "total": st.vram_mib.1}, "budget": st.budget,
         "expert_cells": {"total": st.cells.total, "uses": st.cells.uses, "tier": st.cells.tier},
-        "expert_tiers": {"vram": st.tiers[0], "ram": st.tiers[1], "file": st.tiers[2]},
+        "expert_tiers": {"vram": st.tiers[0], "ram": st.tiers[1], "file": st.tiers[2], "in_ram": st.tiers[3]},
         "expert_bytes": st.expert_bytes, "lookups": st.lookups.map(|l| json!({"vram": l[0], "ram": l[1], "file": l[2]})),
     }))
 }

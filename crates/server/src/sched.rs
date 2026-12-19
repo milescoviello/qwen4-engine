@@ -151,8 +151,9 @@ pub struct Stats {
     pub experts: Vec<u64>,
     /// the expert map: every (layer, expert) in CELLS slices
     pub cells: Cells,
-    /// experts now in VRAM, host RAM and only the model file; the bytes one takes (when the engine says)
-    pub tiers: [usize; 3],
+    /// experts now in VRAM, in host RAM alone, only in the model file, and in host RAM (alone or beside VRAM); the
+    /// bytes one takes (when the engine says)
+    pub tiers: [usize; 4],
     pub expert_bytes: Option<u64>,
     /// expert lookups since the start served from VRAM, host RAM and the model file (when the engine counts them)
     pub lookups: Option<[u64; 3]>,
@@ -165,9 +166,8 @@ pub struct Stats {
 /// the expert map's slices of the (layer, expert) pairs, in order
 pub const CELLS: usize = 576;
 
-/// The expert map: `total` (layer, expert) pairs in CELLS slices; each slice's tokens routed since load and the slowest
-/// tier (0 VRAM, 2 host RAM, 3 the model file) that holds a quarter or more of them, counting each expert's routes
-/// plus one
+/// The expert map: `total` (layer, expert) pairs in CELLS slices; each slice's tokens routed and the slowest tier (0
+/// VRAM, 2 host RAM, 3 the model file) that holds a quarter or more of them, counting each expert's routes plus one
 #[derive(Default)]
 pub struct Cells {
     pub total: usize,
@@ -187,7 +187,11 @@ impl Cells {
             let mut w = [0u64; 4];
             for k in a..b {
                 uses[c] += hits[k] as u64;
-                w[tiers[k].min(3) as usize] += hits[k] as u64 + 1;
+                w[match tiers[k] {
+                    0 | 1 => 0,
+                    2 => 2,
+                    _ => 3,
+                }] += hits[k] as u64 + 1;
             }
             let all: u64 = w.iter().sum();
             tier[c] = (0..4).rev().find(|&t| w[t] * 4 >= all).unwrap_or(0) as u8;
@@ -915,13 +919,14 @@ impl Sched {
                     for (k, v) in h.iter().enumerate() {
                         sum[k % per] += *v as u64;
                     }
-                    let mut tiers = [0usize; 3];
+                    let mut tiers = [0usize; 4];
                     for &x in &t {
                         tiers[match x {
-                            0 => 0,
+                            0 | 1 => 0,
                             2 => 1,
                             _ => 2,
                         }] += 1;
+                        tiers[3] += matches!(x, 1 | 2) as usize;
                     }
                     Some((sum, Cells::of(&h, &t), tiers))
                 }
@@ -1221,7 +1226,7 @@ mod tests {
         let (mut hits, mut tiers) = (vec![0u32; n], vec![0u8; n]);
         (hits[0], hits[1], tiers[1]) = (9, 1, 3); // slice 0: 2 of 12 on file: under a quarter
         (hits[2], hits[3], tiers[3]) = (5, 5, 2); // slice 1: half in RAM
-        tiers[5] = 3; // slice 2: no routes, one expert of two on file
+        (tiers[4], tiers[5]) = (1, 3); // slice 2: no routes, one expert of two on file (the other in VRAM and RAM)
         let c = Cells::of(&hits, &tiers);
         assert_eq!((c.total, c.uses.len(), c.tier.len()), (n, CELLS, CELLS));
         assert_eq!((c.uses[0], c.tier[0]), (10, 0));

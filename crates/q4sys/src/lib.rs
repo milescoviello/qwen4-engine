@@ -245,7 +245,8 @@ impl Engine {
         // SAFETY: p is a live engine.
         unsafe { q4_experts_per_layer(self.p).max(1) as usize }
     }
-    /// Where each expert is now, in expert_hits' order: 0 VRAM, 2 host RAM, 3 only the model file; call between steps.
+    /// Where each expert is now, in expert_hits' order: 0 VRAM, 1 VRAM with a copy in host RAM, 2 host RAM, 3 only the
+    /// model file; call between steps.
     pub fn expert_tiers(&self) -> Result<Vec<u8>, String> {
         let mut v = vec![0u8; EXPERT_CAP];
         // SAFETY: p is a live engine and v holds the cap entries passed.
