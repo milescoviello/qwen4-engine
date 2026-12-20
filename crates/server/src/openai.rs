@@ -1,14 +1,11 @@
-//! OpenAI chat completions: requests as the chat template's input (the same Request the Messages API makes), and the
-//! reply as chat.completion.chunk deltas (reasoning_content, content, tool_calls) or one chat.completion.
-
 use q4tok::template::{Message, Role, ToolCall, IMAGE_MARK};
 use serde_json::{json, Map, Value};
 
 use crate::api::{self, Request};
 use crate::{out, sched};
+use q4tok::Family;
 
-/// a content's text, an IMAGE_MARK where each image is (pushed to `images` as a data_url source)
-fn text_of(v: &Value, images: &mut Vec<Value>) -> String {
+fn text_of(v: &Value, images: &mut Vec<Value>, sep: &str) -> String {
     match v {
         Value::String(s) => api::clean(s),
         Value::Array(a) => api::join(
@@ -23,6 +20,7 @@ fn text_of(v: &Value, images: &mut Vec<Value>) -> String {
                     _ => None,
                 })
                 .collect::<Vec<_>>(),
+            sep,
         ),
         _ => String::new(),
     }
@@ -31,7 +29,7 @@ fn text_of(v: &Value, images: &mut Vec<Value>) -> String {
 fn assistant(m: &Value) -> Result<Message, String> {
     let mut a = Message::new(
         Role::Assistant,
-        text_of(&m["content"], &mut Vec::new()).replace(IMAGE_MARK, ""),
+        text_of(&m["content"], &mut Vec::new(), sep).replace(IMAGE_MARK, ""),
     );
     a.reasoning = m["reasoning_content"].as_str().unwrap_or_default().to_string();
     for c in m["tool_calls"].as_array().into_iter().flatten() {
@@ -52,7 +50,8 @@ fn assistant(m: &Value) -> Result<Message, String> {
     Ok(a)
 }
 
-pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
+pub fn parse(body: &Value, seed: u64, family: Family) -> Result<Request, String> {
+    let sep = api::text_sep(family);
     let (mut messages, mut images) = (Vec::new(), Vec::new());
     for (i, m) in body["messages"]
         .as_array()
@@ -64,14 +63,14 @@ pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
             // a system message after the start is a user turn of its own, as in the Messages API
             "system" | "developer" if i == 0 => messages.push(Message::new(
                 Role::System,
-                text_of(&m["content"], &mut Vec::new()).replace(IMAGE_MARK, api::NO_IMAGES),
+                text_of(&m["content"], &mut Vec::new(), sep).replace(IMAGE_MARK, api::NO_IMAGES),
             )),
             "system" | "developer" | "user" => {
-                messages.push(Message::new(Role::User, text_of(&m["content"], &mut images)))
+                messages.push(Message::new(Role::User, text_of(&m["content"], &mut images, sep)))
             }
             "assistant" => messages.push(assistant(m)?),
             "tool" => {
-                let mut t = Message::new(Role::Tool, text_of(&m["content"], &mut images));
+                let mut t = Message::new(Role::Tool, text_of(&m["content"], &mut images, sep));
                 t.tool_call_id = m["tool_call_id"].as_str().map(str::to_string);
                 messages.push(t);
             }
@@ -122,7 +121,6 @@ pub fn finish_reason(stop: sched::Stop, tools: usize) -> &'static str {
     }
 }
 
-/// The reply as chat completion chunks; the whole message builds up alongside for a reply that is not streamed.
 pub struct Chunks {
     id: String,
     model: String,
@@ -151,12 +149,10 @@ impl Chunks {
                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
     }
 
-    /// the first chunk: the reply's role
     pub fn start(&self) -> Value {
         self.chunk(json!({"role": "assistant", "content": ""}), None)
     }
 
-    /// the chunk one parser event makes, if any
     pub fn event(&mut self, ev: out::Ev) -> Option<Value> {
         match ev {
             out::Ev::Thinking => self.thinking = true,
@@ -181,7 +177,6 @@ impl Chunks {
         None
     }
 
-    /// the last chunks: the finish reason, then the usage and timings
     pub fn end(&self, finish: &str, usage: Value, timings: Value) -> [Value; 2] {
         let mut u = self.chunk(json!({}), None);
         u["choices"] = json!([]);
@@ -189,7 +184,6 @@ impl Chunks {
         [self.chunk(json!({}), Some(finish)), u]
     }
 
-    /// the reply not streamed: one chat.completion
     pub fn whole(&self, finish: &str, usage: Value, timings: Value) -> Value {
         let mut m = json!({"role": "assistant", "content": self.content});
         if !self.reasoning.is_empty() {
@@ -203,7 +197,6 @@ impl Chunks {
     }
 }
 
-/// usage in OpenAI's shape, the cached prompt tokens among the prompt's
 pub fn usage(input: usize, cached: usize, output: usize) -> Value {
     json!({"prompt_tokens": input, "completion_tokens": output, "total_tokens": input + output,
            "prompt_tokens_details": {"cached_tokens": cached}})
@@ -231,7 +224,7 @@ mod tests {
                  "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"x\":1}"}}]},
                 {"role": "tool", "tool_call_id": "c1", "content": "42"}],
             "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]});
-        let r = parse(&b, 7).unwrap();
+        let r = parse(&b, 7, Family::Qwen4).unwrap();
         assert_eq!(r.messages.len(), 4);
         assert_eq!(r.messages[0].role, Role::System);
         assert_eq!(r.messages[2].tool_calls[0].arguments["x"], 1);
@@ -242,11 +235,12 @@ mod tests {
             (1, Effort::Off, 50, true)
         );
         let off = json!({"messages": [], "chat_template_kwargs": {"enable_thinking": false}});
-        assert_eq!(parse(&off, 0).unwrap().effort, Effort::Off);
+        assert_eq!(parse(&off, 0, Family::Qwen4).unwrap().effort, Effort::Off);
         assert!(parse(
             &json!({"messages": [{"role": "assistant", "tool_calls": [
             {"function": {"name": "f", "arguments": "not json"}}]}]}),
-            0
+            0,
+            Family::Qwen4
         )
         .is_err());
     }
