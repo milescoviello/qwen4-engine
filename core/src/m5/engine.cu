@@ -881,8 +881,8 @@ void Engine::load_draft_vocab() {
 void Engine::sync_draft_vocab() {
     dv_seen_ = std::min(dv_seen_, hist_.size());
     for (; dv_seen_ < hist_.size(); ++dv_seen_) {
-        const int t = hist_[dv_seen_];
-        if (!dv_in_[t] && dv_ids_.size() < size_t(DV_CAP)) dv_in_[t] = 1, dv_ids_.push_back(t);
+        const int t = hist_[dv_seen_];  // an image position's id is negative: no head row
+        if (t >= 0 && !dv_in_[t] && dv_ids_.size() < size_t(DV_CAP)) dv_in_[t] = 1, dv_ids_.push_back(t);
     }
     if (dv_sent_ == dv_ids_.size()) return;
     if (dv_ids_.size() > dv_sent_)
