@@ -17,7 +17,6 @@ using namespace geo;
 
 namespace {
 
-// eight BF16 weights (four pairs, the first in the low half) times columns 8i .. 8i+7 of each token, into acc
 template <int T>
 __device__ __forceinline__ void dot8(const uint32_t (&u)[4], const float* __restrict__ x, int xs, int i,
                                      float (&acc)[T]) {
@@ -57,8 +56,7 @@ __global__ void mv_bf16(const uint16_t* __restrict__ W, int rows, int cols, cons
     store_rows<T>(acc, y, ys, row, lane);
 }
 
-// the same sums as mv_bf16, in the same order, from the 12.5-bit planes: a warp step is one block of 256 (its table
-// read once for the warp)
+// the same sums as mv_bf16, in the same order
 template <int T>
 __global__ void mv_c12(const uint8_t* __restrict__ P, int rows, int cols, const float* __restrict__ x, int xs,
                        float* __restrict__ y, int ys) {
@@ -93,7 +91,6 @@ __device__ __forceinline__ uint2 ld_stream2(const void* p) {
     return r;
 }
 
-// a 16-weight piece of each row: decoded to fp32 (FP8 times its power-of-two scale, or int8 times its fp32 scale)
 __device__ __forceinline__ void fp8_piece(const uint8_t* __restrict__ W, const int8_t* __restrict__ S, int cols,
                                           int row, int i, float (&f)[16]) {
     uint4 q = ld_stream4(reinterpret_cast<const uint4*>(W + size_t(row) * cols) + i);
@@ -119,8 +116,8 @@ __device__ __forceinline__ void q8_piece(const int8_t* __restrict__ W, const flo
         for (int b = 0; b < 4; ++b) f[4 * j + b] = float(int8_t(u[j] >> (8 * b))) * sc;
 }
 
-// RW rows a warp, each token's 16 inputs loaded once for all of them (many tokens: the inputs, not the weights, would
-// fill the caches' bandwidth); each row's sums in the same order whatever RW and T
+// many tokens: the inputs, not the weights, would fill the caches' bandwidth; each row's sums in the same order
+// whatever RW and T
 template <int T, int RW, class Piece>
 __device__ __forceinline__ void mv16(Piece piece, int rows, int cols, const float* __restrict__ x, int xs,
                                      float* __restrict__ y, int ys) {
@@ -189,9 +186,7 @@ __global__ void mv_q8(const int8_t* __restrict__ W, const float* __restrict__ S,
                 ys);
 }
 
-// int8 codes with a scale per 32: the scale among (1 - k / 100) max / 127, k 0..Q8_STEPS (the largest clipped below
-// 1) with the least squared error over the 32 (the first of equals); the sums in xor-butterfly order, products and
-// differences rounded alone, so the host reference repeats it bit for bit
+// the sums in xor-butterfly order, products and differences rounded alone, so the host reference repeats it bit for bit
 __global__ void k_to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t blocks) {
     int64_t b = int64_t(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
@@ -217,7 +212,6 @@ void mv_t(const Mat& m, const float* x, int xs, float* y, int ys, cudaStream_t s
     else if (m.fmt == Fmt::C12)
         mv_c12<T><<<blocks, 256, 0, st>>>(static_cast<const uint8_t*>(m.w), m.rows, m.cols, x, xs, y, ys);
     else {
-        // one-byte weights: past one token, four rows a warp share each input load
         constexpr int RW = T == 1 ? 1 : 4;
         const int b8 = (m.rows + 8 * RW - 1) / (8 * RW);
         if (m.fmt == Fmt::FP8)
@@ -309,7 +303,6 @@ __global__ void k_add(float* y, int ys, const float* a, int as, int n, int total
     y[size_t(idx / n) * ys + idx % n] += a[size_t(idx / n) * as + idx % n];
 }
 
-// with snap: the history after each token but the last, [T - 1][3][GCONV] (a verification's accepted prefixes)
 __global__ void k_gdp_conv(const float* proj, float* hist, const float* w, float* out, int T, float* snap) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= GCONV) return;
@@ -328,8 +321,6 @@ __global__ void k_gdp_conv(const float* proj, float* hist, const float* w, float
     hist[c] = h0, hist[GCONV + c] = h1, hist[2 * GCONV + c] = h2;
 }
 
-// one block per value head; thread (ig, j) keeps S[ig * 32 .. ig * 32 + 31][j] in registers; with snap: the state
-// after each token but the last, [T - 1][GH][GK][GV]
 __global__ void __launch_bounds__(128)
     k_gdp_prep(float* conv, const float* proj, const float* a_log, const float* dt_bias, float* sc) {
     const int t = blockIdx.x, h = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -511,7 +502,6 @@ __global__ void __launch_bounds__(512) k_route(const float* logits, int ls, cons
 __constant__ float kFp4[16] = {0.f,  .5f,  1.f,  1.5f,  2.f,  3.f,  4.f,  6.f,
                                -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
 
-// x: 32 values, 16-byte aligned (read four at a time)
 __device__ __forceinline__ float fp4_dot32(uint4 q, const float* x, const float* lut) {
     const uint32_t u[4] = {q.x, q.y, q.z, q.w};
     const float4* x4 = reinterpret_cast<const float4*>(x);
@@ -529,11 +519,10 @@ __device__ __forceinline__ float fp4_dot32(uint4 q, const float* x, const float*
     return a;
 }
 
-// A routed expert for a few tokens: its input in shared memory, each 32-value piece 36 floats apart (16-byte aligned;
-// the eight lanes of a quarter-warp reading different pieces fall in different banks).
+// each 32-value piece 36 floats apart: the eight lanes of a quarter-warp reading different pieces fall in different
+// banks
 constexpr int UP_ROWS = 32;
 
-// w1 rows: 8 lanes a row (3 of its 24 pieces each), 4 rows a warp, UP_ROWS rows a block
 __device__ __forceinline__ void expert_up_rows(const uint8_t* e, const float* lat, int ls, float* h, int p) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, sub = lane >> 3, q = lane & 7;
     __shared__ alignas(16) float x[LAT / 32 * 36];
@@ -562,7 +551,7 @@ __device__ __forceinline__ void expert_up_rows(const uint8_t* e, const float* la
 
 __global__ void __launch_bounds__(256) k_expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h) {
     const uint8_t* e = slots[blockIdx.x];
-    if (e) expert_up_rows(e, lat, ls, h, blockIdx.x);  // null: computed elsewhere (on the CPU)
+    if (e) expert_up_rows(e, lat, ls, h, blockIdx.x);
 }
 
 __global__ void k_ram_list(const uint8_t* const* slots, const int* nmiss, int P, int* cpu, RamList* l) {
@@ -587,9 +576,6 @@ __global__ void __launch_bounds__(256) k_expert_up_ram(const RamList* l, const f
     expert_up_rows(l->slot[blockIdx.x], lat, ls, h, p);
 }
 
-// w2 by 32-column groups (geo::GROUPB), only the columns whose hidden value is nonzero: a block a pair and DN_TILE
-// rows; a warp every 8th group, a lane 4 rows (2 code bytes a column), up to 4 columns' loads in flight, each group's
-// column sums times its row scales
 constexpr int DN_TILE = 128;
 constexpr int RAM_SPLIT = 16;
 template <bool RAM>
@@ -657,7 +643,6 @@ __global__ void __launch_bounds__(256) k_expert_down_ram(const RamList* l, const
     if (int(blockIdx.x) < l->n) expert_down_tile<true>(l->slot[blockIdx.x] + DOWN, l->pair[blockIdx.x], h, y);
 }
 
-// a pair the CPU computed (cpu[p] >= 0) reads its row from the CPU's outputs in pinned host memory, in place
 __global__ void k_moe_sum(const float* y, const int* cpu, const float* ycpu, const float* wts, float* acc) {
     int t = blockIdx.x;
     for (int d = threadIdx.x; d < LAT; d += blockDim.x) {

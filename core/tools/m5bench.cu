@@ -1,6 +1,3 @@
-// m5bench - the Mistral 5 kernels' speed on this card: decode matvecs (GB/s, % of 862), prompt matmuls (TFLOPS) and
-// mixers, on checkpoint-sized random weights (four copies of each matrix, taken in turn, so that L2 holds none of
-// them).
 #include <sys/mman.h>
 
 #include <array>
@@ -36,8 +33,6 @@ static double timed(F f, int reps) {
     return (now() - t0) / reps;
 }
 
-// a pool of expert slots too big for L2, each a copy of one random expert (scales near 2^-6, its down projection
-// grouped as the store holds it), and random latents: about half the hidden values nonzero
 static uint8_t* expert_pool(int slots, float* lat, int n, bool host) {
     std::vector<uint8_t> e(SLOT);
     uint32_t r = 12345;
@@ -66,9 +61,6 @@ static double nonzero(const float* h, int n) {
     return double(nz) / n;
 }
 
-// routed experts for a step of T tokens (T * 10 pairs) whose tokens share `shared` of their 10 experts, slots from a
-// pool too big for L2, the slot tables uploaded beforehand: kernel time, and GB/s of the distinct experts' bytes read
-// (up whole, down only the nonzero hidden columns)
 static void bench_experts(bool host) {
     const int slots = 256, TABLES = 64, MAXT = 4;
     const uint8_t** dp;
@@ -134,8 +126,6 @@ static void bench_experts(bool host) {
     cudaFree(dp), cudaFree(lat), cudaFree(h), cudaFree(yy);
 }
 
-// routed experts on the CPU as a decoding step runs them: J jobs of n tokens each, experts from a pool too big for the
-// last-level cache, the engine's thread count; time a run and GB/s of the experts read
 static void bench_cpu_experts(int threads) {
     const int POOL = 96;
     const size_t bytes = (size_t(POOL) * SLOT + (2u << 20) - 1) / (2u << 20) * (2u << 20);
@@ -173,7 +163,6 @@ static void bench_cpu_experts(int threads) {
     }
 }
 
-// the int8 prompt matmul at the GDP projection's shape: the pipelined kernel and the one-stage one
 static void bench_gemm8() {
     const int R = GPROJ, C = E;
     int8_t *w8, *x8;
@@ -203,8 +192,6 @@ static float* randf(size_t n, float scale, uint32_t seed) {
     return d;
 }
 
-// a prompt's mixers: the GDP recurrence (decoding sizes: GB/s of the state read and written) and the sparse attention
-// over 2048 selected keys a token (TFLOPS of its two-plane MMAs)
 static void bench_mixers() {
     for (int T : {2, 512}) {
         float *conv = randf(size_t(T) * GCONV, 2.f, 1), *proj = randf(size_t(T) * GPROJ, 2.f, 2),
@@ -249,8 +236,6 @@ static void bench_mixers() {
         cudaFree(p);
 }
 
-// decoding's key selection at depth: index scores over every earlier position (FP8 index keys, read once a query)
-// and the top 2,048 of them, for a round of 1 and 2 queries (GB/s of the index keys read)
 static void bench_draft_head() {
     Mat m;
     m.fmt = Fmt::Q4, m.rows = V, m.cols = E;
@@ -385,7 +370,6 @@ int main(int argc, char** argv) {
         std::printf("matmul %-4s %5d x %d, T=%d: %7.2f ms  %6.1f TFLOPS (split activations: 2 MMAs per product)\n",
                     name, R, C, T, sec * 1e3, 2.0 * R * C * T * 2 / sec / 1e12);
     }
-    // a 12.5-bit matrix widened to BF16 (a prompt's matmul past C12_WIDEN_T tokens), against its matmul at that size
     {
         int it = 0;
         double sec = timed(
@@ -405,7 +389,6 @@ int main(int argc, char** argv) {
                 std::printf("matmul %-4s %5d x %d, T=%d: %7.1f us\n", name, R, C, t, ms * 1e6);
             }
     }
-    // routed experts for one token: 10 slots of a pool too big for L2
     {
         const int slots = 256;
         const uint8_t** dp;

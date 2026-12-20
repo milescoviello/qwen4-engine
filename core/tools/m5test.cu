@@ -1,6 +1,3 @@
-// m5test - the Mistral 5 kernels against a CPU reference on checkpoint weights: dense matvec (BF16, FP8), routed
-// experts (MXFP4); the 12.5-bit BF16 format against BF16 itself, bit for bit; the expert store's copies against the
-// checkpoint, byte for byte.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -29,7 +26,6 @@ using namespace m5::geo;
 
 using namespace m5check;
 
-// the 12.5-bit format: back to the same BF16 bits, and the matvec and matmul give the BF16 kernels' sums bit for bit
 static void test_c12(const Checkpoint& c, const std::string& name, int rows, int cols, bool sums) {
     const Tensor& w = c.get(name, DType::BF16, {rows, cols});
     const uint16_t* W = reinterpret_cast<const uint16_t*>(w.data);
@@ -78,8 +74,7 @@ static void test_c12(const Checkpoint& c, const std::string& name, int rows, int
     cudaFree(dw), cudaFree(din), cudaFree(dback), cudaFree(dp), cudaFree(bad);
 }
 
-// each token's sums the same bits whether it is multiplied alone or among T (drafts verified in one pass decode as
-// they would one at a time), in every weight format
+// drafts verified in one pass must decode as they would one at a time
 static void test_mv_tokens(const Checkpoint& c, const std::string& name, int rows, int cols) {
     const int T = 5;
     const Tensor& w = c.get(name + ".weight", DType::BF16, {rows, cols});
@@ -114,7 +109,6 @@ static void test_mv_tokens(const Checkpoint& c, const std::string& name, int row
     ms[2].fmt = Fmt::Q8, ms[2].w = dq, ms[2].f = df;
     ms[3].fmt = Fmt::C12, ms[3].w = dc;
     const char* names[4] = {"bf16", "fp8", "int8", "c12"};
-    // a matrix with a block of more than 16 exponents has no 12.5-bit form (the engine keeps it BF16)
     if (h) std::printf("%-34s no 12.5-bit form (a block of more than 16 exponents)\n", (name + " c12").c_str());
     for (int f = 0; f < (h ? 3 : 4); ++f) {
         Mat& m = ms[f];
@@ -177,7 +171,6 @@ static void test_mv(const Checkpoint& c, const std::string& name, int rows, int 
     cudaFree(dx), cudaFree(dy), cudaFree(dw), cudaFree(ds), cudaFree(d8), cudaFree(de);
 }
 
-// the tensor-core matmul over T tokens against the CPU (BF16 inputs, fp64 sums), BF16 and FP8 weights
 static void test_gemm(const Checkpoint& c, const std::string& name, int rows, int cols, int T) {
     const Tensor& w = c.get(name + ".weight", DType::BF16, {rows, cols});
     const Tensor& s = c.get(name + ".qscale_weight", DType::F32, {rows, cols / 32});
@@ -228,7 +221,6 @@ static void test_gemm(const Checkpoint& c, const std::string& name, int rows, in
     cudaFree(dw), cudaFree(dx), cudaFree(ds), cudaFree(dy), cudaFree(d8), cudaFree(de);
 }
 
-// the grouped expert matmuls (up with sqrelu to BF16, then down to each pair's row) against the CPU
 static void test_grouped(const Checkpoint& c, int layer) {
     static const float lut[16] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6};
     const int experts[2] = {0, 3}, T = 150;
@@ -250,7 +242,6 @@ static void test_grouped(const Checkpoint& c, int layer) {
     };
     std::vector<uint16_t> lat(size_t(T) * LAT);
     for (size_t i = 0; i < lat.size(); ++i) lat[i] = to_bf(float(std::sin(0.11 * i + 0.5)));
-    // order positions: expert 0 takes tokens 0, 2, 4, ... (75), expert 3 takes tokens 1, 4, 7, ... (50)
     std::vector<int> token_of, pair_of;
     std::vector<int> start{0};
     for (int t = 0; t < T; t += 2) token_of.push_back(t), pair_of.push_back(t * K);
@@ -297,7 +288,6 @@ static void test_grouped(const Checkpoint& c, int layer) {
     std::vector<float> y(size_t(T) * K * LAT);
     cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
     report(("grouped experts layer " + std::to_string(layer)).c_str(), rel(yref, y), 2e-3);
-    // the int8 path (8-bit activations: the latents int8, H uint8, a scale per 32): rounding-level of the exact sums
     std::vector<float> latf(size_t(T) * LAT);
     for (size_t i = 0; i < latf.size(); ++i) latf[i] = bf(lat[i]);
     float* dlf = dev(latf);
@@ -318,9 +308,6 @@ static void test_grouped(const Checkpoint& c, int layer) {
     cudaFree(r0), cudaFree(r1), cudaFree(dt), cudaFree(dtok), cudaFree(dpair), cudaFree(dl), cudaFree(dh), cudaFree(dy);
 }
 
-// int8 weights (absmax / 127 per 32 columns): the matvec and the matmul against the CPU on the same codes
-// the 4-bit format of an MTP draft's head: the GPU's codes and scales equal the reference quantizer's, and its matvec
-// the reference sums over the same 4-bit weights
 static void test_q4_rows(const Mat& m, const float* dx, const std::vector<float>& full) {
     std::vector<int> ids;
     for (int r = m.rows - 1; r >= 0; r -= 7) ids.push_back(r);
@@ -402,8 +389,6 @@ static void test_q8(const Checkpoint& c, const std::string& name, int rows, int 
     const uint16_t* W = reinterpret_cast<const uint16_t*>(c.get(name, DType::BF16, {rows, cols}).data);
     std::vector<int8_t> q(size_t(rows) * cols);
     std::vector<float> sc(size_t(rows) * cols / 32);
-    // the scale search as k_to_q8 does it, its sums in the same xor-butterfly order; no group's squared error above
-    // the plain max / 127 scale's
     size_t worse = 0;
     for (size_t b = 0; b < sc.size(); ++b) {
         float v[32], m = 0.f;
@@ -476,7 +461,6 @@ static void test_q8(const Checkpoint& c, const std::string& name, int rows, int 
         std::string what = name + (T <= 8 ? " q8 matvec" : " q8 matmul") + (diff ? " (codes differ)" : "");
         report(what.c_str(), rel(ref, y) + double(diff), 1e-5);
         if (T > 8) {
-            // the int8 path: the activations int8 a scale per 32, rounding-level of the exact sums
             int8_t* dx8;
             float* dxs;
             cudaMalloc(&dx8, x.size());
@@ -502,11 +486,6 @@ static double e4m3(uint8_t c) {
     return c & 0x80 ? -v : v;
 }
 
-// attention over a cache of E4M3 keys and values with a power-of-two scale per 128-value half (the halves' scales
-// differ), against double-precision softmax attention over the dequantized cache: queries with every key (position
-// 1000) and with TOPK selected keys (3000), decoding-sized calls (keys split) and longer ones (one pass)
-// key selection: index scores of 1 to 12 queries over every earlier position against double, and the top
-// 2,048 of them exactly the positions with the largest scores
 static void test_select() {
     const int cap = 6000, pos = 5000;
     uint32_t seed = 777;
@@ -635,8 +614,6 @@ static void test_attn() {
     cudaFree(c.k), cudaFree(c.v), cudaFree(c.ks), cudaFree(c.vs);
 }
 
-// a grouped matmul's batches stay within PMAX pairs when one expert has more (a span past PMAX tokens): every pair in
-// exactly one tile, in order, each tile within one expert and 64 pairs, each batch's tiles within max_rows of its base
 static void test_batches() {
     const int ne = 16, max_rows = 8192;
     const int counts[ne] = {100, 0, 9000, 37, 8192, 1, 0, 64, 65, 300, 8191, 2, 0, 0, 5000, 3};
@@ -697,7 +674,6 @@ static void test_top_n() {
     cudaFree(dx), cudaFree(cv), cudaFree(ci), cudaFree(tv), cudaFree(ti);
 }
 
-// the GDP recurrence over a few tokens (state in, outputs, state out and the snapshots) against the same math in double
 static void test_gdp(int T) {
     std::vector<float> conv(size_t(T) * GCONV), proj(size_t(T) * GPROJ), a_log(GH), dtb(GH), S(size_t(GH) * GK * GV);
     for (size_t i = 0; i < conv.size(); ++i) conv[i] = float(std::sin(0.37 * i + 0.1));
@@ -758,9 +734,7 @@ static void test_gdp(int T) {
     cudaFree(dc), cudaFree(dp), cudaFree(da), cudaFree(dd), cudaFree(dS), cudaFree(dout), cudaFree(dsc), cudaFree(dsn);
 }
 
-// the vision encoder's first two blocks, its norm, merge and adapter on a 56 x 56 image against the same math in double
-// (the GPU rounds activations to BF16, the model's own precision)
-// image rows read from inside an image: the kept rows moved to the front, for every skip (0: as is)
+// the GPU rounds activations to BF16, the model's own precision
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: m5test CHECKPOINT_DIR\n");

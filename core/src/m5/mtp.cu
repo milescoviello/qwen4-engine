@@ -1,9 +1,3 @@
-// mtp.cu - the MTP block, which drafts tokens: the embedding of the next token and the model's hidden state (each
-// normalized) through one linear to a single residual stream, a sparse attention layer with cells of its own, and an
-// MoE whose routed experts read the residual from before the attention and whose shared expert reads it after. Its
-// output, normalized, gives the draft's logits through a 4-bit copy of the model's head (a draft only proposes: the
-// verification uses the exact head) and is the hidden of the next draft. Cell row p
-// holds the hidden at p with the token at p + 1.
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -22,7 +16,6 @@ void ck(cudaError_t e, const char* what) {
 
 }  // namespace
 
-// mtp_u_ = the block's residual for n pairs: embeddings (BF16 rows) and hiddens (rows of hs floats)
 void Engine::mtp_in(const uint16_t* emb, const float* h, int hs, int n) {
     bf16_to_f32(emb, mtp_e_, uint64_t(n) * E, st_);
     rms(mtp_e_, E, mtp_.norm_e, mtp_pair_, 2 * E, E, 1, n, EPS, st_);
@@ -30,6 +23,7 @@ void Engine::mtp_in(const uint16_t* emb, const float* h, int hs, int n) {
     proj(mtp_.lin, mtp_pair_, 2 * E, mtp_u_, E, n);
 }
 
+// cell row p holds the hidden at p with the token at p + 1
 void Engine::mtp_rows(const uint16_t* emb, const float* h, int hs, int pos, int n) {
     for (int c0 = 0; c0 < n; c0 += o_.mix) {
         const int k = std::min(o_.mix, n - c0);
@@ -44,8 +38,7 @@ void Engine::mtp_draft(const uint16_t* emb, const float* h, int pos, float* h_ou
     mtp_in(emb, h, E, 1);
     rms(mtp_u_, E, mtp_.attn_norm, xm_, E, E, 1, 1, EPS, st_);
     attn_layer(mtp_.a, mtp_cache_, pos, 1, true);
-    add(um_, E, mtp_u_, E, E, 1, st_);  // the residual after the attention
-    // the routed experts on the residual from before it: picked on the host side, the ones not in VRAM on the CPU
+    add(um_, E, mtp_u_, E, E, 1, st_);
     rms(mtp_u_, E, m.sc_norm, rx_, E, E, 1, 1, EPS, st_);
     proj(m.rx, rx_, E, rl_, RX, 1);
     route(rl_, RX, m.bias, ids_, wts_, 1, st_);
@@ -84,8 +77,6 @@ void Engine::mtp_draft(const uint16_t* emb, const float* h, int pos, float* h_ou
     mv(draft_head_, h_out, E, logits, V, 1, st_);
 }
 
-// after a forward pass of T tokens from pos_ (their hiddens in xn_, their embeddings in emb_d_): the cell row that
-// waited for this pass's first token, the rows of all but its last token, whose hidden then waits
 void Engine::mtp_after(int T) {
     if (mtp_wait_ == pos_ - 1) mtp_rows(emb_d_, mtp_h_, E, pos_ - 1, 1);
     if (T > 1) mtp_rows(emb_d_ + E, xn_, E, pos_, T - 1);
@@ -93,8 +84,6 @@ void Engine::mtp_after(int T) {
     mtp_wait_ = pos_ + T - 1;
 }
 
-// the MTP layer's experts the card holds, for this round's drafts; the last round's draft routes counted as hits, and
-// those the card did not hold promoted (in the background: a later round's drafts have them)
 void Engine::refresh_card_table() {
     const int layer = int(moe_.size());
     store_->begin_step();
@@ -133,8 +122,7 @@ int Engine::draft(int32_t tok, int step, float* p) {
     return top;
 }
 
-// a draft step as one graph: the MTP block's routes answered by the host like a decoding step's MoE blocks; the
-// table and the draft experts' promotions change only at a round's first draft, when nothing is in flight
+// the table and the draft experts' promotions change only at a round's first draft, when nothing is in flight
 void Engine::draft_graph(int from_draft) {
     const MoeW& m = mtp_.m;
     const int L = int(moe_.size());
@@ -248,7 +236,6 @@ void Engine::accept(int k) {
     live_gen_ += k;
     live_since_ += k;
     if (k == T) return;
-    // the GDP layers as after token k - 1, the position back to there, its hidden waiting for the next token
     const uint64_t ns = uint64_t(GH) * GK * GV, nh = 3ull * GCONV;
     for (size_t l = 0; l < gdp_.size(); ++l) {
         ck(cudaMemcpyAsync(gdp_S_ + l * ns, vsnap_S_ + (l * (VMAX - 1) + k - 1) * ns, ns * 4, cudaMemcpyDeviceToDevice,
@@ -269,7 +256,7 @@ void Engine::last_rows(int T, float* hidden, int32_t* picks) {
     if (!drafting_ || T < 1 || T > span_rows_)
         throw std::runtime_error("last_rows: a feed of 1 to span tokens, drafting on, its rows held (hold_span)");
     ck(cudaMemcpyAsync(hidden, xn_, uint64_t(T) * E * 4, cudaMemcpyDeviceToHost, st_), "hidden rows");
-    for (int t = 0; t < T; t += VMAX) {  // VMAX rows a head pass (the verification's logits buffer)
+    for (int t = 0; t < T; t += VMAX) {
         const int n = std::min(VMAX, T - t);
         mv(out_, xn_ + uint64_t(t) * E, E, vlogits_, V, n, st_);
         for (int i = 0; i < n; ++i) {

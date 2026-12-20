@@ -60,8 +60,6 @@ void quant_lat(const float* x, QLat& q) {
     }
 }
 
-// sums over a row of LAT MXFP4 weights times each of N int8 latents: two 32-blocks a step, their codes' low and high
-// nibbles against the latents' even and odd values (VNNI), each block's int32 sums scaled by both scales
 template <int N>
 void row_dots_q8(const uint8_t* codes, const uint8_t* scales, const QLat* const* x, float* out) {
     const __m256i lut = _mm256_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0, 12, 13, 14, 15, 16,
@@ -102,8 +100,6 @@ void row_dots_q8(const uint8_t* codes, const uint8_t* scales, const QLat* const*
     }
 }
 
-// rows [r0, r0 + 32) of the grouped down projection times N tokens' hidden values, over the columns of mask only (a
-// word a group): each group's column sums, then its row scales
 template <int N>
 void sparse_down_n(const uint8_t* down, const uint32_t* mask, const float* const* h, int r0, float* const* y) {
     for (int t = 0; t < N; ++t) std::memset(y[t] + r0, 0, 32 * sizeof(float));
@@ -170,8 +166,6 @@ inline void transpose16(__m128i x[16]) {
         }
 }
 
-// 16 row pairs at a time: each pair's 32 column bytes (its two rows' codes of a column), transposed into 16 bytes of
-// each column
 void group_down_host(uint8_t* down) {
     thread_local std::vector<uint8_t> tmp;
     tmp.assign(down, down + DOWNB);
@@ -186,7 +180,7 @@ void group_down_part(const uint8_t* rows, uint8_t* down, int g0, int g1) {
         for (int r = 0; r < LAT; ++r) G[r] = S[size_t(r) * DG + g];
         uint8_t* C = G + LAT;
         for (int rp0 = 0; rp0 < LAT / 2; rp0 += 16) {
-            __m128i lo[16], hi[16];  // columns 0..15 and 16..31 of row pairs rp0 .. rp0 + 15
+            __m128i lo[16], hi[16];
             for (int k = 0; k < 16; ++k) {
                 const uint8_t* a = W + size_t(2 * (rp0 + k)) * (FE / 2) + g * 16;
                 const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a));
@@ -219,8 +213,7 @@ CpuExperts::~CpuExperts() {
     for (auto& t : threads_) t.join();
 }
 
-// rows taken in chunks as each thread is free (the cores differ in speed): every job's up rows, then their down rows,
-// a job's down rows as soon as all of its own up rows are in (no barrier between the two)
+// rows handed out in chunks as threads free up: the cores differ in speed
 void CpuExperts::part() {
     constexpr int UP = 128, DN = 64, UPC = FE / UP, DNC = LAT / DN;
     const int J = int(jobs_->size()), total = J * (UPC + DNC);
@@ -228,7 +221,7 @@ void CpuExperts::part() {
         const bool up = c < J * UPC;
         const int j = up ? c / UPC : (c - J * UPC) / DNC, r0 = up ? c % UPC * UP : (c - J * UPC) % DNC * DN;
         const CpuJob& job = (*jobs_)[j];
-        float* h = h_.data() + size_t(j) * CpuJob::MAX * FE;  // each token's up rows, FE apart
+        float* h = h_.data() + size_t(j) * CpuJob::MAX * FE;
         float v[CpuJob::MAX];
         uint32_t* mask = mask_.data() + size_t(j) * DG;
         if (up) {

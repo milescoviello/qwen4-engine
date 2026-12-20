@@ -43,7 +43,7 @@ void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-constexpr uint64_t kChunk = 1ull << 30;  // pinned RAM is allocated a GiB at a time
+constexpr uint64_t kChunk = 1ull << 30;
 
 uint8_t* pinned_chunk() {
     void* p = std::aligned_alloc(2u << 20, kChunk);
@@ -73,9 +73,6 @@ void Store::Lru::init(int n) {
     stamp.assign(n, 0);
 }
 
-// the least recently used slot that this step does not use and nothing in flight refers to (moved to the back)
-// a free slot, else among the 32 least recently used slots that this step does not use and nothing in flight refers
-// to, the one with the lowest score; -1 when every slot is taken
 template <class Score>
 int Store::Lru::pick(uint64_t step, const std::vector<int>& busy, Score score) const {
     int best = -1, seen = 0;
@@ -119,7 +116,7 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
     vbusy_.assign(nres_ + nbank_, 0);
     vdone_.assign(nres_ + nbank_, 0);
     vev_.resize(nres_ + nbank_);
-    for (int s = nres_; s < nres_ + nbank_; ++s) vbusy_[s] = -1;  // the bank's, until lent
+    for (int s = nres_; s < nres_ + nbank_; ++s) vbusy_[s] = -1;
     lend(true);
     live_res_ = nres_;
     rready_ = std::make_unique<std::atomic<bool>[]>(nram_);
@@ -137,7 +134,6 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
         ck(cudaEventRecord(e, copy_), "event");
     }
     for (auto& e : vev_) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
-    // a chunk at a time, while the system keeps ram_keep_mib available after it
     for (size_t c = 0; c < chunks_.size(); ++c) {
         int64_t avail = meminfo_mib("MemAvailable");
         if (avail < 0 || avail - int64_t(kChunk >> 20) < ram_keep_mib || !add_chunk(int(c))) break;
@@ -182,13 +178,13 @@ void Store::set_resident(int n) {
         if (vlru_.owner[s] >= 0) demote(vlru_.owner[s], s);
         vlru_.owner[s] = -1;
         vram_new(s);
-        vbusy_[s] = -1;  // never picked while it is not there
+        vbusy_[s] = -1;
     }
     for (int s = live_res_; s < n; ++s) {
         vlru_.owner[s] = -1;
         vlru_.stamp[s] = 0;
         vbusy_[s] = 0;
-        vlru_.order.splice(vlru_.order.begin(), vlru_.order, vlru_.pos[s]);  // empty slots are picked first
+        vlru_.order.splice(vlru_.order.begin(), vlru_.order, vlru_.pos[s]);
     }
     live_res_ = n;
 }
@@ -201,7 +197,7 @@ void Store::lend(bool on) {
             vlru_.owner[s] = -1;
             vlru_.stamp[s] = 0;
             vbusy_[s] = 0;
-            vlru_.order.splice(vlru_.order.begin(), vlru_.order, vlru_.pos[s]);  // empty slots are picked first
+            vlru_.order.splice(vlru_.order.begin(), vlru_.order, vlru_.pos[s]);
             continue;
         }
         if (vbusy_[s] > 0) throw std::runtime_error("expert store: a lent slot taken back while an upload waits");
@@ -227,7 +223,7 @@ void Store::reinstate() {
             later.push_back({s, key});
             continue;
         }
-        if (vlru_.owner[s] >= 0 || vram_of_[key] >= 0 || vbusy_[s] != 0) continue;  // taken meanwhile
+        if (vlru_.owner[s] >= 0 || vram_of_[key] >= 0 || vbusy_[s] != 0) continue;
         vlru_.touch(s);
         vlru_.owner[s] = key;
         vram_of_[key] = s;
@@ -259,7 +255,6 @@ int Store::tiers(uint8_t* out, int cap) const {
     return n;
 }
 
-// a RAM slot for the expert (the least recently used one nothing in flight refers to), marked busy and not read
 // a copy in RAM of an expert in a stable resident slot is worth nothing until that slot gives it up: such slots go
 // first (scanned on from where the last search stopped; none found, none sought until the next promotion)
 int Store::copy_victim() {
@@ -379,8 +374,6 @@ void Store::vram_table(const uint8_t** out) {
     }
 }
 
-// queue the upload of RAM slot r: now when it is read or the copy stream fills it, else by the worker that finishes
-// its read
 void Store::upload_when_read(int r, uint8_t* dst, std::atomic<bool>* flag, int vslot) {
     ++stats_.uploads;
     {
@@ -456,7 +449,7 @@ bool Store::promote(int key) {
     vlru_.stamp[s] = step_;
     vram_new(s);
     upload_when_read(ram_slot(key), res_ptr(s), &vready_[s], s);
-    dry_ = false;  // its RAM copy is one to drop first
+    dry_ = false;
     return true;
 }
 
@@ -469,8 +462,6 @@ const uint8_t* Store::bank(int key) {
     return dst;
 }
 
-// the expert leaving resident VRAM slot s goes to RAM (copied down on the copy stream, before anything is uploaded
-// into s), unless RAM has it
 void Store::demote(int key, int s) {
     vram_of_[key] = -1;
     if (ram_of_[key] >= 0) return;
@@ -511,7 +502,7 @@ bool Store::add_chunk(int c) {
         rlru_.stamp[r] = 0;
         rready_[r].store(false, std::memory_order_relaxed);
         rbusy_[r] = 0;
-        rlru_.order.splice(rlru_.order.begin(), rlru_.order, rlru_.pos[r]);  // free slots are picked first
+        rlru_.order.splice(rlru_.order.begin(), rlru_.order, rlru_.pos[r]);
     }
     live_ += r1 - r0;
     return true;
@@ -523,7 +514,7 @@ bool Store::drop_chunk(int c) {
         std::lock_guard<std::mutex> g(mu_);
         for (int r = r0; r < r1; ++r)
             if (rbusy_[r] > 0) return false;
-        for (int r = r0; r < r1; ++r) rbusy_[r] = -1;  // never picked again
+        for (int r = r0; r < r1; ++r) rbusy_[r] = -1;
     }
     for (int r = r0; r < r1; ++r) ck(cudaEventSynchronize(rev_[r]), "RAM slot");
     {
@@ -532,7 +523,7 @@ bool Store::drop_chunk(int c) {
             if (rlru_.owner[r] >= 0) ram_of_[rlru_.owner[r]] = -1;
             rlru_.owner[r] = -1;
             if (r < int(cold_.size()) && cold_[r]) cold_[r] = 0, --ncold_;
-            rlru_.order.splice(rlru_.order.end(), rlru_.order, rlru_.pos[r]);  // out of the way of the picks
+            rlru_.order.splice(rlru_.order.end(), rlru_.order, rlru_.pos[r]);
         }
     }
     free_chunk(chunks_[c]);
@@ -621,9 +612,6 @@ void Store::work() {
             if (--left_[j.ram] > 0) continue;
             ok = !failed_[j.ram];
         }
-        // the whole expert is in: its down projection into the grouped order (the kernels' and the CPU's) before
-        // anything reads it, unless the source (an expert file) holds it so; a decoding read's by GPARTS workers from a
-        // staging copy, first in the queue
         if (ok && grouped_src_) {
             read_done(j, true);
             continue;
@@ -659,7 +647,6 @@ void Store::read_done(const Read& j, bool ok) {
         if (ok) rready_[j.ram].store(true, std::memory_order_release);
         ups.swap(waiting_[j.ram]);
     }
-    // the uploads waiting for a failed read are dropped
     try {
         if (ok)
             for (const Up& u : ups) upload(j.ram, u.dst, u.flag, u.vslot);
@@ -678,9 +665,7 @@ void Store::read_done(const Read& j, bool ok) {
     done_.notify_all();
 }
 
-// piece j.piece of j.pieces of the expert's page-aligned stretch, in one direct read into its part of the slot; the
-// stretch's end is page-aligned too, and past the end of the file a read stops short, which is fine once the expert's
-// own bytes are in
+// past the end of the file a read stops short, which is fine once the expert's own bytes are in
 void Store::read_piece(const Read& j) {
     const Part& p = src_[j.key][0];
     const uint64_t a = p.off / kPage * kPage, e = (p.off + slot_ + kPage - 1) / kPage * kPage, need = p.off + slot_ - a;

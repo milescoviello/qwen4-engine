@@ -47,7 +47,7 @@ inline double rel(const std::vector<double>& ref, const std::vector<float>& got)
 }
 
 inline int fails = 0;
-inline const bool perturb = std::getenv("Q4_PERTURB") != nullptr;  // negative control: the GPU gets a changed input
+inline const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
 inline void report(const char* what, double e, double tol) {
     std::printf("%-34s rel err %.3e %s\n", what, e, e <= tol ? "ok" : "FAIL");
     if (e > tol) ++fails;
@@ -74,7 +74,6 @@ inline uint64_t differ(const std::vector<T>& a, const std::vector<T>& b) {
 
 void test_drop_rows();
 void test_vision(const m5::Checkpoint& c);
-// an expert as the store holds it (RAM and VRAM): its down projection grouped
 std::vector<uint8_t> ram_copy(std::vector<uint8_t> x);
 void test_expert(const m5::Checkpoint& c, int layer, int e);
 void test_store(const m5::Checkpoint& c);

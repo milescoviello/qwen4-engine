@@ -1,6 +1,3 @@
-// capi.cpp - q4.h for Mistral 5 Nano: one session, no drafter; a checkpoint holds the recurrent state, the attention
-// cells stay where they were written; a parked session is its checkpoints, tokens and cells in a file (park.cpp).
-// Sampling as the Qwen engine's (sample.hpp) over the top TOPN logits.
 #include <sys/statvfs.h>
 
 #include <algorithm>
@@ -41,15 +38,14 @@ int guard(char* err, size_t len, F f) {
 
 struct q4_engine {
     std::unique_ptr<m5::Engine> e;
-    bool profile = false;  // M5_PROFILE: each prompt read's time by kind of block, and decoding's, to stderr
-    int drafts = 0;        // M5_DRAFT: the most drafts a decode round makes with the MTP block (0: none)
-    float draft_p = 0.5f;  // M5_DRAFT_P: the drafter's probability a draft needs to be verified
+    bool profile = false;
+    int drafts = 0;
+    float draft_p = 0.5f;
     std::vector<float> vtop_v;
     std::vector<int32_t> vtop_i;
     uint64_t drafted_tokens = 0, kept_tokens = 0;
     uint64_t made_at[m5::Engine::VMAX] = {}, kept_at[m5::Engine::VMAX] = {};
     double draft_s = 0, verify_s = 0;
-    // decoding since the last report (M5_PROFILE): tokens, time, and the counters at its start
     int dec_n = 0;
     double dec_s = 0;
     m5::Stats dec_a{};
@@ -91,7 +87,7 @@ struct q4_engine {
         dec_n = 0, dec_s = 0;
     }
     int ctx;
-    int span;  // a forward pass's tokens: each pass reads every routed expert it uses once
+    int span;
     q4::Rng rng;
     bool seeded = false;
     int32_t pending = -1;
@@ -107,7 +103,6 @@ struct q4_engine {
             throw std::runtime_error("Mistral 5: the loop guard is not implemented (Q4_LOOP_GUARD=0)");
         if (!seeded) rng.seed(s.seed), seeded = true;
     }
-    // the distribution the sampler draws from, over the top TOPN of a row of logits
     q4::Dist dist(const float* lg, const q4_sampling& s) {
         std::iota(order.begin(), order.end(), 0);
         std::partial_sort(order.begin(), order.begin() + TOPN, order.end(),
@@ -120,13 +115,8 @@ struct q4_engine {
         return q4::top_dist(vtop_v.data() + size_t(row) * TOPN, vtop_i.data() + size_t(row) * TOPN, TOPN, s.temperature,
                             s.top_k, s.top_p, nullptr, -1, nullptr, 0);
     }
-    // the token drawn from the logits of the last token read
     int32_t draw(const q4_sampling& s) { return q4::draw(dist(logits.data(), s), rng); }
-    // a round with drafts: the MTP block's most likely tokens after the pending one, up to `drafts` of them while
-    // each is likely enough under the drafter (draft_p), read with it in one pass; each kept with the model's own
-    // probability of it (else the token drawn in its place ends the round), and after all of them one drawn: out gets
-    // the kept drafts and the new pending token, their count returned (as without drafts in distribution). No draft
-    // likely enough: a plain step
+    // each draft kept with the model's own probability of it: the output distribution is as without drafts
     int drafted(const q4_sampling& s, int32_t* out) {
         int32_t t[m5::Engine::VMAX] = {pending};
         int n = 0;
@@ -172,16 +162,11 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         mo.dir = o->model;
         mo.ctx = o->max_ctx;
         if (o->vram_free_mib > 0) mo.vram_keep_mib = o->vram_free_mib;
-        // M5_HITS: the file of expert hit counts that warms the expert tiers at start and is kept up to date
         if (const char* h = std::getenv("M5_HITS")) mo.hits = h;
         if (const char* x = std::getenv("M5_EXPERTS")) mo.experts = x;
         if (const char* k = std::getenv("M5_RAM_KEEP_MIB")) mo.ram_keep_mib = std::atoll(k);
         if (const char* t = std::getenv("M5_CPU_THREADS")) mo.cpu_threads = std::max(1, std::atoi(t));
-        // M5_Q8: the BF16 projections as int8 with a scale per 32 (Options::q8 bits: 1 GDP q k v gate, 2 GDP out, 4 the
-        // output head)
         if (const char* q = std::getenv("M5_Q8")) mo.q8 = std::atoi(q);
-        // M5_HEAT_HALF, M5_HEAT_MARGIN: the session heat's half-life in decoded tokens (1024) and promotion margin
-        // (1.15)
         if (const char* h = std::getenv("M5_HEAT_HALF")) mo.heat_half_life = std::max(1, std::atoi(h));
         if (const char* g = std::getenv("M5_HEAT_MARGIN")) mo.heat_margin = std::atof(g);
         if (const char* g = std::getenv("M5_MTP_FILE")) mo.mtp_file = g;
@@ -192,24 +177,15 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         if (const char* g = std::getenv("M5_GPU_RAM")) mo.gpu_ram = std::atoi(g);
         if (const char* g = std::getenv("M5_SMALL_PROMPT")) mo.small_prompt = std::atoi(g);
         if (const char* g = std::getenv("M5_PROMPT_RAM")) mo.prompt_ram = std::max(0, std::atoi(g));
-        // M5_RAM_COPIES=1: RAM copies of experts in VRAM kept (by default they give way first when RAM needs a slot)
         if (const char* g = std::getenv("M5_RAM_COPIES")) mo.ram_copies = std::atoi(g) != 0;
-        // M5_ACT8=1: a prompt's matmuls take each activation's BF16 rounding alone (8 bits), not the exact split
         if (const char* a = std::getenv("M5_ACT8")) mo.act8 = std::strcmp(a, "0") != 0;
-        // M5_INT8=1 (with M5_ACT8): a prompt's int8 and MXFP4 matmuls on the int8 tensor cores (activations int8, a
-        // scale per 32)
         if (const char* a = std::getenv("M5_INT8")) mo.int8 = std::strcmp(a, "0") != 0;
-        // M5_SPAN: tokens a prompt span reads layer by layer (8192); its workspaces are mapped only while a prompt
-        // reads
         if (const char* sp = std::getenv("M5_SPAN")) mo.span = std::max(std::atoi(sp), mo.mix);
-        // M5_PROFILE=1: every prompt read reports where its time went (the blocks synchronized, a little slower)
         const char* pf = std::getenv("M5_PROFILE");
         mo.profile = pf != nullptr && std::strcmp(pf, "0") != 0;
         auto* E = new q4_engine;
         E->ctx = o->max_ctx;
-        // M5_DRAFT=N (1 to 3): N drafts a decode round from the MTP block, verified in one pass
         if (const char* d = std::getenv("M5_DRAFT")) E->drafts = std::clamp(std::atoi(d), 0, m5::Engine::VMAX - 1);
-        // M5_DRAFT_P: the drafter's probability a draft needs to be verified (lower ones end the round's drafts)
         if (const char* d = std::getenv("M5_DRAFT_P")) E->draft_p = float(std::atof(d));
         mo.mtp = E->drafts > 0;  // the block and its buffers only when it drafts (its VRAM is the expert cache's else)
         E->profile = mo.profile;
@@ -426,5 +402,4 @@ int q4_image(q4_engine* E, int session, const float* pixels, int h, int w, int s
     });
     return r < 0 ? -1 : rows;
 }
-
-}  // extern "C"
+}

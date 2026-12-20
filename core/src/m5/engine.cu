@@ -123,7 +123,6 @@ Mat Engine::upload_bf16(const std::vector<const Tensor*>& parts, int cols) {
     }
     m.w = d;
     if (!c12) return m;
-    // 12.5 bits when every block of 256 has at most 16 distinct exponents, else BF16 as it ships
     uint8_t* p = nullptr;
     ck_cuda(cudaMalloc(&p, c12_bytes(m.rows, cols) + 4), "cudaMalloc");
     int* bad = reinterpret_cast<int*>(p + c12_bytes(m.rows, cols));
@@ -279,7 +278,6 @@ void Engine::load() {
         return std::make_pair(bf(n + ".weight", {r, cols}), f32(n + ".qscale_weight", {r, cols / 32}));
     };
     auto vec = [&](const std::string& n, int64_t len) { return upload_f32(*bf(n, {len})); };
-    // a sparse attention layer's and an MoE's weights under a name prefix (a layer of the model, or the MTP block's)
     auto attn_w = [&](const std::string& p) {
         AttnW a;
         a.x8 = upload_fp8(
@@ -326,7 +324,6 @@ void Engine::load() {
         }
         if (b.mixer == Mixer::Gdp) {
             GdpW g;
-            // q k v gate, each int8 with bit 1 or its own bit; adjacent parts of one format share a matrix
             const std::tuple<const char*, int, int> parts[] = {{"attention.wq.weight", GQ, 8},
                                                                {"attention.wk.weight", GKD, 16},
                                                                {"attention.wv.weight", GVD, 32},
@@ -369,7 +366,6 @@ void Engine::load() {
         }
     }
     if (o_.mtp) {
-        // the MTP block: [embedding, hidden] through one linear, a sparse attention layer and an MoE (mtp.cu)
         const std::string p = "mtp_layers.0.";
         mtp_.lin = upload_fp8({fp8("mtp_linear", E, 2 * E)}, 2 * E);
         mtp_.norm_e = vec("mtp_norm_e.weight", E);
@@ -380,8 +376,7 @@ void Engine::load() {
         mtp_.a = attn_w(p);
         mtp_.m = moe_w(p, false);
     }
-    // the head only ever multiplies a few rows at a time (mv), so it is never widened to BF16 for a prompt's matmul:
-    // the widening buffer is sized by the other matrices (805 MB for the head, the largest)
+    // the head multiplies a few rows at a time (mv), so it is never widened: the buffer is sized by the other matrices
     const uint64_t widest = wide_bytes_;
     out_ = upload_q8({bf("output.weight", {V, E})}, E, 4);
     wide_bytes_ = widest;
@@ -433,8 +428,6 @@ void Engine::alloc_state() {
     }
     if (o_.int8 && !o_.act8) throw std::runtime_error("m5: int8 prompt matmuls take 8-bit activations (act8)");
     const uint64_t S = o_.span, M = o_.mix, TD = o_.chunk;
-    // the workspaces a span's rows fill: reserved for the whole span, mapped for the decode-sized rows (span_fit maps
-    // a prompt span's)
     auto ws = [&](uint64_t per, uint64_t floor = 0) {
         span_mem_.push_back({std::make_unique<Vmem>(std::max(S * per, floor)), per, floor});
         SpanWs& w = span_mem_.back();
@@ -536,7 +529,6 @@ void Engine::alloc_state() {
     pool_res_ = slots - NE;
     std::vector<std::array<Part, 4>> src = expert_parts(*ck_, blocks_, o_.mtp);
     if (!o_.experts.empty()) src = expert_file_parts(o_.experts, src);
-    // room for as much pinned RAM as the system could ever spare; the store pins what is spare now, then follows
     int64_t ram_mib = meminfo_mib("MemTotal");
     if (ram_mib < 0) throw std::runtime_error("cannot read the RAM size (/proc/meminfo)");
     uint64_t ram = ram_mib > o_.ram_keep_mib ? uint64_t(ram_mib - o_.ram_keep_mib) << 20 : 0;
@@ -625,11 +617,10 @@ void Engine::restore(int id) {
     ck_cuda(cudaMemcpyAsync(gdp_hist_, it->second.hist, hb, cudaMemcpyHostToDevice, st_), "restore");
     ck_cuda(cudaStreamSynchronize(st_), "restore");
     pos_ = it->second.pos;
-    mtp_wait_ = -2;  // the MTP block's hidden at the position before is not kept
+    mtp_wait_ = -2;
 }
 
-// the hit counts of earlier runs (o_.hits): each layer's most routed-to experts into resident VRAM, the next ones into
-// pinned RAM, least used first so the most used are the most recent
+// least used first, so the most used end up the most recent
 void Engine::preload() {
     if (o_.hits.empty()) return;
     std::ifstream f(o_.hits, std::ios::binary);
@@ -638,7 +629,6 @@ void Engine::preload() {
     f.seekg(0, std::ios::end);
     const uint64_t bytes = uint64_t(f.tellg());
     f.seekg(0);
-    // the model's layers, then the MTP block's when the file was written with it loaded (read here only if it is)
     const uint64_t model = moe_.size() * NE * 4, with_mtp = model + NE * 4;
     if ((bytes != model && bytes != with_mtp) ||
         !f.read(reinterpret_cast<char*>(h.data()), std::min<uint64_t>(bytes, h.size() * 4)))
@@ -660,7 +650,6 @@ void Engine::preload() {
     store_->seed_heat();
 }
 
-// the hit counts back to o_.hits (through a temporary file, renamed over it)
 void Engine::save_hits() const {
     if (o_.hits.empty()) return;
     std::string tmp = o_.hits + ".tmp";
@@ -690,7 +679,6 @@ void Engine::drop_graphs() {
     }
 }
 
-// the memory the attention caches (and index scores) map for cap positions
 uint64_t Engine::kv_bytes(int cap) const {
     const uint64_t g = Vmem::granule();
     uint64_t b = 0;
@@ -698,8 +686,6 @@ uint64_t Engine::kv_bytes(int cap) const {
     return b;
 }
 
-// the caches mapped for `need` positions (whole o_.kv_step blocks, at least one): growing takes the room from the
-// resident expert slots, shrinking gives it back; the decoding graphs are captured again for the new size
 void Engine::span_fit(int rows) {
     rows = std::max(rows, o_.chunk);
     if (rows == span_rows_) return;
@@ -724,7 +710,7 @@ void Engine::span_fit(int rows) {
         while (res >= NE && pool_bytes(store_->resident_slots()) - pool_bytes(res) < more) --res;
         for (;;) {
             if (res < NE) throw std::runtime_error("no VRAM for a span of " + std::to_string(rows) + " tokens");
-            store_->hold(res, store_->resident_slots());  // the experts it takes, put back when it ends
+            store_->hold(res, store_->resident_slots());
             store_->set_resident(res);
             pool_mem_->resize(pool_bytes(res));
             if (map(rows)) break;
@@ -753,7 +739,6 @@ void Engine::kv_fit(int need) {
     auto pool_bytes = [&](int r) { return (uint64_t(NE + r) * SLOT + g - 1) / g * g; };
     int res = store_->resident_slots();
     if (cap > kv_cap_) {
-        // the fewest resident slots given back whose granules cover what the caches map more
         res_at_[kv_cap_] = res;
         const uint64_t more = kv_bytes(cap) - kv_bytes(kv_cap_);
         while (res >= NE && pool_bytes(store_->resident_slots()) - pool_bytes(res) < more) --res;
@@ -765,8 +750,6 @@ void Engine::kv_fit(int need) {
             res -= 64;  // the device had less to give than the granules freed
         }
     } else {
-        // back to the slots the pool had at this size before it grew (the same granules), else the most whose
-        // granules fit in what the caches gave up
         const uint64_t freed = kv_bytes(kv_cap_) - kv_bytes(cap);
         map(cap);
         const int was = res;
@@ -807,7 +790,7 @@ int Engine::encode_image(const float* pixels, int h, int w, int skip) {
         throw std::runtime_error("image: sides multiples of 28 up to 1540");
     const int cells = (h / Vision::CELL) * (w / Vision::CELL);
     if (skip < 0 || skip >= cells) throw std::runtime_error("image: rows to skip out of range");
-    if (img_used_ == img_n_) img_n_ = img_used_ = 0;  // every row read: start over
+    if (img_used_ == img_n_) img_n_ = img_used_ = 0;
     if (uint64_t(img_n_ + cells) > MAX_IMAGE_ROWS)
         throw std::runtime_error("image: more image rows than a prompt holds");
     store_->wait(st_);
@@ -821,7 +804,7 @@ int Engine::encode_image(const float* pixels, int h, int w, int skip) {
     while (res >= NE && pool_bytes(was) - pool_bytes(res) < need) --res;
     for (;;) {
         if (res < NE) throw std::runtime_error("no VRAM to encode an image");
-        store_->hold(res, store_->resident_slots());  // the experts it takes, put back after
+        store_->hold(res, store_->resident_slots());
         store_->set_resident(res);
         pool_mem_->resize(pool_bytes(res));
         if (vis_mem_->resize(work) && img_mem_->resize(rows)) break;
@@ -833,7 +816,7 @@ int Engine::encode_image(const float* pixels, int h, int w, int skip) {
     ck_cuda(cudaStreamSynchronize(st_), "image");
     img_n_ += cells - skip;
     vis_mem_->resize(0);
-    int back = was;  // the slots back, as many as the rows still mapped leave room for
+    int back = was;
     while (back > res && !pool_mem_->resize(pool_bytes(back))) --back;
     store_->set_resident(back);
     store_->reinstate();

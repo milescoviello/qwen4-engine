@@ -1,4 +1,3 @@
-// m5run - load a Mistral 5 checkpoint, read a prompt of token ids, decode greedily; prints ids and speeds.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -33,8 +32,8 @@ int main(int argc, char** argv) {
     bool stepwise = false, check = false;
     int repeat = 1;
     int n = 16;
-    int agree_from = -1;  // --mtp-agreement FROM: the MTP block's first drafts against the prompt's tokens
-    int drafts = 0;       // --draft D: greedy decoding with D drafts a round, verified in one pass
+    int agree_from = -1;
+    int drafts = 0;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -174,7 +173,7 @@ int main(int argc, char** argv) {
             if (!forced.empty() && !logits_file.empty()) lf.open(logits_file + ".steps", std::ios::binary);
             uint64_t drafted = 0, kept = 0;
             double t_draft = 0, t_verify = 0;
-            int made = n - 1;  // tokens decoded after the first
+            int made = n - 1;
             std::vector<float> vl;
             auto top = [](const float* l) { return int(std::max_element(l, l + m5::geo::V) - l); };
             for (int i = 1; drafts > 0 && i < n;) {

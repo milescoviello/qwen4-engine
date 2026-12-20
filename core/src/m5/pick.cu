@@ -9,8 +9,7 @@ using namespace geo;
 
 namespace {
 
-// a row's largest value (the lowest index of equals) and the sum of every value's exp relative to it, in two stages:
-// TOP_PARTS blocks a slice each, then one block over their results in a fixed order (the same token as one pass)
+// the parts joined in a fixed order: the same token as one pass
 constexpr int TOP_PARTS = 64;
 __device__ float g_top_v[TOP_PARTS], g_top_s[TOP_PARTS];
 __device__ int g_top_i[TOP_PARTS];
@@ -52,7 +51,6 @@ __global__ void __launch_bounds__(1024) k_top_parts(const float* x, int n, const
     }
 }
 
-// the parts in order: the largest value's index, and with p its probability (1 / the row's sum of exp relative to it)
 __global__ void k_top_join(int* out, float* p, const int* ids) {
     if (threadIdx.x != 0) return;
     float bv = -FLT_MAX;

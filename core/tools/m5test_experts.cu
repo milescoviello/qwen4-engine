@@ -135,7 +135,7 @@ void test_expert(const Checkpoint& c, int layer, int e) {
     for (double v : href) zeros += v == 0;
     std::printf("expert %s: %.1f%% of the hidden values are zero\n", pre.c_str(), 100.0 * zeros / href.size());
     std::vector<float> yc(size_t(K) * LAT);
-    std::vector<CpuJob> jobs;  // the K pairs as jobs of up to CpuJob::MAX tokens (one decode of each row for all)
+    std::vector<CpuJob> jobs;
     for (int p = 0; p < K; ++p) {
         if (jobs.empty() || jobs.back().n == CpuJob::MAX)
             jobs.push_back({{grouped.data(), grouped.data() + W1B, grouped.data() + DOWN}, 0, {}, {}});
@@ -158,7 +158,6 @@ void test_expert(const Checkpoint& c, int layer, int e) {
     cudaFree(ds), cudaFree(dp), cudaFree(dx), cudaFree(dh), cudaFree(dy);
 }
 
-// a layer's experts: where they are in the checkpoint (appended to src) and the bytes of those at step multiples
 static std::vector<std::vector<uint8_t>> store_layer(const Checkpoint& c, int layer, int step,
                                                      std::vector<std::array<Part, 4>>& src) {
     std::vector<std::vector<uint8_t>> want;
@@ -177,9 +176,7 @@ static std::vector<std::vector<uint8_t>> store_layer(const Checkpoint& c, int la
     return want;
 }
 
-// the expert store, RAM for one layer's experts: a layer's experts read from the checkpoint and uploaded are the
-// checkpoint's bytes; pushed out of VRAM after RAM dropped them (copied down) and wanted back at once, they come back
-// whole (a regression: their uploads waited for a read that never came, and the store hung)
+// regression: uploads waited for a read that never came and the store hung
 void test_store(const Checkpoint& c) {
     const int R = 16, STEP = 32;
     std::vector<std::array<Part, 4>> src;
@@ -218,15 +215,11 @@ void test_store(const Checkpoint& c) {
         for (int i = 0; i < R; ++i) st.promote(i * STEP);
         settle(st);
         for (int i = 0; i < R; ++i) vram_differ += in_vram(st, i * STEP, ram_copy(a[i]));
-        // the second layer streamed through RAM, as a prompt reads it (each expert in one read, the first layer's in
-        // pieces), pushes out the first's copies (what VRAM holds goes first)
         st.begin_step();
         st.prefetch_layer(NE, 2 * NE);
         for (int e = 0; e < NE; e += STEP)
             ram_differ += std::memcmp(st.ram(NE + e), ram_copy(b[e / STEP]).data(), SLOT) != 0;
         for (int e = 0; e < NE; ++e) st.ram(NE + e);
-        // hotter experts of the second layer take the VRAM slots, the first layer's copied down to RAM; then the
-        // first layer's, hotter still, want them back before those copies are done
         st.begin_step();
         for (int i = 0; i < R; ++i) {
             for (int h = 0; h < 3; ++h) st.hit(NE + i * STEP);
