@@ -313,8 +313,7 @@ const WAIT_OVER: usize = 8192;
 // (the client comes back in a moment; a side request such as Claude Code's session title runs once it has not)
 const BACK_HOLD: Duration = Duration::from_secs(30);
 // a job that waited this long goes before any other (the oldest first) and takes a held session: the queue's order
-// (the most reused first) must not keep a conversation out while two others take turns (12-19: four subagents of one
-// agent waited minutes behind it and a fifth)
+// (the most reused first) must not keep a conversation out while two others take turns
 const AGED: Duration = Duration::from_secs(60);
 // with one session, a request that reads everything waits this long for another before it is placed (Claude Code sends
 // its title request just before the turn, and the title would take the only session); one that goes on from a held or

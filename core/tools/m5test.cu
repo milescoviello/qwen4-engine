@@ -838,8 +838,7 @@ static void test_gdp() {
 
 // the vision encoder's first two blocks, its norm, merge and adapter on a 56 x 56 image against the same math in double
 // (the GPU rounds activations to BF16, the model's own precision)
-// image rows read from inside an image: the kept rows moved to the front, for every skip (0: as is; a regression,
-// skip 0 looped forever)
+// image rows read from inside an image: the kept rows moved to the front, for every skip (0: as is)
 static void test_drop_rows() {
     const int n = 10, w = 3;
     uint64_t wrong = 0;
