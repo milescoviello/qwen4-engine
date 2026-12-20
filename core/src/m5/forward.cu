@@ -602,7 +602,8 @@ void Engine::decode_round(const int32_t* toks, int T) {
         round_graph();
         capturing_ = false;
         ck_cuda(cudaStreamEndCapture(st_, &g), "capture");
-        ck_cuda(cudaGraphInstantiate(&one_[T], g, 0), "graph");
+        ck_cuda(cudaGraphInstantiate(&one_[T], g, o_.stream_prio ? cudaGraphInstantiateFlagUseNodePriority : 0),
+                "graph");
         cudaGraphDestroy(g);
     }
     for (int t = 0; t < T; ++t) std::memcpy(emb_h_ + uint64_t(t) * E, emb_ + uint64_t(toks[t]) * E, E * 2);

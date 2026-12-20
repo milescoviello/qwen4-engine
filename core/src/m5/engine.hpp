@@ -55,6 +55,7 @@ struct Options {
     int small_prompt = 0;
     bool one_graph = false;
     int gpu_ram = 0;
+    bool stream_prio = false;
     bool profile = false;
     int q8 = 0;
     bool c12 = true;

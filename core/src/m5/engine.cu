@@ -223,8 +223,10 @@ Mat Engine::upload_fp8(const std::vector<std::pair<const Tensor*, const Tensor*>
 }
 
 Engine::Engine(const Options& o) : o_(o) {
-    ck_cuda(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking), "stream");
-    ck_cuda(cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking), "stream");
+    int low = 0, high = 0;
+    if (o.stream_prio) ck_cuda(cudaDeviceGetStreamPriorityRange(&low, &high), "stream priorities");
+    ck_cuda(cudaStreamCreateWithPriority(&st_, cudaStreamNonBlocking, high), "stream");
+    ck_cuda(cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, low), "stream");
     ck_cuda(cudaEventCreateWithFlags(&fork_, cudaEventDisableTiming), "event");
     ck_cuda(cudaEventCreateWithFlags(&join_, cudaEventDisableTiming), "event");
     ck_ = std::make_unique<Checkpoint>(o.dir);

@@ -105,7 +105,9 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   frequent picks, `train/m5vocab.py`) and of the tokens the conversation holds. `M5_ONE_GRAPH=1` (`m5run --one-graph`, as served) runs
   a decoding step as one graph: each MoE block's routes and latents reach the host through pinned memory while the GPU
   goes on (its experts in VRAM beside the mixer), the host computes the CPU's pairs and answers the same way, and the
-  step's promotions wait for its end, so a step reads only the expert slots whose uploads are done. `M5_GPU_RAM=PCT`
+  step's promotions wait for its end, so a step reads only the expert slots whose uploads are done. `M5_PRIO=1` (`m5run --prio`)
+  gives that step's mixer stream the card's highest priority and its side stream (the experts beside the mixer) the
+  lowest, kept in the graph's nodes. `M5_GPU_RAM=PCT`
   (`m5run --gpu-ram PCT`) splits a one-graph step's misses: the GPU reads a block's single-token misses held in RAM in
   place over the bus while their estimated time (an expert at PCT percent of a CPU job's) stays under the CPU's.
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
