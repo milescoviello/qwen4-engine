@@ -2,8 +2,9 @@
 // caches grow 1,024 positions at a time (in a prompt, in decoding, shrunk while idle and grown again) holds the same
 // states and cells as one mapped for its whole window. Growing 8,192 at a time takes VRAM from the resident experts
 // (more of them then run on the CPU, equal to the GPU's to rounding): the same greedy tokens, the slots back once the
-// caches shrink, and a parked session unparked into smaller caches as it was. Prompts: fixed pseudo-random ordinary
-// tokens. Q4_PERTURB changes one prompt token of the growing sessions.
+// caches shrink, a parked session unparked into smaller caches as it was, and unparks that grow the caches safe from
+// the idle watcher. Prompts: fixed pseudo-random ordinary tokens. Q4_PERTURB changes one prompt token of the growing
+// sessions.
 //   m5kv CHECKPOINT_DIR PARK_FILE
 #include <chrono>
 #include <cstdio>
@@ -105,6 +106,28 @@ static void slots_move(const char* dir, const char* park, bool perturb) {
     report("unparked into smaller caches: the states as parked", e.state_hash() == grown.hash);
 }
 
+// unparks that grow the caches while the idle watcher runs every millisecond and finds the session idle at once (it
+// shrinks idle caches to what the session holds, which is nothing until an unpark ends): the states as parked
+static void unpark_beside_watcher(const char* dir, const char* park) {
+    m5::Options o = opts(dir, 32768, 8192);
+    o.kv_idle_s = 0;
+    o.watch_ms = 1;
+    m5::Engine e(o);
+    const std::vector<int32_t> a = ids(9000, 5);
+    e.feed(a.data(), int(a.size()));
+    e.save(1);
+    const uint64_t h = e.state_hash();
+    e.park({1}, {a.back()}, park);
+    int same = 0;
+    for (int i = 0; i < 4; ++i) {
+        e.reset();
+        e.unpark(park, 1 << 30, {1});
+        same += e.state_hash() == h;
+    }
+    report("unparked 4 times beside a busy idle watcher: the states as parked (" + std::to_string(same) + ")",
+           same == 4);
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: m5kv CHECKPOINT_DIR PARK_FILE\n");
@@ -114,6 +137,7 @@ int main(int argc, char** argv) {
     try {
         same_experts(argv[1], perturb);
         slots_move(argv[1], argv[2], perturb);
+        unpark_beside_watcher(argv[1], argv[2]);
     } catch (const std::exception& x) {
         std::fprintf(stderr, "m5kv: %s\n", x.what());
         return 1;

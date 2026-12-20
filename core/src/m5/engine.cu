@@ -577,6 +577,7 @@ void Engine::drop_snap(std::map<int, Snap>::iterator it) {
 }
 
 void Engine::save(int id) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
     const uint64_t sb = gdp_.size() * GH * GK * GV * 4, hb = gdp_.size() * 3 * GCONV * 4;
     auto it = snaps_.find(id);
     if (it == snaps_.end()) {
@@ -595,6 +596,7 @@ void Engine::save(int id) {
 }
 
 void Engine::restore(int id) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
     auto it = snaps_.find(id);
     if (it == snaps_.end()) throw std::runtime_error("restore: no such checkpoint");
     const uint64_t sb = gdp_.size() * GH * GK * GV * 4, hb = gdp_.size() * 3 * GCONV * 4;
@@ -767,11 +769,13 @@ bool Engine::has_vision() const {
 }
 
 void Engine::drop_images() {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
     img_n_ = img_used_ = 0;
     img_mem_->resize(0);
 }
 
 int Engine::encode_image(const float* pixels, int h, int w, int skip) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
     if (!has_vision()) throw std::runtime_error("image: the checkpoint has no vision encoder");
     if (!vision_) vision_ = std::make_unique<Vision>(*ck_);
     if (h <= 0 || w <= 0 || h % Vision::CELL || w % Vision::CELL || h > Vision::MAXSIDE || w > Vision::MAXSIDE)
@@ -815,6 +819,7 @@ int Engine::encode_image(const float* pixels, int h, int w, int skip) {
 }
 
 void Engine::reset() {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
     drop_images();
     ck_cuda(cudaMemsetAsync(gdp_S_, 0, gdp_.size() * GH * GK * GV * 4, st_), "memset");
     ck_cuda(cudaMemsetAsync(gdp_hist_, 0, gdp_.size() * 3 * GCONV * 4, st_), "memset");

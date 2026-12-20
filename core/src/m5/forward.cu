@@ -687,8 +687,8 @@ void Engine::wait_bell(int i) {
 // once a second while no call runs: the RAM floor kept, and pinned RAM taken back after two idle seconds
 void Engine::watch() {
     std::unique_lock<std::mutex> w(watch_mu_);
-    while (!watch_cv_.wait_for(w, std::chrono::seconds(1), [this] { return watch_stop_; })) {
-        std::unique_lock<std::mutex> run(run_mu_, std::try_to_lock);
+    while (!watch_cv_.wait_for(w, std::chrono::milliseconds(o_.watch_ms), [this] { return watch_stop_; })) {
+        std::unique_lock<std::recursive_mutex> run(run_mu_, std::try_to_lock);
         if (!run.owns_lock()) continue;
         try {
             store_->keep_ram(o_.ram_keep_mib, now_s() - idle_since_ > 2.0);
@@ -705,7 +705,7 @@ void Engine::watch() {
 }
 
 int Engine::feed(const int32_t* tokens, int n, float* logits) {
-    std::lock_guard<std::mutex> run(run_mu_);
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
     struct Idle {
         Engine& e;
         ~Idle() {

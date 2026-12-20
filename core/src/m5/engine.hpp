@@ -31,6 +31,7 @@ struct Options {
     int ctx = 32768;               // positions one session holds
     int kv_step = 65536;           // the attention caches grow (and shrink) by this many positions
     double kv_idle_s = 300;        // idle this long, the caches give back the blocks the session does not use
+    int watch_ms = 1000;           // the idle watcher's period
     int64_t vram_keep_mib = 2560;  // VRAM left free after the expert cache
     int64_t ram_keep_mib = 4096;   // system RAM left available after the pinned expert cache
     std::string mtp_file;          // tensors in place of the checkpoint's MTP block's (train/m5mtp.py), or ""
@@ -332,7 +333,7 @@ private:
     bool live_busy_ = false;                                  // a call runs
     int live_left_ = 0;                                       // prompt tokens of the current call not read yet
     uint64_t live_read_ = 0, live_gen_ = 0, live_since_ = 0;  // tokens read, decoded, decoded since the last prompt
-    std::mutex run_mu_;                                       // held by a call (feed), or by the watcher
+    std::recursive_mutex run_mu_;  // held by every call that touches the session or the GPU, or by the watcher
     std::mutex watch_mu_;
     std::condition_variable watch_cv_;
     bool watch_stop_ = false;

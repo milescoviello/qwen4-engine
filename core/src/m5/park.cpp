@@ -65,6 +65,7 @@ void each_array(const AttnCache& c, int n, F f) {
 }  // namespace
 
 void Engine::park(const std::vector<int>& ids, const std::vector<int32_t>& pending, const std::string& path) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
     if (ids.empty() || ids.size() != pending.size()) throw std::runtime_error("park: checkpoints and their tokens");
     std::vector<const Snap*> cs;
     int P = 0;
@@ -102,6 +103,7 @@ void Engine::park(const std::vector<int>& ids, const std::vector<int32_t>& pendi
 }
 
 Engine::Unparked Engine::unpark(const std::string& path, int upto, const std::vector<int>& ids) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
     File f(path, "rb");
     Head h{};
     f.get(&h, sizeof h);
@@ -168,6 +170,7 @@ Engine::Unparked Engine::unpark(const std::string& path, int upto, const std::ve
 }
 
 uint64_t Engine::state_hash() {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
     ck(cudaStreamSynchronize(st_), "state");
     uint64_t x = 1469598103934665603ull;
     auto mix = [&](const void* d, uint64_t n) {

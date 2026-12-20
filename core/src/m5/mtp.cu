@@ -111,6 +111,7 @@ void Engine::refresh_card_table() {
 }
 
 int Engine::draft(int32_t tok, int step, float* p) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
     if (!drafting_ || mtp_wait_ != pos_ - 1 || step < 0 || step + 1 >= VMAX)
         throw std::runtime_error("draft: no draft to make here (drafting off, or no hidden waiting)");
     if (tok < 0 || tok >= V) throw std::runtime_error("draft: token id out of range");
@@ -204,6 +205,7 @@ int Engine::draft_one_graph(int step, float* p) {
 }
 
 void Engine::verify(const int32_t* tokens, int T, float* logits) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
     if (!drafting_ || T < 2 || T > VMAX) throw std::runtime_error("verify: 2 to VMAX tokens, with drafting on");
     verifying_ = T;
     try {
@@ -219,6 +221,7 @@ void Engine::verify(const int32_t* tokens, int T, float* logits) {
 }
 
 void Engine::accept(int k) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
     const int T = vread_;
     if (T < 2 || k < 1 || k > T) throw std::runtime_error("accept: 1 to T tokens of the last verification");
     vread_ = 0;
