@@ -20,7 +20,7 @@
 
 namespace {
 
-constexpr int TOPN = 32;
+constexpr int TOPN = m5::TOP_N;
 
 void set_err(char* err, size_t len, const char* what) {
     if (err != nullptr && len > 0) std::snprintf(err, len, "%s", what);
@@ -41,10 +41,11 @@ int guard(char* err, size_t len, F f) {
 
 struct q4_engine {
     std::unique_ptr<m5::Engine> e;
-    bool profile = false;  // M5_PROFILE: each prompt read's time by kind of block, and decoding's, to stderr
-    int drafts = 0;        // M5_DRAFT: the most drafts a decode round makes with the MTP block (0: none)
-    float draft_p = 0.5f;  // M5_DRAFT_P: the drafter's probability a draft needs to be verified
-    std::vector<float> vlog;
+    bool profile = false;       // M5_PROFILE: each prompt read's time by kind of block, and decoding's, to stderr
+    int drafts = 0;             // M5_DRAFT: the most drafts a decode round makes with the MTP block (0: none)
+    float draft_p = 0.5f;       // M5_DRAFT_P: the drafter's probability a draft needs to be verified
+    std::vector<float> vtop_v;  // a verification's rows: their TOPN largest logits and their ids
+    std::vector<int32_t> vtop_i;
     uint64_t drafted_tokens = 0, kept_tokens = 0;
     uint64_t made_at[m5::Engine::VMAX] = {}, kept_at[m5::Engine::VMAX] = {};
     double draft_s = 0, verify_s = 0;
@@ -113,6 +114,10 @@ struct q4_engine {
         for (int i = 0; i < TOPN; ++i) v[i] = lg[order[i]];
         return q4::top_dist(v, order.data(), TOPN, s.temperature, s.top_k, s.top_p, nullptr, -1, nullptr, 0);
     }
+    q4::Dist dist_top(int row, const q4_sampling& s) {
+        return q4::top_dist(vtop_v.data() + size_t(row) * TOPN, vtop_i.data() + size_t(row) * TOPN, TOPN, s.temperature,
+                            s.top_k, s.top_p, nullptr, -1, nullptr, 0);
+    }
     // the token drawn from the logits of the last token read
     int32_t draw(const q4_sampling& s) { return q4::draw(dist(logits.data(), s), rng); }
     // a round with drafts: the MTP block's most likely tokens after the pending one, up to `drafts` of them while
@@ -136,16 +141,16 @@ struct q4_engine {
             return 1;
         }
         const int T = n + 1;
-        vlog.resize(size_t(T) * m5::geo::V);
-        e->verify(t, T, vlog.data());
+        vtop_v.resize(size_t(T) * TOPN);
+        vtop_i.resize(size_t(T) * TOPN);
+        e->verify_top(t, T, vtop_v.data(), vtop_i.data());
         if (profile) {
             draft_s += std::chrono::duration<double>(t1 - t0).count();
             verify_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         }
         const int kept = q4::settle_round(
-            t, T, s.stop, s.n_stop,
-            [&](int i) { return q4::verify_fixed(dist(vlog.data() + size_t(i) * m5::geo::V, s), t[i + 1], rng); },
-            [&] { return q4::draw(dist(vlog.data() + size_t(T - 1) * m5::geo::V, s), rng); }, out);
+            t, T, s.stop, s.n_stop, [&](int i) { return q4::verify_fixed(dist_top(i, s), t[i + 1], rng); },
+            [&] { return q4::draw(dist_top(T - 1, s), rng); }, out);
         e->accept(kept);
         drafted_tokens += n, kept_tokens += kept - 1;
         for (int i = 0; i < n; ++i) ++made_at[i], kept_at[i] += i < kept - 1;

@@ -129,5 +129,9 @@ void to_q4(const uint16_t* w, uint8_t* q, float* sc, int64_t rows, int cols, cud
 void argmax(const float* x, int n, int* out, cudaStream_t st);
 /// argmax, and the probability softmax gives that index (p, device)
 void top_prob(const float* x, int n, int* out, float* p, cudaStream_t st);
+/// top_v / top_i[row][TOP_N]: each row's largest logits, value descending, the lower index first among equals;
+/// cand_v / cand_i: rows * TOP_N_CAND of work
+constexpr int TOP_N = 32, TOP_N_CAND = 64 * TOP_N;
+void top_n(const float* x, int rows, float* cand_v, int* cand_i, float* top_v, int* top_i, cudaStream_t st);
 
 }  // namespace m5

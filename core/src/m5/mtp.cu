@@ -204,8 +204,7 @@ int Engine::draft_one_graph(int step, float* p) {
     return drafted_h_[0];
 }
 
-void Engine::verify(const int32_t* tokens, int T, float* logits) {
-    std::lock_guard<std::recursive_mutex> run(run_mu_);
+void Engine::verify_pass(const int32_t* tokens, int T) {
     if (!drafting_ || T < 2 || T > VMAX) throw std::runtime_error("verify: 2 to VMAX tokens, with drafting on");
     verifying_ = T;
     try {
@@ -215,7 +214,22 @@ void Engine::verify(const int32_t* tokens, int T, float* logits) {
         throw;
     }
     verifying_ = 0;
+}
+
+void Engine::verify(const int32_t* tokens, int T, float* logits) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
+    verify_pass(tokens, T);
     ck(cudaMemcpyAsync(logits, vlogits_, uint64_t(T) * V * 4, cudaMemcpyDeviceToHost, st_), "logits");
+    ck(cudaStreamSynchronize(st_), "verify");
+    vread_ = T;
+}
+
+void Engine::verify_top(const int32_t* tokens, int T, float* top_v, int32_t* top_i) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
+    verify_pass(tokens, T);
+    top_n(vlogits_, T, vcand_v_, vcand_i_, vtop_v_, vtop_i_, st_);
+    ck(cudaMemcpyAsync(top_v, vtop_v_, uint64_t(T) * TOP_N * 4, cudaMemcpyDeviceToHost, st_), "top logits");
+    ck(cudaMemcpyAsync(top_i, vtop_i_, uint64_t(T) * TOP_N * 4, cudaMemcpyDeviceToHost, st_), "top logits");
     ck(cudaStreamSynchronize(st_), "verify");
     vread_ = T;
 }

@@ -669,62 +669,6 @@ __global__ void k_bf16_to_f32(const uint16_t* x, float* y, int64_t n) {
     if (i < n) y[i] = bf(x[i]);
 }
 
-// a row's largest value (the lowest index of equals) and the sum of every value's exp relative to it, in two stages:
-// TOP_PARTS blocks a slice each, then one block over their results in a fixed order (the same token as one pass)
-constexpr int TOP_PARTS = 64;
-__device__ float g_top_v[TOP_PARTS], g_top_s[TOP_PARTS];
-__device__ int g_top_i[TOP_PARTS];
-
-__device__ __forceinline__ void best_of(float& bv, int& bi, float v2, int i2) {
-    if (v2 > bv || (v2 == bv && i2 < bi)) bv = v2, bi = i2;
-}
-
-__global__ void __launch_bounds__(1024) k_top_parts(const float* x, int n) {
-    const int per = (n + TOP_PARTS - 1) / TOP_PARTS, lo = blockIdx.x * per, hi = min(n, lo + per);
-    float bv = -FLT_MAX;
-    int bi = 0x7fffffff;
-    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) best_of(bv, bi, x[i], i);
-    __shared__ float pv[32], ps[32];
-    __shared__ int pi[32];
-    for (int o = 16; o; o >>= 1)
-        best_of(bv, bi, __shfl_xor_sync(0xffffffffu, bv, o), __shfl_xor_sync(0xffffffffu, bi, o));
-    if ((threadIdx.x & 31) == 0) pv[threadIdx.x >> 5] = bv, pi[threadIdx.x >> 5] = bi;
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        bv = pv[threadIdx.x], bi = pi[threadIdx.x];
-        for (int o = 16; o; o >>= 1)
-            best_of(bv, bi, __shfl_xor_sync(0xffffffffu, bv, o), __shfl_xor_sync(0xffffffffu, bi, o));
-        if (threadIdx.x == 0) pv[0] = bv, pi[0] = bi;
-    }
-    __syncthreads();
-    const float m = pv[0];
-    float s = 0.f;
-    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) s += __expf(x[i] - m);
-    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-    __syncthreads();
-    if ((threadIdx.x & 31) == 0) ps[threadIdx.x >> 5] = s;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float t = 0.f;
-        for (int w = 0; w < 32; ++w) t += ps[w];
-        g_top_v[blockIdx.x] = m, g_top_i[blockIdx.x] = pi[0], g_top_s[blockIdx.x] = t;
-    }
-}
-
-// the parts in order: the largest value's index, and with p its probability (1 / the row's sum of exp relative to it)
-__global__ void k_top_join(int* out, float* p) {
-    if (threadIdx.x != 0) return;
-    float bv = -FLT_MAX;
-    int bi = 0x7fffffff;
-    for (int k = 0; k < TOP_PARTS; ++k) best_of(bv, bi, g_top_v[k], g_top_i[k]);
-    *out = bi;
-    if (p) {
-        float s = 0.f;
-        for (int k = 0; k < TOP_PARTS; ++k) s += g_top_s[k] * __expf(g_top_v[k] - bv);
-        *p = 1.f / s;
-    }
-}
-
 }  // namespace
 
 void mv(const Mat& m, const float* x, int xs, float* y, int ys, int T, cudaStream_t st) {
@@ -941,13 +885,4 @@ void to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t rows, int cols, cuda
     int64_t nb = rows * cols / 32;
     k_to_q8<<<blocks(nb, 8), 256, 0, st>>>(w, q, sc, nb);
 }
-void argmax(const float* x, int n, int* out, cudaStream_t st) {
-    k_top_parts<<<TOP_PARTS, 1024, 0, st>>>(x, n);
-    k_top_join<<<1, 32, 0, st>>>(out, nullptr);
-}
-void top_prob(const float* x, int n, int* out, float* p, cudaStream_t st) {
-    k_top_parts<<<TOP_PARTS, 1024, 0, st>>>(x, n);
-    k_top_join<<<1, 32, 0, st>>>(out, p);
-}
-
 }  // namespace m5

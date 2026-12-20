@@ -74,5 +74,9 @@ inline uint64_t differ(const std::vector<T>& a, const std::vector<T>& b) {
 
 void test_drop_rows();
 void test_vision(const m5::Checkpoint& c);
+// an expert as the store holds it (RAM and VRAM): its down projection grouped
+std::vector<uint8_t> ram_copy(std::vector<uint8_t> x);
+void test_expert(const m5::Checkpoint& c, int layer, int e);
+void test_store(const m5::Checkpoint& c);
 
 }  // namespace m5check

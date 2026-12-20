@@ -423,6 +423,10 @@ void Engine::alloc_state() {
         vsnap_S_ = f(uint64_t(gdp_.size()) * (VMAX - 1) * GH * GK * GV);
         vsnap_h_ = f(uint64_t(gdp_.size()) * (VMAX - 1) * 3 * GCONV);
         vlogits_ = f(uint64_t(VMAX) * V);
+        vcand_v_ = f(uint64_t(VMAX) * TOP_N_CAND);
+        vcand_i_ = static_cast<int*>(dalloc(uint64_t(VMAX) * TOP_N_CAND * 4));
+        vtop_v_ = f(uint64_t(VMAX) * TOP_N);
+        vtop_i_ = static_cast<int*>(dalloc(uint64_t(VMAX) * TOP_N * 4));
         mtp_cache_ = cache();
     }
     if (o_.int8 && !o_.act8) throw std::runtime_error("m5: int8 prompt matmuls take 8-bit activations (act8)");

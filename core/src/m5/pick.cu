@@ -1,0 +1,138 @@
+// pick.cu - choosing tokens from rows of logits on the card: a row's most likely token (and its probability), and the
+// rows' top TOP_N for the host's sampler
+#include <cfloat>
+
+#include "geo.hpp"
+#include "kern.cuh"
+
+namespace m5 {
+
+using namespace geo;
+
+namespace {
+
+// a row's largest value (the lowest index of equals) and the sum of every value's exp relative to it, in two stages:
+// TOP_PARTS blocks a slice each, then one block over their results in a fixed order (the same token as one pass)
+constexpr int TOP_PARTS = 64;
+__device__ float g_top_v[TOP_PARTS], g_top_s[TOP_PARTS];
+__device__ int g_top_i[TOP_PARTS];
+
+__device__ __forceinline__ void best_of(float& bv, int& bi, float v2, int i2) {
+    if (v2 > bv || (v2 == bv && i2 < bi)) bv = v2, bi = i2;
+}
+
+__global__ void __launch_bounds__(1024) k_top_parts(const float* x, int n) {
+    const int per = (n + TOP_PARTS - 1) / TOP_PARTS, lo = blockIdx.x * per, hi = min(n, lo + per);
+    float bv = -FLT_MAX;
+    int bi = 0x7fffffff;
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) best_of(bv, bi, x[i], i);
+    __shared__ float pv[32], ps[32];
+    __shared__ int pi[32];
+    for (int o = 16; o; o >>= 1)
+        best_of(bv, bi, __shfl_xor_sync(0xffffffffu, bv, o), __shfl_xor_sync(0xffffffffu, bi, o));
+    if ((threadIdx.x & 31) == 0) pv[threadIdx.x >> 5] = bv, pi[threadIdx.x >> 5] = bi;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        bv = pv[threadIdx.x], bi = pi[threadIdx.x];
+        for (int o = 16; o; o >>= 1)
+            best_of(bv, bi, __shfl_xor_sync(0xffffffffu, bv, o), __shfl_xor_sync(0xffffffffu, bi, o));
+        if (threadIdx.x == 0) pv[0] = bv, pi[0] = bi;
+    }
+    __syncthreads();
+    const float m = pv[0];
+    float s = 0.f;
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) s += __expf(x[i] - m);
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) ps[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.f;
+        for (int w = 0; w < 32; ++w) t += ps[w];
+        g_top_v[blockIdx.x] = m, g_top_i[blockIdx.x] = pi[0], g_top_s[blockIdx.x] = t;
+    }
+}
+
+// the parts in order: the largest value's index, and with p its probability (1 / the row's sum of exp relative to it)
+__global__ void k_top_join(int* out, float* p) {
+    if (threadIdx.x != 0) return;
+    float bv = -FLT_MAX;
+    int bi = 0x7fffffff;
+    for (int k = 0; k < TOP_PARTS; ++k) best_of(bv, bi, g_top_v[k], g_top_i[k]);
+    *out = bi;
+    if (p) {
+        float s = 0.f;
+        for (int k = 0; k < TOP_PARTS; ++k) s += g_top_s[k] * __expf(g_top_v[k] - bv);
+        *p = 1.f / s;
+    }
+}
+
+// value descending, the lower index first among equals: the host sampler's order
+constexpr int TOPN_PART = 4096, TOPN_PARTS = V / TOPN_PART, TOPN_THREADS = 512;
+static_assert(V % TOPN_PART == 0 && TOPN_PARTS * TOP_N == TOP_N_CAND, "a row's parts and their candidates");
+
+__device__ __forceinline__ bool ranks_before(float va, int ia, float vb, int ib) {
+    return va > vb || (va == vb && ia < ib);
+}
+
+template <int N>
+__device__ void sort_ranked(float* v, int* id) {
+    for (int k = 2; k <= N; k <<= 1)
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = threadIdx.x; i < N; i += TOPN_THREADS) {
+                const int l = i ^ j;
+                if (l <= i) continue;
+                const bool swap =
+                    (i & k) == 0 ? ranks_before(v[l], id[l], v[i], id[i]) : ranks_before(v[i], id[i], v[l], id[l]);
+                if (swap) {
+                    const float tv = v[i];
+                    const int ti = id[i];
+                    v[i] = v[l], id[i] = id[l], v[l] = tv, id[l] = ti;
+                }
+            }
+            __syncthreads();
+        }
+}
+
+__global__ void __launch_bounds__(TOPN_THREADS) k_topn_parts(const float* x, float* cv, int* ci) {
+    __shared__ float v[TOPN_PART];
+    __shared__ int id[TOPN_PART];
+    const int row = blockIdx.x, base = blockIdx.y * TOPN_PART;
+    for (int i = threadIdx.x; i < TOPN_PART; i += TOPN_THREADS)
+        v[i] = x[uint64_t(row) * V + base + i], id[i] = base + i;
+    __syncthreads();
+    sort_ranked<TOPN_PART>(v, id);
+    const uint64_t o = (uint64_t(row) * TOPN_PARTS + blockIdx.y) * TOP_N;
+    if (threadIdx.x < TOP_N) cv[o + threadIdx.x] = v[threadIdx.x], ci[o + threadIdx.x] = id[threadIdx.x];
+}
+
+__global__ void __launch_bounds__(TOPN_THREADS) k_topn_join(const float* cv, const int* ci, float* tv, int* ti) {
+    constexpr int N = TOPN_PARTS * TOP_N;
+    __shared__ float v[N];
+    __shared__ int id[N];
+    const int row = blockIdx.x;
+    for (int i = threadIdx.x; i < N; i += TOPN_THREADS)
+        v[i] = cv[uint64_t(row) * N + i], id[i] = ci[uint64_t(row) * N + i];
+    __syncthreads();
+    sort_ranked<N>(v, id);
+    if (threadIdx.x < TOP_N)
+        tv[row * TOP_N + threadIdx.x] = v[threadIdx.x], ti[row * TOP_N + threadIdx.x] = id[threadIdx.x];
+}
+
+}  // namespace
+
+void top_n(const float* x, int rows, float* cand_v, int* cand_i, float* top_v, int* top_i, cudaStream_t st) {
+    k_topn_parts<<<dim3(rows, TOPN_PARTS), TOPN_THREADS, 0, st>>>(x, cand_v, cand_i);
+    k_topn_join<<<rows, TOPN_THREADS, 0, st>>>(cand_v, cand_i, top_v, top_i);
+}
+
+void argmax(const float* x, int n, int* out, cudaStream_t st) {
+    k_top_parts<<<TOP_PARTS, 1024, 0, st>>>(x, n);
+    k_top_join<<<1, 32, 0, st>>>(out, nullptr);
+}
+void top_prob(const float* x, int n, int* out, float* p, cudaStream_t st) {
+    k_top_parts<<<TOP_PARTS, 1024, 0, st>>>(x, n);
+    k_top_join<<<1, 32, 0, st>>>(out, p);
+}
+
+}  // namespace m5

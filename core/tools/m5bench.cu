@@ -250,6 +250,20 @@ static void bench_mixers() {
 
 // decoding's key selection at depth: index scores over every earlier position (FP8 index keys, read once a query)
 // and the top 2,048 of them, for a round of 1 and 2 queries (GB/s of the index keys read)
+// a verification's rows of logits to their top 32 for the host's sampler (GB/s of the logits read)
+static void bench_top_n() {
+    for (int rows : {2, 3, 4}) {
+        float *x = randf(size_t(rows) * V, 4.f, 7), *cv, *tv;
+        int *ci, *ti;
+        cudaMalloc(&cv, size_t(rows) * TOP_N_CAND * 4), cudaMalloc(&ci, size_t(rows) * TOP_N_CAND * 4);
+        cudaMalloc(&tv, size_t(rows) * TOP_N * 4), cudaMalloc(&ti, size_t(rows) * TOP_N * 4);
+        const double sec = timed([&] { top_n(x, rows, cv, ci, tv, ti, nullptr); }, 200);
+        std::printf("top 32 of %d rows of logits: %7.1f us  %6.1f GB/s\n", rows, sec * 1e6,
+                    double(rows) * V * 4 / sec / 1e9);
+        cudaFree(x), cudaFree(cv), cudaFree(ci), cudaFree(tv), cudaFree(ti);
+    }
+}
+
 static void bench_select() {
     const int cap = 524288 + 8;
     uint8_t* ik;
@@ -283,6 +297,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string(argv[1]) == "select") {
         bench_select();
+        bench_top_n();
         return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "mixers") {

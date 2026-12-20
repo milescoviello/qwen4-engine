@@ -137,6 +137,9 @@ public:
     /// a verification: tokens [pending, drafts...] (2 to VMAX) read in one pass; each one's next-token logits to
     /// logits (host, T rows of V); then accept(k): the first k of them stay read (the rest as if never read)
     void verify(const int32_t* tokens, int T, float* logits);
+    /// the same, each row's TOP_N largest logits instead (top_v, top_i: T rows of TOP_N, value descending, the lower
+    /// index first among equals)
+    void verify_top(const int32_t* tokens, int T, float* top_v, int32_t* top_i);
     void accept(int k);
     /// every projection of the model as a matvec and as a tensor-core matmul on the same T tokens: the largest relative
     /// difference, with the matrix it was in
@@ -249,6 +252,9 @@ private:
     int verifying_ = 0;      // a verification's token count while it reads (the GDP layers keep each prefix's state)
     int vread_ = 0;          // the last verification's token count, until accept()
     float *vsnap_S_ = nullptr, *vsnap_h_ = nullptr, *vlogits_ = nullptr;
+    float *vcand_v_ = nullptr, *vtop_v_ = nullptr;  // a verification's rows' top logits: the parts', the rows'
+    int *vcand_i_ = nullptr, *vtop_i_ = nullptr;
+    void verify_pass(const int32_t* tokens, int T);
     int mtp_wait_ = -2;  // the cell row that waits for the next token (its hidden in mtp_h_)
     float *mtp_e_ = nullptr, *mtp_pair_ = nullptr, *mtp_u_ = nullptr, *mtp_h_ = nullptr, *mtp_o_ = nullptr;
     float* mtp_logits_ = nullptr;
