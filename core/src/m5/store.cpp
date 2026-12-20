@@ -29,12 +29,11 @@ int64_t meminfo_mib(const char* field) {
     return -1;
 }
 
-int64_t vmstat(const char* field) {
-    std::ifstream f("/proc/vmstat");
-    std::string line, want = std::string(field) + " ";
-    while (std::getline(f, line))
-        if (line.compare(0, want.size(), want) == 0) return std::atoll(line.c_str() + want.size());
-    return -1;
+double memory_stall() {
+    std::ifstream f("/proc/pressure/memory");
+    std::string some, avg10;
+    if (!(f >> some >> avg10) || avg10.compare(0, 6, "avg10=") != 0) return 0;
+    return std::atof(avg10.c_str() + 6);
 }
 
 namespace {
@@ -537,13 +536,11 @@ bool Store::keep_ram(int64_t keep_mib, bool grow) {
     const int64_t chunk_mib = int64_t(kChunk >> 20);
     int64_t avail = meminfo_mib("MemAvailable");
     if (avail < 0) return false;
-    const int64_t out = vmstat("pswpout");
     const auto now = std::chrono::steady_clock::now();
-    if (swap_seen_ >= 0 && out - swap_seen_ > kSwapPages) {
+    if (memory_stall() >= kStallPct) {
         keep_mib = std::max(keep_mib, avail + chunk_mib);
         calm_until_ = now + std::chrono::seconds(300);
     }
-    swap_seen_ = out;
     while (avail < keep_mib) {
         int c = int(chunks_.size()) - 1;
         while (c >= 0 && chunks_[c] == nullptr) --c;

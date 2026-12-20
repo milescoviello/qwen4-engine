@@ -165,8 +165,7 @@ private:
     std::vector<uint8_t*> stages_free_;
     std::vector<cudaEvent_t> rev_;
     uint64_t step_ = 1;
-    static constexpr int64_t kSwapPages = 4096;
-    int64_t swap_seen_ = -1;
+    static constexpr double kStallPct = 10.0;
     std::chrono::steady_clock::time_point calm_until_{};
     bool prompt_ = false;
     int cold_cap_ = 0, ncold_ = 0;
