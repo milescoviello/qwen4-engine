@@ -95,6 +95,7 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
       nbank_(bank),
       vram_of_(keys, -1),
       ram_of_(keys, -1),
+      was_ram_(keys, 0),
       heat_(keys, 0.0) {
     for (auto& p : src_)
         for (int i = 0; i < 3; ++i)
@@ -298,6 +299,8 @@ int Store::ram_slot(int key, bool cold) {
     r = alloc_ram(key);
     if (cold) rlru_.order.splice(rlru_.order.begin(), rlru_.order, rlru_.pos[r]);
     ++stats_.disk_reads;
+    if (was_ram_[key]) ++stats_.disk_rereads;
+    was_ram_[key] = 1;
     {
         std::lock_guard<std::mutex> g(mu_);
         const int pieces = cold ? 1 : PIECES;

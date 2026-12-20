@@ -30,7 +30,8 @@ int64_t meminfo_mib(const char* field);
 
 struct StoreStats {
     uint64_t vram_hits = 0, ram_hits = 0, disk_reads = 0, uploads = 0, demotions = 0, ram_given_back = 0;
-    uint64_t bank_ram = 0;  // a prompt's experts uploaded to the bank from RAM (ram_hits: the CPU's at decode)
+    uint64_t disk_rereads = 0;  // disk reads of experts RAM had held before
+    uint64_t bank_ram = 0;      // a prompt's experts uploaded to the bank from RAM (ram_hits: the CPU's at decode)
 };
 
 class Store {
@@ -181,6 +182,7 @@ private:
     std::vector<uint8_t*> chunks_;                             // a GiB of RAM slots each, nullptr when given back
     std::atomic<int> live_{0};                                 // RAM slots in pinned chunks
     std::vector<int> vram_of_, ram_of_;
+    std::vector<uint8_t> was_ram_;  // by key: RAM has held it
     Lru vlru_, rlru_;
     std::unique_ptr<std::atomic<bool>[]> vready_, rready_;  // a slot's upload queued (VRAM), its read done (RAM)
     std::vector<cudaEvent_t> vev_;                          // a resident VRAM slot's last upload
