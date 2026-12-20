@@ -565,18 +565,28 @@ __global__ void __launch_bounds__(256) k_expert_up(const uint8_t* const* slots, 
     if (e) expert_up_rows(e, lat, ls, h, blockIdx.x);  // null: computed elsewhere (on the CPU)
 }
 
-// y zeroed here: the down pass's blocks add into it
-__global__ void __launch_bounds__(256) k_expert_up_ram(const uint8_t* const* slots, const int* nmiss, const float* lat,
-                                                       int ls, float* h, float* y, int* cpu) {
-    if (*nmiss == 0) return;
-    const int p = blockIdx.x;
-    const uint8_t* e = slots[p];
-    if (!e) return;
-    if (blockIdx.y == 0) {
-        for (int i = threadIdx.x; i < LAT; i += 256) y[size_t(p) * LAT + i] = 0.f;
-        if (threadIdx.x == 0) cpu[p] = -1;
+// the host's table in pinned memory read once, a warp's loads at a time (each waits a round trip over the bus)
+__global__ void k_ram_list(const uint8_t* const* slots, const int* nmiss, int P, int* cpu, RamList* l) {
+    const int lane = threadIdx.x;
+    int n = 0;
+    for (int p0 = 0; p0 < P && *nmiss > 0; p0 += 32) {
+        const int p = p0 + lane;
+        const uint8_t* e = p < P ? slots[p] : nullptr;
+        const unsigned m = __ballot_sync(0xffffffffu, e != nullptr);
+        const int at = n + __popc(m & ((1u << lane) - 1));
+        if (e && at < RAM_MAX) l->pair[at] = p, l->slot[at] = e, cpu[p] = -1;
+        n += __popc(m);
     }
-    expert_up_rows(e, lat, ls, h, p);
+    if (lane == 0) l->n = min(n, RAM_MAX);
+}
+
+// y zeroed here: the down pass's blocks add into it
+__global__ void __launch_bounds__(256) k_expert_up_ram(const RamList* l, const float* lat, int ls, float* h, float* y) {
+    if (int(blockIdx.x) >= l->n) return;
+    const int p = l->pair[blockIdx.x];
+    if (blockIdx.y == 0)
+        for (int i = threadIdx.x; i < LAT; i += 256) y[size_t(p) * LAT + i] = 0.f;
+    expert_up_rows(l->slot[blockIdx.x], lat, ls, h, p);
 }
 
 // w2 by 32-column groups (geo::GROUPB), only the columns whose hidden value is nonzero: a block a pair and DN_TILE
@@ -587,12 +597,8 @@ constexpr int DN_TILE = 128;
 // warp each), their sums added into y
 constexpr int RAM_SPLIT = 16;
 template <bool RAM>
-__global__ void __launch_bounds__(256)
-    k_expert_down(const uint8_t* const* slots, const int* nmiss, const float* h, float* y) {
-    const int p = blockIdx.x, r0 = blockIdx.y * DN_TILE, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    if (RAM && *nmiss == 0) return;
-    if (!slots[p]) return;
-    const uint8_t* e = slots[p] + DOWN;
+__device__ __forceinline__ void expert_down_tile(const uint8_t* e, int p, const float* h, float* y) {
+    const int r0 = blockIdx.y * DN_TILE, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g0 = RAM ? blockIdx.z * 8 + warp : warp, gstep = RAM ? 8 * RAM_SPLIT : 8;
     __shared__ float x[FE], red[8][DN_TILE], lut[16];
     __shared__ uint32_t mask[DG];
@@ -644,6 +650,15 @@ __global__ void __launch_bounds__(256)
         else
             y[size_t(p) * LAT + r0 + tid] = v;
     }
+}
+
+__global__ void __launch_bounds__(256) k_expert_down(const uint8_t* const* slots, const float* h, float* y) {
+    const uint8_t* e = slots[blockIdx.x];
+    if (e) expert_down_tile<false>(e + DOWN, blockIdx.x, h, y);
+}
+
+__global__ void __launch_bounds__(256) k_expert_down_ram(const RamList* l, const float* h, float* y) {
+    if (int(blockIdx.x) < l->n) expert_down_tile<true>(l->slot[blockIdx.x] + DOWN, l->pair[blockIdx.x], h, y);
 }
 
 // a pair the CPU computed (cpu[p] >= 0) reads its row from the CPU's outputs in pinned host memory, in place
@@ -858,12 +873,13 @@ void expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h, 
     k_expert_up<<<dim3(P, FE / UP_ROWS), 256, 0, st>>>(slots, lat, ls, h);
 }
 void expert_down(const uint8_t* const* slots, const float* h, float* y, int P, cudaStream_t st) {
-    k_expert_down<false><<<dim3(P, LAT / DN_TILE), 256, 0, st>>>(slots, nullptr, h, y);
+    k_expert_down<<<dim3(P, LAT / DN_TILE), 256, 0, st>>>(slots, h, y);
 }
 void experts_ram(const uint8_t* const* slots, const int* nmiss, const float* lat, int ls, float* h, float* y, int* cpu,
-                 int P, cudaStream_t st) {
-    k_expert_up_ram<<<dim3(P, FE / UP_ROWS), 256, 0, st>>>(slots, nmiss, lat, ls, h, y, cpu);
-    k_expert_down<true><<<dim3(P, LAT / DN_TILE, RAM_SPLIT), 256, 0, st>>>(slots, nmiss, h, y);
+                 RamList* list, int P, cudaStream_t st) {
+    k_ram_list<<<1, 32, 0, st>>>(slots, nmiss, P, cpu, list);
+    k_expert_up_ram<<<dim3(RAM_MAX, FE / UP_ROWS), 256, 0, st>>>(list, lat, ls, h, y);
+    k_expert_down_ram<<<dim3(RAM_MAX, LAT / DN_TILE, RAM_SPLIT), 256, 0, st>>>(list, h, y);
 }
 void moe_sum(const float* y, const int* cpu, const float* ycpu, const float* wts, float* acc, int T, cudaStream_t st) {
     k_moe_sum<<<T, 256, 0, st>>>(y, cpu, ycpu, wts, acc);

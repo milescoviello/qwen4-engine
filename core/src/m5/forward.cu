@@ -600,8 +600,8 @@ void Engine::round_graph() {
         experts_gpu(gt_, side_);
         if (o_.gpu_ram > 0) {
             wait_host(rbell_h_ + b.moe_i, seq_d_, nmiss_d_, waited_h_ + 1, side_);
-            experts_ram(rslots_h_ + uint64_t(b.moe_i) * VMAX * K, nmiss_d_, rl_ + NE, RX, h_, y_, cpu_d_, gt_ * K,
-                        side_);
+            experts_ram(rslots_h_ + uint64_t(b.moe_i) * VMAX * K, nmiss_d_, rl_ + NE, RX, h_, y_, cpu_d_, rlist_d_,
+                        gt_ * K, side_);
         }
         ck_cuda(cudaEventRecord(join_, side_), "join");
         read_rms(R_, w.mix_read, w.mix_norm, xm_, gt_, st_);
@@ -718,7 +718,7 @@ void Engine::give_gpu(int i) {
     int gpu = 0;
     size_t keep = 0;
     for (size_t j = 0; j < jobs_.size(); ++j) {
-        const bool take = jobs_[j].n == 1 && (gpu + 1) * o_.gpu_ram <= (cpu_left - gpu - 1) * 100;
+        const bool take = jobs_[j].n == 1 && gpu < RAM_MAX && (gpu + 1) * o_.gpu_ram <= (cpu_left - gpu - 1) * 100;
         if (take)
             row[jobs_pair_[j]] = jobs_[j].src[0], ++gpu;
         else

@@ -390,6 +390,7 @@ private:
     // o_.gpu_ram, per MoE block: the RAM slots of the pairs the GPU computes, the step whose slots they are
     const uint8_t** rslots_h_ = nullptr;
     unsigned* rbell_h_ = nullptr;
+    RamList* rlist_d_ = nullptr;  // the block in flight's, on the card
     std::vector<int> promote_;
     void round_graph();
     void decode_round(const int32_t* toks, int T);

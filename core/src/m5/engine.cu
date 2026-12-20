@@ -569,6 +569,7 @@ void Engine::alloc_state() {
             ck_cuda(cudaMallocHost(&rbell_h_, uint64_t(nmoe) * 4), "pinned");
             std::memset(rslots_h_, 0, uint64_t(nmoe) * VMAX * K * sizeof(void*));
             std::memset(rbell_h_, 0, uint64_t(nmoe) * 4);
+            rlist_d_ = static_cast<RamList*>(dalloc(sizeof(RamList)));
         }
         seq_d_ = static_cast<unsigned*>(dalloc(4));
         nmiss_d_ = static_cast<int*>(dalloc(4));

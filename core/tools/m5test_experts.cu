@@ -47,9 +47,11 @@ static void test_expert_ram(const std::vector<uint8_t>& grouped, const float* dx
     float *dh, *dy = dev(y0);
     int* dc = dev(cpu0);
     cudaMalloc(&dh, size_t(K) * FE * 4);
+    RamList* list = nullptr;
+    cudaMalloc(&list, sizeof(RamList));
     for (int misses : {0, 1}) {
         int* dn = dev(std::vector<int>{misses});
-        experts_ram(slots, dn, dx, LAT, dh, dy, dc, K, nullptr);
+        experts_ram(slots, dn, dx, LAT, dh, dy, dc, list, K, nullptr);
         cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(cpu.data(), dc, K * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(h.data(), dh, h.size() * 4, cudaMemcpyDeviceToHost);
@@ -75,7 +77,7 @@ static void test_expert_ram(const std::vector<uint8_t>& grouped, const float* dx
             report((what + " down").c_str(), rel(yg, ys_), 1e-5);
         }
     }
-    cudaFreeHost(hs), cudaFreeHost(slots), cudaFree(dh), cudaFree(dy), cudaFree(dc);
+    cudaFreeHost(hs), cudaFreeHost(slots), cudaFree(dh), cudaFree(dy), cudaFree(dc), cudaFree(list);
 }
 
 void test_expert(const Checkpoint& c, int layer, int e) {

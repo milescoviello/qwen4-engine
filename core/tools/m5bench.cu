@@ -108,15 +108,17 @@ static void bench_experts(bool host) {
             int* flags = nullptr;  // the step's miss count, then the pairs' CPU rows
             const int one = 1;
             cudaMalloc(&flags, (1 + MAXT * K) * sizeof(int));
+            RamList* list = nullptr;
+            cudaMalloc(&list, sizeof(RamList));
             cudaMemcpy(flags, &one, sizeof(int), cudaMemcpyHostToDevice);
             int i2 = 0;
             const double ram = timed(
                 [&] {
-                    experts_ram(dp + size_t(i2++ % TABLES) * MAXT * K, flags, lat + NE, RX, h, yy, flags + 1, T * K,
-                                nullptr);
+                    experts_ram(dp + size_t(i2++ % TABLES) * MAXT * K, flags, lat + NE, RX, h, yy, flags + 1, list,
+                                T * K, nullptr);
                 },
                 200);
-            cudaFree(flags);
+            cudaFree(flags), cudaFree(list);
             std::printf("routed experts in pinned RAM, %d pairs, the down pass split: %7.1f us  %6.1f GB/s\n", pairs,
                         ram * 1e6, bytes / ram / 1e9);
         }
