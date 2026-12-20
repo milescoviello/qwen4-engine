@@ -11,6 +11,7 @@
 #include <limits>
 #include <stdexcept>
 
+#include "cpuexp.hpp"
 #include "geo.hpp"
 
 namespace m5 {
@@ -99,6 +100,7 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
     copying_.assign(nram_, 0);
     left_.assign(nram_, 0);
     failed_.assign(nram_, 0);
+    staged_.assign(nram_, nullptr);
     ck(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking), "copy stream");
     for (auto& e : rev_) {
         ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
@@ -528,13 +530,24 @@ void Store::work() {
             j = queue_.front();
             queue_.pop_front();
         }
+        uint8_t* down = ram_base(j.ram) + src_[j.key][0].off % kPage + DOWN;
+        if (j.regroup) {
+            group_down_part(staged_[j.ram], down, j.piece * DG / j.pieces, (j.piece + 1) * DG / j.pieces);
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                if (--left_[j.ram] > 0) continue;
+                stages_free_.push_back(staged_[j.ram]);
+                staged_[j.ram] = nullptr;
+            }
+            read_done(j, true);
+            continue;
+        }
         std::string err;
         try {
             read_piece(j);
         } catch (const std::exception& x) {
             err = x.what();
         }
-        std::vector<Up> ups;
         bool ok;
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -544,27 +557,62 @@ void Store::work() {
             }
             if (--left_[j.ram] > 0) continue;
             ok = !failed_[j.ram];
-            if (ok) rready_[j.ram].store(true, std::memory_order_release);
-            ups.swap(waiting_[j.ram]);
         }
-        // the uploads waiting for a failed read are dropped
-        try {
-            if (ok)
-                for (const Up& u : ups) upload(j.ram, u.dst, u.flag, u.vslot);
-        } catch (const std::exception& x) {
-            std::lock_guard<std::mutex> g(mu_);
-            if (error_.empty()) error_ = x.what();
+        // the whole expert is in: its down projection into the grouped order (the kernels' and the CPU's) before
+        // anything reads it, unless the source (an expert file) holds it so; a decoding read's by GPARTS workers from a
+        // staging copy, first in the queue
+        if (ok && grouped_src_) {
+            read_done(j, true);
+            continue;
         }
-        {
-            std::lock_guard<std::mutex> g(mu_);
-            rbusy_[j.ram] -= 1 + int(ups.size());
-            for (const Up& u : ups)
-                if (u.vslot >= 0) --vbusy_[u.vslot];
-            pending_ -= 1 + int(ups.size());
-            pending_up_ -= int(ups.size());
+        if (ok && j.pieces > 1) {
+            uint8_t* st;
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                if (stages_free_.empty())
+                    stages_.push_back(std::make_unique<uint8_t[]>(DOWNB)), stages_free_.push_back(stages_.back().get());
+                st = stages_free_.back();
+                stages_free_.pop_back();
+            }
+            std::memcpy(st, down, DOWNB);
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                staged_[j.ram] = st;
+                left_[j.ram] = GPARTS;
+                for (int p = GPARTS - 1; p >= 0; --p) queue_.push_front({j.key, j.ram, p, GPARTS, true});
+            }
+            cv_.notify_all();
+            continue;
         }
-        done_.notify_all();
+        if (ok) group_down_host(down);
+        read_done(j, ok);
     }
+}
+
+void Store::read_done(const Read& j, bool ok) {
+    std::vector<Up> ups;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (ok) rready_[j.ram].store(true, std::memory_order_release);
+        ups.swap(waiting_[j.ram]);
+    }
+    // the uploads waiting for a failed read are dropped
+    try {
+        if (ok)
+            for (const Up& u : ups) upload(j.ram, u.dst, u.flag, u.vslot);
+    } catch (const std::exception& x) {
+        std::lock_guard<std::mutex> g(mu_);
+        if (error_.empty()) error_ = x.what();
+    }
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        rbusy_[j.ram] -= 1 + int(ups.size());
+        for (const Up& u : ups)
+            if (u.vslot >= 0) --vbusy_[u.vslot];
+        pending_ -= 1 + int(ups.size());
+        pending_up_ -= int(ups.size());
+    }
+    done_.notify_all();
 }
 
 // piece j.piece of j.pieces of the expert's page-aligned stretch, in one direct read into its part of the slot; the

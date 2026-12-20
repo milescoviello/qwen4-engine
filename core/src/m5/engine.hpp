@@ -35,6 +35,7 @@ struct Options {
     int64_t ram_keep_mib = 4096;   // system RAM left available after the pinned expert cache
     std::string mtp_file;          // tensors in place of the checkpoint's MTP block's (train/m5mtp.py), or ""
     std::string hits;              // file of how often each expert is routed to (read at start, written back), or ""
+    std::string experts;           // the expert file (m5repack) the routed experts are read from, or "": the checkpoint
     int chunk = 64;                // the most tokens decode-sized steps take (routed experts one token at a time)
     int mix = 512;                 // tokens a mixer chunk takes
     int span = 8192;               // tokens a forward pass takes, layer by layer (a layer's experts read once a span)
@@ -60,6 +61,7 @@ struct Options {
 
 struct Stats {
     uint64_t expert_uses = 0, cpu_experts = 0;
+    uint64_t cpu_cols = 0, cpu_cols_read = 0;  // the CPU experts' hidden columns, and those nonzero (read in down)
     double t_route = 0, t_ram = 0, t_cpu = 0;  // decode steps: waiting for routing, for RAM reads, CPU experts (s)
     double t_bank = 0;                         // prompt spans: waiting for the experts a layer streams (s)
     double t_gdp = 0, t_attn = 0, t_moe = 0, t_dense = 0;  // with o.profile: each kind of block, synchronized (s)
@@ -162,8 +164,6 @@ private:
     struct MoeW {
         Mat rx, up, sh1, sh2;
         float *bias, *lat_norm, *sc_norm, *sc_read;
-        const uint8_t* src[geo::NE][4];
-        Part part[geo::NE][4];
     };
     struct DenseW {
         Mat w1, w2;

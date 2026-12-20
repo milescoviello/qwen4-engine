@@ -77,6 +77,9 @@ public:
     void seed_heat();
     /// heat halving every half_life decoded tokens (1024); a promotion needs margin times the slot's expert's (1.15)
     void set_heat(int half_life, double margin) { half_life_ = half_life, margin_ = margin; }
+    /// the sources (an expert file) hold each down projection in the grouped order: reads take it as it is (call
+    /// before the first read)
+    void set_grouped_source() { grouped_src_ = true; }
     /// a bank slot holding the expert for this step (uploaded from RAM, read from the checkpoint first if needed)
     const uint8_t* bank(int key);
     /// st waits for the uploads queued so far
@@ -130,7 +133,11 @@ private:
     };
     struct Read {
         int key, ram, piece, pieces;
+        bool regroup = false;  // a part (piece of pieces) of a decoding read's regrouping, from its staging copy
     };
+    // a decoding read's down projection is regrouped by GPARTS workers at once from a staging copy (a prompt's reads
+    // regroup on their one worker)
+    static constexpr int GPARTS = 8;
     // a decoding step's read is split into PIECES parallel reads: through the filesystem one expert comes in 1.44 ms
     // so (1.68 ms in 4, 2.52 ms whole); streamed reads (a prompt's) stay whole, which the disk serves fastest in bulk
     // (5.2 GiB/s with 12 or more in flight, 4.2-4.8 in pieces)
@@ -153,6 +160,7 @@ private:
     void vram_new(int s);   // resident slot s takes a new expert (or none): not ready, not done
     void upload_when_read(int r, uint8_t* dst, std::atomic<bool>* flag, int vslot);
     void work();
+    void read_done(const Read& j, bool ok);
     // resident slot s: the pool's past the bank, then (from nres_) the bank's own slots while they are lent
     uint8_t* res_ptr(int s) const { return vram_ + uint64_t(s < nres_ ? nbank_ + s : s - nres_) * slot_; }
     void read_piece(const Read& j);
@@ -188,7 +196,11 @@ private:
                                             // behind it waits for nothing)
     std::vector<int> left_;                 // RAM slot -> pieces of its read not yet in
     std::vector<uint8_t> failed_;           // RAM slot -> a piece of its read failed
-    std::vector<cudaEvent_t> rev_;          // a RAM slot's last upload
+    bool grouped_src_ = false;
+    std::vector<uint8_t*> staged_;  // RAM slot -> the staging copy its regrouping reads, while it runs
+    std::vector<std::unique_ptr<uint8_t[]>> stages_;  // staging copies (DOWNB each), stages_free_ the idle ones
+    std::vector<uint8_t*> stages_free_;
+    std::vector<cudaEvent_t> rev_;  // a RAM slot's last upload
     uint64_t step_ = 1;
     std::vector<double> heat_;  // in units of gain_ (a hit now adds gain_, which doubles every half_life tokens)
     double gain_ = 1;

@@ -94,6 +94,8 @@ int main(int argc, char** argv) {
             o.hits = next();
         else if (a == "--mtp-file")
             o.mtp_file = next();
+        else if (a == "--experts")
+            o.experts = next();
         else if (a == "--hits")
             hits_file = next();
         else if (a == "--check-proj")
@@ -104,7 +106,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                          "usage: m5run --model DIR (--ids 1,2,3 | --ids-file F) [-n N] [--ctx N] [--chunk N] "
                          "[--keep-mib N] [--logits OUT.f32] [--force IDS] [--bf16] [--q8 MASK] [--no-c12] [--stepwise] "
-                         "[--mv-max N] [--mix N] [--no-graphs | --one-graph]\n");
+                         "[--mv-max N] [--mix N] [--no-graphs | --one-graph] [--hits-db F] [--experts FILE]\n");
             return 2;
         }
     }
@@ -216,6 +218,15 @@ int main(int argc, char** argv) {
                              "decode graphs (GPU): %.2f s before routing, %.2f s after, %.2f s between, %.2f s waiting "
                              "for the CPU experts\n",
                              s1.g_pre - s0.g_pre, s1.g_post - s0.g_post, s1.g_gap - s0.g_gap, s1.g_wait - s0.g_wait);
+            std::fprintf(
+                stderr,
+                "decode: CPU experts %.2f s, RAM reads %.2f s; %llu of %llu experts on the CPU (%.0f%% of their "
+                "hidden columns read)\n",
+                s1.t_cpu - s0.t_cpu, s1.t_ram - s0.t_ram, (unsigned long long)(s1.cpu_experts - s0.cpu_experts),
+                (unsigned long long)(s1.expert_uses - s0.expert_uses),
+                s1.cpu_cols > s0.cpu_cols
+                    ? 100.0 * double(s1.cpu_cols_read - s0.cpu_cols_read) / double(s1.cpu_cols - s0.cpu_cols)
+                    : 0.0);
             if (o.profile)
                 std::fprintf(stderr, "prompt blocks: GDP %.2f s, attention %.2f s, MoE %.2f s, dense %.2f s\n",
                              s0.t_gdp, s0.t_attn, s0.t_moe, s0.t_dense);

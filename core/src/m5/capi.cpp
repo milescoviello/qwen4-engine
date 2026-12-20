@@ -59,11 +59,15 @@ struct q4_engine {
         const m5::StoreStats& sb = e->store_stats();
         std::fprintf(stderr,
                      "m5: decoded %d tokens in %.2f s (%.1f tok/s): waiting for routing %.2f s, RAM reads %.2f s, CPU "
-                     "experts %.2f s; %llu of %llu experts on the CPU, %llu disk reads; GPU busy %.2f s before "
-                     "routing, %.2f s after, idle %.2f s between, waiting for the CPU experts %.2f s\n",
+                     "experts %.2f s; %llu of %llu experts on the CPU (%.0f%% of their hidden columns read), %llu disk "
+                     "reads; GPU busy %.2f s before routing, %.2f s after, idle %.2f s between, waiting for the CPU "
+                     "experts %.2f s\n",
                      dec_n, dec_s, dec_n / dec_s, b.t_route - dec_a.t_route, b.t_ram - dec_a.t_ram,
                      b.t_cpu - dec_a.t_cpu, (unsigned long long)(b.cpu_experts - dec_a.cpu_experts),
                      (unsigned long long)(b.expert_uses - dec_a.expert_uses),
+                     b.cpu_cols > dec_a.cpu_cols
+                         ? 100.0 * double(b.cpu_cols_read - dec_a.cpu_cols_read) / double(b.cpu_cols - dec_a.cpu_cols)
+                         : 0.0,
                      (unsigned long long)(sb.disk_reads - dec_sa.disk_reads), b.g_pre - dec_a.g_pre,
                      b.g_post - dec_a.g_post, b.g_gap - dec_a.g_gap, b.g_wait - dec_a.g_wait);
         if (drafts > 0) {
@@ -160,6 +164,7 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         if (o->vram_free_mib > 0) mo.vram_keep_mib = o->vram_free_mib;
         // M5_HITS: the file of expert hit counts that warms the expert tiers at start and is kept up to date
         if (const char* h = std::getenv("M5_HITS")) mo.hits = h;
+        if (const char* x = std::getenv("M5_EXPERTS")) mo.experts = x;
         if (const char* k = std::getenv("M5_RAM_KEEP_MIB")) mo.ram_keep_mib = std::atoll(k);
         // M5_Q8: the BF16 projections as int8 with a scale per 32 (Options::q8 bits: 1 GDP q k v gate, 2 GDP out, 4 the
         // output head)

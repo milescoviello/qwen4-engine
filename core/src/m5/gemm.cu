@@ -57,6 +57,18 @@ __device__ __forceinline__ float e8m0(uint8_t e) {
     return __uint_as_float(e ? uint32_t(e) << 23 : 0x00400000u);
 }
 
+// a grouped down projection's (MXFP4G) 32-block at column k0, column j, rows gr .. gr + 15: their 8 code bytes (two
+// rows a byte) and 16 scales (a byte a row); zeros past the rows
+__device__ __forceinline__ void group_tile_load(const GemmW& w, int gr, int k0, int j, uint32_t (&q)[2],
+                                                uint32_t (&sc)[4]) {
+    q[0] = q[1] = sc[0] = sc[1] = sc[2] = sc[3] = 0;
+    if (gr >= w.rows) return;
+    const uint8_t* G = static_cast<const uint8_t*>(w.w) + size_t(k0 / 32) * 17 * size_t(w.rows);
+    const uint2 c = __ldg(reinterpret_cast<const uint2*>(G + w.rows + size_t(j) * (w.rows / 2) + gr / 2));
+    const uint4 s = __ldg(reinterpret_cast<const uint4*>(G + gr));
+    q[0] = c.x, q[1] = c.y, sc[0] = s.x, sc[1] = s.y, sc[2] = s.z, sc[3] = s.w;
+}
+
 // 16 weights of row r from column k (k a multiple of 16) as BF16 pairs
 template <WFmt F>
 __device__ __forceinline__ void load_w16(const GemmW& w, int r, int k, uint32_t (&o)[8],
@@ -125,7 +137,7 @@ __global__ void __launch_bounds__(256)
     constexpr int BN = 16 * NT, XR = BN / 64;  // tokens a tile, X rows a thread loads
     __shared__ alignas(16) uint16_t sX[2][BN * LDS];
     __shared__ float sS[BM], lut[16];  // E2M1 values by code (MXFP4: the conversion intrinsic is integer emulation)
-    if constexpr (F == WFmt::MXFP4) {
+    if constexpr (F == WFmt::MXFP4 || F == WFmt::MXFP4G) {
         if (threadIdx.x < 16) lut[threadIdx.x] = kE2M1[threadIdx.x];
         __syncthreads();
     }
@@ -144,7 +156,16 @@ __global__ void __launch_bounds__(256)
         xrow[i] = xt < ntok ? (x_of ? x_of[xt] : xt) : -1;
     }
     for (int k0 = 0; k0 < w.cols; k0 += BK) {
-        {
+        if constexpr (F == WFmt::MXFP4G) {
+            const int j = tid & 31, r = (tid >> 5) * 16;
+            uint32_t q[2], sc[4];
+            group_tile_load(w, row0 + r, k0, j, q, sc);
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                sW[(r + i) * LDS + j] =
+                    __bfloat16_as_ushort(__float2bfloat16_rn(lut[(q[i / 8] >> (8 * (i / 2 % 4) + 4 * (i & 1))) & 15u] *
+                                                             e8m0(uint8_t(sc[i / 4] >> (8 * (i % 4))))));
+        } else {
             int r = tid >> 1, kk = (tid & 1) * 16, gr = row0 + r;
             uint32_t o[8];
             if (gr < w.rows) {
@@ -328,7 +349,17 @@ __global__ void __launch_bounds__(256)
     // the X row this thread loads (thread pairs: a token's two 16-byte halves), -1 past the tile
     const int xt = tok0 + (tid >> 1), xrow = tid < 2 * BN && xt < ntok ? (x_of ? x_of[xt] : xt) : -1;
     for (int k0 = 0; k0 < w.cols; k0 += BK) {
-        {
+        if constexpr (F == WFmt::MXFP4G) {
+            const int j = tid & 31, r = (tid >> 5) * 16;
+            uint32_t q[2], sc[4];
+            group_tile_load(w, row0 + r, k0, j, q, sc);
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                sW[(r + i) * LDB + j] = uint8_t(lut[(q[i / 8] >> (8 * (i / 2 % 4) + 4 * (i & 1))) & 15u]);
+            if (j == 0)
+#pragma unroll
+                for (int i = 0; i < 16; ++i) sWS[r + i] = 0.5f * e8m0(uint8_t(sc[i / 4] >> (8 * (i % 4))));
+        } else {
             const int r = tid >> 1, kk = (tid & 1) * 16, gr = row0 + r;
             uint4 o = make_uint4(0, 0, 0, 0);
             float sc = 0.f;
@@ -463,8 +494,8 @@ void gemm_experts_up(const uint16_t* lat, int T, const int* token_of, const Gemm
 
 void gemm_experts_down(const uint16_t* H, uint64_t hplane, const int* pair_of, const GemmTile* tiles, int ntiles,
                        float* Y, cudaStream_t st, int planes) {
-    GemmW w{WFmt::MXFP4, LAT, FE, nullptr, nullptr, nullptr, planes};
-    launch<WFmt::MXFP4, Epi::F32Rows>(w, H, FE, hplane, 0, nullptr, pair_of, tiles, ntiles, W1B + S1B, Y, LAT, 0, st);
+    GemmW w{WFmt::MXFP4G, LAT, FE, nullptr, nullptr, nullptr, planes};
+    launch<WFmt::MXFP4G, Epi::F32Rows>(w, H, FE, hplane, 0, nullptr, pair_of, tiles, ntiles, DOWN, Y, LAT, 0, st);
 }
 
 void quant8(const float* x, int xs, int8_t* y, float* s, int cols, int T, cudaStream_t st) {
@@ -579,9 +610,9 @@ void gemm8_experts_up(const int8_t* lat, const float* lats, const int* token_of,
 
 void gemm8_experts_down(const uint8_t* H, const float* HS, const int* pair_of, const GemmTile* tiles, int ntiles,
                         float* Y, cudaStream_t st) {
-    GemmW w{WFmt::MXFP4, LAT, FE, nullptr, nullptr, nullptr, 1};
-    launch8<WFmt::MXFP4, Epi::F32Rows, true>(w, H, HS, FE, 0, nullptr, pair_of, tiles, ntiles, W1B + S1B, Y, LAT,
-                                             nullptr, st);
+    GemmW w{WFmt::MXFP4G, LAT, FE, nullptr, nullptr, nullptr, 1};
+    launch8<WFmt::MXFP4G, Epi::F32Rows, true>(w, H, HS, FE, 0, nullptr, pair_of, tiles, ntiles, DOWN, Y, LAT, nullptr,
+                                              st);
 }
 
 void split_bf16(const float* x, int xs, uint16_t* y, int cols, int T, cudaStream_t st) {

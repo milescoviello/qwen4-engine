@@ -21,6 +21,12 @@ constexpr float RSCALE = 3.16f, CLAMP = 16.f, EPS = 1e-5f, IEPS = 1e-6f, MAXF = 
 constexpr uint64_t W1B = uint64_t(FE) * LAT / 2, S1B = uint64_t(FE) * LAT / 32;
 constexpr uint64_t W2B = uint64_t(LAT) * FE / 2, S2B = uint64_t(LAT) * FE / 32;
 constexpr uint64_t SLOT = W1B + S1B + W2B + S2B;
+// the store holds an expert's down projection by 32-column groups (its readers take only the nonzero hidden columns):
+// per group, the LAT row scales, then each column's LAT codes (rows 2c | 2c+1 << 4); the same bytes as w2 codes |
+// scales
+constexpr int DG = FE / 32;
+constexpr uint64_t DOWN = W1B + S1B, DOWNB = W2B + S2B, GROUPB = LAT + 32 * LAT / 2;
+static_assert(DG * GROUPB == DOWNB);
 }  // namespace geo
 
 enum class Mixer : uint8_t { None, Gdp, Attn };
