@@ -761,6 +761,15 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
             decode_tokens(tokens, n);
         pos_ += n;
         if (!verifying_) live_gen_ += n, live_since_ += n;  // a verification's tokens count once accepted
+    } else if (n <= o_.small_prompt) {
+        live_since_ = 0;
+        for (int i = 0; i < n; i += o_.chunk) {
+            const int T = n - i < o_.chunk ? n - i : o_.chunk;
+            live_left_ = n - i;
+            forward(tokens + i, T);
+            pos_ += T;
+        }
+        live_read_ += n;
     } else {
         live_since_ = 0;
         if (n > o_.chunk && store_->lent()) {  // a span streams experts through the bank: its slots come back

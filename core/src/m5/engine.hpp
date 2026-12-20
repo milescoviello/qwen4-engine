@@ -51,6 +51,7 @@ struct Options {
     float jitter = 0;        // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
     bool bf16_all = false;   // keep the projections that ship FP8 scales in BF16 too
     bool graphs = true;      // single-token steps in captured CUDA graphs
+    int small_prompt = 0;    // a prompt of up to this many tokens is read in decode-sized steps (the bank stays lent)
     bool one_graph = false;  // a decoding step in one graph: the host answers each MoE block through pinned memory
     bool profile = false;    // diagnostic: time each kind of block (the stream synchronized around each)
     // BF16 projections as int8 with a scale per 32 (the scale with the least squared error), bits: 1 GDP q k v gate,
