@@ -39,46 +39,61 @@ Checkpoint::Checkpoint(const std::string& dir) : dir_(dir) {
     Json j = Json::parse(idx.data(), idx.data() + idx.size());
     std::set<std::string> files;
     for (auto& kv : j.at("weight_map").obj) files.insert(kv.second.str);
-    for (const std::string& name : files) {
-        std::string path = dir + "/" + name;
-        int fd = open(path.c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("cannot open " + path);
-        struct stat sb;
-        fstat(fd, &sb);
-        uint64_t size = static_cast<uint64_t>(sb.st_size);
-        void* base = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
-        if (base == MAP_FAILED) {
-            close(fd);
-            throw std::runtime_error("cannot map " + path);
-        }
-        int dfd = open(path.c_str(), O_RDONLY | O_DIRECT);
-        if (dfd < 0) {
-            munmap(base, size);
-            close(fd);
-            throw std::runtime_error("cannot open " + path + " for direct reads");
-        }
-        maps_.push_back({base, size, fd, dfd});
-        const uint8_t* p = static_cast<const uint8_t*>(base);
-        uint64_t hlen;
-        std::memcpy(&hlen, p, 8);
-        if (hlen + 8 > size) throw std::runtime_error("bad safetensors header in " + path);
-        Json h = Json::parse(reinterpret_cast<const char*>(p + 8), reinterpret_cast<const char*>(p + 8 + hlen));
-        const uint8_t* data = p + 8 + hlen;
-        for (auto& kv : h.obj) {
-            if (kv.first == "__metadata__") continue;
-            Tensor t;
-            t.dtype = dtype_of(kv.second.at("dtype").str);
-            for (auto& d : kv.second.at("shape").arr) t.shape.push_back(d.i64());
-            uint64_t a = kv.second.at("data_offsets").arr.at(0).i64(), b = kv.second.at("data_offsets").arr.at(1).i64();
-            if (data + b > p + size || b - a != static_cast<uint64_t>(t.numel()) * dtype_size(t.dtype))
-                throw std::runtime_error("bad extent for " + kv.first);
-            t.data = data + a;
-            t.bytes = b - a;
-            t.fd = fd;
-            t.dfd = maps_.back().dfd;
-            t.off = 8 + hlen + a;
-            tensors_[kv.first] = t;
-        }
+    for (const std::string& name : files)
+        map_file(dir + "/" + name, [&](const std::string& n, const Tensor& t) { tensors_[n] = t; });
+}
+
+int Checkpoint::override_with(const std::string& path) {
+    int n = 0;
+    map_file(path, [&](const std::string& name, const Tensor& t) {
+        auto it = tensors_.find(name);
+        if (it == tensors_.end()) throw std::runtime_error(path + ": the checkpoint has no " + name + " to replace");
+        if (it->second.dtype != t.dtype || it->second.shape != t.shape)
+            throw std::runtime_error(path + ": " + name + " is not of the checkpoint's type and shape");
+        it->second = t;
+        ++n;
+    });
+    return n;
+}
+
+void Checkpoint::map_file(const std::string& path, const std::function<void(const std::string&, const Tensor&)>& add) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("cannot open " + path);
+    struct stat sb;
+    fstat(fd, &sb);
+    uint64_t size = static_cast<uint64_t>(sb.st_size);
+    void* base = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED) {
+        close(fd);
+        throw std::runtime_error("cannot map " + path);
+    }
+    int dfd = open(path.c_str(), O_RDONLY | O_DIRECT);
+    if (dfd < 0) {
+        munmap(base, size);
+        close(fd);
+        throw std::runtime_error("cannot open " + path + " for direct reads");
+    }
+    maps_.push_back({base, size, fd, dfd});
+    const uint8_t* p = static_cast<const uint8_t*>(base);
+    uint64_t hlen;
+    std::memcpy(&hlen, p, 8);
+    if (hlen + 8 > size) throw std::runtime_error("bad safetensors header in " + path);
+    Json h = Json::parse(reinterpret_cast<const char*>(p + 8), reinterpret_cast<const char*>(p + 8 + hlen));
+    const uint8_t* data = p + 8 + hlen;
+    for (auto& kv : h.obj) {
+        if (kv.first == "__metadata__") continue;
+        Tensor t;
+        t.dtype = dtype_of(kv.second.at("dtype").str);
+        for (auto& d : kv.second.at("shape").arr) t.shape.push_back(d.i64());
+        uint64_t a = kv.second.at("data_offsets").arr.at(0).i64(), b = kv.second.at("data_offsets").arr.at(1).i64();
+        if (data + b > p + size || b - a != static_cast<uint64_t>(t.numel()) * dtype_size(t.dtype))
+            throw std::runtime_error("bad extent for " + kv.first);
+        t.data = data + a;
+        t.bytes = b - a;
+        t.fd = fd;
+        t.dfd = maps_.back().dfd;
+        t.off = 8 + hlen + a;
+        add(kv.first, t);
     }
 }
 

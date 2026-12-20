@@ -969,6 +969,87 @@ void drop_rows(float* rows, int n, int skip, int width, cudaStream_t st) {
     }
 }
 
+__global__ void k_card_pairs(const int* ids, const uint8_t* const* table, const uint8_t** slots, int* cpu, float* wts,
+                             int n) {
+    const int p = threadIdx.x;
+    if (p >= n) return;
+    const uint8_t* s = table[ids[p]];
+    slots[p] = s;
+    cpu[p] = -1;
+    if (!s) wts[p] = 0.f;
+}
+
+void card_pairs(const int* ids, const uint8_t* const* table, const uint8_t** slots, int* cpu, float* wts, int n,
+                cudaStream_t st) {
+    k_card_pairs<<<1, 32, 0, st>>>(ids, table, slots, cpu, wts, n);
+}
+
+// pinned host memory written by the GPU: the writes before it seen by the host before the flag
+__device__ __forceinline__ void store_release_sys(unsigned* p, unsigned v) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ unsigned load_acquire_sys(const unsigned* p) {
+    unsigned v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ unsigned long long global_ns() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
+    return t;
+}
+
+constexpr int LOOKUP_THREADS = 64;
+
+__global__ void k_lookup_pairs(const int* ids, const uint8_t* const* table, const uint8_t** slots, int* cpu, int* nmiss,
+                               int* ids_h, const float* lat, int ls, float* lat_h, unsigned* bell, const unsigned* seq,
+                               int P, int T) {
+    __shared__ int miss[LOOKUP_THREADS];
+    const int p = threadIdx.x;
+    int m = 0;
+    if (p < P) {
+        const int id = ids[p];
+        const uint8_t* s = table[id];
+        m = s == nullptr;
+        slots[p] = s;
+        ids_h[p] = id;
+    }
+    miss[p] = m;
+    __syncthreads();
+    if (p < P) {
+        int c = 0;
+        for (int q = 0; q < p; ++q) c += miss[q];
+        cpu[p] = m ? c : -1;
+        if (p == P - 1) *nmiss = c + m;
+    }
+    for (int i = p; i < T * LAT; i += LOOKUP_THREADS) lat_h[i] = lat[uint64_t(i / LAT) * ls + i % LAT];
+    __threadfence_system();
+    __syncthreads();
+    if (p == 0) store_release_sys(bell, *seq);
+}
+
+__global__ void k_wait_host(const unsigned* done, const unsigned* seq, const int* nmiss, unsigned long long* waited) {
+    if (*nmiss == 0) return;
+    const unsigned want = *seq;
+    const unsigned long long t0 = global_ns();
+    while (load_acquire_sys(done) != want) __nanosleep(200);
+    *waited += global_ns() - t0;
+}
+
+void lookup_pairs(const int* ids, const uint8_t* const* table, const uint8_t** slots, int* cpu, int* nmiss, int* ids_h,
+                  const float* lat, int ls, float* lat_h, unsigned* bell, const unsigned* seq, int T, cudaStream_t st) {
+    if (T * K > LOOKUP_THREADS) throw std::runtime_error("lookup_pairs: more pairs than one block takes");
+    k_lookup_pairs<<<1, LOOKUP_THREADS, 0, st>>>(ids, table, slots, cpu, nmiss, ids_h, lat, ls, lat_h, bell, seq, T * K,
+                                                 T);
+}
+
+void wait_host(const unsigned* done, const unsigned* seq, const int* nmiss, unsigned long long* waited,
+               cudaStream_t st) {
+    k_wait_host<<<1, 1, 0, st>>>(done, seq, nmiss, waited);
+}
+
 void image_rows(const float* rows, const int* pos, int n, uint16_t* emb, cudaStream_t st) {
     if (n > 0) k_image_rows<<<n, 256, 0, st>>>(rows, pos, emb);
 }

@@ -224,7 +224,12 @@ Mat Engine::upload_fp8(const std::vector<std::pair<const Tensor*, const Tensor*>
 
 Engine::Engine(const Options& o) : o_(o) {
     ck_cuda(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking), "stream");
+    ck_cuda(cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking), "stream");
+    ck_cuda(cudaEventCreateWithFlags(&fork_, cudaEventDisableTiming), "event");
+    ck_cuda(cudaEventCreateWithFlags(&join_, cudaEventDisableTiming), "event");
     ck_ = std::make_unique<Checkpoint>(o.dir);
+    if (!o.mtp_file.empty())
+        std::fprintf(stderr, "m5: %d MTP tensors from %s\n", ck_->override_with(o.mtp_file), o.mtp_file.c_str());
     std::string params = read_file(o.dir + "/params.json");
     Json p = Json::parse(params.data(), params.data() + params.size());
     check_params(p);
@@ -254,7 +259,13 @@ Engine::~Engine() {
     if (routed_) cudaEventDestroy(routed_);
     for (void* p : {(void*)emb_h_, (void*)ids_h_, (void*)slots_h_, (void*)tok_h_, (void*)pair_h_, (void*)tiles_h_})
         if (p) cudaFreeHost(p);
+    for (void* p : {(void*)card_table_h_, (void*)card_ids_h_, (void*)table_h_, (void*)bell_h_, (void*)done_h_,
+                    (void*)rids_h_, (void*)seq_h_, (void*)waited_h_})
+        if (p) cudaFreeHost(p);
     for (void* p : allocs_) cudaFree(p);
+    if (fork_) cudaEventDestroy(fork_);
+    if (join_) cudaEventDestroy(join_);
+    if (side_) cudaStreamDestroy(side_);
     if (st_) cudaStreamDestroy(st_);
 }
 
@@ -501,6 +512,11 @@ void Engine::alloc_state() {
     ck_cuda(cudaMallocHost(&tiles_h_, maxtiles * sizeof(GemmTile)), "pinned");
     cpu_ = std::make_unique<CpuExperts>(CPU_THREADS);
     ck_cuda(cudaMallocHost(&lat_h_, TD * LAT * 4), "pinned");
+    if (o_.draft_card && o_.mtp) {
+        card_table_d_ = static_cast<const uint8_t**>(dalloc(uint64_t(NE) * sizeof(void*)));
+        ck_cuda(cudaMallocHost(&card_table_h_, uint64_t(NE) * sizeof(void*)), "pinned");
+        ck_cuda(cudaMallocHost(&card_ids_h_, uint64_t(VMAX) * K * 4), "pinned");
+    }
     ck_cuda(cudaMallocHost(&ycpu_h_, TD * K * LAT * 4), "pinned");
     ck_cuda(cudaEventCreateWithFlags(&routed_, cudaEventDisableTiming), "event");
     size_t freeb = 0, total = 0;
@@ -531,6 +547,23 @@ void Engine::alloc_state() {
                                      LOAD_THREADS, uses_.data());
     store_->set_heat(o_.heat_half_life, o_.heat_margin);
     store_->set_keep_copies(o_.ram_copies);
+    if (o_.one_graph) {
+        nkeys_ = int(uses_.size());
+        const int nmoe = int(moe_.size());
+        table_d_ = static_cast<const uint8_t**>(dalloc(uint64_t(nkeys_) * sizeof(void*)));
+        ck_cuda(cudaMallocHost(&table_h_, uint64_t(nkeys_) * sizeof(void*)), "pinned");
+        ck_cuda(cudaMallocHost(&bell_h_, uint64_t(nmoe) * 4), "pinned");
+        ck_cuda(cudaMallocHost(&done_h_, uint64_t(nmoe) * 4), "pinned");
+        ck_cuda(cudaMallocHost(&rids_h_, uint64_t(nmoe) * VMAX * K * 4), "pinned");
+        ck_cuda(cudaMallocHost(&seq_h_, 4), "pinned");
+        ck_cuda(cudaMallocHost(&waited_h_, 8), "pinned");
+        std::memset(bell_h_, 0, uint64_t(nmoe) * 4);
+        std::memset(done_h_, 0, uint64_t(nmoe) * 4);
+        *seq_h_ = 0;
+        *waited_h_ = 0;
+        seq_d_ = static_cast<unsigned*>(dalloc(4));
+        nmiss_d_ = static_cast<int*>(dalloc(4));
+    }
     {  // the top resident slots a full span's workspaces borrow are not stable: their experts keep their RAM copies
         uint64_t take = 0;
         for (const SpanWs& w : span_mem_)
@@ -625,6 +658,10 @@ void Engine::save_hits() const {
 }
 
 void Engine::drop_graphs() {
+    for (auto& g : one_) {
+        if (g) cudaGraphExecDestroy(g);
+        g = nullptr;
+    }
     for (auto& g : pre_) {
         for (auto e : g) cudaGraphExecDestroy(e);
         g.clear();

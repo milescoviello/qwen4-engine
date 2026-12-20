@@ -33,6 +33,7 @@ struct Options {
     double kv_idle_s = 300;        // idle this long, the caches give back the blocks the session does not use
     int64_t vram_keep_mib = 2560;  // VRAM left free after the expert cache
     int64_t ram_keep_mib = 4096;   // system RAM left available after the pinned expert cache
+    std::string mtp_file;          // tensors in place of the checkpoint's MTP block's (train/m5mtp.py), or ""
     std::string hits;              // file of how often each expert is routed to (read at start, written back), or ""
     int chunk = 64;                // the most tokens decode-sized steps take (routed experts one token at a time)
     int mix = 512;                 // tokens a mixer chunk takes
@@ -42,12 +43,14 @@ struct Options {
                         // scale per 32)
     int heat_half_life = 1024;  // decoded tokens over which an expert's session heat halves
     double heat_margin = 1.15;  // the heat over the VRAM slot's expert a promotion needs
+    bool draft_card = false;    // drafts use only the MTP experts the card holds: no host round trip mid-draft
     bool ram_copies = false;    // RAM copies of experts in VRAM kept (false: they give way first when RAM needs a slot)
     int mv_max = 8;             // up to this many tokens a projection is a matvec, past it a tensor-core matmul
-    float jitter = 0;       // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
-    bool bf16_all = false;  // keep the projections that ship FP8 scales in BF16 too
-    bool graphs = true;     // single-token steps in captured CUDA graphs
-    bool profile = false;   // diagnostic: time each kind of block (the stream synchronized around each)
+    float jitter = 0;        // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
+    bool bf16_all = false;   // keep the projections that ship FP8 scales in BF16 too
+    bool graphs = true;      // single-token steps in captured CUDA graphs
+    bool one_graph = false;  // a decoding step in one graph: the host answers each MoE block through pinned memory
+    bool profile = false;    // diagnostic: time each kind of block (the stream synchronized around each)
     // BF16 projections as int8 with a scale per 32 (the scale with the least squared error), bits: 1 GDP q k v gate,
     // 2 GDP out, 4 the output head, 8 / 16 / 32 / 64 the GDP q / k / v / gate alone
     int q8 = 0;
@@ -61,7 +64,8 @@ struct Stats {
     double t_bank = 0;                         // prompt spans: waiting for the experts a layer streams (s)
     double t_gdp = 0, t_attn = 0, t_moe = 0, t_dense = 0;  // with o.profile: each kind of block, synchronized (s)
     double g_pre = 0, g_post = 0,
-           g_gap = 0;  // with o.profile, decoding graphs: GPU time before / after routing, between
+           g_gap = 0;   // with o.profile, decoding graphs: GPU time before / after routing, between
+    double g_wait = 0;  // one-graph steps: the GPU waiting for the host's CPU experts (s)
 };
 
 class Engine {
@@ -108,6 +112,12 @@ public:
     /// the MTP block on a prompt (n <= span): how often its first draft at each position from `from` is the token that
     /// follows (mtp.cu)
     double mtp_agreement(const int32_t* tokens, int n, int from);
+    /// after a feed of T tokens with drafting on (every token's hidden kept): their final hidden rows ([T][E] fp32,
+    /// host) and the head's greedy pick after each (the MTP block's training data: its draft at position t should be
+    /// the model's own pick at t + 1)
+    void last_rows(int T, float* hidden, int32_t* picks);
+    /// on: a prompt's span workspaces stay mapped after it (what last_rows reads), their VRAM kept from the experts
+    void hold_span(bool on) { span_hold_ = on; }
     /// drafting with the MTP block (mtp.cu): its cells kept up from now on (call before a conversation is read)
     void set_drafting(bool on) { drafting_ = on && o_.mtp; }
     bool drafting() const { return drafting_; }
@@ -128,7 +138,10 @@ public:
     const StoreStats& store_stats() const { return store_->stats(); }
     /// experts resident in VRAM (fewer while the attention caches hold more positions)
     int resident_experts() const { return store_->resident_slots(); }
-    const Stats& stats() const { return stats_; }
+    const Stats& stats() {
+        if (waited_h_) stats_.g_wait = *waited_h_ * 1e-9;
+        return stats_;
+    }
     /// tokens routed to each expert since load, [moe layer][512]
     const std::vector<uint32_t>& expert_uses() const { return uses_; }
     /// where each expert is now (Store::tiers), up to cap of them into out; how many there are
@@ -185,6 +198,13 @@ private:
     void attn_layer(const AttnW& a, const AttnCache& c, int pos, int T, bool attend);
     void moe(const Block& b, int T);
     void route_early(const Block& b, int T);
+    // card-only drafting: the MTP layer's VRAM slots by expert (refreshed each round), and each draft's routes copied
+    // out without waiting, counted as hits at the next round
+    const uint8_t** card_table_d_ = nullptr;
+    const uint8_t** card_table_h_ = nullptr;
+    int* card_ids_h_ = nullptr;
+    int card_pending_ = 0;
+    void refresh_card_table();
     // the MTP block (mtp.cu): its residual for n pairs, its cell rows from pos, one draft (hidden and logits out), and
     // the rows a forward pass of T tokens makes
     void mtp_in(const uint16_t* emb, const float* h, int hs, int n);
@@ -193,7 +213,7 @@ private:
     void mtp_after(int T);
     void moe_pairs(int layer,
                    int T);  // a decode-sized step's routed experts of MoE layer `layer` (the MTP block's: the last)
-    void experts_gpu(int T);
+    void experts_gpu(int T, cudaStream_t s);
     void experts_cpu();
     void shared_expert(const MoeW& m, int T);
     void moe_tail(const Block& b, int T, bool cpu);
@@ -234,6 +254,8 @@ private:
     const uint16_t* emb_ = nullptr;
     std::vector<void*> allocs_;
     cudaStream_t st_ = nullptr;
+    cudaStream_t side_ = nullptr;  // a one-graph step's routed experts in VRAM, beside the mixer
+    cudaEvent_t fork_ = nullptr, join_ = nullptr;
 
     // per-session state
     float *gdp_S_ = nullptr, *gdp_hist_ = nullptr;
@@ -272,6 +294,7 @@ private:
     };
     std::vector<SpanWs> span_mem_;   // the workspaces a prompt span's rows fill (mapped for the rows in use)
     int span_rows_ = 0;              // rows they map now
+    bool span_hold_ = false;         // hold_span
     int span_res_ = -1;              // resident slots before a span took room from the pool (-1: none taken)
     int kv_cap_ = 0, pool_res_ = 0;  // positions the caches hold; resident slots the pool was made with
     std::map<int, int> res_at_;      // resident slots the pool had at each cache size it grew from
@@ -320,6 +343,25 @@ private:
     int* pos_h_ = nullptr;            // pinned: the decoding position a captured graph copies to pos_d_
     bool capturing_ = false;          // a decoding graph is being captured
     std::vector<size_t> moe_blocks_;  // the blocks with an MoE
+    // a decoding step in one graph (o_.one_graph, by token count): each MoE block's routes leave through pinned memory
+    // (bell_h_), the host computes the CPU's pairs and answers (done_h_); the experts in VRAM come from table_d_, a
+    // copy of Store::vram_table made before the step
+    cudaGraphExec_t one_[VMAX + 1] = {};
+    const uint8_t** table_d_ = nullptr;
+    const uint8_t** table_h_ = nullptr;
+    int nkeys_ = 0;
+    unsigned *bell_h_ = nullptr, *done_h_ = nullptr;  // per MoE block
+    unsigned *seq_h_ = nullptr, *seq_d_ = nullptr;    // the step's number, copied in by the graph
+    unsigned seq_ = 0;
+    int* nmiss_d_ = nullptr;                  // the CPU's pairs of the MoE block in flight
+    int* rids_h_ = nullptr;                   // each MoE block's routes [moe][VMAX * K]
+    unsigned long long* waited_h_ = nullptr;  // ns the GPU waited for the host
+    std::vector<int> promote_;                // the step's CPU experts, promoted after it
+    void round_graph();
+    void decode_round(const int32_t* toks, int T);
+    void answer(int i);
+    void wait_bell(int i);
+    void cpu_jobs(int layer, const int* ids);
     // a decoding step's graphs (seg_pre, seg_post) by its token count: 1, or a verification's
     std::vector<cudaGraphExec_t> pre_[VMAX + 1], post_[VMAX + 1];
     int gt_ = 1;  // the token count of the decoding step captured or run

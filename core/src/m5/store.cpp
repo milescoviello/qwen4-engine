@@ -86,6 +86,8 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
     vready_ = std::make_unique<std::atomic<bool>[]>(nres_ + nbank_);
     for (int i = 0; i < nres_ + nbank_; ++i) vready_[i] = false;
     vbusy_.assign(nres_ + nbank_, 0);
+    vdone_.assign(nres_ + nbank_, 0);
+    vev_.resize(nres_ + nbank_);
     for (int s = nres_; s < nres_ + nbank_; ++s) vbusy_[s] = -1;  // the bank's, until lent
     lend(true);
     live_res_ = nres_;
@@ -102,6 +104,7 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
         ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
         ck(cudaEventRecord(e, copy_), "event");
     }
+    for (auto& e : vev_) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
     // a chunk at a time, while the system keeps ram_keep_mib available after it
     for (size_t c = 0; c < chunks_.size(); ++c) {
         int64_t avail = meminfo_mib("MemAvailable");
@@ -121,6 +124,7 @@ Store::~Store() {
     for (auto& t : threads_) t.join();
     cudaStreamSynchronize(copy_);
     for (auto e : rev_) cudaEventDestroy(e);
+    for (auto e : vev_) cudaEventDestroy(e);
     for (uint8_t* c : chunks_)
         if (c) cudaFreeHost(c);
     cudaStreamDestroy(copy_);
@@ -145,7 +149,7 @@ void Store::set_resident(int n) {
         if (vbusy_[s] > 0) throw std::runtime_error("expert store: a resident slot given back while an upload waits");
         if (vlru_.owner[s] >= 0) demote(vlru_.owner[s], s);
         vlru_.owner[s] = -1;
-        vready_[s].store(false, std::memory_order_relaxed);
+        vram_new(s);
         vbusy_[s] = -1;  // never picked while it is not there
     }
     for (int s = live_res_; s < n; ++s) {
@@ -171,7 +175,7 @@ void Store::lend(bool on) {
         if (vbusy_[s] > 0) throw std::runtime_error("expert store: a lent slot taken back while an upload waits");
         if (vlru_.owner[s] >= 0) demote(vlru_.owner[s], s);
         vlru_.owner[s] = -1;
-        vready_[s].store(false, std::memory_order_relaxed);
+        vram_new(s);
         vbusy_[s] = -1;
     }
     lent_ = on;
@@ -196,7 +200,7 @@ void Store::reinstate() {
         vlru_.owner[s] = key;
         vram_of_[key] = s;
         vlru_.stamp[s] = step_;
-        vready_[s].store(false, std::memory_order_relaxed);
+        vram_new(s);
         upload_when_read(ram_slot(key), res_ptr(s), &vready_[s], s);
     }
     held_ = std::move(later);
@@ -283,10 +287,34 @@ int Store::ram_slot(int key, bool cold) {
     return r;
 }
 
-void Store::upload(int r, uint8_t* dst, std::atomic<bool>* flag) {
+void Store::upload(int r, uint8_t* dst, std::atomic<bool>* flag, int vslot) {
     ck(cudaMemcpyAsync(dst, ram_ptr(r), slot_, cudaMemcpyHostToDevice, copy_), "upload");
     ck(cudaEventRecord(rev_[r], copy_), "event");
+    if (vslot >= 0) ck(cudaEventRecord(vev_[vslot], copy_), "event");
     if (flag) flag->store(true, std::memory_order_release);
+}
+
+void Store::vram_new(int s) {
+    vready_[s].store(false, std::memory_order_relaxed);
+    vdone_[s] = 0;
+}
+
+bool Store::vram_done(int s) {
+    if (vdone_[s]) return true;
+    if (!vready_[s].load(std::memory_order_acquire)) return false;
+    const cudaError_t e = cudaEventQuery(vev_[s]);
+    if (e == cudaErrorNotReady) return false;
+    ck(e, "upload");
+    vdone_[s] = 1;
+    return true;
+}
+
+void Store::vram_table(const uint8_t** out) {
+    const int n = int(vram_of_.size());
+    for (int k = 0; k < n; ++k) {
+        const int s = vram_of_[k];
+        out[k] = s >= 0 && vram_done(s) ? res_ptr(s) : nullptr;
+    }
 }
 
 // queue the upload of RAM slot r: now when it is read or the copy stream fills it, else by the worker that finishes
@@ -304,7 +332,7 @@ void Store::upload_when_read(int r, uint8_t* dst, std::atomic<bool>* flag, int v
             return;
         }
     }
-    upload(r, dst, flag);
+    upload(r, dst, flag, vslot);
 }
 
 const uint8_t* Store::ram(int key) {
@@ -338,6 +366,13 @@ void Store::prefetch_ram(int key) {
     ram_slot(key);
 }
 
+const uint8_t* Store::vram_kept(int key) {
+    const int s = vram_of_[key];
+    if (s < 0 || !vram_done(s)) return nullptr;
+    vlru_.stamp[s] = step_;
+    return res_ptr(s);
+}
+
 bool Store::promote(int key) {
     int s = vram_of_[key];
     if (s >= 0) {
@@ -357,7 +392,7 @@ bool Store::promote(int key) {
     vlru_.owner[s] = key;
     vram_of_[key] = s;
     vlru_.stamp[s] = step_;
-    vready_[s].store(false, std::memory_order_relaxed);
+    vram_new(s);
     upload_when_read(ram_slot(key), res_ptr(s), &vready_[s], s);
     dry_ = false;  // its RAM copy is one to drop first
     return true;
@@ -515,7 +550,7 @@ void Store::work() {
         // the uploads waiting for a failed read are dropped
         try {
             if (ok)
-                for (const Up& u : ups) upload(j.ram, u.dst, u.flag);
+                for (const Up& u : ups) upload(j.ram, u.dst, u.flag, u.vslot);
         } catch (const std::exception& x) {
             std::lock_guard<std::mutex> g(mu_);
             if (error_.empty()) error_ = x.what();

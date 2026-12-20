@@ -56,6 +56,11 @@ public:
     void ram_wait(int key);
     /// starts reading the expert into RAM if it is in neither RAM nor flight
     void prefetch_ram(int key);
+    /// the expert's VRAM slot if its upload is done (kept from eviction in this step, no other effect), else null
+    const uint8_t* vram_kept(int key);
+    /// every expert's VRAM slot by key (null where it is not there or its upload is not done): what a decoding step
+    /// that does not wait for the host reads
+    void vram_table(const uint8_t** out);
     /// starts reading into RAM every expert of keys [k0, k1) that is in neither VRAM nor RAM (a prompt span's next
     /// layer, read while this one computes)
     void prefetch_layer(int k0, int k1);
@@ -143,7 +148,9 @@ private:
     int ram_slot(int key, bool cold = false);  // the expert's RAM slot, its read started if it is new there
     void demote(int key, int s);
     static void CUDART_CB demoted(void* p);
-    void upload(int r, uint8_t* dst, std::atomic<bool>* flag);
+    void upload(int r, uint8_t* dst, std::atomic<bool>* flag, int vslot);
+    bool vram_done(int s);  // resident slot s's upload is queued and done on the copy stream
+    void vram_new(int s);   // resident slot s takes a new expert (or none): not ready, not done
     void upload_when_read(int r, uint8_t* dst, std::atomic<bool>* flag, int vslot);
     void work();
     // resident slot s: the pool's past the bank, then (from nres_) the bank's own slots while they are lent
@@ -166,7 +173,9 @@ private:
     std::atomic<int> live_{0};                                 // RAM slots in pinned chunks
     std::vector<int> vram_of_, ram_of_;
     Lru vlru_, rlru_;
-    std::unique_ptr<std::atomic<bool>[]> vready_, rready_;
+    std::unique_ptr<std::atomic<bool>[]> vready_, rready_;  // a slot's upload queued (VRAM), its read done (RAM)
+    std::vector<cudaEvent_t> vev_;                          // a resident VRAM slot's last upload
+    std::vector<uint8_t> vdone_;                            // that upload done
     std::vector<int> rbusy_,
         vbusy_;  // reads and uploads in flight that use a RAM / resident VRAM slot (-1: not pinned)
     struct Up {

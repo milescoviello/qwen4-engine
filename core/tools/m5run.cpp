@@ -66,6 +66,8 @@ int main(int argc, char** argv) {
             o.bf16_all = true;
         else if (a == "--no-graphs")
             o.graphs = false;
+        else if (a == "--one-graph")
+            o.one_graph = true;
         else if (a == "--profile")
             o.profile = true;
         else if (a == "--q8")
@@ -90,6 +92,8 @@ int main(int argc, char** argv) {
             repeat = std::atoi(next().c_str());
         else if (a == "--hits-db")
             o.hits = next();
+        else if (a == "--mtp-file")
+            o.mtp_file = next();
         else if (a == "--hits")
             hits_file = next();
         else if (a == "--check-proj")
@@ -100,7 +104,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                          "usage: m5run --model DIR (--ids 1,2,3 | --ids-file F) [-n N] [--ctx N] [--chunk N] "
                          "[--keep-mib N] [--logits OUT.f32] [--force IDS] [--bf16] [--q8 MASK] [--no-c12] [--stepwise] "
-                         "[--mv-max N] [--mix N]\n");
+                         "[--mv-max N] [--mix N] [--no-graphs | --one-graph]\n");
             return 2;
         }
     }
@@ -208,8 +212,10 @@ int main(int argc, char** argv) {
                              (unsigned long long)kept, (unsigned long long)drafted,
                              1.0 + double(kept) * drafts / std::max<uint64_t>(drafted, 1), t_draft, t_verify);
             if (o.profile)
-                std::fprintf(stderr, "decode graphs (GPU): %.2f s before routing, %.2f s after, %.2f s between\n",
-                             s1.g_pre - s0.g_pre, s1.g_post - s0.g_post, s1.g_gap - s0.g_gap);
+                std::fprintf(stderr,
+                             "decode graphs (GPU): %.2f s before routing, %.2f s after, %.2f s between, %.2f s waiting "
+                             "for the CPU experts\n",
+                             s1.g_pre - s0.g_pre, s1.g_post - s0.g_post, s1.g_gap - s0.g_gap, s1.g_wait - s0.g_wait);
             if (o.profile)
                 std::fprintf(stderr, "prompt blocks: GDP %.2f s, attention %.2f s, MoE %.2f s, dense %.2f s\n",
                              s0.t_gdp, s0.t_attn, s0.t_moe, s0.t_dense);

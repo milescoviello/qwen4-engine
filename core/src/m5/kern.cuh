@@ -95,6 +95,18 @@ void expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h, 
 void expert_down(const uint8_t* const* slots, const float* h, float* y, int P, cudaStream_t st);
 /// acc[t] = sum_k wts[t][k] y[t * 10 + k], a pair p the CPU computed (cpu[p] >= 0, cpu may be null) from ycpu[cpu[p]]
 void moe_sum(const float* y, const int* cpu, const float* ycpu, const float* wts, float* acc, int T, cudaStream_t st);
+/// pairs routed to experts the card holds only: slot = table[id] (null: the pair is dropped, its weight 0), none on the
+/// CPU (n pairs)
+void card_pairs(const int* ids, const uint8_t* const* table, const uint8_t** slots, int* cpu, float* wts, int n,
+                cudaStream_t st);
+/// a decoding step's T * 10 routed pairs against table (an expert's VRAM slot by id, null where the CPU computes it):
+/// slots set, cpu[p] the CPU's row of pair p (its pairs numbered in order, else -1), their count in *nmiss; the ids
+/// and the T latents (rows of ls floats) into pinned host memory, then *bell = *seq for the host
+void lookup_pairs(const int* ids, const uint8_t* const* table, const uint8_t** slots, int* cpu, int* nmiss, int* ids_h,
+                  const float* lat, int ls, float* lat_h, unsigned* bell, const unsigned* seq, int T, cudaStream_t st);
+/// one thread waits until the host sets *done = *seq (pinned host memory), unless *nmiss is 0; adds the ns to *waited
+void wait_host(const unsigned* done, const unsigned* seq, const int* nmiss, unsigned long long* waited,
+               cudaStream_t st);
 
 /// FP8 E4M3 codes and per-32 exponents of a BF16 matrix with the checkpoint's power-of-two scales [rows][cols/32]
 void to_fp8(const uint16_t* w, const float* qs, uint8_t* out, int8_t* se, int64_t rows, int cols, cudaStream_t st);

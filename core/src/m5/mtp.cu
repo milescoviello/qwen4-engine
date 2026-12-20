@@ -49,13 +49,29 @@ void Engine::mtp_draft(const uint16_t* emb, const float* h, int pos, float* h_ou
     rms(mtp_u_, E, m.sc_norm, rx_, E, E, 1, 1, EPS, st_);
     proj(m.rx, rx_, E, rl_, RX, 1);
     route(rl_, RX, m.bias, ids_, wts_, 1, st_);
+    if (o_.draft_card) {  // the experts the card holds only: no wait for the host, the CPU or a read
+        card_pairs(ids_, card_table_d_, slots_d_, cpu_d_, wts_, K, st_);
+        ck(cudaMemcpyAsync(card_ids_h_ + card_pending_ * K, ids_, K * 4, cudaMemcpyDeviceToHost, st_), "ids");
+        ++card_pending_;
+        experts_gpu(1, st_);
+        rms(um_, E, mtp_.ffn_norm, xn_, E, E, 1, 1, EPS, st_);
+        shared_expert(m, 1);
+        moe_sum(y_, cpu_d_, ycpu_h_, wts_, acc_, 1, st_);
+        rms(acc_, LAT, m.lat_norm, accn_, LAT, LAT, 1, 1, EPS, st_);
+        proj(m.up, accn_, LAT, u_, E, 1);
+        add(u_, E, u2_, E, E, 1, st_);
+        add(u_, E, um_, E, E, 1, st_);
+        rms(u_, E, mtp_.norm, h_out, E, E, 1, 1, EPS, st_);
+        mv(draft_head_, h_out, E, logits, V, 1, st_);
+        return;
+    }
     ck(cudaMemcpyAsync(ids_h_, ids_, K * 4, cudaMemcpyDeviceToHost, st_), "ids");
     ck(cudaMemcpyAsync(lat_h_, rl_ + NE, LAT * 4, cudaMemcpyDeviceToHost, st_), "latents");
     ck(cudaStreamSynchronize(st_), "route");
     const int layer = int(moe_.size());
     for (int p = 0; p < K; ++p) ++uses_[layer * NE + ids_h_[p]], store_->hit(layer * NE + ids_h_[p]);
     moe_pairs(layer, 1);
-    experts_gpu(1);
+    experts_gpu(1, st_);
     rms(um_, E, mtp_.ffn_norm, xn_, E, E, 1, 1, EPS, st_);
     shared_expert(m, 1);
     experts_cpu();
@@ -77,10 +93,28 @@ void Engine::mtp_after(int T) {
     mtp_wait_ = pos_ + T - 1;
 }
 
+// the MTP layer's experts the card holds, for this round's drafts; the last round's draft routes counted as hits, and
+// those the card did not hold promoted (in the background: a later round's drafts have them)
+void Engine::refresh_card_table() {
+    const int layer = int(moe_.size());
+    store_->begin_step();
+    for (int i = 0; i < card_pending_ * K; ++i) {
+        const int key = layer * NE + card_ids_h_[i];
+        ++uses_[key];
+        store_->hit(key);
+        if (!card_table_h_[card_ids_h_[i]]) store_->promote(key);
+    }
+    card_pending_ = 0;
+    for (int e = 0; e < NE; ++e) card_table_h_[e] = store_->vram_kept(layer * NE + e);
+    ck(cudaMemcpyAsync(card_table_d_, card_table_h_, uint64_t(NE) * sizeof(void*), cudaMemcpyHostToDevice, st_),
+       "card table");
+}
+
 int Engine::draft(int32_t tok, int step, float* p) {
     if (!drafting_ || mtp_wait_ != pos_ - 1 || step < 0 || step + 1 >= VMAX)
         throw std::runtime_error("draft: no draft to make here (drafting off, or no hidden waiting)");
     if (tok < 0 || tok >= V) throw std::runtime_error("draft: token id out of range");
+    if (o_.draft_card && step == 0) refresh_card_table();
     std::memcpy(emb_h_, emb_ + uint64_t(tok) * E, E * 2);
     ck(cudaMemcpyAsync(emb_d_, emb_h_, E * 2, cudaMemcpyHostToDevice, st_), "embed");
     mtp_draft(emb_d_, step == 0 ? mtp_h_ : mtp_o_, pos_ - 1 + step, mtp_o_, mtp_logits_);
@@ -131,6 +165,21 @@ void Engine::accept(int k) {
     ck(cudaMemcpyAsync(mtp_h_, xn_ + uint64_t(k - 1) * E, E * 4, cudaMemcpyDeviceToDevice, st_), "mtp hidden");
     mtp_wait_ = pos_ - 1;
     ck(cudaStreamSynchronize(st_), "accept");
+}
+
+void Engine::last_rows(int T, float* hidden, int32_t* picks) {
+    if (!drafting_ || T < 1 || T > span_rows_)
+        throw std::runtime_error("last_rows: a feed of 1 to span tokens, drafting on, its rows held (hold_span)");
+    ck(cudaMemcpyAsync(hidden, xn_, uint64_t(T) * E * 4, cudaMemcpyDeviceToHost, st_), "hidden rows");
+    for (int t = 0; t < T; t += VMAX) {  // VMAX rows a head pass (the verification's logits buffer)
+        const int n = std::min(VMAX, T - t);
+        mv(out_, xn_ + uint64_t(t) * E, E, vlogits_, V, n, st_);
+        for (int i = 0; i < n; ++i) {
+            argmax(vlogits_ + uint64_t(i) * V, V, next_, st_);
+            ck(cudaMemcpyAsync(picks + t + i, next_, 4, cudaMemcpyDeviceToHost, st_), "pick");
+        }
+    }
+    ck(cudaStreamSynchronize(st_), "last rows");
 }
 
 double Engine::mtp_agreement(const int32_t* tokens, int n, int from) {

@@ -1,6 +1,9 @@
 // forward.cu - one forward pass over up to a span of tokens, block by block: each mixer in chunks (its recurrent state
 // and attention cells carry from chunk to chunk), each MoE over the whole span (a few tokens: an expert matvec per
 // routed pair; more: the pairs grouped by expert, each expert read once).
+#include <immintrin.h>
+
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -157,7 +160,6 @@ void Engine::route_early(const Block& b, int T) {
 void Engine::moe_pairs(int layer, int T) {
     const int P = T * K;
     store_->begin_step();
-    jobs_.clear();
     miss_.clear();
     for (int p = 0; p < P; ++p) {
         slots_h_[p] = store_->vram(layer * NE + ids_h_[p]);
@@ -167,12 +169,22 @@ void Engine::moe_pairs(int layer, int T) {
     store_->fence(st_);
     for (int p : miss_) store_->prefetch_ram(layer * NE + ids_h_[p]);
     for (int p : miss_) store_->promote(layer * NE + ids_h_[p]);
-    // the missing pairs by expert, up to CpuJob::MAX tokens a job (its weights read once for them all); the jobs whose
-    // experts are still being read go last (late_), so that nothing waits for a read before it must
+    cpu_jobs(layer, ids_h_);
+    stats_.expert_uses += P;
+    // the slots and the pair table in one copy
+    ck_cuda(cudaMemcpyAsync(slots_d_, slots_h_, uint64_t(o_.chunk) * K * (sizeof(void*) + sizeof(int)),
+                            cudaMemcpyHostToDevice, st_),
+            "slots");
+}
+
+// the CPU's pairs (miss_, routed to ids) by expert, up to CpuJob::MAX tokens a job (its weights read once for them
+// all); the jobs whose experts are still being read go last (late_), so that nothing waits for a read before it must
+void Engine::cpu_jobs(int layer, const int* ids) {
+    jobs_.clear();
     std::vector<int> keys;
     std::vector<char> ready;
     for (size_t j = 0; j < miss_.size(); ++j) {
-        const int p = miss_[j], key = layer * NE + ids_h_[p];
+        const int p = miss_[j], key = layer * NE + ids[p];
         size_t k = 0;
         while (k < jobs_.size() && (keys[k] != key || jobs_[k].n == CpuJob::MAX)) ++k;
         if (k == jobs_.size()) {
@@ -195,12 +207,7 @@ void Engine::moe_pairs(int layer, int T) {
         else
             late_.push_back(jobs_[k]), late_keys_.push_back(keys[k]);
     jobs_.resize(now);
-    stats_.expert_uses += P;
     stats_.cpu_experts += miss_.size();
-    // the slots and the pair table in one copy
-    ck_cuda(cudaMemcpyAsync(slots_d_, slots_h_, uint64_t(o_.chunk) * K * (sizeof(void*) + sizeof(int)),
-                            cudaMemcpyHostToDevice, st_),
-            "slots");
 }
 
 // the CPU's routed pairs (the GPU's already launched): those whose experts are in RAM while the rest are read
@@ -216,9 +223,9 @@ void Engine::experts_cpu() {
 }
 
 // the routed pairs in VRAM (the others' slots are null: the CPU computes them)
-void Engine::experts_gpu(int T) {
-    expert_up(slots_d_, rl_ + NE, RX, h_, T * K, st_);
-    expert_down(slots_d_, h_, y_, T * K, st_);
+void Engine::experts_gpu(int T, cudaStream_t s) {
+    expert_up(slots_d_, rl_ + NE, RX, h_, T * K, s);
+    expert_down(slots_d_, h_, y_, T * K, s);
 }
 
 // the shared expert on the post-mixer residual
@@ -311,7 +318,7 @@ void Engine::moe(const Block& b, int T) {
         for (int p = 0; p < T * K; ++p) ++uses_[b.moe_i * NE + ids_h_[p]], store_->hit(b.moe_i * NE + ids_h_[p]);
     if (small) {
         moe_pairs(b.moe_i, T);
-        experts_gpu(T);
+        experts_gpu(T, st_);
     } else {
         moe_grouped(b, T);
     }
@@ -457,7 +464,7 @@ void Engine::seg_pre(int i) {
 void Engine::seg_post(int i) {
     const Block& b = blocks_[moe_blocks_[i]];
     read_rms(R_, bw_[moe_blocks_[i]].ffn_read, bw_[moe_blocks_[i]].ffn_norm, xn_, gt_, st_);
-    experts_gpu(gt_);
+    experts_gpu(gt_, st_);
     shared_expert(moe_[b.moe_i], gt_);
 }
 
@@ -538,6 +545,143 @@ void Engine::decode_tokens(const int32_t* toks, int T) {
     }
 }
 
+// a decoding step of gt_ tokens as one graph: the position, step number and embedding rows copied in; each MoE block's
+// routes and latents go to the host right after its routing, and the GPU waits for the host's CPU experts only after
+// its mixer, its own experts and its shared expert
+void Engine::round_graph() {
+    ck_cuda(cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, st_), "position");
+    ck_cuda(cudaMemcpyAsync(seq_d_, seq_h_, 4, cudaMemcpyHostToDevice, st_), "step");
+    ck_cuda(cudaMemcpyAsync(emb_d_, emb_h_, uint64_t(gt_) * E * 2, cudaMemcpyHostToDevice, st_), "embed");
+    embed(emb_d_, gt_, R_, st_);
+    for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+        const Block& b = blocks_[bi];
+        if (!b.moe) {
+            plain_block(bi);
+            continue;
+        }
+        const BlockW& w = bw_[bi];
+        const MoeW& m = moe_[b.moe_i];
+        read_rms(R_, m.sc_read, m.sc_norm, rx_, gt_, st_);
+        proj(m.rx, rx_, E, rl_, RX, gt_);
+        route(rl_, RX, m.bias, ids_, wts_, gt_, st_);
+        lookup_pairs(ids_, table_d_ + uint64_t(b.moe_i) * NE, slots_d_, cpu_d_, nmiss_d_,
+                     rids_h_ + uint64_t(b.moe_i) * VMAX * K, rl_ + NE, RX, lat_h_, bell_h_ + b.moe_i, seq_d_, gt_, st_);
+        // the routed experts read the latents from before the mixer: on the side stream while the mixer runs
+        ck_cuda(cudaEventRecord(fork_, st_), "fork");
+        ck_cuda(cudaStreamWaitEvent(side_, fork_, 0), "fork");
+        experts_gpu(gt_, side_);
+        ck_cuda(cudaEventRecord(join_, side_), "join");
+        read_rms(R_, w.mix_read, w.mix_norm, xm_, gt_, st_);
+        if (b.mixer == Mixer::Gdp)
+            mixer_gdp(b, gt_);
+        else
+            mixer_attn(b, pos_, gt_);
+        write(R_, um_, w.mix_write, w.mix_retain, gt_, st_);
+        read_rms(R_, w.ffn_read, w.ffn_norm, xn_, gt_, st_);
+        shared_expert(m, gt_);
+        ck_cuda(cudaStreamWaitEvent(st_, join_, 0), "join");
+        wait_host(done_h_ + b.moe_i, seq_d_, nmiss_d_, waited_h_, st_);
+        moe_tail(b, gt_, true);
+    }
+    read_rms(R_, readout_, final_norm_, xn_, gt_, st_);
+    head(gt_, gt_ > 1);
+}
+
+// T tokens (one, or a verification's) in one graph (captured when a T is first needed), the experts in VRAM those
+// the store's table has now; the host answers each MoE block as its routes come, and the step's CPU experts are
+// promoted after its last (the slots the step reads are this step's, which no promotion takes)
+void Engine::decode_round(const int32_t* toks, int T) {
+    for (int t = 0; t < T; ++t)
+        if (toks[t] < 0 || toks[t] >= V) throw std::runtime_error("token id out of range");
+    if (pos_ + T > kv_cap_) throw std::runtime_error("attention cache full");
+    gt_ = T;
+    if (!one_[T]) {
+        cudaGraph_t g;
+        ck_cuda(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal), "capture");
+        capturing_ = true;
+        round_graph();
+        capturing_ = false;
+        ck_cuda(cudaStreamEndCapture(st_, &g), "capture");
+        ck_cuda(cudaGraphInstantiate(&one_[T], g, 0), "graph");
+        cudaGraphDestroy(g);
+    }
+    for (int t = 0; t < T; ++t) std::memcpy(emb_h_ + uint64_t(t) * E, emb_ + uint64_t(toks[t]) * E, E * 2);
+    *pos_h_ = pos_;
+    *seq_h_ = ++seq_;
+    store_->vram_table(table_h_);
+    ck_cuda(cudaMemcpyAsync(table_d_, table_h_, uint64_t(nkeys_) * sizeof(void*), cudaMemcpyHostToDevice, st_),
+            "expert table");
+    store_->begin_step();
+    promote_.clear();
+    cudaEvent_t ev[2] = {};
+    if (o_.profile)
+        for (auto& e : ev) ck_cuda(cudaEventCreate(&e), "event");
+    if (o_.profile) ck_cuda(cudaEventRecord(ev[0], st_), "event");
+    ck_cuda(cudaGraphLaunch(one_[T], st_), "graph");
+    if (o_.profile) ck_cuda(cudaEventRecord(ev[1], st_), "event");
+    if (drafting_) mtp_after(T);
+    const int n = int(moe_.size());
+    int i = 0;
+    try {
+        for (; i < n; ++i) answer(i);
+    } catch (...) {
+        for (; i < n; ++i) reinterpret_cast<volatile unsigned*>(done_h_)[i] = seq_;  // the GPU runs on to its end
+        cudaStreamSynchronize(st_);
+        throw;
+    }
+    for (int key : promote_) store_->promote(key);
+    if (o_.profile) {
+        float ms = 0;
+        ck_cuda(cudaEventSynchronize(ev[1]), "profile");
+        cudaEventElapsedTime(&ms, ev[0], ev[1]);
+        stats_.g_pre += ms / 1e3;
+        for (auto e : ev) cudaEventDestroy(e);
+    }
+}
+
+// MoE block i of the step in flight: its routes from the GPU, the pairs whose experts the step's table lacks computed
+// on the CPU (from RAM, read from the checkpoint first if needed), the answer given; then the routes counted
+void Engine::answer(int i) {
+    const double t0 = now_s();
+    wait_bell(i);
+    stats_.t_route += now_s() - t0;
+    const int P = gt_ * K;
+    const int* ids = rids_h_ + uint64_t(i) * VMAX * K;
+    miss_.clear();
+    for (int p = 0; p < P; ++p)
+        if (!table_h_[i * NE + ids[p]]) miss_.push_back(p);
+    if (!miss_.empty()) {
+        cpu_jobs(i, ids);
+        experts_cpu();
+        std::atomic_thread_fence(std::memory_order_release);
+        reinterpret_cast<volatile unsigned*>(done_h_)[i] = seq_;
+    }
+    stats_.expert_uses += P;
+    for (int p = 0; p < P; ++p) {
+        const int key = i * NE + ids[p];
+        ++uses_[key];
+        store_->hit(key);
+        if (table_h_[key])
+            store_->vram(key);
+        else
+            promote_.push_back(key);
+    }
+}
+
+// until the GPU has rung MoE block i's bell for this step (a failed or finished stream that has not is an error)
+void Engine::wait_bell(int i) {
+    const volatile unsigned* b = bell_h_ + i;
+    for (uint32_t n = 1; *b != seq_; ++n) {
+        _mm_pause();
+        if (n % 4096) continue;
+        const cudaError_t e = cudaStreamQuery(st_);
+        if (e == cudaErrorNotReady || *b == seq_) continue;
+        ck_cuda(e, "decoding step");
+        throw std::runtime_error("decoding step: the graph ended without MoE block " + std::to_string(i) + "'s routes");
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+}
+
 // once a second while no call runs: the RAM floor kept, and pinned RAM taken back after two idle seconds
 void Engine::watch() {
     std::unique_lock<std::mutex> w(watch_mu_);
@@ -585,7 +729,10 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
     hist_.insert(hist_.end(), tokens, tokens + n);
     if (n <= o_.chunk) store_->tick(n);  // the experts' heat counts decoding-sized steps (a prompt streams through)
     if (o_.graphs && (n == 1 || (n == verifying_ && n <= VMAX))) {
-        decode_tokens(tokens, n);
+        if (o_.one_graph)
+            decode_round(tokens, n);
+        else
+            decode_tokens(tokens, n);
         pos_ += n;
         if (!verifying_) live_gen_ += n, live_since_ += n;  // a verification's tokens count once accepted
     } else {
@@ -602,7 +749,7 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
             forward(tokens + i, T);
             pos_ += T;
         }
-        span_fit(o_.chunk);
+        if (!span_hold_) span_fit(o_.chunk);
         live_read_ += n;
         if (!store_->lent()) {  // decoding next: the bank's slots serve as resident slots again
             store_->wait(st_);

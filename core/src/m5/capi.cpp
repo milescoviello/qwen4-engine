@@ -46,6 +46,8 @@ struct q4_engine {
     float draft_p = 0.5f;  // M5_DRAFT_P: the drafter's probability a draft needs to be verified
     std::vector<float> vlog;
     uint64_t drafted_tokens = 0, kept_tokens = 0;
+    uint64_t made_at[m5::Engine::VMAX] = {}, kept_at[m5::Engine::VMAX] = {};  // drafts by position in the round
+    double draft_s = 0, verify_s = 0;  // time in draft steps and in verification passes (M5_PROFILE)
     // decoding since the last report (M5_PROFILE): tokens, time, and the counters at its start
     int dec_n = 0;
     double dec_s = 0;
@@ -55,16 +57,27 @@ struct q4_engine {
         if (!profile || dec_n == 0) return;
         const m5::Stats& b = e->stats();
         const m5::StoreStats& sb = e->store_stats();
-        std::fprintf(
-            stderr,
-            "m5: decoded %d tokens in %.2f s (%.1f tok/s): waiting for routing %.2f s, RAM reads %.2f s, CPU "
-            "experts %.2f s; %llu of %llu experts on the CPU, %llu disk reads; GPU busy %.2f s before routing, "
-            "%.2f s after, idle %.2f s between\n",
-            dec_n, dec_s, dec_n / dec_s, b.t_route - dec_a.t_route, b.t_ram - dec_a.t_ram, b.t_cpu - dec_a.t_cpu,
-            (unsigned long long)(b.cpu_experts - dec_a.cpu_experts),
-            (unsigned long long)(b.expert_uses - dec_a.expert_uses),
-            (unsigned long long)(sb.disk_reads - dec_sa.disk_reads), b.g_pre - dec_a.g_pre, b.g_post - dec_a.g_post,
-            b.g_gap - dec_a.g_gap);
+        std::fprintf(stderr,
+                     "m5: decoded %d tokens in %.2f s (%.1f tok/s): waiting for routing %.2f s, RAM reads %.2f s, CPU "
+                     "experts %.2f s; %llu of %llu experts on the CPU, %llu disk reads; GPU busy %.2f s before "
+                     "routing, %.2f s after, idle %.2f s between, waiting for the CPU experts %.2f s\n",
+                     dec_n, dec_s, dec_n / dec_s, b.t_route - dec_a.t_route, b.t_ram - dec_a.t_ram,
+                     b.t_cpu - dec_a.t_cpu, (unsigned long long)(b.cpu_experts - dec_a.cpu_experts),
+                     (unsigned long long)(b.expert_uses - dec_a.expert_uses),
+                     (unsigned long long)(sb.disk_reads - dec_sa.disk_reads), b.g_pre - dec_a.g_pre,
+                     b.g_post - dec_a.g_post, b.g_gap - dec_a.g_gap, b.g_wait - dec_a.g_wait);
+        if (drafts > 0) {
+            const uint64_t rounds = made_at[0];
+            uint64_t steps = 0;
+            for (uint64_t m : made_at) steps += m;
+            std::fprintf(stderr, "m5: drafting so far: %.3f ms a draft step, %.3f ms a verification\n",
+                         steps ? 1e3 * draft_s / double(steps) : 0.0, rounds ? 1e3 * verify_s / double(rounds) : 0.0);
+            std::fprintf(stderr, "m5: drafts so far, kept of made by position:");
+            for (int i = 0; i < drafts && i + 1 < m5::Engine::VMAX; ++i)
+                std::fprintf(stderr, " %d: %llu of %llu", i + 1, (unsigned long long)kept_at[i],
+                             (unsigned long long)made_at[i]);
+            std::fprintf(stderr, "\n");
+        }
         dec_n = 0, dec_s = 0;
     }
     int ctx;
@@ -103,11 +116,13 @@ struct q4_engine {
     int drafted(const q4_sampling& s, int32_t* out) {
         int32_t t[m5::Engine::VMAX] = {pending};
         int n = 0;
+        const auto t0 = std::chrono::steady_clock::now();
         for (float p = 1.f; n < drafts; ++n) {
             const int32_t d = e->draft(t[n], n, &p);
             if (p < draft_p) break;
             t[n + 1] = d;
         }
+        const auto t1 = std::chrono::steady_clock::now();
         if (n == 0) {
             e->feed(&pending, 1, logits.data());
             out[0] = draw(s);
@@ -116,12 +131,17 @@ struct q4_engine {
         const int T = n + 1;
         vlog.resize(size_t(T) * m5::geo::V);
         e->verify(t, T, vlog.data());
+        if (profile) {
+            draft_s += std::chrono::duration<double>(t1 - t0).count();
+            verify_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+        }
         const int kept = q4::settle_round(
             t, T, s.stop, s.n_stop,
             [&](int i) { return q4::verify_fixed(dist(vlog.data() + size_t(i) * m5::geo::V, s), t[i + 1], rng); },
             [&] { return q4::draw(dist(vlog.data() + size_t(T - 1) * m5::geo::V, s), rng); }, out);
         e->accept(kept);
         drafted_tokens += n, kept_tokens += kept - 1;
+        for (int i = 0; i < n; ++i) ++made_at[i], kept_at[i] += i < kept - 1;
         return kept;
     }
 };
@@ -148,6 +168,12 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         // (1.15)
         if (const char* h = std::getenv("M5_HEAT_HALF")) mo.heat_half_life = std::max(1, std::atoi(h));
         if (const char* g = std::getenv("M5_HEAT_MARGIN")) mo.heat_margin = std::atof(g);
+        // M5_MTP_FILE: the tuned MTP block's tensors (train/m5mtp.py) in place of the checkpoint's
+        if (const char* g = std::getenv("M5_MTP_FILE")) mo.mtp_file = g;
+        // M5_DRAFT_CARD=1: drafts use only the MTP experts the card holds (no host round trip mid-draft)
+        if (const char* g = std::getenv("M5_DRAFT_CARD")) mo.draft_card = std::atoi(g) != 0;
+        // M5_ONE_GRAPH=1: a decoding step in one graph, the host answering each MoE block through pinned memory
+        if (const char* g = std::getenv("M5_ONE_GRAPH")) mo.one_graph = std::atoi(g) != 0;
         // M5_RAM_COPIES=1: RAM copies of experts in VRAM kept (by default they give way first when RAM needs a slot)
         if (const char* g = std::getenv("M5_RAM_COPIES")) mo.ram_copies = std::atoi(g) != 0;
         // M5_ACT8=1: a prompt's matmuls take each activation's BF16 rounding alone (8 bits), not the exact split
