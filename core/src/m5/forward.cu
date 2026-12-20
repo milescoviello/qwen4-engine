@@ -250,8 +250,7 @@ void Engine::moe_tail(const Block& b, int T, bool cpu) {
     write(R_, u_, w.ffn_write, w.ffn_retain, T, st_);
 }
 
-// many tokens: the pairs grouped by expert, each expert loaded once and multiplied with all of its tokens
-void Engine::moe_grouped(const Block& b, int T) {
+void Engine::moe_plan(const Block& b, int T) {
     const int P = T * K;
     int count[NE] = {}, start[NE + 1];
     for (int p = 0; p < P; ++p) ++count[ids_h_[p]];
@@ -265,19 +264,31 @@ void Engine::moe_grouped(const Block& b, int T) {
     }
     store_->begin_step();
     stats_.expert_uses += P;
+    // the experts RAM holds are claimed for this step before any read takes a RAM slot, which could be theirs
     const void* w[NE] = {};
     for (int e = 0; e < NE; ++e) {
         if (count[e] == 0) continue;
-        w[e] = store_->vram(b.moe_i * NE + e);
-        if (!w[e]) w[e] = store_->bank(b.moe_i * NE + e);
+        const int key = b.moe_i * NE + e;
+        w[e] = store_->vram(key);
+        if (!w[e] && store_->in_ram(key)) w[e] = store_->bank(key);
     }
+    for (int e = 0; e < NE; ++e)
+        if (count[e] > 0 && !w[e]) w[e] = store_->bank(b.moe_i * NE + e);
     // at most PMAX pairs a batch (its hidden rows): a span past PMAX tokens can route more to one expert
-    std::vector<GemmBatch> batches;
-    const int nt = plan_batches(start, NE, w, PMAX, tiles_h_, batches);
+    ntiles_ = plan_batches(start, NE, w, PMAX, tiles_h_, batches_);
     // the next MoE layer's experts come in from the checkpoint while this one computes (a span this long routes to
     // nearly all of them)
     if (T >= PREFETCH_T && b.moe_i + 1 < int(moe_.size()))
         store_->prefetch_layer((b.moe_i + 1) * NE, (b.moe_i + 2) * NE);
+    planned_ = true;
+}
+
+// many tokens: the pairs grouped by expert, each expert loaded once and multiplied with all of its tokens
+void Engine::moe_grouped(const Block& b, int T) {
+    if (!planned_) moe_plan(b, T);
+    planned_ = false;
+    const int P = T * K, nt = ntiles_;
+    const std::vector<GemmBatch>& batches = batches_;
     double t0 = now_s();
     store_->wait(st_);
     stats_.t_bank += now_s() - t0;
@@ -309,7 +320,7 @@ void Engine::moe(const Block& b, int T) {
         double t0 = now_s();
         ck_cuda(cudaEventSynchronize(routed_), "route");
         stats_.t_route += now_s() - t0;
-    } else {
+    } else if (!planned_) {
         proj(m.rx, rx_, E, rl_, RX, T);
         route(rl_, RX, m.bias, ids_, wts_, T, st_);
         ck_cuda(cudaMemcpyAsync(ids_h_, ids_, uint64_t(T) * K * 4, cudaMemcpyDeviceToHost, st_), "ids");
@@ -345,6 +356,7 @@ void Engine::dense(const Block& b, int T) {
 }
 
 void Engine::forward(const int32_t* tokens, int T) {
+    planned_ = false;
     std::vector<int> img;  // image tokens (negative ids): the next encoded rows in place of their embeddings
     for (int t = 0; t < T; ++t) {
         if (tokens[t] >= V) throw std::runtime_error("token id out of range");
@@ -371,6 +383,14 @@ void Engine::forward(const int32_t* tokens, int T) {
             // the routed experts read the residual from before the mixer
             if (b.moe) read_rms(R_, moe_[b.moe_i].sc_read, moe_[b.moe_i].sc_norm, rx_, T, st_);
             if (b.moe && T <= o_.chunk) route_early(b, T);
+            const bool plan = b.moe && T > o_.chunk;
+            if (plan) {
+                const MoeW& m = moe_[b.moe_i];
+                proj(m.rx, rx_, E, rl_, RX, T);
+                route(rl_, RX, m.bias, ids_, wts_, T, st_);
+                ck_cuda(cudaMemcpyAsync(ids_h_, ids_, uint64_t(T) * K * 4, cudaMemcpyDeviceToHost, st_), "ids");
+                ck_cuda(cudaEventRecord(routed_, st_), "event");
+            }
             for (int c0 = 0; c0 < T; c0 += o_.mix) {
                 int n = T - c0 < o_.mix ? T - c0 : o_.mix;
                 float* R = R_ + uint64_t(c0) * WR * E;
@@ -382,6 +402,10 @@ void Engine::forward(const int32_t* tokens, int T) {
                     mixer_attn(b, pos_ + c0, n);
                 if (o_.profile) (b.mixer == Mixer::Gdp ? stats_.t_gdp : stats_.t_attn) += sync_now() - t0;
                 write(R, um_, w.mix_write, w.mix_retain, n, st_);
+            }
+            if (plan) {
+                ck_cuda(cudaEventSynchronize(routed_), "route");
+                moe_plan(b, T);
             }
         }
         double t0 = o_.profile ? sync_now() : 0;

@@ -64,6 +64,7 @@ public:
     /// starts reading into RAM every expert of keys [k0, k1) that is in neither VRAM nor RAM (a prompt span's next
     /// layer, read while this one computes)
     void prefetch_layer(int k0, int k1);
+    bool in_ram(int key) const { return ram_of_[key] >= 0; }
     /// the expert into a resident VRAM slot in the background (from RAM, once read), if it is hotter than the one it
     /// would push out (see hit); whether it is resident (or on its way) now
     bool promote(int key);

@@ -223,6 +223,7 @@ private:
     void decode_tokens(const int32_t* toks, int T);
     void head(int T, bool verify);  // the output head's logits (forward.cu)
     void moe_grouped(const Block& b, int T);
+    void moe_plan(const Block& b, int T);
     void dense(const Block& b, int T);
     void forward(const int32_t* tokens, int T);
     void preload();
@@ -318,6 +319,9 @@ private:
     GemmTile* tiles_d_;
     int *ids_h_ = nullptr, *tok_h_ = nullptr, *pair_h_ = nullptr;
     GemmTile* tiles_h_ = nullptr;
+    std::vector<GemmBatch> batches_;
+    int ntiles_ = 0;
+    bool planned_ = false;  // a prompt span's experts were requested while its mixer ran
     const uint8_t** slots_h_ = nullptr;
     const uint8_t** slots_d_;
     int *cpu_h_ = nullptr, *cpu_d_ = nullptr;  // pair -> its row of ycpu_h_ when the CPU computed it, else -1 (copied
