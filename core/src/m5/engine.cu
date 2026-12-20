@@ -761,8 +761,12 @@ void Engine::kv_fit(int need) {
         }
         res_at_.erase(res_at_.upper_bound(cap), res_at_.end());
     }
-    std::fprintf(stderr, "m5: attention caches hold %d positions, %d experts resident in VRAM\n", cap,
-                 store_->resident_slots());
+    size_t fr = 0, tot = 0;
+    ck_cuda(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
+    std::fprintf(stderr,
+                 "m5: attention caches hold %d positions, %d experts resident in VRAM (and %d in the bank's slots "
+                 "while decoding), %zu MiB free\n",
+                 cap, store_->resident_slots(), NE, fr >> 20);
     kv_cap_ = cap;
     drop_graphs();
 }
