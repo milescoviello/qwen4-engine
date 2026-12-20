@@ -77,10 +77,26 @@ __global__ void mv_c12(const uint8_t* __restrict__ P, int rows, int cols, const 
     store_rows<T>(acc, y, ys, row, lane);
 }
 
+// weights are read once a matvec: kept out of L1, which then holds the inputs every row of the warp's block reads
+// (measured faster for FP8 at every width, for int8 past two tokens)
+__device__ __forceinline__ uint4 ld_stream4(const void* p) {
+    uint4 r;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(p));
+    return r;
+}
+
+__device__ __forceinline__ uint2 ld_stream2(const void* p) {
+    uint2 r;
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
+    return r;
+}
+
 // a 16-weight piece of each row: decoded to fp32 (FP8 times its power-of-two scale, or int8 times its fp32 scale)
 __device__ __forceinline__ void fp8_piece(const uint8_t* __restrict__ W, const int8_t* __restrict__ S, int cols,
                                           int row, int i, float (&f)[16]) {
-    uint4 q = __ldg(reinterpret_cast<const uint4*>(W + size_t(row) * cols) + i);
+    uint4 q = ld_stream4(reinterpret_cast<const uint4*>(W + size_t(row) * cols) + i);
     float sc = pow2(S[size_t(row) * (cols / 32) + (i >> 1)]);
     const uint32_t u[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
@@ -90,9 +106,11 @@ __device__ __forceinline__ void fp8_piece(const uint8_t* __restrict__ W, const i
     }
 }
 
+template <bool STREAM>
 __device__ __forceinline__ void q8_piece(const int8_t* __restrict__ W, const float* __restrict__ S, int cols, int row,
                                          int i, float (&f)[16]) {
-    uint4 q = __ldg(reinterpret_cast<const uint4*>(W + size_t(row) * cols) + i);
+    const uint4* p = reinterpret_cast<const uint4*>(W + size_t(row) * cols) + i;
+    uint4 q = STREAM ? ld_stream4(p) : __ldg(p);
     float sc = __ldg(S + size_t(row) * (cols / 32) + (i >> 1));
     const uint32_t u[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
@@ -144,7 +162,7 @@ __global__ void mv_fp8(const uint8_t* __restrict__ W, const int8_t* __restrict__
 
 __device__ __forceinline__ void q4_piece(const uint8_t* __restrict__ W, const float* __restrict__ S, int cols, int row,
                                          int i, float (&f)[16]) {
-    uint2 q = __ldg(reinterpret_cast<const uint2*>(W + size_t(row) * (cols / 2)) + i);
+    uint2 q = ld_stream2(reinterpret_cast<const uint2*>(W + size_t(row) * (cols / 2)) + i);
     float sc = __ldg(S + size_t(row) * (cols / 32) + (i >> 1));
     const uint32_t u[2] = {q.x, q.y};
 #pragma unroll
@@ -162,7 +180,8 @@ __global__ void mv_q4(const uint8_t* __restrict__ W, const float* __restrict__ S
 template <int T, int RW>
 __global__ void mv_q8(const int8_t* __restrict__ W, const float* __restrict__ S, int rows, int cols,
                       const float* __restrict__ x, int xs, float* __restrict__ y, int ys) {
-    mv16<T, RW>([&](int row, int i, float (&f)[16]) { q8_piece(W, S, cols, row, i, f); }, rows, cols, x, xs, y, ys);
+    mv16<T, RW>([&](int row, int i, float (&f)[16]) { q8_piece<(T > 2)>(W, S, cols, row, i, f); }, rows, cols, x, xs, y,
+                ys);
 }
 
 // int8 codes with a scale per 32: the scale among (1 - k / 100) max / 127, k 0..Q8_STEPS (the largest clipped below
