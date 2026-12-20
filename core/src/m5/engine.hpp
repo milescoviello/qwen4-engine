@@ -198,8 +198,6 @@ private:
     void attn_layer(const AttnW& a, const AttnCache& c, int pos, int T, bool attend);
     void moe(const Block& b, int T);
     void route_early(const Block& b, int T);
-    // card-only drafting: the MTP layer's VRAM slots by expert (refreshed each round), and each draft's routes copied
-    // out without waiting, counted as hits at the next round
     const uint8_t** card_table_d_ = nullptr;
     const uint8_t** card_table_h_ = nullptr;
     int* card_ids_h_ = nullptr;
@@ -292,9 +290,9 @@ private:
         std::unique_ptr<Vmem> m;
         uint64_t per, floor;  // bytes a row; bytes it keeps mapped at least
     };
-    std::vector<SpanWs> span_mem_;   // the workspaces a prompt span's rows fill (mapped for the rows in use)
-    int span_rows_ = 0;              // rows they map now
-    bool span_hold_ = false;         // hold_span
+    std::vector<SpanWs> span_mem_;  // the workspaces a prompt span's rows fill (mapped for the rows in use)
+    int span_rows_ = 0;             // rows they map now
+    bool span_hold_ = false;
     int span_res_ = -1;              // resident slots before a span took room from the pool (-1: none taken)
     int kv_cap_ = 0, pool_res_ = 0;  // positions the caches hold; resident slots the pool was made with
     std::map<int, int> res_at_;      // resident slots the pool had at each cache size it grew from
@@ -350,13 +348,13 @@ private:
     const uint8_t** table_d_ = nullptr;
     const uint8_t** table_h_ = nullptr;
     int nkeys_ = 0;
-    unsigned *bell_h_ = nullptr, *done_h_ = nullptr;  // per MoE block
-    unsigned *seq_h_ = nullptr, *seq_d_ = nullptr;    // the step's number, copied in by the graph
+    unsigned *bell_h_ = nullptr, *done_h_ = nullptr;
+    unsigned *seq_h_ = nullptr, *seq_d_ = nullptr;  // the step's number, copied in by the graph
     unsigned seq_ = 0;
-    int* nmiss_d_ = nullptr;                  // the CPU's pairs of the MoE block in flight
-    int* rids_h_ = nullptr;                   // each MoE block's routes [moe][VMAX * K]
+    int* nmiss_d_ = nullptr;  // the CPU's pairs of the MoE block in flight
+    int* rids_h_ = nullptr;
     unsigned long long* waited_h_ = nullptr;  // ns the GPU waited for the host
-    std::vector<int> promote_;                // the step's CPU experts, promoted after it
+    std::vector<int> promote_;
     void round_graph();
     void decode_round(const int32_t* toks, int T);
     void answer(int i);

@@ -49,7 +49,7 @@ void Engine::mtp_draft(const uint16_t* emb, const float* h, int pos, float* h_ou
     rms(mtp_u_, E, m.sc_norm, rx_, E, E, 1, 1, EPS, st_);
     proj(m.rx, rx_, E, rl_, RX, 1);
     route(rl_, RX, m.bias, ids_, wts_, 1, st_);
-    if (o_.draft_card) {  // the experts the card holds only: no wait for the host, the CPU or a read
+    if (o_.draft_card) {
         card_pairs(ids_, card_table_d_, slots_d_, cpu_d_, wts_, K, st_);
         ck(cudaMemcpyAsync(card_ids_h_ + card_pending_ * K, ids_, K * 4, cudaMemcpyDeviceToHost, st_), "ids");
         ++card_pending_;

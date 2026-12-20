@@ -46,8 +46,8 @@ struct q4_engine {
     float draft_p = 0.5f;  // M5_DRAFT_P: the drafter's probability a draft needs to be verified
     std::vector<float> vlog;
     uint64_t drafted_tokens = 0, kept_tokens = 0;
-    uint64_t made_at[m5::Engine::VMAX] = {}, kept_at[m5::Engine::VMAX] = {};  // drafts by position in the round
-    double draft_s = 0, verify_s = 0;  // time in draft steps and in verification passes (M5_PROFILE)
+    uint64_t made_at[m5::Engine::VMAX] = {}, kept_at[m5::Engine::VMAX] = {};
+    double draft_s = 0, verify_s = 0;
     // decoding since the last report (M5_PROFILE): tokens, time, and the counters at its start
     int dec_n = 0;
     double dec_s = 0;
@@ -168,11 +168,8 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         // (1.15)
         if (const char* h = std::getenv("M5_HEAT_HALF")) mo.heat_half_life = std::max(1, std::atoi(h));
         if (const char* g = std::getenv("M5_HEAT_MARGIN")) mo.heat_margin = std::atof(g);
-        // M5_MTP_FILE: the tuned MTP block's tensors (train/m5mtp.py) in place of the checkpoint's
         if (const char* g = std::getenv("M5_MTP_FILE")) mo.mtp_file = g;
-        // M5_DRAFT_CARD=1: drafts use only the MTP experts the card holds (no host round trip mid-draft)
         if (const char* g = std::getenv("M5_DRAFT_CARD")) mo.draft_card = std::atoi(g) != 0;
-        // M5_ONE_GRAPH=1: a decoding step in one graph, the host answering each MoE block through pinned memory
         if (const char* g = std::getenv("M5_ONE_GRAPH")) mo.one_graph = std::atoi(g) != 0;
         // M5_RAM_COPIES=1: RAM copies of experts in VRAM kept (by default they give way first when RAM needs a slot)
         if (const char* g = std::getenv("M5_RAM_COPIES")) mo.ram_copies = std::atoi(g) != 0;
