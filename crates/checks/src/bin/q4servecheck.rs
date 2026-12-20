@@ -774,6 +774,10 @@ fn main() {
     ];
     let mut srv = Server::start(&binary, &fixed);
     run(&srv);
+    srv.stop();
+    // the takeover case starts from four empty sessions: a session the earlier cases left waiting for its client's
+    // next tool turn is held from new conversations, which then share three sessions
+    let mut srv = Server::start(&binary, &fixed);
     run_takeover(&srv);
     run_interrupt(&srv);
     srv.stop();
