@@ -267,15 +267,34 @@ int Store::copy_victim() {
     return -1;
 }
 
-int Store::alloc_ram(int key) {
+int Store::cold_victim() {
+    while (!cold_order_.empty()) {
+        const auto [s, gen] = cold_order_.front();
+        if (cold_[s] && cold_gen_[s] == gen) break;
+        cold_order_.pop_front();
+    }
+    for (auto it = cold_order_.begin(); it != cold_order_.end(); ++it) {
+        const auto [s, gen] = *it;
+        if (!cold_[s] || cold_gen_[s] != gen || rbusy_[s] != 0 || rlru_.stamp[s] == step_) continue;
+        cold_order_.erase(it);
+        return s;
+    }
+    return -1;
+}
+
+int Store::alloc_ram(int key, bool cold) {
     int r;
     {
         std::lock_guard<std::mutex> g(mu_);
+        if (cold_.size() < rlru_.owner.size()) cold_.resize(rlru_.owner.size(), 0), cold_gen_.resize(cold_.size(), 0);
         r = copy_victim();
+        if (r < 0 && cold && cold_cap_ > 0 && ncold_ >= cold_cap_) r = cold_victim();
         if (r < 0) r = rlru_.pick(step_, rbusy_, [&](int k) { return vram_of_[k] >= 0 ? -1.0 : heat_[k]; });
         if (r >= 0) rlru_.touch(r);
         if (r < 0) throw std::runtime_error("expert store: every RAM slot is in use");
         rbusy_[r] = 1;
+        if (cold_[r]) cold_[r] = 0, --ncold_;
+        if (cold) cold_[r] = 1, ++ncold_, cold_order_.push_back({r, ++cold_gen_[r]});
     }
     if (rlru_.owner[r] >= 0) ram_of_[rlru_.owner[r]] = -1;
     ck(cudaEventSynchronize(rev_[r]), "RAM slot");
@@ -290,13 +309,15 @@ int Store::alloc_ram(int key) {
 // cold: a prompt's one pass over the expert, which goes to the cold end of the RAM order (a prompt's scan over every
 // expert would otherwise push out the ones decoding keeps coming back to)
 int Store::ram_slot(int key, bool cold) {
+    cold = cold || prompt_;
     int r = ram_of_[key];
     if (r >= 0) {
         rlru_.stamp[r] = step_;
         if (!cold) rlru_.touch(r);
+        if (!cold && r < int(cold_.size()) && cold_[r]) cold_[r] = 0, --ncold_;
         return r;
     }
-    r = alloc_ram(key);
+    r = alloc_ram(key, cold);
     if (cold) rlru_.order.splice(rlru_.order.begin(), rlru_.order, rlru_.pos[r]);
     ++stats_.disk_reads;
     if (was_ram_[key]) ++stats_.disk_rereads;
@@ -438,7 +459,7 @@ const uint8_t* Store::bank(int key) {
 void Store::demote(int key, int s) {
     vram_of_[key] = -1;
     if (ram_of_[key] >= 0) return;
-    int r = alloc_ram(key);
+    int r = alloc_ram(key, false);
     copying_[r] = 1;
     ++stats_.demotions;
     ck(cudaMemcpyAsync(ram_ptr(r), res_ptr(s), slot_, cudaMemcpyDeviceToHost, copy_), "demote");
@@ -495,6 +516,7 @@ bool Store::drop_chunk(int c) {
         for (int r = r0; r < r1; ++r) {
             if (rlru_.owner[r] >= 0) ram_of_[rlru_.owner[r]] = -1;
             rlru_.owner[r] = -1;
+            if (r < int(cold_.size()) && cold_[r]) cold_[r] = 0, --ncold_;
             rlru_.order.splice(rlru_.order.end(), rlru_.order, rlru_.pos[r]);  // out of the way of the picks
         }
     }

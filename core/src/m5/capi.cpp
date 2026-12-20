@@ -191,6 +191,7 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         if (const char* g = std::getenv("M5_ONE_GRAPH")) mo.one_graph = std::atoi(g) != 0;
         if (const char* g = std::getenv("M5_GPU_RAM")) mo.gpu_ram = std::atoi(g);
         if (const char* g = std::getenv("M5_SMALL_PROMPT")) mo.small_prompt = std::atoi(g);
+        if (const char* g = std::getenv("M5_PROMPT_RAM")) mo.prompt_ram = std::max(0, std::atoi(g));
         // M5_RAM_COPIES=1: RAM copies of experts in VRAM kept (by default they give way first when RAM needs a slot)
         if (const char* g = std::getenv("M5_RAM_COPIES")) mo.ram_copies = std::atoi(g) != 0;
         // M5_ACT8=1: a prompt's matmuls take each activation's BF16 rounding alone (8 bits), not the exact split

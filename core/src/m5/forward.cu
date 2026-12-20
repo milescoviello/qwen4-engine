@@ -799,6 +799,7 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
         if (!verifying_) live_gen_ += n, live_since_ += n;  // a verification's tokens count once accepted
     } else if (n <= o_.small_prompt) {
         live_since_ = 0;
+        const PromptReads reading(*store_);
         for (int i = 0; i < n; i += o_.chunk) {
             const int T = n - i < o_.chunk ? n - i : o_.chunk;
             live_left_ = n - i;
@@ -808,6 +809,7 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
         live_read_ += n;
     } else {
         live_since_ = 0;
+        const PromptReads reading(*store_);
         if (n > o_.chunk && store_->lent()) {  // a span streams experts through the bank: its slots come back
             store_->wait(st_);
             ck_cuda(cudaStreamSynchronize(st_), "bank");

@@ -545,6 +545,7 @@ void Engine::alloc_state() {
                                      LOAD_THREADS, uses_.data());
     store_->set_heat(o_.heat_half_life, o_.heat_margin);
     store_->set_keep_copies(o_.ram_copies);
+    store_->set_cold_cap(o_.prompt_ram);
     if (o_.one_graph) {
         nkeys_ = int(uses_.size());
         const int nmoe = int(moe_.size());

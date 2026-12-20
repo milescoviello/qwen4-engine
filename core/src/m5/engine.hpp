@@ -56,6 +56,7 @@ struct Options {
     float jitter = 0;        // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
     bool bf16_all = false;   // keep the projections that ship FP8 scales in BF16 too
     bool graphs = true;      // single-token steps in captured CUDA graphs
+    int prompt_ram = 0;      // the RAM slots a prompt's reads may hold at a time (Store::set_cold_cap), 0 for no limit
     int small_prompt = 0;    // a prompt of up to this many tokens is read in decode-sized steps (the bank stays lent)
     bool one_graph = false;  // a decoding step in one graph: the host answers each MoE block through pinned memory
     // one graph: the GPU takes a block's single-token misses held in RAM, read in place over the bus, while their

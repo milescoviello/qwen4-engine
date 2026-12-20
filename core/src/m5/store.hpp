@@ -114,6 +114,10 @@ public:
     /// false: a RAM copy of any expert in VRAM goes first when a RAM slot is needed (true: only a stable resident
     /// expert's; the top slots a long prompt's workspaces borrow and the lent bank keep theirs)
     void set_keep_copies(bool keep) { keep_copies_ = keep; }
+    /// while a prompt reads, the RAM slots its reads take are cold; at most cap of them at a time (0: no limit), past
+    /// that a read takes the oldest cold slot, so a prompt cannot push out what decoding keeps in RAM
+    void set_prompt(bool on) { prompt_ = on; }
+    void set_cold_cap(int cap) { cold_cap_ = cap; }
     /// resident VRAM slots in use, the lent bank's included
     int vram_slots() const { return live_res_ + (lent_ ? nbank_ : 0); }
     int ram_slots() const { return live_.load(std::memory_order_relaxed); }
@@ -150,7 +154,8 @@ private:
     uint8_t* ram_base(int r) const { return chunks_[r / per_chunk_] + uint64_t(r % per_chunk_) * rstride_; }
     uint8_t* ram_ptr(int r) const { return ram_base(r) + src_[rlru_.owner[r]][0].off % kPage; }
     static constexpr uint64_t kPage = 4096;
-    int alloc_ram(int key);
+    int alloc_ram(int key, bool cold);
+    int cold_victim();       // the oldest cold RAM slot nothing in flight or in this step uses, else -1 (under mu_)
     int copy_victim();       // a RAM slot holding a copy of an expert in a stable resident slot, else -1 (under mu_)
     bool add_chunk(int c);   // pins RAM chunk c and frees its slots; false when it cannot be pinned
     bool drop_chunk(int c);  // gives chunk c back; false when a read or upload still uses it
@@ -205,6 +210,11 @@ private:
     std::vector<uint8_t*> stages_free_;
     std::vector<cudaEvent_t> rev_;  // a RAM slot's last upload
     uint64_t step_ = 1;
+    bool prompt_ = false;
+    int cold_cap_ = 0, ncold_ = 0;
+    std::vector<uint8_t> cold_;       // by RAM slot: a prompt's read took it and decoding has not used it since
+    std::vector<uint32_t> cold_gen_;  // by RAM slot: which of cold_order_'s entries for it is current
+    std::deque<std::pair<int, uint32_t>> cold_order_;  // cold slots, oldest first
     std::vector<double> heat_;  // in units of gain_ (a hit now adds gain_, which doubles every half_life tokens)
     double gain_ = 1;
     int half_life_ = 1024;
@@ -218,6 +228,15 @@ private:
     bool stop_ = false;
     std::string error_;
     StoreStats stats_;
+};
+
+/// a prompt's reads for as long as it lives (Store::set_prompt)
+struct PromptReads {
+    explicit PromptReads(Store& s) : store(s) { store.set_prompt(true); }
+    ~PromptReads() { store.set_prompt(false); }
+    PromptReads(const PromptReads&) = delete;
+    PromptReads& operator=(const PromptReads&) = delete;
+    Store& store;
 };
 
 }  // namespace m5
