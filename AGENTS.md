@@ -87,8 +87,9 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   whole window (`vmem.hpp`), the VRAM taken from the resident experts and given back after five idle minutes (`m5kv`); a prompt span's workspaces (`M5_SPAN` tokens, 8192) are mapped the same way only while a prompt reads. `M5_SMALL_PROMPT=N` reads a prompt of up to N tokens in decode-sized steps instead (its experts taken as decoding takes them: the resident set and the lent bank stay as they are). A prompt's reads take cold RAM slots; `M5_PROMPT_RAM=N` lets at most N be cold at a time (a further read takes the oldest cold slot), so prompts do not push out the experts decoding keeps in RAM.
   Its routed experts live in three tiers (`store.hpp`; each holds an expert's down projection by 32-column groups, so
   the kernels and the CPU read only the hidden columns its squared ReLU left nonzero): VRAM, pinned RAM (as much as leaves `M5_RAM_KEEP_MIB`
-  available, 4096 by default: given back within a second when the system needs it, taken back while idle; copies of experts in VRAM give way
-  first, `M5_RAM_COPIES=1` keeps them) and the
+  available, 4096 by default, never under 3 x 512 slots: given back within a second when available RAM falls under it or
+  the system stalls on memory (`/proc/pressure/memory` some avg10 at 10% or more), grown back a GiB every 10 s while
+  neither holds; copies of experts in VRAM give way first, `M5_RAM_COPIES=1` keeps them) and the
   checkpoint (16 reader threads; a decoding step's reads in eight parallel pieces); a decoding step's experts that are not in VRAM run on the CPU
   (`cpuexp.hpp`, AVX-VNNI with int8 latents, an expert's tokens of a step together, `M5_CPU_THREADS` threads, 12 by default); `M5_EXPERTS` names the expert file `m5repack` writes (every expert's blob aligned, its down projection grouped:
   reads take it as it is) to read them from instead of the checkpoint; `M5_HITS` names the file of hit counts that places them at
