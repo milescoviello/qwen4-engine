@@ -97,6 +97,10 @@ void route(const float* logits, int ls, const float* bias, int* ids, float* wts,
 void expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h, int P, cudaStream_t st);
 /// y[p] = W2 of slot[p] . h[p], W2 by 32-column groups (geo::GROUPB), only h's nonzero columns read
 void expert_down(const uint8_t* const* slots, const float* h, float* y, int P, cudaStream_t st);
+/// the pairs whose slots (in pinned host memory) the host filled, read from RAM over the bus: y[p] the expert's output,
+/// cpu[p] = -1; nothing when the step has no misses (*nmiss == 0)
+void experts_ram(const uint8_t* const* slots, const int* nmiss, const float* lat, int ls, float* h, float* y, int* cpu,
+                 int P, cudaStream_t st);
 /// acc[t] = sum_k wts[t][k] y[t * 10 + k], a pair p the CPU computed (cpu[p] >= 0, cpu may be null) from ycpu[cpu[p]]
 void moe_sum(const float* y, const int* cpu, const float* ycpu, const float* wts, float* acc, int T, cudaStream_t st);
 /// pairs routed to experts the card holds only: slot = table[id] (null: the pair is dropped, its weight 0), none on the

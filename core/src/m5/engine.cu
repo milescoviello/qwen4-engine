@@ -260,8 +260,9 @@ Engine::~Engine() {
     if (routed_) cudaEventDestroy(routed_);
     for (void* p : {(void*)emb_h_, (void*)ids_h_, (void*)slots_h_, (void*)tok_h_, (void*)pair_h_, (void*)tiles_h_})
         if (p) cudaFreeHost(p);
-    for (void* p : {(void*)card_table_h_, (void*)card_ids_h_, (void*)table_h_, (void*)bell_h_, (void*)done_h_,
-                    (void*)rids_h_, (void*)seq_h_, (void*)waited_h_, (void*)drafted_h_})
+    for (void* p :
+         {(void*)card_table_h_, (void*)card_ids_h_, (void*)table_h_, (void*)bell_h_, (void*)done_h_, (void*)rids_h_,
+          (void*)seq_h_, (void*)waited_h_, (void*)drafted_h_, (void*)rslots_h_, (void*)rbell_h_})
         if (p) cudaFreeHost(p);
     for (void* p : allocs_) cudaFree(p);
     if (fork_) cudaEventDestroy(fork_);
@@ -549,11 +550,20 @@ void Engine::alloc_state() {
         ck_cuda(cudaMallocHost(&rids_h_, uint64_t(nmoe + 1) * VMAX * K * 4), "pinned");
         ck_cuda(cudaMallocHost(&drafted_h_, 8), "pinned");
         ck_cuda(cudaMallocHost(&seq_h_, 4), "pinned");
-        ck_cuda(cudaMallocHost(&waited_h_, 8), "pinned");
+        ck_cuda(cudaMallocHost(&waited_h_, 16), "pinned");
         std::memset(bell_h_, 0, uint64_t(nmoe + 1) * 4);
         std::memset(done_h_, 0, uint64_t(nmoe + 1) * 4);
         *seq_h_ = 0;
-        *waited_h_ = 0;
+        waited_h_[0] = waited_h_[1] = 0;
+        if (o_.gpu_ram > 0) {
+            int direct = 0;
+            ck_cuda(cudaDeviceGetAttribute(&direct, cudaDevAttrCanUseHostPointerForRegisteredMem, 0), "device");
+            if (!direct) throw std::runtime_error("M5_GPU_RAM: this device cannot read pinned RAM by its address");
+            ck_cuda(cudaMallocHost(&rslots_h_, uint64_t(nmoe) * VMAX * K * sizeof(void*)), "pinned");
+            ck_cuda(cudaMallocHost(&rbell_h_, uint64_t(nmoe) * 4), "pinned");
+            std::memset(rslots_h_, 0, uint64_t(nmoe) * VMAX * K * sizeof(void*));
+            std::memset(rbell_h_, 0, uint64_t(nmoe) * 4);
+        }
         seq_d_ = static_cast<unsigned*>(dalloc(4));
         nmiss_d_ = static_cast<int*>(dalloc(4));
     }

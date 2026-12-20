@@ -3,6 +3,7 @@
 // them).
 #include <sys/mman.h>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -67,7 +68,8 @@ static double nonzero(const float* h, int n) {
 
 // routed experts for a step of T tokens (T * 10 pairs) whose tokens share `shared` of their 10 experts, slots from a
 // pool too big for L2 (host: pinned RAM the kernels read over the bus), the slot tables uploaded beforehand: kernel
-// time, and GB/s of the distinct experts' bytes read (up whole, down only the nonzero hidden columns)
+// time, and GB/s of the distinct experts' bytes read (up whole, down only the nonzero hidden columns); in pinned RAM
+// also one token's first 1-6 pairs alone, as a decoding step's few misses would be
 static void bench_experts(bool host) {
     const int slots = 256, TABLES = 64, MAXT = 4;
     const uint8_t** dp;
@@ -77,8 +79,11 @@ static void bench_experts(bool host) {
     cudaMalloc(&h, MAXT * K * FE * 4);
     cudaMalloc(&yy, MAXT * K * LAT * 4);
     uint8_t* pool = expert_pool(slots, lat, MAXT * K * RX, host);
-    for (auto [t_, sh_] : {std::pair{1, 0}, {2, 0}, {2, 3}, {2, 5}, {2, 10}, {4, 5}}) {
-        const int T = t_, shared = sh_;
+    std::vector<std::array<int, 3>> runs = {{1, 0, 10}, {2, 0, 20}, {2, 3, 20}, {2, 5, 20}, {2, 10, 20}, {4, 5, 40}};
+    if (host)
+        for (int n : {1, 2, 3, 4, 6}) runs.push_back({1, 0, n});
+    for (const auto& run : runs) {
+        const int T = run[0], shared = run[1], pairs = run[2];
         std::vector<const uint8_t*> tab(size_t(TABLES) * MAXT * K);
         int next = 0, distinct = 0;
         for (int i = 0; i < TABLES; ++i) {
@@ -86,7 +91,8 @@ static void bench_experts(bool host) {
             for (int k = 0; k < K; ++k) row[k] = pool + size_t(next++ % slots) * SLOT;
             for (int t = 1; t < T; ++t)
                 for (int k = 0; k < K; ++k) row[t * K + k] = k < shared ? row[k] : pool + size_t(next++ % slots) * SLOT;
-            if (i == 0) distinct = K + (T - 1) * (K - shared);
+            for (int p = pairs; p < T * K; ++p) row[p] = nullptr;
+            if (i == 0) distinct = std::min(pairs, K + (T - 1) * (K - shared));
         }
         cudaMemcpy(dp, tab.data(), tab.size() * sizeof(void*), cudaMemcpyHostToDevice);
         int it = 0;
@@ -97,11 +103,27 @@ static void bench_experts(bool host) {
                 expert_down(d, h, yy, T * K, nullptr);
             },
             200);
-        const double nz = nonzero(h, T * K * FE), bytes = distinct * (double(DOWN) + nz * double(DOWNB));
+        const double nz = nonzero(h, pairs * FE), bytes = distinct * (double(DOWN) + nz * double(DOWNB));
+        if (host && pairs < K) {
+            int* flags = nullptr;  // the step's miss count, then the pairs' CPU rows
+            const int one = 1;
+            cudaMalloc(&flags, (1 + MAXT * K) * sizeof(int));
+            cudaMemcpy(flags, &one, sizeof(int), cudaMemcpyHostToDevice);
+            int i2 = 0;
+            const double ram = timed(
+                [&] {
+                    experts_ram(dp + size_t(i2++ % TABLES) * MAXT * K, flags, lat + NE, RX, h, yy, flags + 1, T * K,
+                                nullptr);
+                },
+                200);
+            cudaFree(flags);
+            std::printf("routed experts in pinned RAM, %d pairs, the down pass split: %7.1f us  %6.1f GB/s\n", pairs,
+                        ram * 1e6, bytes / ram / 1e9);
+        }
         std::printf(
-            "routed experts%s, T=%d sharing %2d of 10: %7.1f us  %6.1f GB/s  %5.1f%% of 862 (%d distinct, %.0f%% "
-            "of hidden values nonzero)\n",
-            host ? " in pinned RAM" : "", T, shared, sec * 1e6, bytes / sec / 1e9, 100 * bytes / sec / 1e9 / 862,
+            "routed experts%s, T=%d sharing %2d of 10, %2d pairs: %7.1f us  %6.1f GB/s  %5.1f%% of 862 (%d distinct, "
+            "%.0f%% of hidden values nonzero)\n",
+            host ? " in pinned RAM" : "", T, shared, pairs, sec * 1e6, bytes / sec / 1e9, 100 * bytes / sec / 1e9 / 862,
             distinct, 100 * nz);
     }
     if (host)

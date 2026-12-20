@@ -68,6 +68,8 @@ int main(int argc, char** argv) {
             o.graphs = false;
         else if (a == "--one-graph")
             o.one_graph = true;
+        else if (a == "--gpu-ram")
+            o.gpu_ram = std::atoi(next().c_str());
         else if (a == "--profile")
             o.profile = true;
         else if (a == "--q8")
@@ -103,10 +105,11 @@ int main(int argc, char** argv) {
         else if (a == "--mix")
             o.mix = std::atoi(next().c_str());
         else {
-            std::fprintf(stderr,
-                         "usage: m5run --model DIR (--ids 1,2,3 | --ids-file F) [-n N] [--ctx N] [--chunk N] "
-                         "[--keep-mib N] [--logits OUT.f32] [--force IDS] [--bf16] [--q8 MASK] [--no-c12] [--stepwise] "
-                         "[--mv-max N] [--mix N] [--no-graphs | --one-graph] [--hits-db F] [--experts FILE]\n");
+            std::fprintf(
+                stderr,
+                "usage: m5run --model DIR (--ids 1,2,3 | --ids-file F) [-n N] [--ctx N] [--chunk N] "
+                "[--keep-mib N] [--logits OUT.f32] [--force IDS] [--bf16] [--q8 MASK] [--no-c12] [--stepwise] "
+                "[--mv-max N] [--mix N] [--no-graphs | --one-graph [--gpu-ram PCT]] [--hits-db F] [--experts FILE]\n");
             return 2;
         }
     }

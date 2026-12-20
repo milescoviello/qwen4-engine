@@ -647,6 +647,54 @@ static void test_batches() {
     report_exact("grouped matmul batches within PMAX pairs", bad);
 }
 
+// the pairs a decoding step gives the GPU from RAM: the expert in pinned host memory, pairs 1, 4 and 7 the GPU's (their
+// outputs, and their CPU rows marked -1), the others' rows and CPU rows as they were; a step with no misses writes
+// nothing
+static void test_expert_ram(const std::vector<uint8_t>& grouped, const float* dx, const std::vector<double>& href,
+                            const std::vector<double>& yref, const std::string& pre) {
+    uint8_t* hs;
+    const uint8_t** slots;
+    cudaMallocHost(&hs, grouped.size());
+    cudaMallocHost(&slots, K * sizeof(void*));
+    std::memcpy(hs, grouped.data(), grouped.size());
+    for (int p = 0; p < K; ++p) slots[p] = p % 3 == 1 ? hs : nullptr;
+    const float mark = 7.f;
+    std::vector<float> y0(size_t(K) * LAT, mark), y(size_t(K) * LAT), h(size_t(K) * FE);
+    std::vector<int> cpu0(K, 5), cpu(K);
+    float *dh, *dy = dev(y0);
+    int* dc = dev(cpu0);
+    cudaMalloc(&dh, size_t(K) * FE * 4);
+    for (int misses : {0, 1}) {
+        int* dn = dev(std::vector<int>{misses});
+        experts_ram(slots, dn, dx, LAT, dh, dy, dc, K, nullptr);
+        cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(cpu.data(), dc, K * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h.data(), dh, h.size() * 4, cudaMemcpyDeviceToHost);
+        cudaFree(dn);
+        std::vector<double> hg, yg;
+        std::vector<float> hs_, ys_;
+        int wrong = 0;
+        for (int p = 0; p < K; ++p) {
+            const bool gpu = misses && p % 3 == 1;
+            wrong += cpu[p] != (gpu ? -1 : 5);
+            for (int r = 0; r < LAT; ++r)
+                if (gpu)
+                    yg.push_back(yref[size_t(p) * LAT + r]), ys_.push_back(y[size_t(p) * LAT + r]);
+                else
+                    wrong += y[size_t(p) * LAT + r] != mark;
+            for (int r = 0; gpu && r < FE; ++r)
+                hg.push_back(href[size_t(p) * FE + r]), hs_.push_back(h[size_t(p) * FE + r]);
+        }
+        const std::string what = "expert " + pre + (misses ? " from RAM" : " from RAM, no misses");
+        report((what + ": rows and CPU marks not its own (count)").c_str(), wrong, 0);
+        if (misses) {
+            report((what + " up").c_str(), rel(hg, hs_), 1e-5);
+            report((what + " down").c_str(), rel(yg, ys_), 1e-5);
+        }
+    }
+    cudaFreeHost(hs), cudaFreeHost(slots), cudaFree(dh), cudaFree(dy), cudaFree(dc);
+}
+
 static void test_expert(const Checkpoint& c, int layer, int e) {
     static const float lut[16] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6};
     std::string pre = "layers." + std::to_string(layer) + ".experts." + std::to_string(e);
@@ -700,6 +748,7 @@ static void test_expert(const Checkpoint& c, int layer, int e) {
     cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
     report(("expert " + pre + " up").c_str(), rel(href, h), 1e-5);
     report(("expert " + pre + " down").c_str(), rel(yref, y), 1e-5);
+    test_expert_ram(grouped, dx, href, yref, pre);
     uint64_t zeros = 0;
     for (double v : href) zeros += v == 0;
     std::printf("expert %s: %.1f%% of the hidden values are zero\n", pre.c_str(), 100.0 * zeros / href.size());

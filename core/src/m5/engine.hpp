@@ -53,7 +53,10 @@ struct Options {
     bool graphs = true;      // single-token steps in captured CUDA graphs
     int small_prompt = 0;    // a prompt of up to this many tokens is read in decode-sized steps (the bank stays lent)
     bool one_graph = false;  // a decoding step in one graph: the host answers each MoE block through pinned memory
-    bool profile = false;    // diagnostic: time each kind of block (the stream synchronized around each)
+    // one graph: the GPU takes a block's single-token misses held in RAM, read in place over the bus, while their
+    // estimated time (an expert at gpu_ram percent of a CPU job's) stays under the CPU's for the rest; 0 for none
+    int gpu_ram = 0;
+    bool profile = false;  // diagnostic: time each kind of block (the stream synchronized around each)
     // BF16 projections as int8 with a scale per 32 (the scale with the least squared error), bits: 1 GDP q k v gate,
     // 2 GDP out, 4 the output head, 8 / 16 / 32 / 64 the GDP q / k / v / gate alone
     int q8 = 0;
@@ -62,7 +65,7 @@ struct Options {
 };
 
 struct Stats {
-    uint64_t expert_uses = 0, cpu_experts = 0;
+    uint64_t expert_uses = 0, cpu_experts = 0, gpu_ram_experts = 0;  // the misses: all, those the GPU read in RAM
     uint64_t cpu_cols = 0, cpu_cols_read = 0;  // the CPU experts' hidden columns, and those nonzero (read in down)
     double t_route = 0, t_ram = 0, t_cpu = 0;  // decode steps: waiting for routing, for RAM reads, CPU experts (s)
     double t_bank = 0;                         // prompt spans: waiting for the experts a layer streams (s)
@@ -143,7 +146,7 @@ public:
     /// experts resident in VRAM (fewer while the attention caches hold more positions)
     int resident_experts() const { return store_->resident_slots(); }
     const Stats& stats() {
-        if (waited_h_) stats_.g_wait = *waited_h_ * 1e-9;
+        if (waited_h_) stats_.g_wait = waited_h_[0] * 1e-9;
         return stats_;
     }
     /// tokens routed to each expert since load, [moe layer][512]
@@ -365,13 +368,17 @@ private:
     unsigned seq_ = 0;
     int* nmiss_d_ = nullptr;  // the CPU's pairs of the MoE block in flight
     int* rids_h_ = nullptr;
-    unsigned long long* waited_h_ = nullptr;  // ns the GPU waited for the host
+    unsigned long long* waited_h_ = nullptr;  // ns the GPU waited for the host: its CPU experts, the RAM pairs' slots
+    // o_.gpu_ram, per MoE block: the RAM slots of the pairs the GPU computes, the step whose slots they are
+    const uint8_t** rslots_h_ = nullptr;
+    unsigned* rbell_h_ = nullptr;
     std::vector<int> promote_;
     void round_graph();
     void decode_round(const int32_t* toks, int T);
     void answer(int i);
     void wait_bell(int i);
     void cpu_jobs(int layer, const int* ids);
+    void give_gpu(int i);
     // a decoding step's graphs (seg_pre, seg_post) by its token count: 1, or a verification's
     std::vector<cudaGraphExec_t> pre_[VMAX + 1], post_[VMAX + 1];
     int gt_ = 1;  // the token count of the decoding step captured or run
@@ -379,6 +386,7 @@ private:
     float *lat_h_ = nullptr, *ycpu_h_ = nullptr;  // pinned: routed latents, the CPU's expert outputs
     cudaEvent_t routed_ = nullptr;                // a decode-sized step's routing is on the host side
     std::vector<CpuJob> jobs_;                    // the CPU's jobs of the current step whose experts are in RAM
+    std::vector<int> jobs_pair_;                  // each one's first pair
     std::vector<CpuJob> late_;                    // and those whose experts are still being read (late_keys_: which)
     std::vector<int> late_keys_;
     std::vector<int> miss_;  // the routed pairs the CPU computes in the current step

@@ -59,12 +59,15 @@ struct q4_engine {
         const m5::StoreStats& sb = e->store_stats();
         std::fprintf(stderr,
                      "m5: decoded %d tokens in %.2f s (%.1f tok/s): waiting for routing %.2f s, RAM reads %.2f s, CPU "
-                     "experts %.2f s; %llu of %llu experts on the CPU (%.0f%% of their hidden columns read), %llu disk "
+                     "experts %.2f s; %llu of %llu experts missed VRAM (%llu of them read by the GPU from RAM, the "
+                     "rest on the CPU: %.0f%% "
+                     "of their hidden columns read), %llu disk "
                      "reads; GPU busy %.2f s before routing, %.2f s after, idle %.2f s between, waiting for the CPU "
                      "experts %.2f s\n",
                      dec_n, dec_s, dec_n / dec_s, b.t_route - dec_a.t_route, b.t_ram - dec_a.t_ram,
                      b.t_cpu - dec_a.t_cpu, (unsigned long long)(b.cpu_experts - dec_a.cpu_experts),
                      (unsigned long long)(b.expert_uses - dec_a.expert_uses),
+                     (unsigned long long)(b.gpu_ram_experts - dec_a.gpu_ram_experts),
                      b.cpu_cols > dec_a.cpu_cols
                          ? 100.0 * double(b.cpu_cols_read - dec_a.cpu_cols_read) / double(b.cpu_cols - dec_a.cpu_cols)
                          : 0.0,
@@ -176,6 +179,7 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         if (const char* g = std::getenv("M5_MTP_FILE")) mo.mtp_file = g;
         if (const char* g = std::getenv("M5_DRAFT_CARD")) mo.draft_card = std::atoi(g) != 0;
         if (const char* g = std::getenv("M5_ONE_GRAPH")) mo.one_graph = std::atoi(g) != 0;
+        if (const char* g = std::getenv("M5_GPU_RAM")) mo.gpu_ram = std::atoi(g);
         if (const char* g = std::getenv("M5_SMALL_PROMPT")) mo.small_prompt = std::atoi(g);
         // M5_RAM_COPIES=1: RAM copies of experts in VRAM kept (by default they give way first when RAM needs a slot)
         if (const char* g = std::getenv("M5_RAM_COPIES")) mo.ram_copies = std::atoi(g) != 0;

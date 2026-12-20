@@ -102,7 +102,9 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   MTP tensors in place of the checkpoint's (`train/m5mtp.py`). `M5_ONE_GRAPH=1` (`m5run --one-graph`, as served) runs
   a decoding step as one graph: each MoE block's routes and latents reach the host through pinned memory while the GPU
   goes on (its experts in VRAM beside the mixer), the host computes the CPU's pairs and answers the same way, and the
-  step's promotions wait for its end, so a step reads only the expert slots whose uploads are done.
+  step's promotions wait for its end, so a step reads only the expert slots whose uploads are done. `M5_GPU_RAM=PCT`
+  (`m5run --gpu-ram PCT`) splits a one-graph step's misses: the GPU reads a block's single-token misses held in RAM in
+  place over the bus while their estimated time (an expert at PCT percent of a CPU job's) stays under the CPU's.
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
   `core/build/q4rows`); `train/check.py` holds it to the engine's drafter. Its prompts come from `crates/prompts`:
   `q4prompts` (tasks and files), `q4agentprompts` (agent sessions shaped like a captured request) and

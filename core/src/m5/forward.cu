@@ -181,7 +181,7 @@ void Engine::moe_pairs(int layer, int T) {
 // all); the jobs whose experts are still being read go last (late_), so that nothing waits for a read before it must
 void Engine::cpu_jobs(int layer, const int* ids) {
     jobs_.clear();
-    std::vector<int> keys;
+    std::vector<int> keys, first;
     std::vector<char> ready;
     for (size_t j = 0; j < miss_.size(); ++j) {
         const int p = miss_[j], key = layer * NE + ids[p];
@@ -192,6 +192,7 @@ void Engine::cpu_jobs(int layer, const int* ids) {
             const uint8_t* r = store_->ram_at(key, in_ram);
             jobs_.push_back({{r, r + W1B, r + DOWN}, 0, {}, {}});
             keys.push_back(key);
+            first.push_back(p);
             ready.push_back(in_ram);
         }
         CpuJob& job = jobs_[k];
@@ -200,10 +201,11 @@ void Engine::cpu_jobs(int layer, const int* ids) {
     }
     late_.clear();
     late_keys_.clear();
+    jobs_pair_.clear();
     size_t now = 0;
     for (size_t k = 0; k < jobs_.size(); ++k)
         if (ready[k])
-            jobs_[now++] = jobs_[k];
+            jobs_[now++] = jobs_[k], jobs_pair_.push_back(first[k]);
         else
             late_.push_back(jobs_[k]), late_keys_.push_back(keys[k]);
     jobs_.resize(now);
@@ -596,6 +598,11 @@ void Engine::round_graph() {
         ck_cuda(cudaEventRecord(fork_, st_), "fork");
         ck_cuda(cudaStreamWaitEvent(side_, fork_, 0), "fork");
         experts_gpu(gt_, side_);
+        if (o_.gpu_ram > 0) {
+            wait_host(rbell_h_ + b.moe_i, seq_d_, nmiss_d_, waited_h_ + 1, side_);
+            experts_ram(rslots_h_ + uint64_t(b.moe_i) * VMAX * K, nmiss_d_, rl_ + NE, RX, h_, y_, cpu_d_, gt_ * K,
+                        side_);
+        }
         ck_cuda(cudaEventRecord(join_, side_), "join");
         read_rms(R_, w.mix_read, w.mix_norm, xm_, gt_, st_);
         if (b.mixer == Mixer::Gdp)
@@ -651,7 +658,14 @@ void Engine::decode_round(const int32_t* toks, int T) {
     try {
         for (; i < n; ++i) answer(i);
     } catch (...) {
-        for (; i < n; ++i) reinterpret_cast<volatile unsigned*>(done_h_)[i] = seq_;  // the GPU runs on to its end
+        for (; i < n; ++i) {  // the GPU runs on to its end
+            if (rbell_h_) {
+                std::fill(rslots_h_ + uint64_t(i) * VMAX * K, rslots_h_ + uint64_t(i + 1) * VMAX * K, nullptr);
+                std::atomic_thread_fence(std::memory_order_release);
+                reinterpret_cast<volatile unsigned*>(rbell_h_)[i] = seq_;
+            }
+            reinterpret_cast<volatile unsigned*>(done_h_)[i] = seq_;
+        }
         cudaStreamSynchronize(st_);
         throw;
     }
@@ -678,6 +692,7 @@ void Engine::answer(int i) {
         if (!table_h_[i * NE + ids[p]]) miss_.push_back(p);
     if (!miss_.empty()) {
         cpu_jobs(i, ids);
+        if (rbell_h_ && i < int(moe_.size())) give_gpu(i);
         experts_cpu();
         std::atomic_thread_fence(std::memory_order_release);
         reinterpret_cast<volatile unsigned*>(done_h_)[i] = seq_;
@@ -692,6 +707,27 @@ void Engine::answer(int i) {
         else
             promote_.push_back(key);
     }
+}
+
+// MoE block i's single-token jobs in RAM to the GPU while its estimated time stays under the CPU's for the jobs left;
+// published even when it takes none: the GPU waits for them whenever the block has misses
+void Engine::give_gpu(int i) {
+    const uint8_t** row = rslots_h_ + uint64_t(i) * VMAX * K;
+    std::fill(row, row + gt_ * K, nullptr);
+    const int cpu_left = int(jobs_.size() + late_.size());
+    int gpu = 0;
+    size_t keep = 0;
+    for (size_t j = 0; j < jobs_.size(); ++j) {
+        const bool take = jobs_[j].n == 1 && (gpu + 1) * o_.gpu_ram <= (cpu_left - gpu - 1) * 100;
+        if (take)
+            row[jobs_pair_[j]] = jobs_[j].src[0], ++gpu;
+        else
+            jobs_[keep++] = jobs_[j];
+    }
+    jobs_.resize(keep);
+    stats_.gpu_ram_experts += gpu;
+    std::atomic_thread_fence(std::memory_order_release);
+    reinterpret_cast<volatile unsigned*>(rbell_h_)[i] = seq_;
 }
 
 // until the GPU has rung MoE block i's bell for this step (a failed or finished stream that has not is an error)
