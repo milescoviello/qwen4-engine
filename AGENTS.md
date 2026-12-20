@@ -83,7 +83,10 @@ benchmarks. It must pass.
   special-casing one input.
 - clang-format and rustfmt; warnings are errors (`-Werror`, `clippy -D warnings`).
 - Short functions and files. Clear names; standard math names are fine in kernels.
-- Comments only where useful and necessary.
+- Comments only for a why the code cannot show: a hardware quirk, a measured choice, a non-obvious invariant, the
+  issue a workaround is for. Most new code needs none. Not a why: what a field, parameter, return value or file is;
+  a shape or unit (put it in the name or type); usage text or env-var lists (README or `--help`); section banners;
+  closing-brace labels other than clang-format's namespace ones.
 - No dead or commented-out code. No TODOs: open an issue.
 - `unsafe` Rust only in the CUDA bridge, with a one-line reason each.
 - Few dependencies. Third-party code is a submodule built from source, never copied in.
