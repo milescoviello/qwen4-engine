@@ -486,6 +486,67 @@ static double e4m3(uint8_t c) {
 // attention over a cache of E4M3 keys and values with a power-of-two scale per 128-value half (the halves' scales
 // differ), against double-precision softmax attention over the dequantized cache: queries with every key (position
 // 1000) and with TOPK selected keys (3000), decoding-sized calls (keys split) and longer ones (one pass)
+// decoding's key selection: index scores of 1 to 6 queries over every earlier position against double, and the top
+// 2,048 of them exactly the positions with the largest scores
+static void test_select() {
+    const int cap = 6000, pos = 5000;
+    uint32_t seed = 777;
+    auto rnd = [&] { return seed = seed * 1664525u + 1013904223u, seed >> 8; };
+    std::vector<uint8_t> ik(size_t(cap) * ID);
+    for (auto& x : ik) x = uint8_t(rnd() % 127) | uint8_t(rnd() & 0x80);
+    std::vector<float> iks(cap);
+    for (auto& x : iks) x = std::ldexp(1.f, -int(rnd() % 4) - 2);
+    const AttnCache c{nullptr, nullptr, dev(ik), nullptr, nullptr, dev(iks), cap};
+    int* dpos = dev(std::vector<int>{pos});
+    for (int T : {1, 3, 6}) {
+        std::vector<float> qi(size_t(T) * IH * ID), wi(size_t(T) * IH);
+        for (size_t i = 0; i < qi.size(); ++i) qi[i] = float(std::sin(0.71 * i + T));
+        for (size_t i = 0; i < wi.size(); ++i) wi[i] = float(0.5 + 0.25 * std::cos(1.3 * i));
+        std::vector<double> want(size_t(T) * cap, 0.0);
+        std::vector<float> got(size_t(T) * cap, 0.f);
+        for (int t = 0; t < T; ++t)
+            for (int j = 0; j <= pos + t; ++j) {
+                double sc = 0;
+                for (int h = 0; h < IH; ++h) {
+                    double d = 0;
+                    for (int i = 0; i < ID; ++i)
+                        d += double(qi[(size_t(t) * IH + h) * ID + i]) * e4m3(ik[size_t(j) * ID + i]);
+                    sc += wi[t * IH + h] * std::max(d, 0.0);
+                }
+                want[size_t(t) * cap + j] = sc * iks[j];
+            }
+        if (perturb) qi[7] += 1.f;
+        float *dq = dev(qi), *dw = dev(wi), *dsc;
+        int* dsel;
+        cudaMalloc(&dsc, size_t(T) * cap * 4);
+        cudaMemset(dsc, 0, size_t(T) * cap * 4);
+        cudaMalloc(&dsel, size_t(T) * TOPK * 4);
+        index_scores(dq, dw, c, dpos, pos, T, dsc, cap, nullptr);
+        topk(dsc, cap, dpos, T, dsel, nullptr);
+        cudaMemcpy(got.data(), dsc, got.size() * 4, cudaMemcpyDeviceToHost);
+        std::vector<int> sel(size_t(T) * TOPK);
+        cudaMemcpy(sel.data(), dsel, sel.size() * 4, cudaMemcpyDeviceToHost);
+        report(("index scores, " + std::to_string(T) + " queries").c_str(), rel(want, got), 1e-5);
+        int wrong = 0;
+        for (int t = 0; t < T; ++t) {
+            std::vector<int> order(pos + t + 1);
+            for (int j = 0; j <= pos + t; ++j) order[j] = j;
+            const float* g = got.data() + size_t(t) * cap;
+            std::sort(order.begin(), order.end(), [&](int a, int b) { return g[a] > g[b] || (g[a] == g[b] && a < b); });
+            std::vector<int> mine(sel.begin() + size_t(t) * TOPK, sel.begin() + size_t(t + 1) * TOPK);
+            std::sort(mine.begin(), mine.end());
+            std::vector<int> top(order.begin(), order.begin() + TOPK);
+            std::sort(top.begin(), top.end());
+            const float cut = g[order[TOPK - 1]];
+            for (int k = 0; k < TOPK; ++k)
+                if (mine[k] != top[k] && g[mine[k]] != cut) ++wrong;
+        }
+        report_exact(("top 2,048 positions, " + std::to_string(T) + " queries").c_str(), uint64_t(wrong));
+        cudaFree(dq), cudaFree(dw), cudaFree(dsc), cudaFree(dsel);
+    }
+    cudaFree(c.ik), cudaFree(c.iks), cudaFree(dpos);
+}
+
 static void test_attn() {
     const int cap = 4096;
     uint32_t seed = 12345;
@@ -830,6 +891,7 @@ int main(int argc, char** argv) {
         test_mv(c, "layers.5.shared_experts.w2", E, SH, 2);
         test_mv(c, "layers.1.ffn.ffn.w2", E, FD, 1);
         test_attn();
+        test_select();
         for (int T : {1, 2, 7, 40}) test_gdp(T);
         test_vision(c);
         test_drop_rows();

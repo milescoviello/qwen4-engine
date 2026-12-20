@@ -62,30 +62,47 @@ __global__ void k_index_query(float* qi, const float* ax, float* wi) {
     if (lane == 0) wi[t * IH + h] = ax[size_t(t) * AXR + AQ + AKV + ID + h] * s * rsqrtf(float(IH * ID));
 }
 
-__global__ void k_index_scores(const float* qi, const float* wi, AttnCache c, const int* posp, float* scores,
+constexpr int IS_ROWS = 4;  // query rows a block scores, each key read once for them
+
+__global__ void k_index_scores(const float* qi, const float* wi, AttnCache c, const int* posp, int T, float* scores,
                                int sstride) {
-    int t = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x, pos = *posp;
-    if (pos + t + 1 <= TOPK) return;  // a query with no more keys than it keeps reads them all
-    __shared__ float q[IH][ID], wh[IH];
-    for (int i = threadIdx.x; i < IH * ID; i += blockDim.x) q[i / ID][i % ID] = qi[size_t(t) * IH * ID + i];
-    if (threadIdx.x < IH) wh[threadIdx.x] = wi[t * IH + threadIdx.x];
+    const int t0 = blockIdx.y * IS_ROWS, rows = min(IS_ROWS, T - t0), j = blockIdx.x * blockDim.x + threadIdx.x,
+              pos = *posp;
+    if (pos + t0 + rows <= TOPK) return;  // a query with no more keys than it keeps reads them all
+    __shared__ float q[IS_ROWS][IH][ID], wh[IS_ROWS][IH];
+    for (int i = threadIdx.x; i < rows * IH * ID; i += blockDim.x)
+        q[i / (IH * ID)][(i / ID) % IH][i % ID] = qi[size_t(t0) * IH * ID + i];
+    if (threadIdx.x < rows * IH) wh[threadIdx.x / IH][threadIdx.x % IH] = wi[t0 * IH + threadIdx.x];
     __syncthreads();
-    if (j > pos + t) return;
+    if (j > pos + t0 + rows - 1) return;
     const uint4* kp = reinterpret_cast<const uint4*>(c.ik + size_t(j) * ID);
-    float d[IH] = {};
+    float d[IS_ROWS][IH] = {};
     for (int b = 0; b < ID / 16; ++b) {
-        uint4 u = kp[b];
+        const uint4 u = kp[b];
         const uint32_t w4[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
         for (int e = 0; e < 4; ++e) {
-            float2 lo = fp8x2(uint16_t(w4[e] & 0xffff)), hi = fp8x2(uint16_t(w4[e] >> 16));
-            int i = b * 16 + e * 4;
-            for (int h = 0; h < IH; ++h)
-                d[h] += q[h][i] * lo.x + q[h][i + 1] * lo.y + q[h][i + 2] * hi.x + q[h][i + 3] * hi.y;
+            const float2 lo = fp8x2(uint16_t(w4[e] & 0xffff)), hi = fp8x2(uint16_t(w4[e] >> 16));
+            const int i = b * 16 + e * 4;
+#pragma unroll
+            for (int r = 0; r < IS_ROWS; ++r)
+                if (r < rows)
+#pragma unroll
+                    for (int h = 0; h < IH; ++h)
+                        d[r][h] +=
+                            q[r][h][i] * lo.x + q[r][h][i + 1] * lo.y + q[r][h][i + 2] * hi.x + q[r][h][i + 3] * hi.y;
         }
     }
-    float sc = 0.f;
-    for (int h = 0; h < IH; ++h) sc += wh[h] * fmaxf(d[h], 0.f);
-    scores[size_t(t) * sstride + j] = sc * c.iks[j];
+    const float ks = c.iks[j];
+#pragma unroll
+    for (int r = 0; r < IS_ROWS; ++r) {
+        const int t = t0 + r;
+        if (r >= rows || pos + t + 1 <= TOPK || j > pos + t) continue;
+        float sc = 0.f;
+#pragma unroll
+        for (int h = 0; h < IH; ++h) sc += wh[r][h] * fmaxf(d[r][h], 0.f);
+        scores[size_t(t) * sstride + j] = sc * ks;
+    }
 }
 
 __device__ __forceinline__ uint32_t order_key(float f) {
@@ -386,7 +403,8 @@ void index_query(float* qi, const float* ax, float* wi, int T, cudaStream_t st) 
 }
 void index_scores(const float* qi, const float* wi, AttnCache c, const int* posp, int pos_max, int T, float* scores,
                   int sstride, cudaStream_t st) {
-    k_index_scores<<<dim3(blocks(pos_max + T, 256), T), 256, 0, st>>>(qi, wi, c, posp, scores, sstride);
+    k_index_scores<<<dim3(blocks(pos_max + T, 256), (T + IS_ROWS - 1) / IS_ROWS), 256, 0, st>>>(qi, wi, c, posp, T,
+                                                                                                scores, sstride);
 }
 void topk(const float* scores, int sstride, const int* posp, int T, int* sel, cudaStream_t st) {
     k_topk<<<T, 1024, 0, st>>>(scores, sstride, posp, sel);
