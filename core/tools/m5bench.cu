@@ -224,19 +224,22 @@ static void bench_select() {
     float* iks = randf(cap, 1.f, 3);
     const AttnCache c{nullptr, nullptr, ik, nullptr, nullptr, iks, cap};
     float *qi = randf(4 * IH * ID, 1.f, 4), *wi = randf(4 * IH, 1.f, 5), *scores;
-    int *sel, *posp;
+    int *sel, *posp, *work;
     cudaMalloc(&scores, size_t(4) * cap * 4), cudaMalloc(&sel, size_t(4) * TOPK * 4), cudaMalloc(&posp, 4);
+    cudaMalloc(&work, TOPK_WORK_INTS * 4);
+    cudaMemset(work, 0, TOPK_WORK_INTS * 4);
     for (int pos : {65536, 262144, 524288})
         for (int T : {1, 2}) {
             cudaMemcpy(posp, &pos, 4, cudaMemcpyHostToDevice);
             const double a = timed([&] { index_scores(qi, wi, c, posp, pos, T, scores, cap, nullptr); }, 50);
-            const double b = timed([&] { topk(scores, cap, posp, T, sel, nullptr); }, 50);
+            const double b = timed([&] { topk(scores, cap, posp, T, sel, work, nullptr); }, 50);
             const double gbs = double(T) * pos * ID / a / 1e9;
             std::printf(
                 "key selection at %d, T=%d: index scores %7.1f us (%6.1f GB/s, %5.1f%% of 862), top-k %7.1f us\n", pos,
                 T, a * 1e6, gbs, 100 * gbs / 862, b * 1e6);
         }
-    for (void* p : {(void*)ik, (void*)iks, (void*)qi, (void*)wi, (void*)scores, (void*)sel, (void*)posp}) cudaFree(p);
+    for (void* p : {(void*)ik, (void*)iks, (void*)qi, (void*)wi, (void*)scores, (void*)sel, (void*)posp, (void*)work})
+        cudaFree(p);
 }
 
 int main(int argc, char** argv) {

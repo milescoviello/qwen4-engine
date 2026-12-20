@@ -1,6 +1,7 @@
 #include <cuda_fp8.h>
 
 #include <cfloat>
+#include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
 #include <stdexcept>
 
@@ -150,6 +151,122 @@ __global__ void __launch_bounds__(1024) k_topk(const float* scores, int sstride,
         int packed = gt | (eq << 16), excl, total;
         Scan(tmp).ExclusiveSum(packed, excl, total);
         int gt_before = carry[0] + (excl & 0xffff), eq_before = carry[1] + (excl >> 16);
+        if (gt || (eq && eq_before < k)) out[gt_before + min(eq_before, k)] = j;
+        __syncthreads();
+        if (threadIdx.x == 0) carry[0] += total & 0xffff, carry[1] += total >> 16;
+        __syncthreads();
+    }
+}
+
+// Top-k as a radix select over many blocks (one block a query read every score one at a time): three passes of
+// 11, 11 and 10 bits each count the scores still in the running under their next bits, and one block a query picks the
+// bin the k-th largest falls in; then each block counts its chunk's scores above the threshold and equal to it, and
+// writes its picks at the place the earlier chunks' counts give: ascending index order, the lowest indices first among
+// equals, as one block reading them in order would.
+struct TopkRow {
+    int hist[TOPK_BINS];
+    uint32_t prefix, mask;
+    int k, pad;
+    int cnt[TOPK_BLOCKS][2];
+};
+
+__device__ __forceinline__ int topk_n(const int* posp, int t) {
+    return *posp + t + 1;
+}
+
+__global__ void __launch_bounds__(256)
+    k_topk_hist(const float* scores, int sstride, const int* posp, TopkRow* rows, int shift, int bits, int pass) {
+    const int t = blockIdx.y, n = topk_n(posp, t);
+    if (n <= TOPK) return;
+    TopkRow& r = rows[t];
+    __shared__ int h[TOPK_BINS];
+    for (int i = threadIdx.x; i < TOPK_BINS; i += blockDim.x) h[i] = 0;
+    __syncthreads();
+    const uint32_t prefix = pass ? r.prefix : 0u, mask = pass ? r.mask : 0u, m = (1u << bits) - 1;
+    const int chunk = (n + TOPK_BLOCKS - 1) / TOPK_BLOCKS, j0 = blockIdx.x * chunk, j1 = min(n, j0 + chunk);
+    const float* sc = scores + size_t(t) * sstride;
+    for (int j = j0 + threadIdx.x; j < j1; j += blockDim.x) {
+        const uint32_t u = order_key(sc[j]);
+        if ((u & mask) == prefix) atomicAdd(&h[(u >> shift) & m], 1);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i <= int(m); i += blockDim.x)
+        if (h[i]) atomicAdd(&r.hist[i], h[i]);
+}
+
+__global__ void __launch_bounds__(1024) k_topk_pick(const int* posp, TopkRow* rows, int shift, int bits, int pass) {
+    const int t = blockIdx.x, n = topk_n(posp, t);
+    if (n <= TOPK) return;
+    TopkRow& r = rows[t];
+    const int k = pass ? r.k : TOPK, bins = 1 << bits;
+    // two bins a thread from the top: the running count of scores above each
+    int c[2], incl[2];
+    for (int e = 0; e < 2; ++e) {
+        const int b = bins - 1 - (2 * threadIdx.x + e);
+        c[e] = b >= 0 ? r.hist[b] : 0;
+    }
+    using Scan = cub::BlockScan<int, 1024>;
+    __shared__ typename Scan::TempStorage tmp;
+    Scan(tmp).InclusiveSum(c, incl);
+    __syncthreads();
+    for (int e = 0; e < 2; ++e) {
+        const int b = bins - 1 - (2 * threadIdx.x + e), above = incl[e] - c[e];
+        if (b >= 0 && above < k && incl[e] >= k) {
+            r.prefix = (pass ? r.prefix : 0u) | (uint32_t(b) << shift);
+            r.mask = (pass ? r.mask : 0u) | (uint32_t(bins - 1) << shift);
+            r.k = k - above;
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < bins; i += blockDim.x) r.hist[i] = 0;
+}
+
+__global__ void __launch_bounds__(256) k_topk_count(const float* scores, int sstride, const int* posp, TopkRow* rows) {
+    const int t = blockIdx.y, n = topk_n(posp, t);
+    if (n <= TOPK) return;
+    TopkRow& r = rows[t];
+    const uint32_t thr = r.prefix;
+    const int chunk = (n + TOPK_BLOCKS - 1) / TOPK_BLOCKS, j0 = blockIdx.x * chunk, j1 = min(n, j0 + chunk);
+    const float* sc = scores + size_t(t) * sstride;
+    int gt = 0, eq = 0;
+    for (int j = j0 + threadIdx.x; j < j1; j += blockDim.x) {
+        const uint32_t u = order_key(sc[j]);
+        gt += u > thr, eq += u == thr;
+    }
+    using Reduce = cub::BlockReduce<int, 256>;
+    __shared__ typename Reduce::TempStorage tmp;
+    gt = Reduce(tmp).Sum(gt);
+    __syncthreads();
+    eq = Reduce(tmp).Sum(eq);
+    if (threadIdx.x == 0) r.cnt[blockIdx.x][0] = gt, r.cnt[blockIdx.x][1] = eq;
+}
+
+__global__ void __launch_bounds__(256)
+    k_topk_write(const float* scores, int sstride, const int* posp, const TopkRow* rows, int* sel) {
+    const int t = blockIdx.y, n = topk_n(posp, t);
+    if (n <= TOPK) return;
+    const TopkRow& r = rows[t];
+    const uint32_t thr = r.prefix;
+    const int k = r.k, chunk = (n + TOPK_BLOCKS - 1) / TOPK_BLOCKS, j0 = blockIdx.x * chunk, j1 = min(n, j0 + chunk);
+    using Scan = cub::BlockScan<int, 256>;
+    __shared__ typename Scan::TempStorage tmp;
+    __shared__ int carry[2];
+    if (threadIdx.x == 0) {
+        int gt = 0, eq = 0;
+        for (int b = 0; b < blockIdx.x; ++b) gt += r.cnt[b][0], eq += r.cnt[b][1];
+        carry[0] = gt, carry[1] = eq;
+    }
+    __syncthreads();
+    if (carry[1] >= k && r.cnt[blockIdx.x][0] == 0) return;
+    const float* sc = scores + size_t(t) * sstride;
+    int* out = sel + size_t(t) * TOPK;
+    for (int base = j0; base < j1; base += 256) {
+        const int j = base + threadIdx.x;
+        const uint32_t u = j < j1 ? order_key(sc[j]) : 0u;
+        const int gt = j < j1 && u > thr, eq = j < j1 && u == thr, packed = gt | (eq << 16);
+        int excl, total;
+        Scan(tmp).ExclusiveSum(packed, excl, total);
+        const int gt_before = carry[0] + (excl & 0xffff), eq_before = carry[1] + (excl >> 16);
         if (gt || (eq && eq_before < k)) out[gt_before + min(eq_before, k)] = j;
         __syncthreads();
         if (threadIdx.x == 0) carry[0] += total & 0xffff, carry[1] += total >> 16;
@@ -406,8 +523,19 @@ void index_scores(const float* qi, const float* wi, AttnCache c, const int* posp
     k_index_scores<<<dim3(blocks(pos_max + T, 256), (T + IS_ROWS - 1) / IS_ROWS), 256, 0, st>>>(qi, wi, c, posp, T,
                                                                                                 scores, sstride);
 }
-void topk(const float* scores, int sstride, const int* posp, int T, int* sel, cudaStream_t st) {
-    k_topk<<<T, 1024, 0, st>>>(scores, sstride, posp, sel);
+void topk(const float* scores, int sstride, const int* posp, int T, int* sel, int* work, cudaStream_t st) {
+    if (T > TOPK_MANY) {
+        k_topk<<<T, 1024, 0, st>>>(scores, sstride, posp, sel);
+        return;
+    }
+    auto* rows = reinterpret_cast<TopkRow*>(work);
+    const int shift[3] = {21, 10, 0}, bits[3] = {11, 11, 10};
+    for (int p = 0; p < 3; ++p) {
+        k_topk_hist<<<dim3(TOPK_BLOCKS, T), 256, 0, st>>>(scores, sstride, posp, rows, shift[p], bits[p], p);
+        k_topk_pick<<<T, 1024, 0, st>>>(posp, rows, shift[p], bits[p], p);
+    }
+    k_topk_count<<<dim3(TOPK_BLOCKS, T), 256, 0, st>>>(scores, sstride, posp, rows);
+    k_topk_write<<<dim3(TOPK_BLOCKS, T), 256, 0, st>>>(scores, sstride, posp, rows, sel);
 }
 void attn(const float* ax, AttnCache c, const int* sel, const int* posp, int T, float* o, float* part,
           cudaStream_t st) {

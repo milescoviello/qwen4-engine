@@ -473,6 +473,8 @@ void Engine::alloc_state() {
         h2d(jit_, j.data(), E * 4);
     }
     sel_ = static_cast<int*>(dalloc(M * TOPK * 4));
+    topk_work_ = static_cast<int*>(dalloc(TOPK_WORK_INTS * 4));
+    ck_cuda(cudaMemset(topk_work_, 0, TOPK_WORK_INTS * 4), "memset");
     ids_ = static_cast<int*>(dalloc(S * K * 4));
     next_ = static_cast<int*>(dalloc(4));
     next_p_ = f(1);

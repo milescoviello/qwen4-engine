@@ -76,9 +76,11 @@ void attn_store(const float* ax, const float* kn_w, const float* kn_b, AttnCache
 /// (nothing for a query with no more than TOPK keys)
 void index_scores(const float* qi, const float* wi, AttnCache c, const int* posp, int pos_max, int T, float* scores,
                   int sstride, cudaStream_t st);
-/// sel[t][:TOPK] = the TOPK highest scores' key indices of query t (ascending index order), for queries with more
-/// than TOPK keys
-void topk(const float* scores, int sstride, const int* posp, int T, int* sel, cudaStream_t st);
+/// sel[t][:TOPK] = the TOPK highest scores' key indices of query t (ascending index order, the lowest indices first
+/// among equal scores), for queries with more than TOPK keys; work: TOPK_WORK_INTS ints, zero before the first call
+constexpr int TOPK_BINS = 2048, TOPK_BLOCKS = 128, TOPK_MANY = 8;
+constexpr uint64_t TOPK_WORK_INTS = uint64_t(TOPK_MANY) * (TOPK_BINS + 4 + 2 * TOPK_BLOCKS);
+void topk(const float* scores, int sstride, const int* posp, int T, int* sel, int* work, cudaStream_t st);
 constexpr int ATTN_SPLIT_T = 4, ATTN_S = 8;
 constexpr uint64_t ATTN_PART_FLOATS = uint64_t(ATTN_SPLIT_T) * geo::AH * ATTN_S * (geo::AD + 2);
 /// o[t][h] = softmax attention of query head h over the selected keys (all keys 0 .. pos+t while that is <= TOPK);

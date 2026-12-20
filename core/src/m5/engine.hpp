@@ -309,7 +309,7 @@ private:
     float* jit_ = nullptr;
     float *xm_, *um_, *proj_, *conv_, *og_, *ax_, *xq_, *qi_, *wi_, *ao_, *gdp_sc_, *attn_part_, *ff_, *scores_, *h_,
         *logits_;
-    int *sel_, *ids_, *next_, *tok_d_, *pair_d_;
+    int *sel_, *topk_work_, *ids_, *next_, *tok_d_, *pair_d_;
     float* next_p_ = nullptr;  // a draft's probability under the drafter
     uint16_t *xb_, *latb_, *hb_, *emb_d_, *emb_h_ = nullptr;
     int8_t *x8_ = nullptr, *lat8_ = nullptr;  // int8: a prompt's activations and their scales (gemm.cuh quant8)

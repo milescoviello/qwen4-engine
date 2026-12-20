@@ -486,7 +486,7 @@ static double e4m3(uint8_t c) {
 // attention over a cache of E4M3 keys and values with a power-of-two scale per 128-value half (the halves' scales
 // differ), against double-precision softmax attention over the dequantized cache: queries with every key (position
 // 1000) and with TOPK selected keys (3000), decoding-sized calls (keys split) and longer ones (one pass)
-// decoding's key selection: index scores of 1 to 6 queries over every earlier position against double, and the top
+// key selection: index scores of 1 to 12 queries over every earlier position against double, and the top
 // 2,048 of them exactly the positions with the largest scores
 static void test_select() {
     const int cap = 6000, pos = 5000;
@@ -498,7 +498,7 @@ static void test_select() {
     for (auto& x : iks) x = std::ldexp(1.f, -int(rnd() % 4) - 2);
     const AttnCache c{nullptr, nullptr, dev(ik), nullptr, nullptr, dev(iks), cap};
     int* dpos = dev(std::vector<int>{pos});
-    for (int T : {1, 3, 6}) {
+    for (int T : {1, 3, 6, 12}) {
         std::vector<float> qi(size_t(T) * IH * ID), wi(size_t(T) * IH);
         for (size_t i = 0; i < qi.size(); ++i) qi[i] = float(std::sin(0.71 * i + T));
         for (size_t i = 0; i < wi.size(); ++i) wi[i] = float(0.5 + 0.25 * std::cos(1.3 * i));
@@ -521,8 +521,11 @@ static void test_select() {
         cudaMalloc(&dsc, size_t(T) * cap * 4);
         cudaMemset(dsc, 0, size_t(T) * cap * 4);
         cudaMalloc(&dsel, size_t(T) * TOPK * 4);
+        int* dwork;
+        cudaMalloc(&dwork, TOPK_WORK_INTS * 4);
+        cudaMemset(dwork, 0, TOPK_WORK_INTS * 4);
         index_scores(dq, dw, c, dpos, pos, T, dsc, cap, nullptr);
-        topk(dsc, cap, dpos, T, dsel, nullptr);
+        topk(dsc, cap, dpos, T, dsel, dwork, nullptr);
         cudaMemcpy(got.data(), dsc, got.size() * 4, cudaMemcpyDeviceToHost);
         std::vector<int> sel(size_t(T) * TOPK);
         cudaMemcpy(sel.data(), dsel, sel.size() * 4, cudaMemcpyDeviceToHost);
@@ -542,7 +545,7 @@ static void test_select() {
                 if (mine[k] != top[k] && g[mine[k]] != cut) ++wrong;
         }
         report_exact(("top 2,048 positions, " + std::to_string(T) + " queries").c_str(), uint64_t(wrong));
-        cudaFree(dq), cudaFree(dw), cudaFree(dsc), cudaFree(dsel);
+        cudaFree(dq), cudaFree(dw), cudaFree(dsc), cudaFree(dsel), cudaFree(dwork);
     }
     cudaFree(c.ik), cudaFree(c.iks), cudaFree(dpos);
 }

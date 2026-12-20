@@ -136,7 +136,7 @@ void Engine::attn_layer(const AttnW& a, const AttnCache& c, int pos, int T, bool
         if (s0 > 0) set_int(pos_d_ + 1, pos + s0, st_);
         const int* p = s0 > 0 ? pos_d_ + 1 : pos_d_;
         index_scores(qi_ + uint64_t(s0) * IH * ID, wi_ + s0 * IH, c, p, pos_max + s0, n, scores_, kv_cap_, st_);
-        topk(scores_, kv_cap_, p, n, sel_ + uint64_t(s0) * TOPK, st_);
+        topk(scores_, kv_cap_, p, n, sel_ + uint64_t(s0) * TOPK, topk_work_, st_);
     }
     attn(ax_, c, sel_, pos_d_, T, ao_, attn_part_, st_);
     proj(a.wo, ao_, AQ, um_, E, T);
