@@ -386,6 +386,7 @@ void Engine::load() {
     out_ = upload_q8({bf("output.weight", {V, E})}, E, 4);
     wide_bytes_ = widest;
     if (o_.mtp) draft_head_ = upload_q4(*bf("output.weight", {V, E}), E);
+    if (o_.mtp && !o_.draft_vocab.empty()) load_draft_vocab();
     final_norm_ = vec("norm.weight", E);
     readout_ = vec("wide_residual_readout.read_logit", WR);
     emb_ = reinterpret_cast<const uint16_t*>(bf("tok_embeddings.weight", {V, E})->data);
@@ -850,6 +851,47 @@ void Engine::reset() {
     mtp_wait_ = -2;
     hist_.clear();
     while (!snaps_.empty()) drop_snap(snaps_.begin());
+    for (size_t i = dv_base_; i < dv_ids_.size(); ++i) dv_in_[dv_ids_[i]] = 0;
+    if (!dv_ids_.empty()) dv_ids_.resize(dv_base_);
+    dv_seen_ = 0;
+}
+
+void Engine::load_draft_vocab() {
+    if (!o_.one_graph || o_.draft_card) throw std::runtime_error("M5_DRAFT_VOCAB: drafts in one graph (M5_ONE_GRAPH)");
+    std::ifstream f(o_.draft_vocab, std::ios::binary);
+    std::vector<int32_t> ids;
+    for (int32_t id; f.read(reinterpret_cast<char*>(&id), 4);) ids.push_back(id);
+    if (ids.empty()) throw std::runtime_error("M5_DRAFT_VOCAB: no token ids in " + o_.draft_vocab);
+    const size_t n = std::min<size_t>({ids.size(), size_t(std::max(1, o_.draft_vocab_n)), size_t(DV_CAP)});
+    dv_in_.assign(V, 0);
+    for (size_t i = 0; i < n; ++i) {
+        if (ids[i] < 0 || ids[i] >= V) throw std::runtime_error("M5_DRAFT_VOCAB: a token id out of range");
+        if (!dv_in_[ids[i]]) dv_in_[ids[i]] = 1, dv_ids_.push_back(ids[i]);
+    }
+    dv_base_ = dv_ids_.size();
+    dv_ids_d_ = static_cast<int*>(dalloc(uint64_t(DV_CAP) * 4));
+    dv_n_d_ = static_cast<int*>(dalloc(4));
+    std::fprintf(stderr, "m5: drafts read %zu head rows of %s and the conversation's tokens\n", dv_base_,
+                 o_.draft_vocab.c_str());
+}
+
+// the conversation's tokens not listed yet join the draft vocabulary (those a rewind drops stay), and the card's copy
+// of the list follows
+void Engine::sync_draft_vocab() {
+    dv_seen_ = std::min(dv_seen_, hist_.size());
+    for (; dv_seen_ < hist_.size(); ++dv_seen_) {
+        const int t = hist_[dv_seen_];
+        if (!dv_in_[t] && dv_ids_.size() < size_t(DV_CAP)) dv_in_[t] = 1, dv_ids_.push_back(t);
+    }
+    if (dv_sent_ == dv_ids_.size()) return;
+    if (dv_ids_.size() > dv_sent_)
+        ck_cuda(cudaMemcpyAsync(dv_ids_d_ + dv_sent_, dv_ids_.data() + dv_sent_, (dv_ids_.size() - dv_sent_) * 4,
+                                cudaMemcpyHostToDevice, st_),
+                "draft vocabulary");
+    dv_sent_ = dv_ids_.size();
+    const int n = int(dv_sent_);
+    ck_cuda(cudaMemcpyAsync(dv_n_d_, &n, 4, cudaMemcpyHostToDevice, st_), "draft vocabulary");
+    ck_cuda(cudaStreamSynchronize(st_), "draft vocabulary");
 }
 
 }  // namespace m5

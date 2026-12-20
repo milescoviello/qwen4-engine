@@ -26,6 +26,8 @@ constexpr int MV_T = 8;  // tokens one matvec pass multiplies
 
 /// y[t][r] = sum_c W[r][c] x[t][c] for t < T; x rows of xs floats, y rows of ys floats.
 void mv(const Mat& m, const float* x, int xs, float* y, int ys, int T, cudaStream_t st);
+/// y[r] = row ids[r] of the 4-bit matrix m times x (one token), for r < *n (at most cap): a draft's head over a list
+void mv_rows(const Mat& m, const int* ids, const int* n, int cap, const float* x, float* y, cudaStream_t st);
 
 /// R[t][k][:] = row t of `emb` (BF16 [T][E]) for each of the 3 streams
 void embed(const uint16_t* emb, int T, float* R, cudaStream_t st);
@@ -129,6 +131,8 @@ void to_q4(const uint16_t* w, uint8_t* q, float* sc, int64_t rows, int cols, cud
 void argmax(const float* x, int n, int* out, cudaStream_t st);
 /// argmax, and the probability softmax gives that index (p, device)
 void top_prob(const float* x, int n, int* out, float* p, cudaStream_t st);
+/// top_prob over x[0 .. *n), the index found mapped through ids
+void top_prob_listed(const float* x, const int* n, const int* ids, int* out, float* p, cudaStream_t st);
 /// top_v / top_i[row][TOP_N]: each row's largest logits, value descending, the lower index first among equals;
 /// cand_v / cand_i: rows * TOP_N_CAND of work
 constexpr int TOP_N = 32, TOP_N_CAND = 64 * TOP_N;

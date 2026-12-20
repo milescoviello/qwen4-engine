@@ -21,7 +21,8 @@ __device__ __forceinline__ void best_of(float& bv, int& bi, float v2, int i2) {
     if (v2 > bv || (v2 == bv && i2 < bi)) bv = v2, bi = i2;
 }
 
-__global__ void __launch_bounds__(1024) k_top_parts(const float* x, int n) {
+__global__ void __launch_bounds__(1024) k_top_parts(const float* x, int n, const int* nd) {
+    if (nd) n = *nd;
     const int per = (n + TOP_PARTS - 1) / TOP_PARTS, lo = blockIdx.x * per, hi = min(n, lo + per);
     float bv = -FLT_MAX;
     int bi = 0x7fffffff;
@@ -54,12 +55,12 @@ __global__ void __launch_bounds__(1024) k_top_parts(const float* x, int n) {
 }
 
 // the parts in order: the largest value's index, and with p its probability (1 / the row's sum of exp relative to it)
-__global__ void k_top_join(int* out, float* p) {
+__global__ void k_top_join(int* out, float* p, const int* ids) {
     if (threadIdx.x != 0) return;
     float bv = -FLT_MAX;
     int bi = 0x7fffffff;
     for (int k = 0; k < TOP_PARTS; ++k) best_of(bv, bi, g_top_v[k], g_top_i[k]);
-    *out = bi;
+    *out = ids ? ids[bi] : bi;
     if (p) {
         float s = 0.f;
         for (int k = 0; k < TOP_PARTS; ++k) s += g_top_s[k] * __expf(g_top_v[k] - bv);
@@ -127,12 +128,16 @@ void top_n(const float* x, int rows, float* cand_v, int* cand_i, float* top_v, i
 }
 
 void argmax(const float* x, int n, int* out, cudaStream_t st) {
-    k_top_parts<<<TOP_PARTS, 1024, 0, st>>>(x, n);
-    k_top_join<<<1, 32, 0, st>>>(out, nullptr);
+    k_top_parts<<<TOP_PARTS, 1024, 0, st>>>(x, n, nullptr);
+    k_top_join<<<1, 32, 0, st>>>(out, nullptr, nullptr);
 }
 void top_prob(const float* x, int n, int* out, float* p, cudaStream_t st) {
-    k_top_parts<<<TOP_PARTS, 1024, 0, st>>>(x, n);
-    k_top_join<<<1, 32, 0, st>>>(out, p);
+    k_top_parts<<<TOP_PARTS, 1024, 0, st>>>(x, n, nullptr);
+    k_top_join<<<1, 32, 0, st>>>(out, p, nullptr);
+}
+void top_prob_listed(const float* x, const int* n, const int* ids, int* out, float* p, cudaStream_t st) {
+    k_top_parts<<<TOP_PARTS, 1024, 0, st>>>(x, 0, n);
+    k_top_join<<<1, 32, 0, st>>>(out, p, ids);
 }
 
 }  // namespace m5

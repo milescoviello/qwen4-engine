@@ -250,6 +250,34 @@ static void bench_mixers() {
 
 // decoding's key selection at depth: index scores over every earlier position (FP8 index keys, read once a query)
 // and the top 2,048 of them, for a round of 1 and 2 queries (GB/s of the index keys read)
+// a draft's head (the output head in 4 bits) whole and over a vocabulary of 16,384 + 4,096 rows: its matvec and the
+// most likely token
+static void bench_draft_head() {
+    Mat m;
+    m.fmt = Fmt::Q4, m.rows = V, m.cols = E;
+    void* w = nullptr;
+    cudaMalloc(&w, size_t(V) * E / 2);
+    cudaMemset(w, 0x5a, size_t(V) * E / 2);
+    m.w = w;
+    float* sc = randf(size_t(V) * E / 32, 0.01f, 5);
+    m.f = sc;
+    float *x = randf(E, 1.f, 6), *y, *p;
+    int *out, n = 20480;
+    std::vector<int> ids(n);
+    for (int i = 0; i < n; ++i) ids[i] = int((uint64_t(i) * 2654435761u) % V);
+    int *di, *dn;
+    cudaMalloc(&di, size_t(n) * 4), cudaMalloc(&dn, 4), cudaMalloc(&y, size_t(V) * 4), cudaMalloc(&out, 4);
+    cudaMalloc(&p, 4);
+    cudaMemcpy(di, ids.data(), size_t(n) * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dn, &n, 4, cudaMemcpyHostToDevice);
+    const double whole = timed([&] { mv(m, x, E, y, V, 1, nullptr), top_prob(y, V, out, p, nullptr); }, 200);
+    const double listed =
+        timed([&] { mv_rows(m, di, dn, 65536, x, y, nullptr), top_prob_listed(y, dn, di, out, p, nullptr); }, 200);
+    std::printf("draft head, 262,144 rows: %7.1f us; %d listed rows: %7.1f us (%.1f GB/s)\n", whole * 1e6, n,
+                listed * 1e6, double(n) * E / 2 / listed / 1e9);
+    cudaFree(w), cudaFree(sc), cudaFree(x), cudaFree(y), cudaFree(p), cudaFree(out), cudaFree(di), cudaFree(dn);
+}
+
 // a verification's rows of logits to their top 32 for the host's sampler (GB/s of the logits read)
 static void bench_top_n() {
     for (int rows : {2, 3, 4}) {
@@ -298,6 +326,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "select") {
         bench_select();
         bench_top_n();
+        bench_draft_head();
         return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "mixers") {

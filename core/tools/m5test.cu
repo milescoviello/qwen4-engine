@@ -321,6 +321,30 @@ static void test_grouped(const Checkpoint& c, int layer) {
 // int8 weights (absmax / 127 per 32 columns): the matvec and the matmul against the CPU on the same codes
 // the 4-bit format of an MTP draft's head: the GPU's codes and scales equal the reference quantizer's, and its matvec
 // the reference sums over the same 4-bit weights
+// a draft's head over a list of rows: each listed row as the whole matvec has it, and the most likely listed row's id
+static void test_q4_rows(const Mat& m, const float* dx, const std::vector<float>& full) {
+    std::vector<int> ids;
+    for (int r = m.rows - 1; r >= 0; r -= 7) ids.push_back(r);
+    const int n = int(ids.size()), cap = n + 100;
+    int *di = dev(ids), *dn = dev(std::vector<int>{n}), *dout = dev(std::vector<int>{-1});
+    float *dy, *dp = dev(std::vector<float>{0.f});
+    cudaMalloc(&dy, size_t(cap) * 4);
+    mv_rows(m, di, dn, cap, dx, dy, nullptr);
+    top_prob_listed(dy, dn, di, dout, dp, nullptr);
+    std::vector<float> y(n);
+    int got = -1;
+    cudaMemcpy(y.data(), dy, size_t(n) * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(&got, dout, 4, cudaMemcpyDeviceToHost);
+    int wrong = 0, best = 0;
+    for (int i = 0; i < n; ++i) {
+        wrong += y[i] != full[ids[i]];
+        if (full[ids[i]] > full[ids[best]]) best = i;
+    }
+    report("q4 matvec over listed rows (rows not the whole one's)", wrong, 0);
+    report("q4 listed rows' most likely id (wrong)", got != ids[best], 0);
+    cudaFree(di), cudaFree(dn), cudaFree(dout), cudaFree(dy), cudaFree(dp);
+}
+
 static void test_q4(const Checkpoint& c, const std::string& name, int rows, int cols) {
     const uint16_t* W = reinterpret_cast<const uint16_t*>(c.get(name, DType::BF16, {rows, cols}).data);
     std::vector<uint8_t> q(size_t(rows) * cols / 2);
@@ -369,6 +393,7 @@ static void test_q4(const Checkpoint& c, const std::string& name, int rows, int 
         std::vector<float> y(size_t(T) * rows);
         cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
         report((name + " q4 matvec T=" + std::to_string(T)).c_str(), rel(ref, y), 1e-5);
+        if (T == 1) test_q4_rows(m, dx, y);
         cudaFree(dx), cudaFree(dy);
     }
     cudaFree(dw), cudaFree(dq), cudaFree(ds);

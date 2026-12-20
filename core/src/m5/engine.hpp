@@ -35,14 +35,18 @@ struct Options {
     int64_t vram_keep_mib = 2560;  // VRAM left free after the expert cache
     int64_t ram_keep_mib = 4096;   // system RAM left available after the pinned expert cache
     std::string mtp_file;          // tensors in place of the checkpoint's MTP block's (train/m5mtp.py), or ""
-    std::string hits;              // file of how often each expert is routed to (read at start, written back), or ""
-    std::string experts;           // the expert file (m5repack) the routed experts are read from, or "": the checkpoint
-    int chunk = 64;                // the most tokens decode-sized steps take (routed experts one token at a time)
-    int mix = 512;                 // tokens a mixer chunk takes
-    int span = 8192;               // tokens a forward pass takes, layer by layer (a layer's experts read once a span)
-    bool act8 = false;  // a prompt's matmuls take each activation's BF16 rounding alone (8 bits), not the exact split
-    bool int8 = false;  // with act8: the int8 and MXFP4 prompt matmuls on the int8 tensor cores (activations int8, a
-                        // scale per 32)
+    // one graph: a draft's head reads only the rows of the first draft_vocab_n tokens of this file (int32 ids, the
+    // model's most frequent picks first, train/m5vocab.py) and of the tokens the conversation holds; "" for all rows
+    std::string draft_vocab;
+    int draft_vocab_n = 16384;
+    std::string hits;     // file of how often each expert is routed to (read at start, written back), or ""
+    std::string experts;  // the expert file (m5repack) the routed experts are read from, or "": the checkpoint
+    int chunk = 64;       // the most tokens decode-sized steps take (routed experts one token at a time)
+    int mix = 512;        // tokens a mixer chunk takes
+    int span = 8192;      // tokens a forward pass takes, layer by layer (a layer's experts read once a span)
+    bool act8 = false;    // a prompt's matmuls take each activation's BF16 rounding alone (8 bits), not the exact split
+    bool int8 = false;    // with act8: the int8 and MXFP4 prompt matmuls on the int8 tensor cores (activations int8, a
+                          // scale per 32)
     int heat_half_life = 1024;  // decoded tokens over which an expert's session heat halves
     double heat_margin = 1.15;  // the heat over the VRAM slot's expert a promotion needs
     bool draft_card = false;    // drafts use only the MTP experts the card holds: no host round trip mid-draft
@@ -261,6 +265,13 @@ private:
     std::vector<DenseW> dense_;
     Mat out_;
     Mat draft_head_;  // with the MTP block: the output head in 4 bits, for drafts only (verification uses out_)
+    static constexpr int DV_CAP = 65536;              // the draft vocabulary's most rows
+    std::vector<int> dv_ids_;                         // o_.draft_vocab: the rows a draft's head reads, the file's first
+    std::vector<uint8_t> dv_in_;                      // by token: listed
+    size_t dv_base_ = 0, dv_seen_ = 0, dv_sent_ = 0;  // the file's rows, hist_ tokens listed, rows on the card
+    int *dv_ids_d_ = nullptr, *dv_n_d_ = nullptr;
+    void load_draft_vocab();
+    void sync_draft_vocab();
     float *final_norm_ = nullptr, *readout_ = nullptr;
     const uint16_t* emb_ = nullptr;
     std::vector<void*> allocs_;

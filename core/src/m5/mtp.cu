@@ -160,8 +160,13 @@ void Engine::draft_graph(int from_draft) {
     add(u_, E, u2_, E, E, 1, st_);
     add(u_, E, um_, E, E, 1, st_);
     rms(u_, E, mtp_.norm, mtp_o_, E, E, 1, 1, EPS, st_);
-    mv(draft_head_, mtp_o_, E, mtp_logits_, V, 1, st_);
-    top_prob(mtp_logits_, V, next_, next_p_, st_);
+    if (dv_n_d_) {
+        mv_rows(draft_head_, dv_ids_d_, dv_n_d_, DV_CAP, mtp_o_, mtp_logits_, st_);
+        top_prob_listed(mtp_logits_, dv_n_d_, dv_ids_d_, next_, next_p_, st_);
+    } else {
+        mv(draft_head_, mtp_o_, E, mtp_logits_, V, 1, st_);
+        top_prob(mtp_logits_, V, next_, next_p_, st_);
+    }
     ck(cudaMemcpyAsync(drafted_h_, next_, 4, cudaMemcpyDeviceToHost, st_), "draft");
     ck(cudaMemcpyAsync(drafted_h_ + 1, next_p_, 4, cudaMemcpyDeviceToHost, st_), "draft");
 }
@@ -169,6 +174,7 @@ void Engine::draft_graph(int from_draft) {
 int Engine::draft_one_graph(int step, float* p) {
     const int L = int(moe_.size()), w = step > 0;
     if (step == 0) {
+        if (dv_n_d_) sync_draft_vocab();
         store_->begin_step();
         for (int key : mtp_promote_) store_->promote(key);
         mtp_promote_.clear();

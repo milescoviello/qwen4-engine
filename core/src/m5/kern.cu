@@ -177,6 +177,11 @@ __global__ void mv_q4(const uint8_t* __restrict__ W, const float* __restrict__ S
     mv16<T, RW>([&](int row, int i, float (&f)[16]) { q4_piece(W, S, cols, row, i, f); }, rows, cols, x, xs, y, ys);
 }
 
+__global__ void mv_q4_rows(const uint8_t* __restrict__ W, const float* __restrict__ S, int cols, const int* ids,
+                           const int* n, const float* __restrict__ x, float* __restrict__ y) {
+    mv16<1, 1>([&](int r, int i, float (&f)[16]) { q4_piece(W, S, cols, ids[r], i, f); }, *n, cols, x, 0, y, 0);
+}
+
 template <int T, int RW>
 __global__ void mv_q8(const int8_t* __restrict__ W, const float* __restrict__ S, int rows, int cols,
                       const float* __restrict__ x, int xs, float* __restrict__ y, int ys) {
@@ -704,6 +709,11 @@ void mv(const Mat& m, const float* x, int xs, float* y, int ys, int T, cudaStrea
                 break;
         }
     }
+}
+
+void mv_rows(const Mat& m, const int* ids, const int* n, int cap, const float* x, float* y, cudaStream_t st) {
+    if (m.fmt != Fmt::Q4 || m.cols % 256 != 0) throw std::runtime_error("mv_rows: a 4-bit matrix, 256 columns a step");
+    mv_q4_rows<<<(cap + 7) / 8, 256, 0, st>>>(static_cast<const uint8_t*>(m.w), m.f, m.cols, ids, n, x, y);
 }
 
 void drop_rows(float* rows, int n, int skip, int width, cudaStream_t st) {

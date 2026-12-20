@@ -99,7 +99,9 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   makes N drafts a decoding round, verified in one pass and each kept with the model's own probability (off by
   default); `m5draft` holds drafted greedy decoding to plain greedy decoding. `M5_DRAFT_CARD=1` drafts with the MTP
   experts the card holds only (the others promoted for later rounds); `M5_MTP_FILE` (`m5run --mtp-file`) puts tuned
-  MTP tensors in place of the checkpoint's (`train/m5mtp.py`). `M5_ONE_GRAPH=1` (`m5run --one-graph`, as served) runs
+  MTP tensors in place of the checkpoint's (`train/m5mtp.py`); `M5_DRAFT_VOCAB=FILE` (`m5run --draft-vocab`) has a
+  one-graph draft's head read only the rows of the file's first `M5_DRAFT_VOCAB_N` tokens (16384; the model's most
+  frequent picks, `train/m5vocab.py`) and of the tokens the conversation holds. `M5_ONE_GRAPH=1` (`m5run --one-graph`, as served) runs
   a decoding step as one graph: each MoE block's routes and latents reach the host through pinned memory while the GPU
   goes on (its experts in VRAM beside the mixer), the host computes the CPU's pairs and answers the same way, and the
   step's promotions wait for its end, so a step reads only the expert slots whose uploads are done. `M5_GPU_RAM=PCT`

@@ -68,6 +68,10 @@ int main(int argc, char** argv) {
             o.graphs = false;
         else if (a == "--one-graph")
             o.one_graph = true;
+        else if (a == "--draft-vocab")
+            o.draft_vocab = next();
+        else if (a == "--draft-vocab-n")
+            o.draft_vocab_n = std::atoi(next().c_str());
         else if (a == "--cpu-threads")
             o.cpu_threads = std::max(1, std::atoi(next().c_str()));
         else if (a == "--gpu-ram")
@@ -111,6 +115,7 @@ int main(int argc, char** argv) {
                          "usage: m5run --model DIR (--ids 1,2,3 | --ids-file F) [-n N] [--ctx N] [--chunk N] "
                          "[--keep-mib N] [--logits OUT.f32] [--force IDS] [--bf16] [--q8 MASK] [--no-c12] [--stepwise] "
                          "[--mv-max N] [--mix N] [--no-graphs | --one-graph [--gpu-ram PCT]] [--cpu-threads N] "
+                         "[--draft-vocab F [--draft-vocab-n N]] "
                          "[--hits-db F] [--experts FILE]\n");
             return 2;
         }

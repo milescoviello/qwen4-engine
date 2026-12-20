@@ -183,6 +183,8 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         if (const char* h = std::getenv("M5_HEAT_HALF")) mo.heat_half_life = std::max(1, std::atoi(h));
         if (const char* g = std::getenv("M5_HEAT_MARGIN")) mo.heat_margin = std::atof(g);
         if (const char* g = std::getenv("M5_MTP_FILE")) mo.mtp_file = g;
+        if (const char* g = std::getenv("M5_DRAFT_VOCAB")) mo.draft_vocab = g;
+        if (const char* g = std::getenv("M5_DRAFT_VOCAB_N")) mo.draft_vocab_n = std::atoi(g);
         if (const char* g = std::getenv("M5_DRAFT_CARD")) mo.draft_card = std::atoi(g) != 0;
         if (const char* g = std::getenv("M5_ONE_GRAPH")) mo.one_graph = std::atoi(g) != 0;
         if (const char* g = std::getenv("M5_GPU_RAM")) mo.gpu_ram = std::atoi(g);
