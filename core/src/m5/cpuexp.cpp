@@ -219,8 +219,8 @@ CpuExperts::~CpuExperts() {
     for (auto& t : threads_) t.join();
 }
 
-// rows taken in chunks as each thread is free (the cores differ in speed; the caller takes them too): every job's up
-// rows, then their down rows, a job's down rows as soon as all of its own up rows are in (no barrier between the two)
+// rows taken in chunks as each thread is free (the cores differ in speed): every job's up rows, then their down rows,
+// a job's down rows as soon as all of its own up rows are in (no barrier between the two)
 void CpuExperts::part() {
     constexpr int UP = 128, DN = 64, UPC = FE / UP, DNC = LAT / DN;
     const int J = int(jobs_->size()), total = J * (UPC + DNC);

@@ -35,8 +35,6 @@ struct Options {
     int64_t vram_keep_mib = 2560;  // VRAM left free after the expert cache
     int64_t ram_keep_mib = 4096;   // system RAM left available after the pinned expert cache
     std::string mtp_file;          // tensors in place of the checkpoint's MTP block's (train/m5mtp.py), or ""
-    // one graph: a draft's head reads only the rows of the first draft_vocab_n tokens of this file (int32 ids, the
-    // model's most frequent picks first, train/m5vocab.py) and of the tokens the conversation holds; "" for all rows
     std::string draft_vocab;
     int draft_vocab_n = 16384;
     std::string hits;     // file of how often each expert is routed to (read at start, written back), or ""
@@ -51,16 +49,14 @@ struct Options {
     double heat_margin = 1.15;  // the heat over the VRAM slot's expert a promotion needs
     bool draft_card = false;    // drafts use only the MTP experts the card holds: no host round trip mid-draft
     bool ram_copies = false;    // RAM copies of experts in VRAM kept (false: they give way first when RAM needs a slot)
-    int cpu_threads = 12;       // the threads that compute the routed experts not in VRAM
-    int mv_max = 8;             // up to this many tokens a projection is a matvec, past it a tensor-core matmul
-    float jitter = 0;        // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
-    bool bf16_all = false;   // keep the projections that ship FP8 scales in BF16 too
-    bool graphs = true;      // single-token steps in captured CUDA graphs
-    int prompt_ram = 0;      // the RAM slots a prompt's reads may hold at a time (Store::set_cold_cap), 0 for no limit
+    int cpu_threads = 12;
+    int mv_max = 8;         // up to this many tokens a projection is a matvec, past it a tensor-core matmul
+    float jitter = 0;       // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
+    bool bf16_all = false;  // keep the projections that ship FP8 scales in BF16 too
+    bool graphs = true;     // single-token steps in captured CUDA graphs
+    int prompt_ram = 0;
     int small_prompt = 0;    // a prompt of up to this many tokens is read in decode-sized steps (the bank stays lent)
     bool one_graph = false;  // a decoding step in one graph: the host answers each MoE block through pinned memory
-    // one graph: the GPU takes a block's single-token misses held in RAM, read in place over the bus, while their
-    // estimated time (an expert at gpu_ram percent of a CPU job's) stays under the CPU's for the rest; 0 for none
     int gpu_ram = 0;
     bool profile = false;  // diagnostic: time each kind of block (the stream synchronized around each)
     // BF16 projections as int8 with a scale per 32 (the scale with the least squared error), bits: 1 GDP q k v gate,
@@ -71,7 +67,7 @@ struct Options {
 };
 
 struct Stats {
-    uint64_t expert_uses = 0, cpu_experts = 0, gpu_ram_experts = 0;  // the misses: all, those the GPU read in RAM
+    uint64_t expert_uses = 0, cpu_experts = 0, gpu_ram_experts = 0;
     uint64_t cpu_cols = 0, cpu_cols_read = 0;  // the CPU experts' hidden columns, and those nonzero (read in down)
     double t_route = 0, t_ram = 0, t_cpu = 0;  // decode steps: waiting for routing, for RAM reads, CPU experts (s)
     double t_bank = 0;                         // prompt spans: waiting for the experts a layer streams (s)
@@ -142,8 +138,6 @@ public:
     /// a verification: tokens [pending, drafts...] (2 to VMAX) read in one pass; each one's next-token logits to
     /// logits (host, T rows of V); then accept(k): the first k of them stay read (the rest as if never read)
     void verify(const int32_t* tokens, int T, float* logits);
-    /// the same, each row's TOP_N largest logits instead (top_v, top_i: T rows of TOP_N, value descending, the lower
-    /// index first among equals)
     void verify_top(const int32_t* tokens, int T, float* top_v, int32_t* top_i);
     void accept(int k);
     /// every projection of the model as a matvec and as a tensor-core matmul on the same T tokens: the largest relative
@@ -257,7 +251,7 @@ private:
     int verifying_ = 0;      // a verification's token count while it reads (the GDP layers keep each prefix's state)
     int vread_ = 0;          // the last verification's token count, until accept()
     float *vsnap_S_ = nullptr, *vsnap_h_ = nullptr, *vlogits_ = nullptr;
-    float *vcand_v_ = nullptr, *vtop_v_ = nullptr;  // a verification's rows' top logits: the parts', the rows'
+    float *vcand_v_ = nullptr, *vtop_v_ = nullptr;
     int *vcand_i_ = nullptr, *vtop_i_ = nullptr;
     void verify_pass(const int32_t* tokens, int T);
     int mtp_wait_ = -2;  // the cell row that waits for the next token (its hidden in mtp_h_)
@@ -266,10 +260,10 @@ private:
     std::vector<DenseW> dense_;
     Mat out_;
     Mat draft_head_;  // with the MTP block: the output head in 4 bits, for drafts only (verification uses out_)
-    static constexpr int DV_CAP = 65536;              // the draft vocabulary's most rows
-    std::vector<int> dv_ids_;                         // o_.draft_vocab: the rows a draft's head reads, the file's first
-    std::vector<uint8_t> dv_in_;                      // by token: listed
-    size_t dv_base_ = 0, dv_seen_ = 0, dv_sent_ = 0;  // the file's rows, hist_ tokens listed, rows on the card
+    static constexpr int DV_CAP = 65536;
+    std::vector<int> dv_ids_;
+    std::vector<uint8_t> dv_in_;
+    size_t dv_base_ = 0, dv_seen_ = 0, dv_sent_ = 0;
     int *dv_ids_d_ = nullptr, *dv_n_d_ = nullptr;
     void load_draft_vocab();
     void sync_draft_vocab();
@@ -386,11 +380,10 @@ private:
     unsigned seq_ = 0;
     int* nmiss_d_ = nullptr;  // the CPU's pairs of the MoE block in flight
     int* rids_h_ = nullptr;
-    unsigned long long* waited_h_ = nullptr;  // ns the GPU waited for the host: its CPU experts, the RAM pairs' slots
-    // o_.gpu_ram, per MoE block: the RAM slots of the pairs the GPU computes, the step whose slots they are
+    unsigned long long* waited_h_ = nullptr;  // ns the GPU waited for the host
     const uint8_t** rslots_h_ = nullptr;
     unsigned* rbell_h_ = nullptr;
-    RamList* rlist_d_ = nullptr;  // the block in flight's, on the card
+    RamList* rlist_d_ = nullptr;
     std::vector<int> promote_;
     void round_graph();
     void decode_round(const int32_t* toks, int T);
@@ -405,8 +398,8 @@ private:
     float *lat_h_ = nullptr, *ycpu_h_ = nullptr;  // pinned: routed latents, the CPU's expert outputs
     cudaEvent_t routed_ = nullptr;                // a decode-sized step's routing is on the host side
     std::vector<CpuJob> jobs_;                    // the CPU's jobs of the current step whose experts are in RAM
-    std::vector<int> jobs_pair_;                  // each one's first pair
-    std::vector<CpuJob> late_;                    // and those whose experts are still being read (late_keys_: which)
+    std::vector<int> jobs_pair_;
+    std::vector<CpuJob> late_;  // and those whose experts are still being read (late_keys_: which)
     std::vector<int> late_keys_;
     std::vector<int> miss_;  // the routed pairs the CPU computes in the current step
     Stats stats_;

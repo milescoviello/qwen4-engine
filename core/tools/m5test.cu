@@ -321,7 +321,6 @@ static void test_grouped(const Checkpoint& c, int layer) {
 // int8 weights (absmax / 127 per 32 columns): the matvec and the matmul against the CPU on the same codes
 // the 4-bit format of an MTP draft's head: the GPU's codes and scales equal the reference quantizer's, and its matvec
 // the reference sums over the same 4-bit weights
-// a draft's head over a list of rows: each listed row as the whole matvec has it, and the most likely listed row's id
 static void test_q4_rows(const Mat& m, const float* dx, const std::vector<float>& full) {
     std::vector<int> ids;
     for (int r = m.rows - 1; r >= 0; r -= 7) ids.push_back(r);
@@ -667,8 +666,6 @@ static void test_batches() {
     report_exact("grouped matmul batches within PMAX pairs", bad);
 }
 
-// the rows' top TOP_N on the card against the host sampler's partial sort, on rows with many equal values (a coarse
-// grid), the lower index first among them
 static void test_top_n() {
     const int rows = 4;
     std::vector<float> x(size_t(rows) * V);

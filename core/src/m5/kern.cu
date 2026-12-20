@@ -565,7 +565,6 @@ __global__ void __launch_bounds__(256) k_expert_up(const uint8_t* const* slots, 
     if (e) expert_up_rows(e, lat, ls, h, blockIdx.x);  // null: computed elsewhere (on the CPU)
 }
 
-// the host's table in pinned memory read once, a warp's loads at a time (each waits a round trip over the bus)
 __global__ void k_ram_list(const uint8_t* const* slots, const int* nmiss, int P, int* cpu, RamList* l) {
     const int lane = threadIdx.x;
     int n = 0;
@@ -580,7 +579,6 @@ __global__ void k_ram_list(const uint8_t* const* slots, const int* nmiss, int P,
     if (lane == 0) l->n = min(n, RAM_MAX);
 }
 
-// y zeroed here: the down pass's blocks add into it
 __global__ void __launch_bounds__(256) k_expert_up_ram(const RamList* l, const float* lat, int ls, float* h, float* y) {
     if (int(blockIdx.x) >= l->n) return;
     const int p = l->pair[blockIdx.x];
@@ -593,8 +591,6 @@ __global__ void __launch_bounds__(256) k_expert_up_ram(const RamList* l, const f
 // rows; a warp every 8th group, a lane 4 rows (2 code bytes a column), up to 4 columns' loads in flight, each group's
 // column sums times its row scales
 constexpr int DN_TILE = 128;
-// RAM: weights read over the bus, where a column's loads wait a round trip: the groups split over RAM_SPLIT blocks (a
-// warp each), their sums added into y
 constexpr int RAM_SPLIT = 16;
 template <bool RAM>
 __device__ __forceinline__ void expert_down_tile(const uint8_t* e, int p, const float* h, float* y) {

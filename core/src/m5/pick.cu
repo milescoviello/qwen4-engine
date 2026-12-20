@@ -1,5 +1,3 @@
-// pick.cu - choosing tokens from rows of logits on the card: a row's most likely token (and its probability), and the
-// rows' top TOP_N for the host's sampler
 #include <cfloat>
 
 #include "geo.hpp"
@@ -68,7 +66,6 @@ __global__ void k_top_join(int* out, float* p, const int* ids) {
     }
 }
 
-// value descending, the lower index first among equals: the host sampler's order
 constexpr int TOPN_PART = 4096, TOPN_PARTS = V / TOPN_PART, TOPN_THREADS = 512;
 static_assert(V % TOPN_PART == 0 && TOPN_PARTS * TOP_N == TOP_N_CAND, "a row's parts and their candidates");
 

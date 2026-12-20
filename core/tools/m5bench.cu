@@ -67,9 +67,8 @@ static double nonzero(const float* h, int n) {
 }
 
 // routed experts for a step of T tokens (T * 10 pairs) whose tokens share `shared` of their 10 experts, slots from a
-// pool too big for L2 (host: pinned RAM the kernels read over the bus), the slot tables uploaded beforehand: kernel
-// time, and GB/s of the distinct experts' bytes read (up whole, down only the nonzero hidden columns); in pinned RAM
-// also one token's first 1-6 pairs alone, as a decoding step's few misses would be
+// pool too big for L2, the slot tables uploaded beforehand: kernel time, and GB/s of the distinct experts' bytes read
+// (up whole, down only the nonzero hidden columns)
 static void bench_experts(bool host) {
     const int slots = 256, TABLES = 64, MAXT = 4;
     const uint8_t** dp;
@@ -105,7 +104,7 @@ static void bench_experts(bool host) {
             200);
         const double nz = nonzero(h, pairs * FE), bytes = distinct * (double(DOWN) + nz * double(DOWNB));
         if (host && pairs < K) {
-            int* flags = nullptr;  // the step's miss count, then the pairs' CPU rows
+            int* flags = nullptr;
             const int one = 1;
             cudaMalloc(&flags, (1 + MAXT * K) * sizeof(int));
             RamList* list = nullptr;
@@ -141,7 +140,7 @@ static void bench_cpu_experts(int threads) {
     const int POOL = 96;
     const size_t bytes = (size_t(POOL) * SLOT + (2u << 20) - 1) / (2u << 20) * (2u << 20);
     uint8_t* pool = static_cast<uint8_t*>(std::aligned_alloc(2u << 20, bytes));
-    madvise(pool, bytes, MADV_HUGEPAGE);  // as the store holds its RAM tier
+    madvise(pool, bytes, MADV_HUGEPAGE);
     for (size_t i = 0; i < size_t(POOL) * SLOT; ++i) pool[i] = uint8_t(i * 2654435761u >> 13);
     for (int e = 0; e < POOL; ++e) {  // scales in a sane range
         uint8_t* b = pool + size_t(e) * SLOT;
@@ -252,8 +251,6 @@ static void bench_mixers() {
 
 // decoding's key selection at depth: index scores over every earlier position (FP8 index keys, read once a query)
 // and the top 2,048 of them, for a round of 1 and 2 queries (GB/s of the index keys read)
-// a draft's head (the output head in 4 bits) whole and over a vocabulary of 16,384 + 4,096 rows: its matvec and the
-// most likely token
 static void bench_draft_head() {
     Mat m;
     m.fmt = Fmt::Q4, m.rows = V, m.cols = E;
@@ -280,7 +277,6 @@ static void bench_draft_head() {
     cudaFree(w), cudaFree(sc), cudaFree(x), cudaFree(y), cudaFree(p), cudaFree(out), cudaFree(di), cudaFree(dn);
 }
 
-// a verification's rows of logits to their top 32 for the host's sampler (GB/s of the logits read)
 static void bench_top_n() {
     for (int rows : {2, 3, 4}) {
         float *x = randf(size_t(rows) * V, 4.f, 7), *cv, *tv;

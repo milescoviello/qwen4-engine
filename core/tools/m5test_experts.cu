@@ -30,9 +30,6 @@ std::vector<uint8_t> ram_copy(std::vector<uint8_t> x) {
     return x;
 }
 
-// the pairs a decoding step gives the GPU from RAM: the expert in pinned host memory, pairs 1, 4 and 7 the GPU's (their
-// outputs, and their CPU rows marked -1), the others' rows and CPU rows as they were; a step with no misses writes
-// nothing
 static void test_expert_ram(const std::vector<uint8_t>& grouped, const float* dx, const std::vector<double>& href,
                             const std::vector<double>& yref, const std::string& pre) {
     uint8_t* hs;

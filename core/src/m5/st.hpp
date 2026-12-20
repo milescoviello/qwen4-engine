@@ -39,8 +39,6 @@ public:
     /// tensor the checkpoint lacks, or of another type or shape, is an error); returns how many
     int override_with(const std::string& path);
     const std::string& dir() const { return dir_; }
-    /// the mapped files' pages out of the process and the page cache, but for `keep`'s: after loading, the rest is
-    /// read again only from tensors that ask for it (an image's encoder)
     void release_except(const Tensor& keep) const;
 
 private:

@@ -878,12 +878,10 @@ void Engine::load_draft_vocab() {
                  o_.draft_vocab.c_str());
 }
 
-// the conversation's tokens not listed yet join the draft vocabulary (those a rewind drops stay), and the card's copy
-// of the list follows
 void Engine::sync_draft_vocab() {
     dv_seen_ = std::min(dv_seen_, hist_.size());
     for (; dv_seen_ < hist_.size(); ++dv_seen_) {
-        const int t = hist_[dv_seen_];  // an image position's id is negative: no head row
+        const int t = hist_[dv_seen_];
         if (t >= 0 && !dv_in_[t] && dv_ids_.size() < size_t(DV_CAP)) dv_in_[t] = 1, dv_ids_.push_back(t);
     }
     if (dv_sent_ == dv_ids_.size()) return;

@@ -26,7 +26,6 @@ constexpr int MV_T = 8;  // tokens one matvec pass multiplies
 
 /// y[t][r] = sum_c W[r][c] x[t][c] for t < T; x rows of xs floats, y rows of ys floats.
 void mv(const Mat& m, const float* x, int xs, float* y, int ys, int T, cudaStream_t st);
-/// y[r] = row ids[r] of the 4-bit matrix m times x (one token), for r < *n (at most cap): a draft's head over a list
 void mv_rows(const Mat& m, const int* ids, const int* n, int cap, const float* x, float* y, cudaStream_t st);
 
 /// R[t][k][:] = row t of `emb` (BF16 [T][E]) for each of the 3 streams
@@ -99,15 +98,12 @@ void route(const float* logits, int ls, const float* bias, int* ids, float* wts,
 void expert_up(const uint8_t* const* slots, const float* lat, int ls, float* h, int P, cudaStream_t st);
 /// y[p] = W2 of slot[p] . h[p], W2 by 32-column groups (geo::GROUPB), only h's nonzero columns read
 void expert_down(const uint8_t* const* slots, const float* h, float* y, int P, cudaStream_t st);
-/// the pairs a decoding step reads from RAM over the bus (at most RAM_MAX a block), listed on the card
 constexpr int RAM_MAX = 8;
 struct RamList {
     int n;
     int pair[RAM_MAX];
     const uint8_t* slot[RAM_MAX];
 };
-/// the pairs whose slots (in pinned host memory) the host filled, read from RAM over the bus: y[p] the expert's output,
-/// cpu[p] = -1; nothing when the step has no misses (*nmiss == 0); list: the card's copy of them
 void experts_ram(const uint8_t* const* slots, const int* nmiss, const float* lat, int ls, float* h, float* y, int* cpu,
                  RamList* list, int P, cudaStream_t st);
 /// acc[t] = sum_k wts[t][k] y[t * 10 + k], a pair p the CPU computed (cpu[p] >= 0, cpu may be null) from ycpu[cpu[p]]
@@ -138,10 +134,7 @@ void to_q4(const uint16_t* w, uint8_t* q, float* sc, int64_t rows, int cols, cud
 void argmax(const float* x, int n, int* out, cudaStream_t st);
 /// argmax, and the probability softmax gives that index (p, device)
 void top_prob(const float* x, int n, int* out, float* p, cudaStream_t st);
-/// top_prob over x[0 .. *n), the index found mapped through ids
 void top_prob_listed(const float* x, const int* n, const int* ids, int* out, float* p, cudaStream_t st);
-/// top_v / top_i[row][TOP_N]: each row's largest logits, value descending, the lower index first among equals;
-/// cand_v / cand_i: rows * TOP_N_CAND of work
 constexpr int TOP_N = 32, TOP_N_CAND = 64 * TOP_N;
 void top_n(const float* x, int rows, float* cand_v, int* cand_i, float* top_v, int* top_i, cudaStream_t st);
 

@@ -709,8 +709,6 @@ void Engine::answer(int i) {
     }
 }
 
-// MoE block i's single-token jobs in RAM to the GPU while its estimated time stays under the CPU's for the jobs left;
-// published even when it takes none: the GPU waits for them whenever the block has misses
 void Engine::give_gpu(int i) {
     const uint8_t** row = rslots_h_ + uint64_t(i) * VMAX * K;
     std::fill(row, row + gt_ * K, nullptr);

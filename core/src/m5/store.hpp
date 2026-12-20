@@ -31,8 +31,8 @@ int64_t meminfo_mib(const char* field);
 
 struct StoreStats {
     uint64_t vram_hits = 0, ram_hits = 0, disk_reads = 0, uploads = 0, demotions = 0, ram_given_back = 0;
-    uint64_t disk_rereads = 0;  // disk reads of experts RAM had held before
-    uint64_t bank_ram = 0;      // a prompt's experts uploaded to the bank from RAM (ram_hits: the CPU's at decode)
+    uint64_t disk_rereads = 0;
+    uint64_t bank_ram = 0;  // a prompt's experts uploaded to the bank from RAM (ram_hits: the CPU's at decode)
 };
 
 class Store {
@@ -115,8 +115,6 @@ public:
     /// false: a RAM copy of any expert in VRAM goes first when a RAM slot is needed (true: only a stable resident
     /// expert's; the top slots a long prompt's workspaces borrow and the lent bank keep theirs)
     void set_keep_copies(bool keep) { keep_copies_ = keep; }
-    /// while a prompt reads, the RAM slots its reads take are cold; at most cap of them at a time (0: no limit), past
-    /// that a read takes the oldest cold slot, so a prompt cannot push out what decoding keeps in RAM
     void set_prompt(bool on) { prompt_ = on; }
     void set_cold_cap(int cap) { cold_cap_ = cap; }
     /// resident VRAM slots in use, the lent bank's included
@@ -156,7 +154,7 @@ private:
     uint8_t* ram_ptr(int r) const { return ram_base(r) + src_[rlru_.owner[r]][0].off % kPage; }
     static constexpr uint64_t kPage = 4096;
     int alloc_ram(int key, bool cold);
-    int cold_victim();       // the oldest cold RAM slot nothing in flight or in this step uses, else -1 (under mu_)
+    int cold_victim();
     int copy_victim();       // a RAM slot holding a copy of an expert in a stable resident slot, else -1 (under mu_)
     bool add_chunk(int c);   // pins RAM chunk c and frees its slots; false when it cannot be pinned
     bool drop_chunk(int c);  // gives chunk c back; false when a read or upload still uses it
@@ -188,7 +186,7 @@ private:
     std::vector<uint8_t*> chunks_;                             // a GiB of RAM slots each, nullptr when given back
     std::atomic<int> live_{0};                                 // RAM slots in pinned chunks
     std::vector<int> vram_of_, ram_of_;
-    std::vector<uint8_t> was_ram_;  // by key: RAM has held it
+    std::vector<uint8_t> was_ram_;
     Lru vlru_, rlru_;
     std::unique_ptr<std::atomic<bool>[]> vready_, rready_;  // a slot's upload queued (VRAM), its read done (RAM)
     std::vector<cudaEvent_t> vev_;                          // a resident VRAM slot's last upload
@@ -211,14 +209,14 @@ private:
     std::vector<uint8_t*> stages_free_;
     std::vector<cudaEvent_t> rev_;  // a RAM slot's last upload
     uint64_t step_ = 1;
-    static constexpr int64_t kSwapPages = 4096;  // 16 MiB swapped out between two looks
+    static constexpr int64_t kSwapPages = 4096;
     int64_t swap_seen_ = -1;
     std::chrono::steady_clock::time_point calm_until_{};
     bool prompt_ = false;
     int cold_cap_ = 0, ncold_ = 0;
-    std::vector<uint8_t> cold_;       // by RAM slot: a prompt's read took it and decoding has not used it since
-    std::vector<uint32_t> cold_gen_;  // by RAM slot: which of cold_order_'s entries for it is current
-    std::deque<std::pair<int, uint32_t>> cold_order_;  // cold slots, oldest first
+    std::vector<uint8_t> cold_;
+    std::vector<uint32_t> cold_gen_;
+    std::deque<std::pair<int, uint32_t>> cold_order_;
     std::vector<double> heat_;  // in units of gain_ (a hit now adds gain_, which doubles every half_life tokens)
     double gain_ = 1;
     int half_life_ = 1024;
@@ -234,7 +232,6 @@ private:
     StoreStats stats_;
 };
 
-/// a prompt's reads for as long as it lives (Store::set_prompt)
 struct PromptReads {
     explicit PromptReads(Store& s) : store(s) { store.set_prompt(true); }
     ~PromptReads() { store.set_prompt(false); }

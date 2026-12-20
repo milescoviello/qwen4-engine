@@ -1,5 +1,3 @@
-# m5vocab.py - a draft vocabulary for Mistral 5 Nano's MTP head: the token ids of the model's own greedy picks in
-# m5taps data (PREFIX.ids: int32 pairs of token, pick; a separator row has token -1), most frequent first, as int32.
 # usage: python m5vocab.py OUT.i32 PREFIX [PREFIX ...]
 import sys
 

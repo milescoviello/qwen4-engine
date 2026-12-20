@@ -41,10 +41,10 @@ int guard(char* err, size_t len, F f) {
 
 struct q4_engine {
     std::unique_ptr<m5::Engine> e;
-    bool profile = false;       // M5_PROFILE: each prompt read's time by kind of block, and decoding's, to stderr
-    int drafts = 0;             // M5_DRAFT: the most drafts a decode round makes with the MTP block (0: none)
-    float draft_p = 0.5f;       // M5_DRAFT_P: the drafter's probability a draft needs to be verified
-    std::vector<float> vtop_v;  // a verification's rows: their TOPN largest logits and their ids
+    bool profile = false;  // M5_PROFILE: each prompt read's time by kind of block, and decoding's, to stderr
+    int drafts = 0;        // M5_DRAFT: the most drafts a decode round makes with the MTP block (0: none)
+    float draft_p = 0.5f;  // M5_DRAFT_P: the drafter's probability a draft needs to be verified
+    std::vector<float> vtop_v;
     std::vector<int32_t> vtop_i;
     uint64_t drafted_tokens = 0, kept_tokens = 0;
     uint64_t made_at[m5::Engine::VMAX] = {}, kept_at[m5::Engine::VMAX] = {};

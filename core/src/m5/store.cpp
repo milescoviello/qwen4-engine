@@ -44,8 +44,6 @@ void ck(cudaError_t e, const char* what) {
 
 constexpr uint64_t kChunk = 1ull << 30;  // pinned RAM is allocated a GiB at a time
 
-// a chunk in 2 MiB pages where the kernel has them (the CPU experts read an expert's 3.3 MB 22-28% faster than through
-// 4 KiB pages: m5bench cpu), faulted in, then pinned
 uint8_t* pinned_chunk() {
     void* p = std::aligned_alloc(2u << 20, kChunk);
     if (p == nullptr) return nullptr;
@@ -540,8 +538,6 @@ void Store::keep_ram(int64_t keep_mib, bool grow) {
     const int64_t chunk_mib = int64_t(kChunk >> 20);
     int64_t avail = meminfo_mib("MemAvailable");
     if (avail < 0) return;
-    // the system swapping out while the store holds RAM: other programs (the desktop) are short of it, so a chunk
-    // goes back now and none comes back for a while
     const int64_t out = vmstat("pswpout");
     const auto now = std::chrono::steady_clock::now();
     if (swap_seen_ >= 0 && out - swap_seen_ > kSwapPages) {
