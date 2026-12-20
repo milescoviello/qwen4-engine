@@ -261,7 +261,7 @@ Engine::~Engine() {
     for (void* p : {(void*)emb_h_, (void*)ids_h_, (void*)slots_h_, (void*)tok_h_, (void*)pair_h_, (void*)tiles_h_})
         if (p) cudaFreeHost(p);
     for (void* p : {(void*)card_table_h_, (void*)card_ids_h_, (void*)table_h_, (void*)bell_h_, (void*)done_h_,
-                    (void*)rids_h_, (void*)seq_h_, (void*)waited_h_})
+                    (void*)rids_h_, (void*)seq_h_, (void*)waited_h_, (void*)drafted_h_})
         if (p) cudaFreeHost(p);
     for (void* p : allocs_) cudaFree(p);
     if (fork_) cudaEventDestroy(fork_);
@@ -541,13 +541,14 @@ void Engine::alloc_state() {
         const int nmoe = int(moe_.size());
         table_d_ = static_cast<const uint8_t**>(dalloc(uint64_t(nkeys_) * sizeof(void*)));
         ck_cuda(cudaMallocHost(&table_h_, uint64_t(nkeys_) * sizeof(void*)), "pinned");
-        ck_cuda(cudaMallocHost(&bell_h_, uint64_t(nmoe) * 4), "pinned");
-        ck_cuda(cudaMallocHost(&done_h_, uint64_t(nmoe) * 4), "pinned");
-        ck_cuda(cudaMallocHost(&rids_h_, uint64_t(nmoe) * VMAX * K * 4), "pinned");
+        ck_cuda(cudaMallocHost(&bell_h_, uint64_t(nmoe + 1) * 4), "pinned");
+        ck_cuda(cudaMallocHost(&done_h_, uint64_t(nmoe + 1) * 4), "pinned");
+        ck_cuda(cudaMallocHost(&rids_h_, uint64_t(nmoe + 1) * VMAX * K * 4), "pinned");
+        ck_cuda(cudaMallocHost(&drafted_h_, 8), "pinned");
         ck_cuda(cudaMallocHost(&seq_h_, 4), "pinned");
         ck_cuda(cudaMallocHost(&waited_h_, 8), "pinned");
-        std::memset(bell_h_, 0, uint64_t(nmoe) * 4);
-        std::memset(done_h_, 0, uint64_t(nmoe) * 4);
+        std::memset(bell_h_, 0, uint64_t(nmoe + 1) * 4);
+        std::memset(done_h_, 0, uint64_t(nmoe + 1) * 4);
         *seq_h_ = 0;
         *waited_h_ = 0;
         seq_d_ = static_cast<unsigned*>(dalloc(4));
@@ -649,6 +650,10 @@ void Engine::save_hits() const {
 
 void Engine::drop_graphs() {
     for (auto& g : one_) {
+        if (g) cudaGraphExecDestroy(g);
+        g = nullptr;
+    }
+    for (auto& g : dgraph_) {
         if (g) cudaGraphExecDestroy(g);
         g = nullptr;
     }

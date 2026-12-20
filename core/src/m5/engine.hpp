@@ -345,6 +345,11 @@ private:
     // (bell_h_), the host computes the CPU's pairs and answers (done_h_); the experts in VRAM come from table_d_, a
     // copy of Store::vram_table made before the step
     cudaGraphExec_t one_[VMAX + 1] = {};
+    cudaGraphExec_t dgraph_[2] = {};  // a draft step: from the verification's hidden, from the last draft's
+    std::vector<int> mtp_promote_;
+    int32_t* drafted_h_ = nullptr;
+    void draft_graph(int from_draft);
+    int draft_one_graph(int step, float* p);
     const uint8_t** table_d_ = nullptr;
     const uint8_t** table_h_ = nullptr;
     int nkeys_ = 0;

@@ -114,6 +114,10 @@ int Engine::draft(int32_t tok, int step, float* p) {
     if (!drafting_ || mtp_wait_ != pos_ - 1 || step < 0 || step + 1 >= VMAX)
         throw std::runtime_error("draft: no draft to make here (drafting off, or no hidden waiting)");
     if (tok < 0 || tok >= V) throw std::runtime_error("draft: token id out of range");
+    if (o_.one_graph && !o_.draft_card) {
+        std::memcpy(emb_h_, emb_ + uint64_t(tok) * E, E * 2);
+        return draft_one_graph(step, p);
+    }
     if (o_.draft_card && step == 0) refresh_card_table();
     std::memcpy(emb_h_, emb_ + uint64_t(tok) * E, E * 2);
     ck(cudaMemcpyAsync(emb_d_, emb_h_, E * 2, cudaMemcpyHostToDevice, st_), "embed");
@@ -126,6 +130,77 @@ int Engine::draft(int32_t tok, int step, float* p) {
     ck(cudaStreamSynchronize(st_), "draft");
     if (p) *p = prob;
     return top;
+}
+
+// a draft step as one graph: the MTP block's routes answered by the host like a decoding step's MoE blocks; the
+// table and the draft experts' promotions change only at a round's first draft, when nothing is in flight
+void Engine::draft_graph(int from_draft) {
+    const MoeW& m = mtp_.m;
+    const int L = int(moe_.size());
+    ck(cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, st_), "position");
+    ck(cudaMemcpyAsync(seq_d_, seq_h_, 4, cudaMemcpyHostToDevice, st_), "step");
+    ck(cudaMemcpyAsync(emb_d_, emb_h_, E * 2, cudaMemcpyHostToDevice, st_), "embed");
+    mtp_in(emb_d_, from_draft ? mtp_o_ : mtp_h_, E, 1);
+    rms(mtp_u_, E, mtp_.attn_norm, xm_, E, E, 1, 1, EPS, st_);
+    attn_layer(mtp_.a, mtp_cache_, 0, 1, true);
+    add(um_, E, mtp_u_, E, E, 1, st_);
+    rms(mtp_u_, E, m.sc_norm, rx_, E, E, 1, 1, EPS, st_);
+    proj(m.rx, rx_, E, rl_, RX, 1);
+    route(rl_, RX, m.bias, ids_, wts_, 1, st_);
+    lookup_pairs(ids_, table_d_ + uint64_t(L) * NE, slots_d_, cpu_d_, nmiss_d_, rids_h_ + uint64_t(L) * VMAX * K,
+                 rl_ + NE, RX, lat_h_, bell_h_ + L, seq_d_, 1, st_);
+    experts_gpu(1, st_);
+    rms(um_, E, mtp_.ffn_norm, xn_, E, E, 1, 1, EPS, st_);
+    shared_expert(m, 1);
+    wait_host(done_h_ + L, seq_d_, nmiss_d_, waited_h_, st_);
+    moe_sum(y_, cpu_d_, ycpu_h_, wts_, acc_, 1, st_);
+    rms(acc_, LAT, m.lat_norm, accn_, LAT, LAT, 1, 1, EPS, st_);
+    proj(m.up, accn_, LAT, u_, E, 1);
+    add(u_, E, u2_, E, E, 1, st_);
+    add(u_, E, um_, E, E, 1, st_);
+    rms(u_, E, mtp_.norm, mtp_o_, E, E, 1, 1, EPS, st_);
+    mv(draft_head_, mtp_o_, E, mtp_logits_, V, 1, st_);
+    top_prob(mtp_logits_, V, next_, next_p_, st_);
+    ck(cudaMemcpyAsync(drafted_h_, next_, 4, cudaMemcpyDeviceToHost, st_), "draft");
+    ck(cudaMemcpyAsync(drafted_h_ + 1, next_p_, 4, cudaMemcpyDeviceToHost, st_), "draft");
+}
+
+int Engine::draft_one_graph(int step, float* p) {
+    const int L = int(moe_.size()), w = step > 0;
+    if (step == 0) {
+        store_->begin_step();
+        for (int key : mtp_promote_) store_->promote(key);
+        mtp_promote_.clear();
+        store_->vram_table(table_h_);
+        ck(cudaMemcpyAsync(table_d_, table_h_, uint64_t(nkeys_) * sizeof(void*), cudaMemcpyHostToDevice, st_),
+           "expert table");
+    }
+    gt_ = 1;
+    if (!dgraph_[w]) {
+        cudaGraph_t g;
+        ck(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal), "capture");
+        capturing_ = true;
+        draft_graph(w);
+        capturing_ = false;
+        ck(cudaStreamEndCapture(st_, &g), "capture");
+        ck(cudaGraphInstantiate(&dgraph_[w], g, 0), "graph");
+        cudaGraphDestroy(g);
+    }
+    *pos_h_ = pos_ - 1 + step;
+    *seq_h_ = ++seq_;
+    ck(cudaGraphLaunch(dgraph_[w], st_), "graph");
+    try {
+        answer(L);
+    } catch (...) {
+        reinterpret_cast<volatile unsigned*>(done_h_)[L] = seq_;
+        cudaStreamSynchronize(st_);
+        throw;
+    }
+    mtp_promote_.insert(mtp_promote_.end(), promote_.begin(), promote_.end());
+    promote_.clear();
+    ck(cudaStreamSynchronize(st_), "draft");
+    if (p) std::memcpy(p, drafted_h_ + 1, 4);
+    return drafted_h_[0];
 }
 
 void Engine::verify(const int32_t* tokens, int T, float* logits) {
