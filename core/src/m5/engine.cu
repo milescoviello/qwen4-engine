@@ -390,6 +390,7 @@ void Engine::load() {
     final_norm_ = vec("norm.weight", E);
     readout_ = vec("wide_residual_readout.read_logit", WR);
     emb_ = reinterpret_cast<const uint16_t*>(bf("tok_embeddings.weight", {V, E})->data);
+    c.release_except(*bf("tok_embeddings.weight", {V, E}));
 }
 
 void Engine::alloc_state() {

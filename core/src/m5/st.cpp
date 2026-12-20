@@ -97,6 +97,26 @@ void Checkpoint::map_file(const std::string& path, const std::function<void(cons
     }
 }
 
+void Checkpoint::release_except(const Tensor& keep) const {
+    const uint64_t page = uint64_t(sysconf(_SC_PAGESIZE));
+    auto drop = [&](const Map& m, uint64_t a, uint64_t b) {
+        a = (a + page - 1) / page * page, b = b / page * page;
+        if (a >= b) return;
+        madvise(static_cast<uint8_t*>(m.base) + a, b - a, MADV_DONTNEED);
+        posix_fadvise(m.fd, off_t(a), off_t(b - a), POSIX_FADV_DONTNEED);
+    };
+    for (const Map& m : maps_) {
+        const auto* base = static_cast<const uint8_t*>(m.base);
+        if (keep.data >= base && keep.data < base + m.size) {
+            const uint64_t k0 = uint64_t(keep.data - base);
+            drop(m, 0, k0);
+            drop(m, k0 + keep.bytes, m.size);
+        } else {
+            drop(m, 0, m.size);
+        }
+    }
+}
+
 Checkpoint::~Checkpoint() {
     for (auto& m : maps_) munmap(m.base, m.size), close(m.fd), close(m.dfd);
 }

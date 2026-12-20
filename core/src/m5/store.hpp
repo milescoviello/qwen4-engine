@@ -7,6 +7,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -210,6 +211,9 @@ private:
     std::vector<uint8_t*> stages_free_;
     std::vector<cudaEvent_t> rev_;  // a RAM slot's last upload
     uint64_t step_ = 1;
+    static constexpr int64_t kSwapPages = 4096;  // 16 MiB swapped out between two looks
+    int64_t swap_seen_ = -1;
+    std::chrono::steady_clock::time_point calm_until_{};
     bool prompt_ = false;
     int cold_cap_ = 0, ncold_ = 0;
     std::vector<uint8_t> cold_;       // by RAM slot: a prompt's read took it and decoding has not used it since

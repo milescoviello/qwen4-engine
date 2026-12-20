@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +25,14 @@ int64_t meminfo_mib(const char* field) {
     std::string line, want = std::string(field) + ":";
     while (std::getline(f, line))
         if (line.compare(0, want.size(), want) == 0) return std::atoll(line.c_str() + want.size()) / 1024;
+    return -1;
+}
+
+int64_t vmstat(const char* field) {
+    std::ifstream f("/proc/vmstat");
+    std::string line, want = std::string(field) + " ";
+    while (std::getline(f, line))
+        if (line.compare(0, want.size(), want) == 0) return std::atoll(line.c_str() + want.size());
     return -1;
 }
 
@@ -531,6 +540,15 @@ void Store::keep_ram(int64_t keep_mib, bool grow) {
     const int64_t chunk_mib = int64_t(kChunk >> 20);
     int64_t avail = meminfo_mib("MemAvailable");
     if (avail < 0) return;
+    // the system swapping out while the store holds RAM: other programs (the desktop) are short of it, so a chunk
+    // goes back now and none comes back for a while
+    const int64_t out = vmstat("pswpout");
+    const auto now = std::chrono::steady_clock::now();
+    if (swap_seen_ >= 0 && out - swap_seen_ > kSwapPages) {
+        keep_mib = std::max(keep_mib, avail + chunk_mib);
+        calm_until_ = now + std::chrono::seconds(120);
+    }
+    swap_seen_ = out;
     while (avail < keep_mib) {
         int c = int(chunks_.size()) - 1;
         while (c >= 0 && chunks_[c] == nullptr) --c;
@@ -538,7 +556,7 @@ void Store::keep_ram(int64_t keep_mib, bool grow) {
         if (!drop_chunk(c)) return;  // still in use: next time
         avail = meminfo_mib("MemAvailable");
     }
-    if (!grow || avail < keep_mib + 2 * chunk_mib) return;
+    if (!grow || now < calm_until_ || avail < keep_mib + 2 * chunk_mib) return;
     for (size_t c = 0; c < chunks_.size(); ++c)
         if (chunks_[c] == nullptr) {
             add_chunk(int(c));
