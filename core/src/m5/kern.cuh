@@ -53,9 +53,11 @@ void add(float* y, int ys, const float* a, int as, int n, int T, cudaStream_t st
 void gdp_conv(const float* proj, float* hist, const float* w, float* out, int T, cudaStream_t st,
               float* snap = nullptr);
 /// gated delta product: per value head, decay, then 3 delta-rule updates, then read with q; o[t][1536]; with snap, the
-/// state after each token but the last ([T - 1][GH][GK][GV])
-void gdp_step(const float* conv, const float* proj, const float* a_log, const float* dt_bias, float* S, float* o, int T,
-              cudaStream_t st, float* snap = nullptr);
+/// state after each token but the last ([T - 1][GH][GK][GV]). conv's q and keys are normalized in place; sc holds
+/// [T][GH][GSC] floats.
+constexpr int GSC = 12;
+void gdp_step(float* conv, const float* proj, const float* a_log, const float* dt_bias, float* S, float* o, float* sc,
+              int T, cudaStream_t st, float* snap = nullptr);
 /// y = grouped rms(o silu(gate)) w, groups of 64
 void gdp_gate_norm(const float* o, const float* proj, const float* w, float* y, int T, cudaStream_t st);
 

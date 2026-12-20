@@ -451,6 +451,7 @@ void Engine::alloc_state() {
     um_ = f(M * E);
     proj_ = f(M * GPROJ);
     conv_ = f(M * GCONV);
+    gdp_sc_ = f(M * GH * GSC);
     og_ = f(M * GO);
     ax_ = f(M * AXR);
     xq_ = f(M * E);

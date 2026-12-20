@@ -7,6 +7,7 @@
 #include "geo.hpp"
 #include "kdev.cuh"
 #include "kern.cuh"
+#include "mma.cuh"
 
 namespace m5 {
 
@@ -139,53 +140,161 @@ __global__ void __launch_bounds__(1024) k_topk(const float* scores, int sstride,
     }
 }
 
-__global__ void __launch_bounds__(256) k_attn(const float* ax, AttnCache c, const int* sel, const int* posp, float* o) {
-    int h = blockIdx.x, t = blockIdx.y, p = *posp + t, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    int n = min(p + 1, TOPK);
-    bool all = p + 1 <= TOPK;
-    __shared__ float sc[TOPK];
-    __shared__ int key[TOPK];
-    const float* q = ax + size_t(t) * AXR + h * AD;
-    float qv[8];
-    for (int i = 0; i < 8; ++i) qv[i] = q[lane * 8 + i];
-    for (int s = tid; s < n; s += blockDim.x) key[s] = all ? s : sel[size_t(t) * TOPK + s];
-    __syncthreads();
-    const float scale = rsqrtf(float(AD));
-    for (int s = w; s < n; s += 8) {
-        int j = key[s];
-        uint2 u = *reinterpret_cast<const uint2*>(c.k + size_t(j) * AD + lane * 8);
-        float ks = c.ks[size_t(j) * 2 + (lane >> 4)];
-        float2 a = fp8x2(uint16_t(u.x & 0xffff)), b = fp8x2(uint16_t(u.x >> 16));
-        float2 cc = fp8x2(uint16_t(u.y & 0xffff)), d = fp8x2(uint16_t(u.y >> 16));
-        float dot = qv[0] * a.x + qv[1] * a.y + qv[2] * b.x + qv[3] * b.y + qv[4] * cc.x + qv[5] * cc.y + qv[6] * d.x +
-                    qv[7] * d.y;
-        dot = warp_sum(dot * ks);  // each 128-value half of a key carries its own scale
-        if (lane == 0) sc[s] = dot * scale;
+constexpr int AT_NK = 64, AT_KS = AD + 8, AT_PS = AT_NK + 8, AT_SS = AT_NK + 4;
+constexpr int AT_SMEM =
+    (2 * AH * AT_KS + 2 * AT_NK * AT_KS + 4 * AH * AT_PS) * 2 + (AH * AT_SS + 4 * AT_NK + 3 * AH) * 4 + AT_NK * 4;
+
+__device__ __forceinline__ void fp8x16_bf16(const uint4& u, __nv_bfloat16* dst) {
+    const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+    uint32_t r[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 a = fp8x2(uint16_t(w[i] & 0xffff)), b = fp8x2(uint16_t(w[i] >> 16));
+        r[2 * i] = pack(a.x, a.y), r[2 * i + 1] = pack(b.x, b.y);
+    }
+    reinterpret_cast<uint4*>(dst)[0] = make_uint4(r[0], r[1], r[2], r[3]);
+    reinterpret_cast<uint4*>(dst)[1] = make_uint4(r[4], r[5], r[6], r[7]);
+}
+
+// q and the probabilities enter the BF16 tensor cores as two planes (rounding and rest) to keep fp32 accuracy; E4M3
+// keys and values convert to BF16 exactly.
+__global__ void __launch_bounds__(128) k_attn(const float* ax, AttnCache c, const int* sel, const int* posp, float* o) {
+    const int t = blockIdx.x, p = *posp + t, tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2,
+              t4 = lane & 3;
+    const int n = min(p + 1, TOPK);
+    const bool all = p + 1 <= TOPK;
+    extern __shared__ __align__(16) uint8_t sm[];
+    __nv_bfloat16* Qs = reinterpret_cast<__nv_bfloat16*>(sm);
+    __nv_bfloat16* Ks = Qs + 2 * AH * AT_KS;
+    __nv_bfloat16* Vs = Ks + AT_NK * AT_KS;
+    __nv_bfloat16* Ps = Vs + AT_NK * AT_KS;
+    float* Ss = reinterpret_cast<float*>(Ps + 4 * AH * AT_PS);
+    float* ksc = Ss + AH * AT_SS;
+    float* vsc = ksc + 2 * AT_NK;
+    float* rowm = vsc + 2 * AT_NK;
+    float* rowl = rowm + AH;
+    float* alpha = rowl + AH;
+    int* keys = reinterpret_cast<int*>(alpha + AH);
+    const float* q = ax + size_t(t) * AXR;
+    for (int i = tid; i < AH * AD; i += 128) {
+        const float x = q[(i / AD) * AD + i % AD];
+        const __nv_bfloat16 hi = __float2bfloat16_rn(x);
+        Qs[(i / AD) * AT_KS + i % AD] = hi;
+        Qs[(AH + i / AD) * AT_KS + i % AD] = __float2bfloat16_rn(x - __bfloat162float(hi));
+    }
+    if (tid < AH) rowm[tid] = -INFINITY, rowl[tid] = 0.f;
+    float acc[8][4] = {};
+    const int half = w >> 1;
+    for (int k0 = 0; k0 < n; k0 += AT_NK) {
+        const int nk = min(AT_NK, n - k0);
+        __syncthreads();
+        if (tid < AT_NK) {
+            const int j = tid < nk ? (all ? k0 + tid : sel[size_t(t) * TOPK + k0 + tid]) : -1;
+            keys[tid] = j;
+            ksc[2 * tid] = j >= 0 ? c.ks[size_t(j) * 2] : 0.f,
+                    ksc[2 * tid + 1] = j >= 0 ? c.ks[size_t(j) * 2 + 1] : 0.f;
+            vsc[2 * tid] = j >= 0 ? c.vs[size_t(j) * 2] : 0.f,
+                    vsc[2 * tid + 1] = j >= 0 ? c.vs[size_t(j) * 2 + 1] : 0.f;
+        }
+        __syncthreads();
+        for (int i = tid; i < AT_NK * (AD / 16); i += 128) {
+            const int s = i / (AD / 16), part = i % (AD / 16), j = keys[s];
+            const uint4 kk = j >= 0 ? *reinterpret_cast<const uint4*>(c.k + size_t(j) * AD + part * 16) : uint4{};
+            const uint4 vv = j >= 0 ? *reinterpret_cast<const uint4*>(c.v + size_t(j) * AD + part * 16) : uint4{};
+            fp8x16_bf16(kk, Ks + s * AT_KS + part * 16);
+            fp8x16_bf16(vv, Vs + s * AT_KS + part * 16);
+        }
+        __syncthreads();
+        {
+            float sc[2][2][4] = {};
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf)
+#pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+                    const int d0 = hf * 128 + ks * 16;
+                    uint32_t ah[4], al[4], b[4];
+                    ldsm4(ah, Qs + (lane & 15) * AT_KS + d0 + (lane >> 4) * 8);
+                    ldsm4(al, Qs + (AH + (lane & 15)) * AT_KS + d0 + (lane >> 4) * 8);
+                    ldsm4(b, Ks + (w * 16 + (lane & 7) + (lane >> 4) * 8) * AT_KS + d0 + ((lane >> 3) & 1) * 8);
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        const uint32_t bb[2] = {b[2 * nt], b[2 * nt + 1]};
+                        mma_bf16(sc[hf][nt], ah, bb);
+                        mma_bf16(sc[hf][nt], al, bb);
+                    }
+                }
+            const float scale = rsqrtf(float(AD));
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int col = w * 16 + nt * 8 + 2 * t4 + (r & 1), row = g + (r >> 1) * 8;
+                    Ss[row * AT_SS + col] =
+                        col < nk ? (sc[0][nt][r] * ksc[2 * col] + sc[1][nt][r] * ksc[2 * col + 1]) * scale : -INFINITY;
+                }
+        }
+        __syncthreads();
+        {
+            const int row = tid >> 3, seg = (tid & 7) * 8;
+            float x[8], mx = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) x[i] = Ss[row * AT_SS + seg + i], mx = fmaxf(mx, x[i]);
+#pragma unroll
+            for (int m = 1; m < 8; m <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, m));
+            const float mold = rowm[row], mnew = fmaxf(mold, mx);
+            float sum = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float e = __expf(x[i] - mnew);
+                sum += e;
+#pragma unroll
+                for (int hf = 0; hf < 2; ++hf) {
+                    const float pv = e * vsc[2 * (seg + i) + hf];
+                    const __nv_bfloat16 hi = __float2bfloat16_rn(pv);
+                    Ps[((hf * 2) * AH + row) * AT_PS + seg + i] = hi;
+                    Ps[((hf * 2 + 1) * AH + row) * AT_PS + seg + i] = __float2bfloat16_rn(pv - __bfloat162float(hi));
+                }
+            }
+#pragma unroll
+            for (int m = 1; m < 8; m <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, m);
+            if ((tid & 7) == 0) {
+                const float a = __expf(mold - mnew);
+                alpha[row] = a, rowl[row] = rowl[row] * a + sum, rowm[row] = mnew;
+            }
+        }
+        __syncthreads();
+        const float a0 = alpha[g], a1 = alpha[g + 8];
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) acc[nt][0] *= a0, acc[nt][1] *= a0, acc[nt][2] *= a1, acc[nt][3] *= a1;
+#pragma unroll
+        for (int ks = 0; ks < AT_NK / 16; ++ks) {
+            uint32_t ph[4], pl[4];
+            ldsm4(ph, Ps + ((half * 2) * AH + (lane & 15)) * AT_PS + ks * 16 + (lane >> 4) * 8);
+            ldsm4(pl, Ps + ((half * 2 + 1) * AH + (lane & 15)) * AT_PS + ks * 16 + (lane >> 4) * 8);
+#pragma unroll
+            for (int np = 0; np < 4; ++np) {
+                uint32_t b[4];
+                ldsm4t(b, Vs + (ks * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * AT_KS + w * 64 + np * 16 +
+                              (lane >> 4) * 8);
+#pragma unroll
+                for (int h2 = 0; h2 < 2; ++h2) {
+                    const uint32_t bb[2] = {b[2 * h2], b[2 * h2 + 1]};
+                    mma_bf16(acc[np * 2 + h2], ph, bb);
+                    mma_bf16(acc[np * 2 + h2], pl, bb);
+                }
+            }
+        }
     }
     __syncthreads();
-    float m = -FLT_MAX;
-    for (int s = tid; s < n; s += blockDim.x) m = fmaxf(m, sc[s]);
-    __shared__ float part[8];
-    m = warp_max(m);
-    if (lane == 0) part[w] = m;
-    __syncthreads();
-    m = part[0];
-    for (int i = 1; i < 8; ++i) m = fmaxf(m, part[i]);
-    float z = 0.f;
-    for (int s = tid; s < n; s += blockDim.x) {
-        float e = __expf(sc[s] - m);
-        sc[s] = e;
-        z += e;
+    const float l0 = 1.f / rowl[g], l1 = 1.f / rowl[g + 8];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        const int d = w * 64 + nt * 8 + 2 * t4;
+        float* o0 = o + size_t(t) * AQ + g * AD + d;
+        float* o1 = o + size_t(t) * AQ + (g + 8) * AD + d;
+        *reinterpret_cast<float2*>(o0) = make_float2(acc[nt][0] * l0, acc[nt][1] * l0);
+        *reinterpret_cast<float2*>(o1) = make_float2(acc[nt][2] * l1, acc[nt][3] * l1);
     }
-    z = block_sum(z);
-    __syncthreads();
-    float acc = 0.f;
-    int half = tid >> 7;
-    for (int s = 0; s < n; ++s) {
-        int j = key[s];
-        acc += sc[s] * fp8(c.v[size_t(j) * AD + tid]) * c.vs[size_t(j) * 2 + half];
-    }
-    o[size_t(t) * AQ + h * AD + tid] = acc / z;
 }
 
 // decoding's attention (up to ATTN_SPLIT_T query tokens): each head's selected keys in ATTN_S splits, a block a split
@@ -289,7 +398,12 @@ void attn(const float* ax, AttnCache c, const int* sel, const int* posp, int T, 
         k_attn_join<<<dim3(AH, T), 256, 0, st>>>(part, o);
         return;
     }
-    k_attn<<<dim3(AH, T), 256, 0, st>>>(ax, c, sel, posp, o);
+    static const bool smem_set = [] {
+        cudaFuncSetAttribute(k_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, AT_SMEM);
+        return true;
+    }();
+    (void)smem_set;
+    k_attn<<<T, 128, AT_SMEM, st>>>(ax, c, sel, posp, o);
 }
 
 }  // namespace m5

@@ -306,91 +306,133 @@ __global__ void k_gdp_conv(const float* proj, float* hist, const float* w, float
 
 // one block per value head; thread (ig, j) keeps S[ig * 32 .. ig * 32 + 31][j] in registers; with snap: the state
 // after each token but the last, [T - 1][GH][GK][GV]
-__global__ void __launch_bounds__(256) k_gdp_step(const float* conv, const float* proj, const float* a_log,
-                                                  const float* dt_bias, float* S, float* o, int T, float* snap) {
-    int h = blockIdx.x, tid = threadIdx.x, j = tid & 63, ig = tid >> 6, w = tid >> 5, lane = tid & 31;
-    __shared__ float q[2][GK], k[2][NHH][GK], v[2][NHH][GV], red[4][GV], gb[2][1 + NHH];
-    float* Sh = S + size_t(h) * GK * GV;
-    float s[32];
-#pragma unroll
-    for (int r = 0; r < 32; ++r) s[r] = Sh[(ig * 32 + r) * GV + j];
-    float aneg = -__expf(a_log[h]), dtb = dt_bias[h];
-    // a token's inputs fetched into registers a token ahead (warp 0 the query, 1-3 the keys, 4-6 the values, 7 the
-    // gates), then normalized into the other buffer
-    float fx[4] = {}, fv[2] = {}, fg = 0.f;
-    auto fetch = [&](int t) {
-        const float* c = conv + size_t(t) * GCONV;
-        const float* p = proj + size_t(t) * GPROJ + GCONV + GO;
-        if (w < 4) {
-            const float* src = w == 0 ? c + h * GK : c + GQ + (h * NHH + w - 1) * GK;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) fx[i] = src[lane + 32 * i];
-        } else if (w < 7) {
-#pragma unroll
-            for (int i = 0; i < 2; ++i) fv[i] = c[GQ + GKD + (h * NHH + w - 4) * GV + lane + 32 * i];
-        } else if (lane <= NHH) {
-            fg = lane == 0 ? p[GH * NHH + h] : p[h * NHH + lane - 1];
-        }
-    };
-    auto put = [&](int b) {
-        if (w < 4) {
-            float ss = 0.f;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) ss += fx[i] * fx[i];
-            float inv = rsqrtf(warp_sum(ss) + IEPS) * (w == 0 ? rsqrtf(float(GK)) : 1.f);
-            float* dst = w == 0 ? q[b] : k[b][w - 1];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) dst[lane + 32 * i] = fx[i] * inv;
-        } else if (w < 7) {
-#pragma unroll
-            for (int i = 0; i < 2; ++i) v[b][w - 4][lane + 32 * i] = fv[i];
-        } else if (lane <= NHH) {
-            if (lane == 0) {
-                float d = fg + dtb;
-                float sp = d > 20.f ? d : log1pf(__expf(d));
-                gb[b][0] = __expf(aneg * sp);
-            } else {
-                gb[b][lane] = sigm(fg);
-            }
-        }
-    };
-    fetch(0);
-    put(0);
+__global__ void __launch_bounds__(128)
+    k_gdp_prep(float* conv, const float* proj, const float* a_log, const float* dt_bias, float* sc) {
+    const int t = blockIdx.x, h = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    __shared__ float4 x[4][GK / 4];
+    float* c = conv + size_t(t) * GCONV;
+    float4* src = reinterpret_cast<float4*>(w == 0 ? c + h * GK : c + GQ + (h * NHH + w - 1) * GK) + lane;
+    float4 a = *src;
+    const float inv =
+        rsqrtf(warp_sum(a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w) + IEPS) * (w == 0 ? rsqrtf(float(GK)) : 1.f);
+    a.x *= inv, a.y *= inv, a.z *= inv, a.w *= inv;
+    *src = a;
+    x[w][lane] = a;
     __syncthreads();
-    for (int t = 0; t < T; ++t) {
-        const int b = t & 1;
-        if (t + 1 < T) fetch(t + 1);
-        float g = gb[b][0];
-#pragma unroll
-        for (int r = 0; r < 32; ++r) s[r] *= g;
-        for (int u = 0; u < NHH; ++u) {
-            float part = 0.f;
-#pragma unroll
-            for (int r = 0; r < 32; ++r) part += s[r] * k[b][u][ig * 32 + r];
-            red[ig][j] = part;
-            __syncthreads();
-            float pred = red[0][j] + red[1][j] + red[2][j] + red[3][j];
-            float diff = gb[b][1 + u] * (v[b][u][j] - pred);
-#pragma unroll
-            for (int r = 0; r < 32; ++r) s[r] += k[b][u][ig * 32 + r] * diff;
-            __syncthreads();
-        }
-        float part = 0.f;
-#pragma unroll
-        for (int r = 0; r < 32; ++r) part += s[r] * q[b][ig * 32 + r];
-        red[ig][j] = part;
-        __syncthreads();
-        if (ig == 0) o[size_t(t) * GO + h * GV + j] = red[0][j] + red[1][j] + red[2][j] + red[3][j];
-        if (snap && t + 1 < T) {
-            float* d = snap + (size_t(t) * GH + h) * GK * GV;
-#pragma unroll
-            for (int r = 0; r < 32; ++r) d[(ig * 32 + r) * GV + j] = s[r];
-        }
-        if (t + 1 < T) put(b ^ 1);
-        __syncthreads();
+    float* out = sc + (size_t(t) * GH + h) * GSC;
+    for (int d = w; d < 6; d += 4) {
+        const int i = d < 3 ? (d == 0 ? 2 : 3) : 0, j = d < 3 ? (d == 2 ? 2 : 1) : d - 2;
+        const float4 u = x[i][lane], v = x[j][lane];
+        const float dot = warp_sum(u.x * v.x + u.y * v.y + u.z * v.z + u.w * v.w);
+        if (lane == 0) out[4 + d] = dot;
     }
+    if (w == 0 && lane <= NHH) {
+        const float* p = proj + size_t(t) * GPROJ + GCONV + GO;
+        if (lane == 0) {
+            const float dd = p[GH * NHH + h] + dt_bias[h];
+            const float sp = dd > 20.f ? dd : log1pf(__expf(dd));
+            out[0] = __expf(-__expf(a_log[h]) * sp);
+        } else {
+            out[lane] = sigm(p[h * NHH + lane - 1]);
+        }
+    }
+}
+
+__device__ __forceinline__ float f4(const float4& a, int e) {
+    return e == 0 ? a.x : e == 1 ? a.y : e == 2 ? a.z : a.w;
+}
+
+constexpr int GDP_RING = 8, GDP_SLOT = (1 + NHH) * GK + 4 * NHH + GSC;
+
+__device__ __forceinline__ void cp16(float* dst, const float* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src));
+}
+
+// The three updates and the output read the state as k_u.s and q.s; given k_u.k_v and q.k_u from the prep, all four
+// follow from the decayed state before any update, so a token needs one reduction instead of four.
+__global__ void __launch_bounds__(32)
+    k_gdp_scan(const float* conv, const float* sc, float* S, float* o, int T, float* snap) {
+    const int h = blockIdx.x, lane = threadIdx.x, rg = lane >> 2, cl = lane & 3, col0 = blockIdx.y * 4, col = col0 + cl;
+    __shared__ __align__(16) float ring[GDP_RING][GDP_SLOT];
+    auto issue = [&](int t) {
+        if (t < T) {
+            const float* c = conv + size_t(t) * GCONV;
+            float* d = ring[t % GDP_RING];
 #pragma unroll
-    for (int r = 0; r < 32; ++r) Sh[(ig * 32 + r) * GV + j] = s[r];
+            for (int i = 0; i < 4; ++i) {
+                const int x = i * 32 + lane, v = x >> 5, off = (x & 31) * 4;
+                cp16(d + v * GK + off, (v == 0 ? c + h * GK : c + GQ + (h * NHH + v - 1) * GK) + off);
+            }
+            if (lane < NHH)
+                cp16(d + (1 + NHH) * GK + 4 * lane, c + GQ + GKD + (h * NHH + lane) * GV + col0);
+            else if (lane < NHH + GSC / 4)
+                cp16(d + (1 + NHH) * GK + 4 * NHH + 4 * (lane - NHH),
+                     sc + (size_t(t) * GH + h) * GSC + 4 * (lane - NHH));
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+    float* Sh = S + size_t(h) * GK * GV;
+    float s[16];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) s[i * 4 + e] = Sh[(4 * rg + 32 * i + e) * GV + col];
+#pragma unroll
+    for (int d = 0; d < GDP_RING - 1; ++d) issue(d);
+    for (int t = 0; t < T; ++t) {
+        issue(t + GDP_RING - 1);
+        asm volatile("cp.async.wait_group %0;" ::"n"(GDP_RING - 1));
+        __syncwarp();
+        const float* d = ring[t % GDP_RING];
+        float4 x[4][4];
+#pragma unroll
+        for (int v = 0; v < 4; ++v)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x[v][i] = *reinterpret_cast<const float4*>(d + v * GK + 4 * rg + 32 * i);
+        float p[8] = {};
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float sv = s[i * 4 + e];
+                const int a = (i & 1) * 4;
+#pragma unroll
+                for (int u = 0; u < 4; ++u) p[a + u] = fmaf(sv, f4(x[(u + 1) & 3][i], e), p[a + u]);
+            }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) p[u] += p[4 + u];
+#pragma unroll
+        for (int m = 4; m < 32; m <<= 1)
+#pragma unroll
+            for (int u = 0; u < 4; ++u) p[u] += __shfl_xor_sync(0xffffffffu, p[u], m);
+        const float* v = d + (1 + NHH) * GK;
+        const float* c = v + 4 * NHH;
+        const float g = c[0];
+        const float d0 = c[1] * (v[cl] - g * p[0]);
+        const float d1 = c[2] * (v[4 + cl] - g * p[1] - c[4] * d0);
+        const float d2 = c[3] * (v[8 + cl] - g * p[2] - c[5] * d0 - c[6] * d1);
+        if (rg == 0) o[size_t(t) * GO + h * GV + col] = g * p[3] + c[7] * d0 + c[8] * d1 + c[9] * d2;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                float& sv = s[i * 4 + e];
+                sv = fmaf(f4(x[3][i], e), d2, fmaf(f4(x[2][i], e), d1, fmaf(f4(x[1][i], e), d0, g * sv)));
+            }
+        if (snap && t + 1 < T) {
+            float* sn = snap + (size_t(t) * GH + h) * GK * GV;
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) sn[(4 * rg + 32 * i + e) * GV + col] = s[i * 4 + e];
+        }
+        __syncwarp();
+    }
+    asm volatile("cp.async.wait_group 0;");
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) Sh[(4 * rg + 32 * i + e) * GV + col] = s[i * 4 + e];
 }
 
 __global__ void k_gdp_gate_norm(const float* o, const float* proj, const float* w, float* y) {
@@ -795,9 +837,10 @@ void add(float* y, int ys, const float* a, int as, int n, int T, cudaStream_t st
 void gdp_conv(const float* proj, float* hist, const float* w, float* out, int T, cudaStream_t st, float* snap) {
     k_gdp_conv<<<blocks(GCONV, 256), 256, 0, st>>>(proj, hist, w, out, T, snap);
 }
-void gdp_step(const float* conv, const float* proj, const float* a_log, const float* dt_bias, float* S, float* o, int T,
-              cudaStream_t st, float* snap) {
-    k_gdp_step<<<GH, 256, 0, st>>>(conv, proj, a_log, dt_bias, S, o, T, snap);
+void gdp_step(float* conv, const float* proj, const float* a_log, const float* dt_bias, float* S, float* o, float* sc,
+              int T, cudaStream_t st, float* snap) {
+    k_gdp_prep<<<dim3(T, GH), 128, 0, st>>>(conv, proj, a_log, dt_bias, sc);
+    k_gdp_scan<<<dim3(GH, GV / 4), 32, 0, st>>>(conv, sc, S, o, T, snap);
 }
 void gdp_gate_norm(const float* o, const float* proj, const float* w, float* y, int T, cudaStream_t st) {
     k_gdp_gate_norm<<<dim3(T, GH), GV, 0, st>>>(o, proj, w, y);

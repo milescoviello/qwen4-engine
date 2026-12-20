@@ -108,7 +108,7 @@ void Engine::mixer_gdp(const Block& b, int T) {
     float* sh = verifying_ ? vsnap_h_ + uint64_t(b.gdp) * (VMAX - 1) * 3 * GCONV : nullptr;
     float* ss = verifying_ ? vsnap_S_ + uint64_t(b.gdp) * (VMAX - 1) * GH * GK * GV : nullptr;
     gdp_conv(proj_, gdp_hist_ + uint64_t(b.gdp) * 3 * GCONV, g.conv, conv_, T, st_, sh);
-    gdp_step(conv_, proj_, g.a_log, g.dt_bias, gdp_S_ + uint64_t(b.gdp) * GH * GK * GV, ao_, T, st_, ss);
+    gdp_step(conv_, proj_, g.a_log, g.dt_bias, gdp_S_ + uint64_t(b.gdp) * GH * GK * GV, ao_, gdp_sc_, T, st_, ss);
     gdp_gate_norm(ao_, proj_, g.o_norm, og_, T, st_);
     proj(g.wo, og_, GO, um_, E, T);
 }

@@ -497,8 +497,8 @@ static void test_attn() {
     for (auto& x : ks) x = std::ldexp(1.f, -int(rnd() % 6) - 4);
     for (auto& x : vs) x = std::ldexp(1.f, -int(rnd() % 6) - 4);
     AttnCache c{dev(k), dev(v), nullptr, dev(ks), dev(vs), nullptr, cap};
-    for (int pos : {1000, 3000})
-        for (int T : {2, 6}) {
+    for (int pos : {40, 1000, 3000})
+        for (int T : {2, 6, 9}) {
             std::vector<float> ax(size_t(T) * AXR);
             for (size_t i = 0; i < ax.size(); ++i) ax[i] = float(std::sin(0.37 * i + pos));
             std::vector<int> sel(size_t(T) * TOPK);
@@ -754,15 +754,14 @@ static void test_store(const Checkpoint& c) {
     cudaFree(pool);
 }
 
-// the GDP recurrence over a few tokens (state in, outputs and state out) against the same math in double
-static void test_gdp() {
-    const int T = 7;
+// the GDP recurrence over a few tokens (state in, outputs, state out and the snapshots) against the same math in double
+static void test_gdp(int T) {
     std::vector<float> conv(size_t(T) * GCONV), proj(size_t(T) * GPROJ), a_log(GH), dtb(GH), S(size_t(GH) * GK * GV);
     for (size_t i = 0; i < conv.size(); ++i) conv[i] = float(std::sin(0.37 * i + 0.1));
     for (size_t i = 0; i < proj.size(); ++i) proj[i] = float(std::sin(0.23 * i + 0.7));
     for (int h = 0; h < GH; ++h) a_log[h] = float(-1.0 + 0.1 * h), dtb[h] = float(0.05 * h - 0.5);
     for (size_t i = 0; i < S.size(); ++i) S[i] = float(0.01 * std::sin(0.11 * i));
-    std::vector<double> Sr(S.begin(), S.end()), oref(size_t(T) * GO);
+    std::vector<double> Sr(S.begin(), S.end()), oref(size_t(T) * GO), snref(size_t(T - 1) * GH * GK * GV);
     auto sig = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
     for (int h = 0; h < GH; ++h) {
         double* Sh = Sr.data() + size_t(h) * GK * GV;
@@ -796,18 +795,24 @@ static void test_gdp() {
                 for (int r = 0; r < GK; ++r) a += Sh[r * GV + jj] * q[r];
                 oref[size_t(t) * GO + h * GV + jj] = a;
             }
+            if (t + 1 < T) std::copy(Sh, Sh + GK * GV, snref.begin() + (size_t(t) * GH + h) * GK * GV);
         }
     }
     if (perturb) conv[5] += 1.f;
-    float *dc = dev(conv), *dp = dev(proj), *da = dev(a_log), *dd = dev(dtb), *dS = dev(S), *dout;
+    float *dc = dev(conv), *dp = dev(proj), *da = dev(a_log), *dd = dev(dtb), *dS = dev(S), *dout, *dsc, *dsn = nullptr;
     cudaMalloc(&dout, size_t(T) * GO * 4);
-    gdp_step(dc, dp, da, dd, dS, dout, T, nullptr, nullptr);
-    std::vector<float> o(size_t(T) * GO), S1(S.size());
+    cudaMalloc(&dsc, size_t(T) * GH * GSC * 4);
+    if (T > 1) cudaMalloc(&dsn, snref.size() * 4);
+    gdp_step(dc, dp, da, dd, dS, dout, dsc, T, nullptr, dsn);
+    std::vector<float> o(size_t(T) * GO), S1(S.size()), sn(snref.size());
     cudaMemcpy(o.data(), dout, o.size() * 4, cudaMemcpyDeviceToHost);
     cudaMemcpy(S1.data(), dS, S1.size() * 4, cudaMemcpyDeviceToHost);
-    report("gdp recurrence outputs", rel(oref, o), 1e-4);
-    report("gdp recurrence state", rel(Sr, S1), 1e-4);
-    cudaFree(dc), cudaFree(dp), cudaFree(da), cudaFree(dd), cudaFree(dS), cudaFree(dout);
+    if (dsn) cudaMemcpy(sn.data(), dsn, sn.size() * 4, cudaMemcpyDeviceToHost);
+    const std::string n = std::to_string(T) + " tokens";
+    report(("gdp recurrence outputs, " + n).c_str(), rel(oref, o), 1e-4);
+    report(("gdp recurrence state, " + n).c_str(), rel(Sr, S1), 1e-4);
+    if (dsn) report(("gdp recurrence snapshots, " + n).c_str(), rel(snref, sn), 1e-4);
+    cudaFree(dc), cudaFree(dp), cudaFree(da), cudaFree(dd), cudaFree(dS), cudaFree(dout), cudaFree(dsc), cudaFree(dsn);
 }
 
 // the vision encoder's first two blocks, its norm, merge and adapter on a 56 x 56 image against the same math in double
@@ -825,7 +830,7 @@ int main(int argc, char** argv) {
         test_mv(c, "layers.5.shared_experts.w2", E, SH, 2);
         test_mv(c, "layers.1.ffn.ffn.w2", E, FD, 1);
         test_attn();
-        test_gdp();
+        for (int T : {1, 2, 7, 40}) test_gdp(T);
         test_vision(c);
         test_drop_rows();
         test_batches();
