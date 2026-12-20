@@ -86,7 +86,8 @@ benchmarks. It must pass.
 - Comments only for a why the code cannot show: a hardware quirk, a measured choice, a non-obvious invariant, the
   issue a workaround is for. Most new code needs none. Not a why: what a field, parameter, return value or file is;
   a shape or unit (put it in the name or type); usage text or env-var lists (README or `--help`); section banners;
-  closing-brace labels other than clang-format's namespace ones.
+  closing-brace labels other than clang-format's namespace ones. In every file a change touches, delete the old
+  comments that break this in the same change; files it doesn't touch stay as they are.
 - No dead or commented-out code. No TODOs: open an issue.
 - `unsafe` Rust only in the CUDA bridge, with a one-line reason each.
 - Few dependencies. Third-party code is a submodule built from source, never copied in.
