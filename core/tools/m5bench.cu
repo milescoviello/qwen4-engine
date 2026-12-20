@@ -1,6 +1,8 @@
 // m5bench - the Mistral 5 kernels' speed on this card: decode matvecs (GB/s, % of 862), prompt matmuls (TFLOPS) and
 // mixers, on checkpoint-sized random weights (four copies of each matrix, taken in turn, so that L2 holds none of
 // them).
+#include <sys/mman.h>
+
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -35,7 +37,7 @@ static double timed(F f, int reps) {
 
 // a pool of expert slots too big for L2, each a copy of one random expert (scales near 2^-6, its down projection
 // grouped as the store holds it), and random latents: about half the hidden values nonzero
-static uint8_t* expert_pool(int slots, float* lat, int n) {
+static uint8_t* expert_pool(int slots, float* lat, int n, bool host) {
     std::vector<uint8_t> e(SLOT);
     uint32_t r = 12345;
     auto next = [&] { return r = r * 1664525u + 1013904223u; };
@@ -44,8 +46,11 @@ static uint8_t* expert_pool(int slots, float* lat, int n) {
     for (uint64_t i = W1B + S1B + W2B; i < SLOT; ++i) e[i] = uint8_t(119 + (next() >> 30));
     group_down_host(e.data() + DOWN);
     uint8_t* pool;
-    cudaMalloc(&pool, size_t(slots) * SLOT);
-    for (int s = 0; s < slots; ++s) cudaMemcpy(pool + size_t(s) * SLOT, e.data(), SLOT, cudaMemcpyHostToDevice);
+    if (host)
+        cudaMallocHost(&pool, size_t(slots) * SLOT);
+    else
+        cudaMalloc(&pool, size_t(slots) * SLOT);
+    for (int s = 0; s < slots; ++s) cudaMemcpy(pool + size_t(s) * SLOT, e.data(), SLOT, cudaMemcpyDefault);
     std::vector<float> x(n);
     for (int i = 0; i < n; ++i) x[i] = std::sin(0.37f * float(i)) + 0.3f * std::sin(1.9f * float(i));
     cudaMemcpy(lat, x.data(), size_t(n) * 4, cudaMemcpyHostToDevice);
@@ -61,9 +66,9 @@ static double nonzero(const float* h, int n) {
 }
 
 // routed experts for a step of T tokens (T * 10 pairs) whose tokens share `shared` of their 10 experts, slots from a
-// pool too big for L2, the slot tables uploaded beforehand: kernel time, and GB/s of the distinct experts' bytes read
-// (up whole, down only the nonzero hidden columns)
-static void bench_experts() {
+// pool too big for L2 (host: pinned RAM the kernels read over the bus), the slot tables uploaded beforehand: kernel
+// time, and GB/s of the distinct experts' bytes read (up whole, down only the nonzero hidden columns)
+static void bench_experts(bool host) {
     const int slots = 256, TABLES = 64, MAXT = 4;
     const uint8_t** dp;
     cudaMalloc(&dp, size_t(TABLES) * MAXT * K * sizeof(void*));
@@ -71,7 +76,7 @@ static void bench_experts() {
     cudaMalloc(&lat, MAXT * K * RX * 4);
     cudaMalloc(&h, MAXT * K * FE * 4);
     cudaMalloc(&yy, MAXT * K * LAT * 4);
-    uint8_t* pool = expert_pool(slots, lat, MAXT * K * RX);
+    uint8_t* pool = expert_pool(slots, lat, MAXT * K * RX, host);
     for (auto [t_, sh_] : {std::pair{1, 0}, {2, 0}, {2, 3}, {2, 5}, {2, 10}, {4, 5}}) {
         const int T = t_, shared = sh_;
         std::vector<const uint8_t*> tab(size_t(TABLES) * MAXT * K);
@@ -94,21 +99,28 @@ static void bench_experts() {
             200);
         const double nz = nonzero(h, T * K * FE), bytes = distinct * (double(DOWN) + nz * double(DOWNB));
         std::printf(
-            "routed experts, T=%d sharing %2d of 10: %7.1f us  %6.1f GB/s  %5.1f%% of 862 (%d distinct, %.0f%% "
+            "routed experts%s, T=%d sharing %2d of 10: %7.1f us  %6.1f GB/s  %5.1f%% of 862 (%d distinct, %.0f%% "
             "of hidden values nonzero)\n",
-            T, shared, sec * 1e6, bytes / sec / 1e9, 100 * bytes / sec / 1e9 / 862, distinct, 100 * nz);
+            host ? " in pinned RAM" : "", T, shared, sec * 1e6, bytes / sec / 1e9, 100 * bytes / sec / 1e9 / 862,
+            distinct, 100 * nz);
     }
-    cudaFree(pool), cudaFree(dp), cudaFree(lat), cudaFree(h), cudaFree(yy);
+    if (host)
+        cudaFreeHost(pool);
+    else
+        cudaFree(pool);
+    cudaFree(dp), cudaFree(lat), cudaFree(h), cudaFree(yy);
 }
 
 // routed experts on the CPU as a decoding step runs them: J jobs of n tokens each, experts from a pool too big for the
 // last-level cache, the engine's thread count; time a run and GB/s of the experts read
 static void bench_cpu_experts(int threads) {
     const int POOL = 96;
-    std::vector<uint8_t> pool(size_t(POOL) * SLOT);
-    for (size_t i = 0; i < pool.size(); ++i) pool[i] = uint8_t(i * 2654435761u >> 13);
+    const size_t bytes = (size_t(POOL) * SLOT + (2u << 20) - 1) / (2u << 20) * (2u << 20);
+    uint8_t* pool = static_cast<uint8_t*>(std::aligned_alloc(2u << 20, bytes));
+    madvise(pool, bytes, MADV_HUGEPAGE);  // as the store holds its RAM tier
+    for (size_t i = 0; i < size_t(POOL) * SLOT; ++i) pool[i] = uint8_t(i * 2654435761u >> 13);
     for (int e = 0; e < POOL; ++e) {  // scales in a sane range
-        uint8_t* b = pool.data() + size_t(e) * SLOT;
+        uint8_t* b = pool + size_t(e) * SLOT;
         std::memset(b + W1B, 120, S1B);
         std::memset(b + W1B + S1B + W2B, 120, S2B);
     }
@@ -121,7 +133,7 @@ static void bench_cpu_experts(int threads) {
         auto jobs = [&] {
             std::vector<CpuJob> v;
             for (int j = 0; j < J; ++j) {
-                const uint8_t* r = pool.data() + size_t(next++ % POOL) * SLOT;
+                const uint8_t* r = pool + size_t(next++ % POOL) * SLOT;
                 CpuJob c{{r, r + W1B, r + DOWN}, n, {}, {}};
                 for (int t = 0; t < n; ++t) c.lat[t] = lat.data() + t * LAT, c.y[t] = y.data() + (j * 4 + t) * LAT;
                 v.push_back(c);
@@ -256,7 +268,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "experts") {
-        bench_experts();
+        bench_experts(argc > 2 && std::string(argv[2]) == "host");
         return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "cpu") {
@@ -338,7 +350,7 @@ int main(int argc, char** argv) {
         cudaMalloc(&lat, K * RX * 4);
         cudaMalloc(&h, K * FE * 4);
         cudaMalloc(&yy, K * LAT * 4);
-        uint8_t* pool = expert_pool(slots, lat, K * RX);
+        uint8_t* pool = expert_pool(slots, lat, K * RX, false);
         int it = 0;
         std::vector<const uint8_t*> ptrs(K);
         double sec = timed(
@@ -357,7 +369,7 @@ int main(int argc, char** argv) {
             sec * 1e6, K * (double(DOWN) + nz * double(DOWNB)) / sec / 1e9, 100 * nz);
     }
     bench_gemm8();
-    bench_experts();
+    bench_experts(false);
     bench_mixers();
     bench_select();
     return 0;
