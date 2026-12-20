@@ -1,5 +1,6 @@
-// m5bench - the Mistral 5 kernels' speed on this card: decode matvecs (GB/s, % of 862) and prompt matmuls (TFLOPS),
-// on checkpoint-sized random weights (four copies of each matrix, taken in turn, so that L2 holds none of them).
+// m5bench - the Mistral 5 kernels' speed on this card: decode matvecs (GB/s, % of 862), prompt matmuls (TFLOPS) and
+// mixers, on checkpoint-sized random weights (four copies of each matrix, taken in turn, so that L2 holds none of
+// them).
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -158,9 +159,68 @@ static void bench_gemm8() {
     cudaFree(w8), cudaFree(wf), cudaFree(x8), cudaFree(xf), cudaFree(yy);
 }
 
+static float* randf(size_t n, float scale, uint32_t seed) {
+    std::vector<float> h(n);
+    for (auto& x : h) seed = seed * 1664525u + 1013904223u, x = scale * (float(seed >> 8) / 16777216.f - 0.5f);
+    float* d;
+    cudaMalloc(&d, n * 4);
+    cudaMemcpy(d, h.data(), n * 4, cudaMemcpyHostToDevice);
+    return d;
+}
+
+// a prompt's mixers: the GDP recurrence (decoding sizes: GB/s of the state read and written) and the sparse attention
+// over 2048 selected keys a token (TFLOPS of its two-plane MMAs)
+static void bench_mixers() {
+    for (int T : {2, 512}) {
+        float *conv = randf(size_t(T) * GCONV, 2.f, 1), *proj = randf(size_t(T) * GPROJ, 2.f, 2),
+              *al = randf(GH, 1.f, 3), *dt = randf(GH, 1.f, 4), *S = randf(size_t(GH) * GK * GV, 0.02f, 5),
+              *o = randf(size_t(T) * GO, 0.f, 6), *sc = randf(size_t(T) * GH * GSC, 0.f, 7);
+        const double sec =
+            timed([&] { gdp_step(conv, proj, al, dt, S, o, sc, T, nullptr, nullptr); }, T > 8 ? 20 : 500);
+        const double gbs = 2.0 * GH * GK * GV * 4 / sec / 1e9;
+        std::printf("gdp recurrence, T=%d: %7.1f us  %5.2f us a token  %6.1f GB/s of state  %5.1f%% of 862\n", T,
+                    sec * 1e6, sec * 1e6 / T, gbs, 100 * gbs / 862);
+        for (float* p : {conv, proj, al, dt, S, o, sc}) cudaFree(p);
+    }
+    const int cap = 65536, T = 512;
+    std::vector<uint8_t> kv(size_t(cap) * AD);
+    uint32_t r = 9;
+    for (auto& x : kv) r = r * 1664525u + 1013904223u, x = uint8_t((r >> 8) % 127) | uint8_t((r >> 20) & 0x80);
+    uint8_t *k, *v;
+    cudaMalloc(&k, kv.size()), cudaMalloc(&v, kv.size());
+    cudaMemcpy(k, kv.data(), kv.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(v, kv.data(), kv.size(), cudaMemcpyHostToDevice);
+    std::vector<float> scales(size_t(cap) * 2, 1.f / 64);
+    float *ks = randf(scales.size(), 0.f, 1), *vs = randf(scales.size(), 0.f, 2);
+    cudaMemcpy(ks, scales.data(), scales.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(vs, scales.data(), scales.size() * 4, cudaMemcpyHostToDevice);
+    const AttnCache c{k, v, nullptr, ks, vs, nullptr, cap};
+    float *ax = randf(size_t(T) * AXR, 2.f, 3), *o = randf(size_t(T) * AQ, 0.f, 4),
+          *part = randf(ATTN_PART_FLOATS, 0.f, 5);
+    int *sel, *posp;
+    cudaMalloc(&sel, size_t(T) * TOPK * 4), cudaMalloc(&posp, 4);
+    for (int pos : {1500, 60000}) {
+        std::vector<int> h(size_t(T) * TOPK);
+        for (auto& j : h) r = r * 1664525u + 1013904223u, j = int((r >> 4) % uint32_t(pos));
+        cudaMemcpy(sel, h.data(), h.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(posp, &pos, 4, cudaMemcpyHostToDevice);
+        const double sec = timed([&] { attn(ax, c, sel, posp, T, o, part, nullptr); }, 10);
+        const double flops = 2.0 * 2 * 2 * T * AH * std::min(pos, TOPK) * double(AD);
+        std::printf("sparse attention, T=%d at %d: %7.1f us  %6.1f TFLOPS (two planes: 2 MMAs per product)\n", T, pos,
+                    sec * 1e6, flops / sec / 1e12);
+    }
+    for (void* p :
+         {(void*)k, (void*)v, (void*)ks, (void*)vs, (void*)ax, (void*)o, (void*)part, (void*)sel, (void*)posp})
+        cudaFree(p);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "gemm8") {
         bench_gemm8();
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "mixers") {
+        bench_mixers();
         return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "experts") {
@@ -266,5 +326,6 @@ int main(int argc, char** argv) {
     }
     bench_gemm8();
     bench_experts();
+    bench_mixers();
     return 0;
 }
