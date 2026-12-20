@@ -1,5 +1,6 @@
 #include "store.hpp"
 
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -33,6 +34,26 @@ void ck(cudaError_t e, const char* what) {
 }
 
 constexpr uint64_t kChunk = 1ull << 30;  // pinned RAM is allocated a GiB at a time
+
+// a chunk in 2 MiB pages where the kernel has them (the CPU experts read an expert's 3.3 MB 22-28% faster than through
+// 4 KiB pages: m5bench cpu), faulted in, then pinned
+uint8_t* pinned_chunk() {
+    void* p = std::aligned_alloc(2u << 20, kChunk);
+    if (p == nullptr) return nullptr;
+    madvise(p, kChunk, MADV_HUGEPAGE);
+    std::memset(p, 0, kChunk);
+    if (cudaHostRegister(p, kChunk, cudaHostRegisterDefault) != cudaSuccess) {
+        cudaGetLastError();
+        std::free(p);
+        return nullptr;
+    }
+    return static_cast<uint8_t*>(p);
+}
+
+void free_chunk(uint8_t* p) {
+    cudaHostUnregister(p);
+    std::free(p);
+}
 
 }  // namespace
 
@@ -128,7 +149,7 @@ Store::~Store() {
     for (auto e : rev_) cudaEventDestroy(e);
     for (auto e : vev_) cudaEventDestroy(e);
     for (uint8_t* c : chunks_)
-        if (c) cudaFreeHost(c);
+        if (c) free_chunk(c);
     cudaStreamDestroy(copy_);
 }
 
@@ -441,12 +462,9 @@ void CUDART_CB Store::demoted(void* p) {
 }
 
 bool Store::add_chunk(int c) {
-    void* p = nullptr;
-    if (cudaHostAlloc(&p, kChunk, cudaHostAllocDefault) != cudaSuccess) {
-        cudaGetLastError();
-        return false;
-    }
-    chunks_[c] = static_cast<uint8_t*>(p);
+    uint8_t* p = pinned_chunk();
+    if (p == nullptr) return false;
+    chunks_[c] = p;
     int r0 = c * per_chunk_, r1 = std::min(nram_, r0 + per_chunk_);
     std::lock_guard<std::mutex> g(mu_);
     for (int r = r0; r < r1; ++r) {
@@ -477,7 +495,7 @@ bool Store::drop_chunk(int c) {
             rlru_.order.splice(rlru_.order.end(), rlru_.order, rlru_.pos[r]);  // out of the way of the picks
         }
     }
-    cudaFreeHost(chunks_[c]);
+    free_chunk(chunks_[c]);
     chunks_[c] = nullptr;
     live_ -= r1 - r0;
     stats_.ram_given_back += r1 - r0;
