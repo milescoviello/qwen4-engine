@@ -42,6 +42,7 @@ struct Options {
                         // scale per 32)
     int heat_half_life = 1024;  // decoded tokens over which an expert's session heat halves
     double heat_margin = 1.15;  // the heat over the VRAM slot's expert a promotion needs
+    bool ram_copies = false;    // RAM copies of experts in VRAM kept (false: they give way first when RAM needs a slot)
     int mv_max = 8;             // up to this many tokens a projection is a matvec, past it a tensor-core matmul
     float jitter = 0;       // diagnostic: added to every residual stream after the embedding (amplitude), 0 for none
     bool bf16_all = false;  // keep the projections that ship FP8 scales in BF16 too

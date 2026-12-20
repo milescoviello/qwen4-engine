@@ -231,8 +231,8 @@ int Store::copy_victim() {
     for (int i = 0; i < nram_; ++i) {
         scan_ = scan_ + 1 < nram_ ? scan_ + 1 : 0;
         const int r = scan_, k = rlru_.owner[r];
-        if (k >= 0 && rbusy_[r] == 0 && rlru_.stamp[r] != step_ && vram_of_[k] >= 0 && vram_of_[k] < stable_ &&
-            vram_of_[k] < nres_)
+        if (k >= 0 && rbusy_[r] == 0 && rlru_.stamp[r] != step_ && vram_of_[k] >= 0 &&
+            (!keep_copies_ || (vram_of_[k] < stable_ && vram_of_[k] < nres_)))
             return r;
     }
     dry_ = true;

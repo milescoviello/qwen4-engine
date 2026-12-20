@@ -101,6 +101,9 @@ public:
     /// resident slots below n are stable (no prompt takes them back): RAM drops their experts' copies first, keeping
     /// room for experts that are not in VRAM (all the pool's slots until set)
     void set_stable(int n) { stable_ = n; }
+    /// false: a RAM copy of any expert in VRAM goes first when a RAM slot is needed (true: only a stable resident
+    /// expert's; the top slots a long prompt's workspaces borrow and the lent bank keep theirs)
+    void set_keep_copies(bool keep) { keep_copies_ = keep; }
     /// resident VRAM slots in use, the lent bank's included
     int vram_slots() const { return live_res_ + (lent_ ? nbank_ : 0); }
     int ram_slots() const { return live_.load(std::memory_order_relaxed); }
@@ -156,6 +159,7 @@ private:
     bool lent_ = false;                                        // the bank's slots serve as resident slots
     int stable_ = 1 << 30;                                     // resident slots below it are stable (set_stable)
     int scan_ = 0;                                             // where the last search for a copy to drop stopped
+    bool keep_copies_ = true;                                  // set_keep_copies
     bool dry_ = false;                                         // that search found none (until a promotion)
     std::vector<std::pair<int, int>> held_;                    // (slot, expert) given up for a prompt (hold)
     std::vector<uint8_t*> chunks_;                             // a GiB of RAM slots each, nullptr when given back

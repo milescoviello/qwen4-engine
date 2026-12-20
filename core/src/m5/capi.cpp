@@ -148,6 +148,8 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         // (1.15)
         if (const char* h = std::getenv("M5_HEAT_HALF")) mo.heat_half_life = std::max(1, std::atoi(h));
         if (const char* g = std::getenv("M5_HEAT_MARGIN")) mo.heat_margin = std::atof(g);
+        // M5_RAM_COPIES=1: RAM copies of experts in VRAM kept (by default they give way first when RAM needs a slot)
+        if (const char* g = std::getenv("M5_RAM_COPIES")) mo.ram_copies = std::atoi(g) != 0;
         // M5_ACT8=1: a prompt's matmuls take each activation's BF16 rounding alone (8 bits), not the exact split
         if (const char* a = std::getenv("M5_ACT8")) mo.act8 = std::strcmp(a, "0") != 0;
         // M5_INT8=1 (with M5_ACT8): a prompt's int8 and MXFP4 matmuls on the int8 tensor cores (activations int8, a
