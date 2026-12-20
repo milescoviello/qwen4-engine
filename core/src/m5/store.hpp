@@ -90,7 +90,7 @@ public:
     /// while the system has less than keep_mib of RAM available, gives back pinned RAM a GiB chunk at a time (its
     /// experts dropped from RAM); with grow, takes a chunk back when two more than the floor are available. Between
     /// steps, never while another call runs
-    void keep_ram(int64_t keep_mib, bool grow);
+    bool keep_ram(int64_t keep_mib, bool grow);
     /// every upload asked for so far queued (the reads they need done; other reads may go on), then st waits for them
     void wait(cudaStream_t st);
     /// resident VRAM slots in use (the pool's bank slots come first, then these)
@@ -135,6 +135,11 @@ private:
         void touch(int s) { order.splice(order.end(), order, pos[s]); }
         template <class Score>
         int pick(uint64_t step, const std::vector<int>& busy, Score score) const;
+        int any(uint64_t step, const std::vector<int>& busy) const {
+            for (int s : order)
+                if (stamp[s] != step && busy[s] == 0) return s;
+            return -1;
+        }
     };
     struct Read {
         int key, ram, piece, pieces;

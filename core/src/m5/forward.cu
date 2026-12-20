@@ -777,7 +777,10 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
     // the system's RAM floor holds whatever else grows: pinned expert RAM given back when it does not (between calls
     // the watcher does it)
     double t = now_s();
-    if (t - ram_checked_ > 1.0) store_->keep_ram(o_.ram_keep_mib, false), ram_checked_ = t;
+    if (t - ram_checked_ > 1.0) {
+        if (store_->keep_ram(o_.ram_keep_mib, t - ram_grown_ > 10.0)) ram_grown_ = t;
+        ram_checked_ = t;
+    }
     if (pos_ + n > o_.ctx) throw std::runtime_error("feed: context full");
     if (pos_ + n > kv_cap_) kv_fit(pos_ + n);
     for (auto it = snaps_.begin(); it != snaps_.end();) {

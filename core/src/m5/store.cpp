@@ -12,6 +12,7 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 #include "cpuexp.hpp"
 #include "geo.hpp"
@@ -292,13 +293,20 @@ int Store::cold_victim() {
 int Store::alloc_ram(int key, bool cold) {
     int r;
     {
-        std::lock_guard<std::mutex> g(mu_);
+        std::unique_lock<std::mutex> g(mu_);
         if (cold_.size() < rlru_.owner.size()) cold_.resize(rlru_.owner.size(), 0), cold_gen_.resize(cold_.size(), 0);
-        r = copy_victim();
-        if (r < 0 && cold && cold_cap_ > 0 && ncold_ >= cold_cap_) r = cold_victim();
-        if (r < 0) r = rlru_.pick(step_, rbusy_, [&](int k) { return vram_of_[k] >= 0 ? -1.0 : heat_[k]; });
-        if (r >= 0) rlru_.touch(r);
-        if (r < 0) throw std::runtime_error("expert store: every RAM slot is in use");
+        for (int tries = 0;; ++tries) {
+            r = copy_victim();
+            if (r < 0 && cold && cold_cap_ > 0 && ncold_ >= cold_cap_) r = cold_victim();
+            if (r < 0) r = rlru_.pick(step_, rbusy_, [&](int k) { return vram_of_[k] >= 0 ? -1.0 : heat_[k]; });
+            if (r < 0) r = rlru_.any(step_, rbusy_);
+            if (r >= 0) break;
+            if (tries == 5000) throw std::runtime_error("expert store: every RAM slot is in use");
+            g.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            g.lock();
+        }
+        rlru_.touch(r);
         rbusy_[r] = 1;
         if (cold_[r]) cold_[r] = 0, --ncold_;
         if (cold) cold_[r] = 1, ++ncold_, cold_order_.push_back({r, ++cold_gen_[r]});
@@ -534,30 +542,28 @@ bool Store::drop_chunk(int c) {
     return true;
 }
 
-void Store::keep_ram(int64_t keep_mib, bool grow) {
+bool Store::keep_ram(int64_t keep_mib, bool grow) {
     const int64_t chunk_mib = int64_t(kChunk >> 20);
     int64_t avail = meminfo_mib("MemAvailable");
-    if (avail < 0) return;
+    if (avail < 0) return false;
     const int64_t out = vmstat("pswpout");
     const auto now = std::chrono::steady_clock::now();
     if (swap_seen_ >= 0 && out - swap_seen_ > kSwapPages) {
         keep_mib = std::max(keep_mib, avail + chunk_mib);
-        calm_until_ = now + std::chrono::seconds(120);
+        calm_until_ = now + std::chrono::seconds(300);
     }
     swap_seen_ = out;
     while (avail < keep_mib) {
         int c = int(chunks_.size()) - 1;
         while (c >= 0 && chunks_[c] == nullptr) --c;
-        if (c < 0 || live_ - (std::min(nram_, (c + 1) * per_chunk_) - c * per_chunk_) < NE) return;
-        if (!drop_chunk(c)) return;  // still in use: next time
+        if (c < 0 || live_ - (std::min(nram_, (c + 1) * per_chunk_) - c * per_chunk_) < 3 * NE) return false;
+        if (!drop_chunk(c)) return false;
         avail = meminfo_mib("MemAvailable");
     }
-    if (!grow || now < calm_until_ || avail < keep_mib + 2 * chunk_mib) return;
+    if (!grow || now < calm_until_ || avail < keep_mib + 2 * chunk_mib) return false;
     for (size_t c = 0; c < chunks_.size(); ++c)
-        if (chunks_[c] == nullptr) {
-            add_chunk(int(c));
-            return;
-        }
+        if (chunks_[c] == nullptr) return add_chunk(int(c));
+    return false;
 }
 
 void Store::fence(cudaStream_t st) {

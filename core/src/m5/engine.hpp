@@ -346,7 +346,8 @@ private:
     // routed experts: VRAM resident set + prompt bank, pinned RAM, the checkpoint
     uint8_t* pool_ = nullptr;
     std::unique_ptr<Store> store_;
-    std::vector<uint32_t> uses_;                              // tokens routed to each expert
+    std::vector<uint32_t> uses_;  // tokens routed to each expert
+    double ram_grown_ = 0;
     double ram_checked_ = 0;                                  // when the RAM floor was last checked
     double idle_since_ = 0;                                   // when the last call ended
     std::unique_ptr<Live> live_;                              // the console's live document (live.hpp)
