@@ -238,30 +238,46 @@ void Engine::moe_tail(const Block& b, int T, bool cpu) {
 
 void Engine::moe_plan(const Block& b, int T) {
     const int P = T * K;
-    int count[NE] = {}, start[NE + 1];
+    int count[NE] = {};
     for (int p = 0; p < P; ++p) ++count[ids_h_[p]];
-    start[0] = 0;
-    for (int e = 0; e < NE; ++e) start[e + 1] = start[e] + count[e];
-    int fill[NE];
-    std::memcpy(fill, start, sizeof(fill));
-    for (int p = 0; p < P; ++p) {
-        int i = fill[ids_h_[p]]++;
-        tok_h_[i] = p / K, pair_h_[i] = p;
-    }
     store_->begin_step();
     stats_.expert_uses += P;
-    // the experts RAM holds are claimed for this step before any read takes a RAM slot, which could be theirs
+    // the experts RAM holds are claimed for this step before any read takes a RAM slot, which could be theirs; those
+    // VRAM or read RAM holds go first, so they compute while the others are still read
     const void* w[NE] = {};
+    bool ready[NE] = {};
+    int order[NE], n = 0;
     for (int e = 0; e < NE; ++e) {
         if (count[e] == 0) continue;
         const int key = b.moe_i * NE + e;
         w[e] = store_->vram(key);
+        ready[e] = w[e] || store_->ready_in_ram(key);
         if (!w[e] && store_->in_ram(key)) w[e] = store_->bank(key);
+        if (ready[e]) order[n++] = e;
     }
-    for (int e = 0; e < NE; ++e)
-        if (count[e] > 0 && !w[e]) w[e] = store_->bank(b.moe_i * NE + e);
+    const int nready = n;
+    for (int e = 0; e < NE; ++e) {
+        if (count[e] == 0 || ready[e]) continue;
+        if (!w[e]) w[e] = store_->bank(b.moe_i * NE + e);
+        order[n++] = e;
+    }
+    int start[NE + 1], fill = 0;
+    const void* wo[NE];
+    for (int i = 0; i < n; ++i) start[i] = fill, fill += count[order[i]], wo[i] = w[order[i]];
+    start[n] = fill;
+    int at[NE];
+    for (int i = 0; i < n; ++i) at[order[i]] = start[i];
+    for (int p = 0; p < P; ++p) {
+        const int i = at[ids_h_[p]]++;
+        tok_h_[i] = p / K, pair_h_[i] = p;
+    }
     // at most PMAX pairs a batch (its hidden rows): a span past PMAX tokens can route more to one expert
-    ntiles_ = plan_batches(start, NE, w, PMAX, tiles_h_, batches_);
+    ntiles_ = plan_batches(start, nready, wo, PMAX, tiles_h_, batches_);
+    batches_ready_ = batches_.size();
+    std::vector<GemmBatch> rest;
+    const int nt = plan_batches(start + nready, n - nready, wo + nready, PMAX, tiles_h_ + ntiles_, rest);
+    for (GemmBatch& bt : rest) bt.tile0 += ntiles_, batches_.push_back(bt);
+    ntiles_ += nt;
     // the next MoE layer's experts come in from the checkpoint while this one computes (a span this long routes to
     // nearly all of them)
     if (T >= PREFETCH_T && b.moe_i + 1 < int(moe_.size()))
@@ -273,26 +289,32 @@ void Engine::moe_grouped(const Block& b, int T) {
     if (!planned_) moe_plan(b, T);
     planned_ = false;
     const int P = T * K, nt = ntiles_;
-    const std::vector<GemmBatch>& batches = batches_;
-    double t0 = now_s();
-    store_->wait(st_);
-    stats_.t_bank += now_s() - t0;
     ck_cuda(cudaMemcpyAsync(tok_d_, tok_h_, P * 4, cudaMemcpyHostToDevice, st_), "order");
     ck_cuda(cudaMemcpyAsync(pair_d_, pair_h_, P * 4, cudaMemcpyHostToDevice, st_), "order");
     ck_cuda(cudaMemcpyAsync(tiles_d_, tiles_h_, nt * sizeof(GemmTile), cudaMemcpyHostToDevice, st_), "tiles");
-    if (o_.int8) {
+    if (o_.int8)
         quant8(rl_ + NE, RX, lat8_, lat8s_, LAT, T, st_);
-        for (const GemmBatch& bt : batches) {
+    else
+        split_bf16(rl_ + NE, RX, latb_, LAT, T, st_);
+    store_->fence(st_);
+    experts_batches(T, 0, batches_ready_);
+    double t0 = now_s();
+    store_->wait(st_);
+    stats_.t_bank += now_s() - t0;
+    experts_batches(T, batches_ready_, batches_.size());
+}
+
+void Engine::experts_batches(int T, size_t b0, size_t b1) {
+    const uint64_t hplane = uint64_t(PMAX) * FE;
+    for (size_t i = b0; i < b1; ++i) {
+        const GemmBatch& bt = batches_[i];
+        if (o_.int8) {
             gemm8_experts_up(lat8_, lat8s_, tok_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, h8_, h8s_, st_);
             gemm8_experts_down(h8_, h8s_, pair_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, y_, st_);
+        } else {
+            gemm_experts_up(latb_, T, tok_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, hb_, hplane, st_, planes());
+            gemm_experts_down(hb_, hplane, pair_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, y_, st_, planes());
         }
-        return;
-    }
-    split_bf16(rl_ + NE, RX, latb_, LAT, T, st_);
-    const uint64_t hplane = uint64_t(PMAX) * FE;
-    for (const GemmBatch& bt : batches) {
-        gemm_experts_up(latb_, T, tok_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, hb_, hplane, st_, planes());
-        gemm_experts_down(hb_, hplane, pair_d_ + bt.base, tiles_d_ + bt.tile0, bt.ntiles, y_, st_, planes());
     }
 }
 

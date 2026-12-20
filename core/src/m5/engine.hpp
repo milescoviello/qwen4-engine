@@ -189,6 +189,7 @@ private:
     void decode_tokens(const int32_t* toks, int T);
     void head(int T, bool verify);
     void moe_grouped(const Block& b, int T);
+    void experts_batches(int T, size_t b0, size_t b1);
     void moe_plan(const Block& b, int T);
     void dense(const Block& b, int T);
     void forward(const int32_t* tokens, int T);
@@ -290,6 +291,7 @@ private:
     GemmTile* tiles_h_ = nullptr;
     std::vector<GemmBatch> batches_;
     int ntiles_ = 0;
+    size_t batches_ready_ = 0;
     bool planned_ = false;
     const uint8_t** slots_h_ = nullptr;
     const uint8_t** slots_d_;

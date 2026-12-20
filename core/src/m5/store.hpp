@@ -49,6 +49,10 @@ public:
     void vram_table(const uint8_t** out);
     void prefetch_layer(int k0, int k1);
     bool in_ram(int key) const { return ram_of_[key] >= 0; }
+    bool ready_in_ram(int key) const {
+        const int r = ram_of_[key];
+        return r >= 0 && rready_[r].load(std::memory_order_acquire);
+    }
     bool promote(int key);
     void hit(int key) { heat_[key] += gain_; }
     void tick(int n);
