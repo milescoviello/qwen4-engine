@@ -110,8 +110,65 @@ pub fn sampling(body: &Value, seed: u64) -> Sampling {
     }
 }
 
+struct Tools {
+    rendered: Vec<Value>,
+    schemas: Map<String, Value>,
+    deferred: Map<String, Value>,
+}
+
+/// a client's `defer_loading` tools enter the prompt only where its tool search names them, so the prompt's start stays
+/// the same however many it loads
+fn tools_of(body: &Value) -> Tools {
+    let mut t = Tools {
+        rendered: Vec::new(),
+        schemas: Map::new(),
+        deferred: Map::new(),
+    };
+    for d in body["tools"].as_array().into_iter().flatten() {
+        let (Some(name), Some(schema)) = (d["name"].as_str(), d.get("input_schema")) else {
+            continue;
+        };
+        t.schemas.insert(name.to_string(), schema.clone());
+        let f = serde_json::json!({"type": "function", "function": {
+            "name": name, "description": d["description"].as_str().unwrap_or(""), "parameters": schema}});
+        if d["defer_loading"] == true {
+            t.deferred.insert(name.to_string(), f);
+        } else {
+            t.rendered.push(f);
+        }
+    }
+    t
+}
+
+fn push_found(found: &mut Vec<String>, out: &mut Vec<Value>) {
+    if !found.is_empty() {
+        out.push(serde_json::json!({"type": "text", "text": format!("[{}]", found.join(", "))}));
+        found.clear();
+    }
+}
+
+fn with_references(content: &Value, deferred: &Map<String, Value>) -> Value {
+    let Value::Array(blocks) = content else {
+        return content.clone();
+    };
+    let (mut out, mut found) = (Vec::new(), Vec::new());
+    for b in blocks {
+        if b["type"] == "tool_reference" {
+            if let Some(f) = b["tool_name"].as_str().and_then(|n| deferred.get(n)) {
+                found.push(f.to_string());
+            }
+            continue;
+        }
+        push_found(&mut found, &mut out);
+        out.push(b.clone());
+    }
+    push_found(&mut found, &mut out);
+    Value::Array(out)
+}
+
 pub fn parse(body: &Value, seed: u64, family: Family) -> Result<Request, String> {
     let sep = text_sep(family);
+    let tools = tools_of(body);
     let (mut messages, mut images) = (Vec::new(), Vec::new());
     let system = system_of(&body["system"], sep);
     if !system.is_empty() {
@@ -134,7 +191,8 @@ pub fn parse(body: &Value, seed: u64, family: Family) -> Result<Request, String>
                 for b in &blocks {
                     match b["type"].as_str() {
                         Some("tool_result") => {
-                            let mut t = Message::new(Role::Tool, text_of(&b["content"], &mut images, sep));
+                            let content = with_references(&b["content"], &tools.deferred);
+                            let mut t = Message::new(Role::Tool, text_of(&content, &mut images, sep));
                             t.tool_call_id = b["tool_use_id"].as_str().map(str::to_string);
                             messages.push(t);
                         }
@@ -171,20 +229,10 @@ pub fn parse(body: &Value, seed: u64, family: Family) -> Result<Request, String>
             r => return Err(format!("unknown role {r}")),
         }
     }
-    let mut tools = Vec::new();
-    let mut schemas = Map::new();
-    for t in body["tools"].as_array().into_iter().flatten() {
-        let (Some(name), Some(schema)) = (t["name"].as_str(), t.get("input_schema")) else {
-            continue;
-        };
-        schemas.insert(name.to_string(), schema.clone());
-        tools.push(serde_json::json!({"type": "function", "function": {
-            "name": name, "description": t["description"].as_str().unwrap_or(""), "parameters": schema}}));
-    }
     Ok(Request {
         messages,
-        tools,
-        schemas,
+        tools: tools.rendered,
+        schemas: tools.schemas,
         effort: effort(body),
         sampling: sampling(body, seed),
         max_tokens: body["max_tokens"].as_u64().unwrap_or(4096) as usize,
@@ -249,6 +297,36 @@ mod tests {
                 "first.\nsecond."
             ]
         );
+    }
+
+    #[test]
+    fn deferred_tools_load_where_a_tool_search_names_them() {
+        let body = json!({"tools": [
+            {"name": "Read", "input_schema": {"type": "object"}},
+            {"name": "ToolSearch", "input_schema": {"type": "object"}},
+            {"name": "TaskCreate", "description": "Create a task", "input_schema": {"type": "object"}, "defer_loading": true}],
+            "messages": [
+            {"role": "user", "content": "plan it"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "ToolSearch", "input": {"query": "tasks"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": [
+                {"type": "text", "text": "found:"},
+                {"type": "tool_reference", "tool_name": "TaskCreate"},
+                {"type": "tool_reference", "tool_name": "NotATool"}]}]}]});
+        let r = parse(&body, 0, Family::Mistral5).unwrap();
+        let names: Vec<_> = r
+            .tools
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Read", "ToolSearch"]);
+        assert!(r.schemas.contains_key("TaskCreate"));
+        let found = r.messages.last().unwrap().content.clone();
+        assert!(found.starts_with("found:[{"), "{found}");
+        assert!(
+            found.contains(r#""name":"TaskCreate""#) && found.contains("Create a task"),
+            "{found}"
+        );
+        assert!(!found.contains("NotATool"), "{found}");
     }
 
     #[test]
