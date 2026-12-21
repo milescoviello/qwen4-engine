@@ -26,7 +26,7 @@ fn text_of(v: &Value, images: &mut Vec<Value>, sep: &str) -> String {
     }
 }
 
-fn assistant(m: &Value) -> Result<Message, String> {
+fn assistant(m: &Value, sep: &str) -> Result<Message, String> {
     let mut a = Message::new(
         Role::Assistant,
         text_of(&m["content"], &mut Vec::new(), sep).replace(IMAGE_MARK, ""),
@@ -68,7 +68,7 @@ pub fn parse(body: &Value, seed: u64, family: Family) -> Result<Request, String>
             "system" | "developer" | "user" => {
                 messages.push(Message::new(Role::User, text_of(&m["content"], &mut images, sep)))
             }
-            "assistant" => messages.push(assistant(m)?),
+            "assistant" => messages.push(assistant(m, sep)?),
             "tool" => {
                 let mut t = Message::new(Role::Tool, text_of(&m["content"], &mut images, sep));
                 t.tool_call_id = m["tool_call_id"].as_str().map(str::to_string);
