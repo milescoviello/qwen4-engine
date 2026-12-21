@@ -126,19 +126,19 @@ static void bench_experts(bool host) {
     cudaFree(dp), cudaFree(lat), cudaFree(h), cudaFree(yy);
 }
 
-static void bench_cpu_experts(int threads) {
+static void bench_cpu_experts(int threads, bool zero) {
     const int POOL = 96;
     const size_t bytes = (size_t(POOL) * SLOT + (2u << 20) - 1) / (2u << 20) * (2u << 20);
     uint8_t* pool = static_cast<uint8_t*>(std::aligned_alloc(2u << 20, bytes));
     madvise(pool, bytes, MADV_HUGEPAGE);
     for (size_t i = 0; i < size_t(POOL) * SLOT; ++i) pool[i] = uint8_t(i * 2654435761u >> 13);
-    for (int e = 0; e < POOL; ++e) {  // scales in a sane range
+    for (int e = 0; e < POOL; ++e) {  // E8M0 120 is 2^-7: random scale bytes would overflow the sums
         uint8_t* b = pool + size_t(e) * SLOT;
         std::memset(b + W1B, 120, S1B);
         std::memset(b + W1B + S1B + W2B, 120, S2B);
     }
     std::vector<float> lat(4 * LAT), y(16 * 4 * LAT);
-    for (size_t i = 0; i < lat.size(); ++i) lat[i] = float(std::sin(0.1 * i));
+    for (size_t i = 0; i < lat.size(); ++i) lat[i] = zero ? 0.f : float(std::sin(0.1 * i));
     CpuExperts cpu(threads);
     for (auto [j_, n_] : {std::pair{1, 1}, {2, 1}, {3, 1}, {4, 1}, {3, 2}}) {
         const int J = j_, n = n_;
@@ -158,8 +158,9 @@ static void bench_cpu_experts(int threads) {
         double t0 = now();
         for (int r = 0; r < reps; ++r) cpu.run(jobs());
         double sec = (now() - t0) / reps;
-        std::printf("cpu experts, %d jobs of %d token%s, %d threads: %7.1f us  %6.1f GB/s\n", J, n, n > 1 ? "s" : "",
-                    threads, sec * 1e6, J * double(SLOT) / sec / 1e9);
+        std::printf("cpu experts%s, %d jobs of %d token%s, %d threads: %7.1f us  %6.1f GB/s\n",
+                    zero ? " (zero latents: no down pass)" : "", J, n, n > 1 ? "s" : "", threads, sec * 1e6,
+                    J * double(SLOT) / sec / 1e9);
     }
 }
 
@@ -321,7 +322,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "cpu") {
-        bench_cpu_experts(argc > 2 ? std::atoi(argv[2]) : 12);
+        bench_cpu_experts(argc > 2 ? std::atoi(argv[2]) : 12, argc > 3 && std::string(argv[3]) == "zero");
         return 0;
     }
     const int R = GPROJ, C = E, T = 2048, COPIES = 4;

@@ -22,7 +22,7 @@ float hsum(__m256 v) {
     return _mm_cvtss_f32(a);
 }
 
-// 32 E2M1 codes (twice their values, so they are integers; the sign in bit 3) in element order as floats
+// the table holds twice each E2M1 value, so codes decode to integers; scales8's 0.5 undoes it
 inline void decode32(__m128i q, __m256 w[4]) {
     const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     const __m128i lo4 = _mm_set1_epi8(0x0f);
@@ -35,7 +35,6 @@ inline void decode32(__m128i q, __m256 w[4]) {
     w[3] = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(c, 8)));
 }
 
-// 0.5 * 2^(e - 127) of 8 E8M0 bytes (e = 0 as 2^-127, as e8m0)
 inline __m256 scales8(const uint8_t* e) {
     const __m256i v = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(e)));
     const __m256i bits = _mm256_blendv_epi8(_mm256_slli_epi32(v, 23), _mm256_set1_epi32(0x00400000),
@@ -100,11 +99,23 @@ void row_dots_q8(const uint8_t* codes, const uint8_t* scales, const QLat* const*
     }
 }
 
+// a group's nonzero columns sit LAT / 2 bytes apart in mask order, which no hardware prefetcher follows
+inline void prefetch_group(const uint8_t* down, const uint32_t* mask, int g, int r0) {
+    if (g >= DG) return;
+    const uint8_t* G = down + size_t(g) * GROUPB;
+    _mm_prefetch(reinterpret_cast<const char*>(G + r0), _MM_HINT_T0);
+    for (uint32_t m = mask[g]; m; m &= m - 1)
+        _mm_prefetch(reinterpret_cast<const char*>(G + LAT + size_t(__builtin_ctz(m)) * (LAT / 2) + r0 / 2),
+                     _MM_HINT_T0);
+}
+
 template <int N>
 void sparse_down_n(const uint8_t* down, const uint32_t* mask, const float* const* h, int r0, float* const* y) {
     for (int t = 0; t < N; ++t) std::memset(y[t] + r0, 0, 32 * sizeof(float));
+    prefetch_group(down, mask, 0, r0);
     for (int g = 0; g < DG; ++g) {
         uint32_t m = mask[g];
+        prefetch_group(down, mask, g + 1, r0);
         if (!m) continue;
         const uint8_t* G = down + size_t(g) * GROUPB;
         __m256 z[N][4];
@@ -213,9 +224,10 @@ CpuExperts::~CpuExperts() {
     for (auto& t : threads_) t.join();
 }
 
-// rows handed out in chunks as threads free up: the cores differ in speed
+// rows handed out in chunks as threads free up: the cores differ in speed; a down chunk spans a column's whole
+// 64-byte line (128 rows), so no two threads fetch the same line
 void CpuExperts::part() {
-    constexpr int UP = 128, DN = 64, UPC = FE / UP, DNC = LAT / DN;
+    constexpr int UP = 128, DN = 128, UPC = FE / UP, DNC = LAT / DN;
     const int J = int(jobs_->size()), total = J * (UPC + DNC);
     for (int c = next_.fetch_add(1); c < total; c = next_.fetch_add(1)) {
         const bool up = c < J * UPC;
