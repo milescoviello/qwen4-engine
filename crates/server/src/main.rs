@@ -259,6 +259,7 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
         images,
         tx,
         at: Instant::now(),
+        side_request: req.tools.is_empty() && req.effort == Effort::Off,
     };
     if a.jobs.lock().unwrap().send(sched::Work::Job(job)).is_err() {
         return error(
@@ -358,7 +359,12 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
                         parser.push(t, &app.tok.token_bytes(t), &mut evs);
                     }
                 }
-                sched::Gen::Done(stop, r, closed, l) => {
+                sched::Gen::Done {
+                    stop,
+                    rounds: r,
+                    loop_closed: closed,
+                    lookups: l,
+                } => {
                     parser.finish(&mut evs);
                     (done, ended, rounds, looped, lookups) = (Ok(stop), true, r, closed, l);
                 }
