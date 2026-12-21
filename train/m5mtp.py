@@ -243,6 +243,7 @@ def main():
     ap.add_argument('--two', type=float, default=1.0)
     ap.add_argument('--freeze-attn', action='store_true')
     ap.add_argument('--held-seq', type=int, default=1)
+    ap.add_argument('--held-every', type=int, default=0)
     a = ap.parse_args()
     if a.window >= 2048:
         sys.exit('--window under 2048: the served attention reads at most 2,048 keys, all of them below that')
@@ -252,10 +253,11 @@ def main():
         for k in ('wq', 'wk', 'wv', 'wo'):
             getattr(m, k).requires_grad_(False)
     d, ws = windows(a.data, a.window)
-    held = [w for w in ws if w[3] == a.held_seq]
-    train = [w for w in ws if w[3] != a.held_seq]
+    out = (lambda q: q % a.held_every == 0) if a.held_every else (lambda q: q == a.held_seq)
+    held = [w for w in ws if out(w[3])]
+    train = [w for w in ws if not out(w[3])]
     np.random.default_rng(0).shuffle(train)
-    print(f'{len(train)} training windows, {len(held)} held out (conversation {a.held_seq})', file=sys.stderr)
+    print(f'{len(train)} training windows, {len(held)} held out', file=sys.stderr)
     print(f'held-out before: {agreement(m, d, held)}', file=sys.stderr)
     if a.eval_only:
         return
