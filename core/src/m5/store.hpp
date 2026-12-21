@@ -144,6 +144,7 @@ private:
     bool keep_copies_ = true;
     bool dry_ = false;
     std::vector<std::pair<int, int>> held_;
+    std::vector<char> taken_;
     std::vector<uint8_t*> chunks_;
     std::atomic<int> live_{0};
     std::vector<int> vram_of_, ram_of_;

@@ -116,6 +116,7 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
     vdone_.assign(nres_ + nbank_, 0);
     vev_.resize(nres_ + nbank_);
     for (int s = nres_; s < nres_ + nbank_; ++s) vbusy_[s] = -1;
+    taken_.assign(nbank_, 1);
     lend(true);
     live_res_ = nres_;
     rready_ = std::make_unique<std::atomic<bool>[]>(nram_);
@@ -190,20 +191,18 @@ void Store::set_resident(int n) {
 
 void Store::lend(bool on) {
     if (on == lent_) return;
-    if (!on) hold(nres_, nres_ + nbank_);
     for (int s = nres_; s < nres_ + nbank_; ++s) {
         if (on) {
+            vbusy_[s] = 0;
+            if (!taken_[s - nres_]) continue;
             vlru_.owner[s] = -1;
             vlru_.stamp[s] = 0;
-            vbusy_[s] = 0;
             vlru_.order.splice(vlru_.order.begin(), vlru_.order, vlru_.pos[s]);
             continue;
         }
         if (vbusy_[s] > 0) throw std::runtime_error("expert store: a lent slot taken back while an upload waits");
-        if (vlru_.owner[s] >= 0) demote(vlru_.owner[s], s);
-        vlru_.owner[s] = -1;
-        vram_new(s);
         vbusy_[s] = -1;
+        taken_[s - nres_] = 0;
     }
     lent_ = on;
     if (on) reinstate();
@@ -454,8 +453,20 @@ bool Store::promote(int key) {
 
 const uint8_t* Store::bank(int key) {
     if (lent_) throw std::runtime_error("expert store: the bank is lent to the resident set (lend(false) first)");
+    while (bank_next_ < nbank_ && vlru_.owner[nres_ + bank_next_] >= 0 && vlru_.stamp[nres_ + bank_next_] == step_)
+        ++bank_next_;
     if (bank_next_ >= nbank_) throw std::runtime_error("expert store: more experts in a step than bank slots");
-    uint8_t* dst = vram_ + uint64_t(bank_next_++) * slot_;
+    const int s = nres_ + bank_next_++;
+    if (!taken_[s - nres_]) {
+        taken_[s - nres_] = 1;
+        if (vlru_.owner[s] >= 0) {
+            held_.push_back({s, vlru_.owner[s]});
+            demote(vlru_.owner[s], s);
+            vlru_.owner[s] = -1;
+        }
+        vram_new(s);
+    }
+    uint8_t* dst = res_ptr(s);
     if (ram_of_[key] >= 0) ++stats_.bank_ram;
     upload_when_read(ram_slot(key, true), dst, nullptr, -1);
     return dst;
