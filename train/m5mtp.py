@@ -1,11 +1,4 @@
-# Fine-tunes Mistral 5 Nano's MTP block (its drafter) toward the model's own picks: at position t the block reads the
-# model's final hidden at t and the token at t + 1, and its draft should be the token the model picks after t + 1 (what
-# a verification keeps). Data from core/build/m5taps (PREFIX.ids: int32 token, pick per position, -1 -1 between
-# sequences; PREFIX.h16: [n][3072] fp16 hiddens). The routed experts stay frozen (MXFP4 as shipped, widened once);
-# the input linear, the attention, the norms, the latent projections and the shared expert train. Writes the tuned
-# tensors under the checkpoint's names (safetensors: BF16 weights, F32 FP8 scales) for the engine's MTP override.
-# usage: python m5mtp.py CHECKPOINT_DIR DATA_PREFIX OUT.safetensors [--steps N] [--window W] [--lr LR] [--eval-only]
-import argparse, json, struct, sys, time
+import argparse, json, os, struct, sys, time
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -41,10 +34,10 @@ class Ckpt:
             x = torch.from_numpy(np.array(r))
         return x.reshape(v['shape']).to(dev).to(dtype) if x.dtype != torch.uint8 else x.reshape(v['shape']).to(dev)
 
-    def w(self, name):  # a matrix as shipped (BF16; a qscale beside it only says how the engine serves it in FP8)
+    def w(self, name):  # the qscale beside it only says how the engine serves it in FP8
         return self.t(name + '.weight')
 
-    def mx(self, name, rows, cols):  # MXFP4 codes and E8M0 scales to bf16
+    def mx(self, name, rows, cols):
         lut = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], device=dev)
         c = self.t(name + '.weight').to(torch.int32)
         s = self.t(name + '.weight_scale').to(torch.int32)
@@ -54,7 +47,7 @@ class Ckpt:
         return (v.reshape(rows, cols // 32, 32) * sc[:, :, None]).reshape(rows, cols).to(torch.bfloat16)
 
 
-def fp8(w):  # as served: BF16, then FP8 E4M3 with a power-of-two scale per 32 (the smallest at or above amax / 448)
+def fp8(w):  # rounded as the engine serves it
     r, c = w.shape
     b = w.to(torch.bfloat16).float().reshape(r, c // 32, 32)
     sc = torch.pow(2.0, torch.ceil(torch.log2(b.abs().amax(-1, keepdim=True).clamp_min(1e-30) / 448)))
@@ -73,7 +66,7 @@ def sqrelu(x):
 
 class MTP(torch.nn.Module):
     P = 'mtp_layers.0.'
-    TRAIN = {  # parameter: checkpoint name
+    TRAIN = {
         'lin': 'mtp_linear', 'wq': P + 'attention.wq', 'wk': P + 'attention.wk', 'wv': P + 'attention.wv',
         'wo': P + 'attention.wo', 'down': P + 'routed_expert_down_proj', 'up': P + 'routed_expert_up_proj',
         'sh1': P + 'shared_experts.w1', 'sh2': P + 'shared_experts.w2',
@@ -95,15 +88,16 @@ class MTP(torch.nn.Module):
         self.w1 = torch.stack([c.mx(f'{self.P}experts.{e}.w1', FE, LAT) for e in range(NE)])
         self.w2 = torch.stack([c.mx(f'{self.P}experts.{e}.w2', LAT, FE) for e in range(NE)])
 
-    def forward(self, h, nxt):  # h [W][E] the model's hiddens, nxt [W] the next tokens; one window, causal
-        lin, wq, wk, wv, wo, sh1, sh2 = (fp8(getattr(self, k)) for k in ('lin', 'wq', 'wk', 'wv', 'wo', 'sh1', 'sh2'))
-        e = rms(self.emb[nxt].float(), self.norm_e)
-        u = torch.cat([e, rms(h.float(), self.norm_h)], -1) @ lin.T
+    def residual(self, h, tok):
+        e = rms(self.emb[tok].float(), self.norm_e)
+        return torch.cat([e, rms(h.float(), self.norm_h)], -1) @ fp8(self.lin).T
+
+    def qkv(self, u):
         x = rms(u, self.attn_norm)
-        q = (x @ wq.T).view(-1, NQ, HD).transpose(0, 1)
-        k, v = x @ wk.T, x @ wv.T
-        a = F.scaled_dot_product_attention(q, k[None].expand(NQ, -1, -1), v[None].expand(NQ, -1, -1),
-                                           is_causal=True, scale=1 / 16)
+        return (x @ fp8(self.wq).T).view(-1, NQ, HD).transpose(0, 1), x @ fp8(self.wk).T, x @ fp8(self.wv).T
+
+    def after_attention(self, u, a):
+        wo, sh1, sh2 = fp8(self.wo), fp8(self.sh1), fp8(self.sh2)
         um = u + a.transpose(0, 1).reshape(-1, NQ * HD) @ wo.T
         rx = rms(u, self.sc_norm)
         lg = rx @ self.gate.T
@@ -117,16 +111,36 @@ class MTP(torch.nn.Module):
             hh = sqrelu(lat[rows].to(torch.bfloat16) @ self.w1[ex].T)
             acc.index_add_(0, rows, wts[rows, slot, None] * (hh @ self.w2[ex].T).float())
         out = rms(acc, self.lat_norm) @ self.up.T + sqrelu(rms(um, self.ffn_norm) @ sh1.T) @ sh2.T
-        return rms(um + out, self.norm).to(torch.bfloat16) @ self.head.T
+        hout = rms(um + out, self.norm)
+        return hout, hout.to(torch.bfloat16) @ self.head.T
 
-    FP8 = {'lin', 'wq', 'wk', 'wv', 'wo', 'sh1', 'sh2'}  # served as FP8 (fp8 above)
+    def forward(self, h, nxt):
+        u = self.residual(h, nxt)
+        q, k, v = self.qkv(u)
+        a = F.scaled_dot_product_attention(q, k[None].expand(NQ, -1, -1), v[None].expand(NQ, -1, -1),
+                                           is_causal=True, scale=1 / 16)
+        hout, logits = self.after_attention(u, a)
+        return logits, hout, k, v
+
+    def second(self, hout, tok, k0, v0):
+        u = self.residual(hout, tok)
+        q, k, v = self.qkv(u)
+        n = k.shape[0]
+        i = torch.arange(n, device=k.device)
+        mask = torch.cat([i[None, :] <= i[:, None], torch.eye(n, dtype=torch.bool, device=k.device)], 1)
+        kk, vv = torch.cat([k0, k], 0), torch.cat([v0, v], 0)
+        a = F.scaled_dot_product_attention(q, kk[None].expand(NQ, -1, -1), vv[None].expand(NQ, -1, -1),
+                                           attn_mask=mask, scale=1 / 16)
+        return self.after_attention(u, a)[1]
+
+    FP8 = {'lin', 'wq', 'wk', 'wv', 'wo', 'sh1', 'sh2'}
 
     def export(self):
         out = {}
         for k, n in self.TRAIN.items():
             w = getattr(self, k).detach()
             out[n + '.weight'] = w
-            if k in self.FP8:  # the smallest power of two at or above each block's largest magnitude over 448
+            if k in self.FP8:
                 amax = w.abs().reshape(w.shape[0], -1, 32).amax(-1).float().clamp_min(1e-30)
                 out[n + '.qscale_weight'] = torch.pow(2.0, torch.ceil(torch.log2(amax / 448)))
         for k, n in self.NORMS.items():
@@ -134,74 +148,135 @@ class MTP(torch.nn.Module):
         return out
 
 
+TOP, TOP_K, TOP_P = 32, 20, 0.95  # the server's sampler: temperature 1, top_k 20, top_p 0.95 over the top 32
+
+
 def windows(prefix, window):
     pairs = np.fromfile(prefix + '.ids', dtype=np.int32).reshape(-1, 2)
     hid = np.memmap(prefix + '.h16', dtype=np.float16, mode='r').reshape(-1, E)
-    rows = np.cumsum(pairs[:, 0] >= 0) - 1  # hidden row of each pair (separators have none)
+    mask = np.load(prefix + '.mask.npy') if os.path.exists(prefix + '.mask.npy') else np.ones(len(pairs), np.uint8)
+    if len(mask) != len(pairs):
+        sys.exit(f'{prefix}.mask.npy holds {len(mask)} positions for {len(pairs)} pairs')
+    topv = np.memmap(prefix + '.topv', dtype=np.float32, mode='r').reshape(-1, TOP)
+    topi = np.memmap(prefix + '.topi', dtype=np.int32, mode='r').reshape(-1, TOP)
+    rows = np.cumsum(pairs[:, 0] >= 0) - 1  # separators have no hidden row
     out, start = [], 0
-    for i in np.nonzero(pairs[:, 0] < 0)[0].tolist() + [len(pairs)]:
-        seq = list(range(start, i))
-        for a in range(0, len(seq) - 2, window):
-            s = seq[a:a + window + 1]
-            if len(s) > 2:
-                out.append((rows[s[0]], len(s), s[0]))
+    for seq, i in enumerate(np.nonzero(pairs[:, 0] < 0)[0].tolist() + [len(pairs)]):
+        idx = list(range(start, i))
+        for a in range(0, len(idx) - 2, window):
+            s = idx[a:a + window + 1]
+            if len(s) > 2 and mask[s[1]:s[-1] + 1].sum() >= 16:
+                out.append((rows[s[0]], len(s), s[0], seq))
         start = i + 1
-    return pairs, hid, out
+    return (pairs, hid, mask, topv, topi, rows), out
 
 
-def batch(pairs, hid, w):
-    r0, n, p0 = w  # positions p0 .. p0 + n - 1: inputs h[t], token[t + 1]; target pick[t + 1]
+def served(v, i):
+    p = torch.softmax(v[:, :TOP_K], -1)
+    before = torch.cumsum(p, -1) - p
+    p = torch.where(before < TOP_P, p, torch.zeros_like(p))
+    return p / p.sum(-1, keepdim=True), i[:, :TOP_K]
+
+
+def batch(d, w):
+    pairs, hid, mask, topv, topi, rows = d
+    r0, n, p0, _ = w  # positions p0 .. p0 + n - 1: inputs h[t], token[t + 1]; target: the model after t + 1
     h = torch.from_numpy(np.array(hid[r0:r0 + n - 1])).to(dev)
     nxt = torch.from_numpy(pairs[p0 + 1:p0 + n, 0].astype(np.int64)).to(dev)
     tgt = torch.from_numpy(pairs[p0 + 1:p0 + n, 1].astype(np.int64)).to(dev)
-    return h, nxt, tgt
+    keep = torch.from_numpy(mask[p0 + 1:p0 + n].astype(bool)).to(dev)
+    tr = rows[p0 + 1:p0 + n]
+    p, pi = served(torch.from_numpy(np.array(topv[tr])).to(dev), torch.from_numpy(np.array(topi[tr]).astype(np.int64)).to(dev))
+    return h, nxt, tgt, keep, p, pi
+
+
+def second_rows(nxt, tgt, keep):
+    return keep[1:] & (nxt[1:] == tgt[:-1]), tgt[1:]
+
+
+def soft_ce(logits, p, pi):
+    return -(p * torch.gather(torch.log_softmax(logits.float(), -1), 1, pi)).sum(-1).mean()
+
+
+def losses(m, h, nxt, tgt, keep, p, pi, two):
+    logits, hout, k, v = m(h, nxt)
+    loss = soft_ce(logits[keep], p[keep], pi[keep])
+    if two > 0:
+        keep2, _ = second_rows(nxt, tgt, keep)
+        if keep2.any():
+            logits2 = m.second(hout[:-1], tgt[:-1], k[:-1], v[:-1])
+            loss = loss + two * soft_ce(logits2[keep2], p[1:][keep2], pi[1:][keep2])
+    return loss
+
+
+def accepted(logits, p, pi):
+    """a draft drawn from q is kept with min(1, p/q), so the share kept is the sum of min(p, q)"""
+    q, qi = served(*torch.topk(logits.float(), TOP, -1))
+    qp = torch.zeros(len(p), logits.shape[-1], device=dev).scatter_(1, qi, q)
+    return torch.minimum(p, torch.gather(qp, 1, pi)).sum().item()
 
 
 @torch.no_grad()
-def agreement(m, pairs, hid, ws):
-    hit = tot = 0
+def agreement(m, d, ws):
+    hit = tot = acc = hit2 = tot2 = acc2 = 0
     for w in ws:
-        h, nxt, tgt = batch(pairs, hid, w)
-        hit += (m(h, nxt).argmax(-1) == tgt).sum().item()
-        tot += len(tgt)
-    return hit / max(tot, 1)
+        h, nxt, tgt, keep, p, pi = batch(d, w)
+        logits, hout, k, v = m(h, nxt)
+        hit += ((logits.argmax(-1) == tgt) & keep).sum().item()
+        acc += accepted(logits[keep], p[keep], pi[keep])
+        tot += keep.sum().item()
+        keep2, tgt2 = second_rows(nxt, tgt, keep)
+        if keep2.any():
+            second = m.second(hout[:-1], tgt[:-1], k[:-1], v[:-1])
+            hit2 += ((second.argmax(-1) == tgt2) & keep2).sum().item()
+            acc2 += accepted(second[keep2], p[1:][keep2], pi[1:][keep2])
+            tot2 += keep2.sum().item()
+    return (f'picks {hit / max(tot, 1):.4f}, kept {acc / max(tot, 1):.4f} (second draft: picks {hit2 / max(tot2, 1):.4f}, '
+            f'kept {acc2 / max(tot2, 1):.4f})')
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('ckpt'); ap.add_argument('data'); ap.add_argument('out')
-    ap.add_argument('--steps', type=int, default=3000); ap.add_argument('--window', type=int, default=512)
+    ap.add_argument('--steps', type=int, default=3000); ap.add_argument('--window', type=int, default=1024)
     ap.add_argument('--lr', type=float, default=5e-5); ap.add_argument('--eval-only', action='store_true')
+    ap.add_argument('--two', type=float, default=1.0)
+    ap.add_argument('--freeze-attn', action='store_true')
+    ap.add_argument('--held-seq', type=int, default=1)
     a = ap.parse_args()
+    if a.window >= 2048:
+        sys.exit('--window under 2048: the served attention reads at most 2,048 keys, all of them below that')
     torch.manual_seed(0)
     m = MTP(Ckpt(a.ckpt))
-    pairs, hid, ws = windows(a.data, a.window)
-    rng = np.random.default_rng(0)
-    rng.shuffle(ws)
-    held = ws[:max(4, len(ws) // 20)]
-    train = ws[len(held):]
-    print(f'{len(train)} training windows, {len(held)} held out', file=sys.stderr)
-    print(f'held-out agreement before: {agreement(m, pairs, hid, held):.4f}', file=sys.stderr)
+    if a.freeze_attn:
+        for k in ('wq', 'wk', 'wv', 'wo'):
+            getattr(m, k).requires_grad_(False)
+    d, ws = windows(a.data, a.window)
+    held = [w for w in ws if w[3] == a.held_seq]
+    train = [w for w in ws if w[3] != a.held_seq]
+    np.random.default_rng(0).shuffle(train)
+    print(f'{len(train)} training windows, {len(held)} held out (conversation {a.held_seq})', file=sys.stderr)
+    print(f'held-out before: {agreement(m, d, held)}', file=sys.stderr)
     if a.eval_only:
         return
     opt = torch.optim.AdamW([p for p in m.parameters() if p.requires_grad], lr=a.lr, weight_decay=0.0)
     t0 = time.time()
     for step in range(a.steps):
-        h, nxt, tgt = batch(pairs, hid, train[step % len(train)])
-        loss = F.cross_entropy(m(h, nxt).float(), tgt)
+        h, nxt, tgt, keep, p, pi = batch(d, train[step % len(train)])
+        loss = losses(m, h, nxt, tgt, keep, p, pi, a.two)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
         opt.step()
         if step % 100 == 0:
             print(f'step {step} loss {loss.item():.4f} ({time.time() - t0:.0f} s)', file=sys.stderr)
-        if step and step % 1000 == 0:
-            print(f'held-out agreement at {step}: {agreement(m, pairs, hid, held):.4f}', file=sys.stderr)
-    print(f'held-out agreement after: {agreement(m, pairs, hid, held):.4f}', file=sys.stderr)
+        if step and step % 500 == 0:
+            print(f'held-out at {step}: {agreement(m, d, held)}', file=sys.stderr)
+    print(f'held-out after: {agreement(m, d, held)}', file=sys.stderr)
     save(m.export(), a.out)
 
 
-def save(tensors, path):  # safetensors, BF16 (no package: the format is a JSON header and raw bytes)
+def save(tensors, path):  # no package: the format is a JSON header and raw bytes
     header, blobs, off = {}, [], 0
     for name, t in tensors.items():
         f32 = name.endswith('.qscale_weight')

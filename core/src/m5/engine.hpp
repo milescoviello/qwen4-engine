@@ -98,7 +98,7 @@ public:
     const std::vector<int32_t>& history() const { return hist_; }
     uint64_t state_hash();
     double mtp_agreement(const int32_t* tokens, int n, int from);
-    void last_rows(int T, float* hidden, int32_t* picks);
+    void last_rows(int T, float* hidden, int32_t* picks, float* top_v = nullptr, int32_t* top_i = nullptr);
     void hold_span(bool on) { span_hold_ = on; }
     /// call before a conversation is read
     void set_drafting(bool on) { drafting_ = on && o_.mtp; }

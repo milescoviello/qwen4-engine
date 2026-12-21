@@ -273,7 +273,7 @@ void Engine::accept(int k) {
     ck(cudaStreamSynchronize(st_), "accept");
 }
 
-void Engine::last_rows(int T, float* hidden, int32_t* picks) {
+void Engine::last_rows(int T, float* hidden, int32_t* picks, float* top_v, int32_t* top_i) {
     if (!drafting_ || T < 1 || T > span_rows_)
         throw std::runtime_error("last_rows: a feed of 1 to span tokens, drafting on, its rows held (hold_span)");
     ck(cudaMemcpyAsync(hidden, xn_, uint64_t(T) * E * 4, cudaMemcpyDeviceToHost, st_), "hidden rows");
@@ -284,6 +284,12 @@ void Engine::last_rows(int T, float* hidden, int32_t* picks) {
             argmax(vlogits_ + uint64_t(i) * V, V, next_, st_);
             ck(cudaMemcpyAsync(picks + t + i, next_, 4, cudaMemcpyDeviceToHost, st_), "pick");
         }
+        if (!top_v) continue;
+        top_n(vlogits_, n, vcand_v_, vcand_i_, vtop_v_, vtop_i_, st_);
+        ck(cudaMemcpyAsync(top_v + uint64_t(t) * TOP_N, vtop_v_, uint64_t(n) * TOP_N * 4, cudaMemcpyDeviceToHost, st_),
+           "top logits");
+        ck(cudaMemcpyAsync(top_i + uint64_t(t) * TOP_N, vtop_i_, uint64_t(n) * TOP_N * 4, cudaMemcpyDeviceToHost, st_),
+           "top logits");
     }
     ck(cudaStreamSynchronize(st_), "last rows");
 }
