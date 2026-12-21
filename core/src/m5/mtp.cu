@@ -104,6 +104,9 @@ int Engine::draft(int32_t tok, int step, float* p) {
     if (!drafting_ || mtp_wait_ != pos_ - 1 || step < 0 || step + 1 >= VMAX)
         throw std::runtime_error("draft: no draft to make here (drafting off, or no hidden waiting)");
     if (tok < 0 || tok >= V) throw std::runtime_error("draft: token id out of range");
+    // drafts write the MTP cache at pos_ - 1 + step, ahead of the verification feed that grows the caches
+    if (pos_ + VMAX > kv_cap_ && kv_cap_ < o_.ctx) kv_fit(std::min(o_.ctx, pos_ + VMAX));
+    if (pos_ + step > kv_cap_) throw std::runtime_error("draft: context full");
     if (o_.one_graph && !o_.draft_card) {
         std::memcpy(emb_h_, emb_ + uint64_t(tok) * E, E * 2);
         return draft_one_graph(step, p);

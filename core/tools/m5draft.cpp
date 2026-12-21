@@ -1,6 +1,3 @@
-// m5draft - Mistral 5 decoding with MTP drafts is the same as without: greedy decoding of a prompt, then again with two
-// drafts a round verified in one pass, must give the same tokens; Q4_PERTURB keeps every draft unverified (it fails).
-//   m5draft CHECKPOINT_DIR [N]
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -8,16 +5,38 @@
 
 #include "m5/engine.hpp"
 
-// a fixed prompt of ordinary text-like tokens (a counting pattern the model continues)
 static std::vector<int32_t> prompt_ids() {
     std::vector<int32_t> ids;
     for (int i = 0; i < 160; ++i) ids.push_back(1000 + (i * 37) % 900);
     return ids;
 }
 
+static void drafts_at_a_full_cache(const char* dir) {
+    m5::Options o;
+    o.dir = dir;
+    o.ctx = 2 * o.kv_step;
+    o.one_graph = true;
+    m5::Engine e(o);
+    e.set_drafting(true);
+    std::vector<int32_t> p(size_t(o.kv_step));
+    for (size_t i = 0; i < p.size(); ++i) p[i] = int32_t(1000 + (i * 37) % 900);
+    int32_t next = e.feed(p.data(), int(p.size()));
+    std::vector<float> vl(3 * size_t(m5::geo::V));
+    for (int r = 0; r < 4; ++r) {
+        int32_t t[3] = {next};
+        for (int d = 0; d < 2; ++d) t[d + 1] = e.draft(t[d], d);
+        e.verify(t, 3, vl.data());
+        e.accept(1);
+        const float* row = vl.data();
+        next = int32_t(std::max_element(row, row + m5::geo::V) - row);
+    }
+    std::printf("drafts with the attention caches exactly full (%d positions): ok\n", o.kv_step);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: m5draft CHECKPOINT_DIR [N]\n");
+        std::fprintf(stderr,
+                     "usage: m5draft CHECKPOINT_DIR [N]  (Q4_PERTURB=1 keeps every draft unverified: it must fail)\n");
         return 2;
     }
     const int n = argc > 2 ? std::atoi(argv[2]) : 48;
@@ -62,8 +81,18 @@ int main(int argc, char** argv) {
         const int same = int(std::mismatch(plain.begin(), plain.end(), drafted.begin()).first - plain.begin());
         std::printf("drafted decoding: %d of %d tokens as without drafts, %.2f tokens a round\n", same, n,
                     double(n - 1) / rounds);
-        std::printf(same == n ? "all passed\n" : "1 FAILED\n");
-        return same == n ? 0 : 1;
+        if (same != n) {
+            std::printf("1 FAILED\n");
+            return 1;
+        }
+    } catch (const std::exception& x) {
+        std::fprintf(stderr, "m5draft: %s\n", x.what());
+        return 1;
+    }
+    try {
+        drafts_at_a_full_cache(argv[1]);
+        std::printf("all passed\n");
+        return 0;
     } catch (const std::exception& x) {
         std::fprintf(stderr, "m5draft: %s\n", x.what());
         return 1;
