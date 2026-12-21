@@ -64,7 +64,7 @@ struct Options {
 };
 
 struct Stats {
-    uint64_t expert_uses = 0, cpu_experts = 0, gpu_ram_experts = 0;
+    uint64_t expert_uses = 0, cpu_experts = 0, gpu_ram_experts = 0, draft_skipped = 0;
     uint64_t cpu_cols = 0, cpu_cols_read = 0;
     double t_route = 0, t_ram = 0, t_cpu = 0;
     double t_bank = 0;
@@ -181,7 +181,7 @@ private:
     void mtp_after(int T);
     void moe_pairs(int layer, int T);
     void experts_gpu(int T, cudaStream_t s);
-    void experts_cpu();
+    void experts_cpu(bool draft = false);
     void shared_expert(const MoeW& m, int T);
     void moe_tail(const Block& b, int T, bool cpu);
     void plain_block(size_t bi);

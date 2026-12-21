@@ -67,7 +67,7 @@ void Engine::mtp_draft(const uint16_t* emb, const float* h, int pos, float* h_ou
     experts_gpu(1, st_);
     rms(um_, E, mtp_.ffn_norm, xn_, E, E, 1, 1, EPS, st_);
     shared_expert(m, 1);
-    experts_cpu();
+    experts_cpu(true);
     moe_sum(y_, cpu_d_, ycpu_h_, wts_, acc_, 1, st_);
     rms(acc_, LAT, m.lat_norm, accn_, LAT, LAT, 1, 1, EPS, st_);
     proj(m.up, accn_, LAT, u_, E, 1);

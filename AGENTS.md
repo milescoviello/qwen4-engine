@@ -98,7 +98,7 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   (1 the GDP q k v gate, 2 the GDP out, 4 the output head, 8 / 16 / 32 / 64 a GDP part alone). Its MTP block drafts
   tokens (`mtp.cu`): `M5_DRAFT=N`
   makes N drafts a decoding round, verified in one pass and each kept with the model's own probability (off by
-  default); `m5draft` holds drafted greedy decoding to plain greedy decoding. `M5_DRAFT_SAMPLE=1` draws each draft from the MTP head's own distribution (its top 32 at the
+  default; a draft step leaves out the experts still on their way from disk, whose reads go on for later steps); `m5draft` holds drafted greedy decoding to plain greedy decoding. `M5_DRAFT_SAMPLE=1` draws each draft from the MTP head's own distribution (its top 32 at the
   request's temperature and filters) and keeps it with min(1, p/q), the rest of p drawn in its place, instead of drafting
   its argmax. `M5_DRAFT_CARD=1` drafts with the MTP
   experts the card holds only (the others promoted for later rounds); `M5_MTP_FILE` (`m5run --mtp-file`) puts tuned

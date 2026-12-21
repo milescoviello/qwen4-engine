@@ -77,8 +77,11 @@ struct q4_engine {
             const uint64_t rounds = made_at[0];
             uint64_t steps = 0;
             for (uint64_t m : made_at) steps += m;
-            std::fprintf(stderr, "m5: drafting so far: %.3f ms a draft step, %.3f ms a verification\n",
-                         steps ? 1e3 * draft_s / double(steps) : 0.0, rounds ? 1e3 * verify_s / double(rounds) : 0.0);
+            std::fprintf(stderr,
+                         "m5: drafting so far: %.3f ms a draft step, %.3f ms a verification; %llu experts still on "
+                         "disk left out of drafts\n",
+                         steps ? 1e3 * draft_s / double(steps) : 0.0, rounds ? 1e3 * verify_s / double(rounds) : 0.0,
+                         (unsigned long long)b.draft_skipped);
             std::fprintf(stderr, "m5: drafts so far, kept of made by position:");
             for (int i = 0; i < drafts && i + 1 < m5::Engine::VMAX; ++i)
                 std::fprintf(stderr, " %d: %llu of %llu", i + 1, (unsigned long long)kept_at[i],

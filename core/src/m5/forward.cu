@@ -202,10 +202,18 @@ void Engine::cpu_jobs(int layer, const int* ids) {
     stats_.cpu_experts += miss_.size();
 }
 
-void Engine::experts_cpu() {
+void Engine::experts_cpu(bool draft) {
     const double t0 = now_s();
     cpu_->run(jobs_);
     const double t1 = now_s();
+    // a draft only proposes: an expert still coming from disk adds nothing rather than stall the step (~1.4 ms a read)
+    if (draft) {
+        for (const CpuJob& j : late_)
+            for (int t = 0; t < j.n; ++t) std::memset(j.y[t], 0, LAT * sizeof(float));
+        stats_.draft_skipped += late_.size();
+        late_.clear();
+        late_keys_.clear();
+    }
     for (int key : late_keys_) store_->ram_wait(key);
     const double t2 = now_s();
     cpu_->run(late_);
@@ -681,7 +689,7 @@ void Engine::answer(int i) {
     if (!miss_.empty()) {
         cpu_jobs(i, ids);
         if (rbell_h_ && i < int(moe_.size())) give_gpu(i);
-        experts_cpu();
+        experts_cpu(i == int(moe_.size()));
         std::atomic_thread_fence(std::memory_order_release);
         reinterpret_cast<volatile unsigned*>(done_h_)[i] = seq_;
     }
