@@ -1,6 +1,6 @@
 use super::{
-    align, body, chunk_end, company_wait, conversation_start, image_spans, learned_mark, marks, next_job, ram_budget,
-    Cells, Turns, AGED, BACK, BURST, CELLS, SIDE_WAIT,
+    align, body, chunk_end, company_wait, conversation_start, hold, image_spans, learned_mark, marks, next_job,
+    ram_budget, Cells, Turns, AGED, BACK, BURST, CELLS, SIDE_WAIT,
 };
 use crate::pixels::Image;
 use std::sync::Arc;
@@ -187,4 +187,10 @@ fn a_first_prompt_learns_where_conversations_part() {
         starts(&a) && !starts(&later) && !starts(&side),
         "a start; a later prompt; a side request"
     );
+}
+
+#[test]
+fn with_a_park_store_a_tool_call_holds_its_session_briefly() {
+    assert_eq!(hold(true), Duration::from_secs(3));
+    assert_eq!(hold(false), Duration::from_secs(30));
 }

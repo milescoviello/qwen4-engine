@@ -254,11 +254,12 @@ impl Sched {
         let cost = |f: Fit| n - f.reuse + f.loss;
         let fit = |i: usize| self.fit(i, job, body, &keeps, parked);
         let key = |i: usize| (cost(fit(i)), std::cmp::Reverse(self.e.session_ctx(i).1));
+        let hold = hold(self.park.is_some());
         let held = |i: usize| {
             let s = &self.s[i];
             s.tool
                 && job.at.elapsed() < AGED
-                && s.used.elapsed() < BACK_HOLD
+                && s.used.elapsed() < hold
                 && self.own(i, &keeps) <= s.body
                 && !self.over(i, job, body, &keeps, true)
         };

@@ -139,8 +139,19 @@ pub(super) const ACTIVE: Duration = Duration::from_secs(300);
 // tokens a request may cost rather than wait for a busy session that would cost fewer
 pub(super) const WAIT_OVER: usize = 8192;
 // a conversation whose last reply called a tool keeps its idle session this long from a job that does not go on from it
-// (the client comes back in a moment; a side request such as Claude Code's session title runs once it has not)
+// (the client comes back in a moment; a side request such as Claude Code's session title runs once it has not); with a
+// park store only long enough for a quick tool's result, since the conversation is parked and resumed without being
+// read again (a subagent's first request comes while its parent's last reply is the call that started it)
 pub(super) const BACK_HOLD: Duration = Duration::from_secs(30);
+pub(super) const PARKED_HOLD: Duration = Duration::from_secs(3);
+
+pub(super) fn hold(parks: bool) -> Duration {
+    if parks {
+        PARKED_HOLD
+    } else {
+        BACK_HOLD
+    }
+}
 // a job that waited this long goes before any other (the oldest first) and takes a held session: the queue's order
 // (the most reused first) must not keep a conversation out while two others take turns
 pub(super) const AGED: Duration = Duration::from_secs(60);
