@@ -299,12 +299,17 @@ double Engine::mtp_agreement(const int32_t* tokens, int n, int from) {
     if (n > o_.span || from < 0 || from + 2 >= n) throw std::runtime_error("mtp_agreement: from < n - 2, n <= span");
     reset();
     drafting_ = true;
+    const bool held = span_hold_;
+    span_hold_ = true;
     feed(tokens, n);
     // the prompt's hiddens from `from` on, kept apart from xn_ (a draft uses it)
     float* hid = nullptr;
     ck(cudaMalloc(&hid, uint64_t(n - from) * E * 4), "cudaMalloc");
     ck(cudaMemcpyAsync(hid, xn_ + uint64_t(from) * E, uint64_t(n - from) * E * 4, cudaMemcpyDeviceToDevice, st_),
        "hid");
+    ck(cudaStreamSynchronize(st_), "hid");
+    span_hold_ = held;
+    if (!held) span_fit(o_.chunk);
     int same = 0;
     for (int p = from; p + 2 < n; ++p) {
         std::memcpy(emb_h_, emb_ + uint64_t(tokens[p + 1]) * E, E * 2);
