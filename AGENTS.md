@@ -122,7 +122,8 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   pass as the engine serves them, whole conversations held out (`--held-seq`, or every Kth with `--held-every K`) and scored by the share of drafts kept;
   `PREFIX.mask.npy` limits the loss to the positions it marks (the model's own replies); `--two W` adds the second
   draft's loss as served (its input the first step's output hidden and the model's own pick), and `--freeze-attn` keeps
-  the attention projections as shipped (the indexer picks the keys they read).
+  the attention projections as shipped (the indexer picks the keys they read), `--freeze-front` also the input linear and
+  the norms before the attention.
 - `bench/`: the hard benchmark ([bench/BENCH.md](bench/BENCH.md)): results, time and speed of the served model on
   generated math, code, long-context and agent tasks it cannot ace, with gates against a baseline run; `gate.py`, the
   release gate's real Claude Code runs.

@@ -242,6 +242,7 @@ def main():
     ap.add_argument('--lr', type=float, default=5e-5); ap.add_argument('--eval-only', action='store_true')
     ap.add_argument('--two', type=float, default=1.0)
     ap.add_argument('--freeze-attn', action='store_true')
+    ap.add_argument('--freeze-front', action='store_true')
     ap.add_argument('--held-seq', type=int, default=1)
     ap.add_argument('--held-every', type=int, default=0)
     a = ap.parse_args()
@@ -251,6 +252,9 @@ def main():
     m = MTP(Ckpt(a.ckpt))
     if a.freeze_attn:
         for k in ('wq', 'wk', 'wv', 'wo'):
+            getattr(m, k).requires_grad_(False)
+    if a.freeze_front:  # the served indexer picks the attention's keys from inputs these set, and it is not trained
+        for k in ('lin', 'norm_e', 'norm_h', 'attn_norm', 'wq', 'wk', 'wv', 'wo'):
             getattr(m, k).requires_grad_(False)
     d, ws = windows(a.data, a.window)
     out = (lambda q: q % a.held_every == 0) if a.held_every else (lambda q: q == a.held_seq)
