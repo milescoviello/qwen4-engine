@@ -261,9 +261,9 @@ Engine::~Engine() {
     if (routed_) cudaEventDestroy(routed_);
     for (void* p : {(void*)emb_h_, (void*)ids_h_, (void*)slots_h_, (void*)tok_h_, (void*)pair_h_, (void*)tiles_h_})
         if (p) cudaFreeHost(p);
-    for (void* p :
-         {(void*)card_table_h_, (void*)card_ids_h_, (void*)table_h_, (void*)bell_h_, (void*)done_h_, (void*)rids_h_,
-          (void*)seq_h_, (void*)waited_h_, (void*)drafted_h_, (void*)rslots_h_, (void*)rbell_h_})
+    for (void* p : {(void*)card_table_h_, (void*)card_ids_h_, (void*)table_h_, (void*)bell_h_, (void*)done_h_,
+                    (void*)rids_h_, (void*)seq_h_, (void*)waited_h_, (void*)drafted_h_, (void*)rslots_h_,
+                    (void*)rbell_h_, (void*)dtop_hv_, (void*)dtop_hi_})
         if (p) cudaFreeHost(p);
     for (void* p : allocs_) cudaFree(p);
     if (fork_) cudaEventDestroy(fork_);
@@ -427,6 +427,12 @@ void Engine::alloc_state() {
         vtop_v_ = f(uint64_t(VMAX) * TOP_N);
         vtop_i_ = static_cast<int*>(dalloc(uint64_t(VMAX) * TOP_N * 4));
         mtp_cache_ = cache();
+        if (o_.draft_sample) {
+            dtop_v_ = f(TOP_N);
+            dtop_i_ = static_cast<int*>(dalloc(TOP_N * 4));
+            ck_cuda(cudaMallocHost(&dtop_hv_, TOP_N * 4), "pinned");
+            ck_cuda(cudaMallocHost(&dtop_hi_, TOP_N * 4), "pinned");
+        }
     }
     if (o_.int8 && !o_.act8) throw std::runtime_error("m5: int8 prompt matmuls take 8-bit activations (act8)");
     const uint64_t S = o_.span, M = o_.mix, TD = o_.chunk;

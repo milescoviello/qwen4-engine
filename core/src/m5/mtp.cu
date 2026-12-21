@@ -99,6 +99,22 @@ void Engine::refresh_card_table() {
        "card table");
 }
 
+void Engine::draft_top_n(bool listed) {
+    if (!o_.draft_sample) return;
+    if (listed)
+        top_n_listed(mtp_logits_, dv_n_d_, dv_ids_d_, vcand_v_, vcand_i_, dtop_v_, dtop_i_, st_);
+    else
+        top_n(mtp_logits_, 1, vcand_v_, vcand_i_, dtop_v_, dtop_i_, st_);
+    ck(cudaMemcpyAsync(dtop_hv_, dtop_v_, TOP_N * 4, cudaMemcpyDeviceToHost, st_), "draft top");
+    ck(cudaMemcpyAsync(dtop_hi_, dtop_i_, TOP_N * 4, cudaMemcpyDeviceToHost, st_), "draft top");
+}
+
+void Engine::draft_top(float* v, int32_t* ids) const {
+    if (!o_.draft_sample) throw std::runtime_error("draft_top: the engine was opened without draft_sample");
+    std::memcpy(v, dtop_hv_, TOP_N * 4);
+    std::memcpy(ids, dtop_hi_, TOP_N * 4);
+}
+
 int Engine::draft(int32_t tok, int step, float* p) {
     std::lock_guard<std::recursive_mutex> run(run_mu_);
     if (!drafting_ || mtp_wait_ != pos_ - 1 || step < 0 || step + 1 >= VMAX)
@@ -116,6 +132,7 @@ int Engine::draft(int32_t tok, int step, float* p) {
     ck(cudaMemcpyAsync(emb_d_, emb_h_, E * 2, cudaMemcpyHostToDevice, st_), "embed");
     mtp_draft(emb_d_, step == 0 ? mtp_h_ : mtp_o_, pos_ - 1 + step, mtp_o_, mtp_logits_);
     top_prob(mtp_logits_, V, next_, next_p_, st_);
+    draft_top_n(false);
     int top = -1;
     float prob = 0.f;
     ck(cudaMemcpyAsync(&top, next_, 4, cudaMemcpyDeviceToHost, st_), "draft");
@@ -158,6 +175,7 @@ void Engine::draft_graph(int from_draft) {
         mv(draft_head_, mtp_o_, E, mtp_logits_, V, 1, st_);
         top_prob(mtp_logits_, V, next_, next_p_, st_);
     }
+    draft_top_n(dv_n_d_ != nullptr);
     ck(cudaMemcpyAsync(drafted_h_, next_, 4, cudaMemcpyDeviceToHost, st_), "draft");
     ck(cudaMemcpyAsync(drafted_h_ + 1, next_p_, 4, cudaMemcpyDeviceToHost, st_), "draft");
 }

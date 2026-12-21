@@ -91,5 +91,7 @@ void top_prob(const float* x, int n, int* out, float* p, cudaStream_t st);
 void top_prob_listed(const float* x, const int* n, const int* ids, int* out, float* p, cudaStream_t st);
 constexpr int TOP_N = 32, TOP_N_CAND = 64 * TOP_N;
 void top_n(const float* x, int rows, float* cand_v, int* cand_i, float* top_v, int* top_i, cudaStream_t st);
+void top_n_listed(const float* x, const int* n, const int* ids, float* cand_v, int* cand_i, float* top_v, int* top_i,
+                  cudaStream_t st);
 
 }  // namespace m5

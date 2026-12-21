@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <stdexcept>
 #include <vector>
 
 #include "m5/engine.hpp"
@@ -31,6 +33,37 @@ static void drafts_at_a_full_cache(const char* dir) {
         next = int32_t(std::max_element(row, row + m5::geo::V) - row);
     }
     std::printf("drafts with the attention caches exactly full (%d positions): ok\n", o.kv_step);
+}
+
+static void draft_top_matches_the_draft(const char* dir, const char* vocab) {
+    m5::Options o;
+    o.dir = dir;
+    o.ctx = 4096;
+    o.one_graph = true;
+    o.draft_sample = true;
+    if (vocab) o.draft_vocab = vocab;
+    m5::Engine e(o);
+    e.set_drafting(true);
+    const std::vector<int32_t> p = prompt_ids();
+    int32_t next = e.feed(p.data(), int(p.size()));
+    std::vector<float> vl(3 * size_t(m5::geo::V));
+    for (int r = 0; r < 4; ++r) {
+        int32_t t[3] = {next};
+        for (int d = 0; d < 2; ++d) {
+            t[d + 1] = e.draft(t[d], d);
+            float v[m5::TOP_N];
+            int32_t ids[m5::TOP_N];
+            e.draft_top(v, ids);
+            if (ids[0] != t[d + 1] || !std::is_sorted(v, v + m5::TOP_N, std::greater<float>()))
+                throw std::runtime_error("the draft's top candidates do not start at its token, best first");
+        }
+        e.verify(t, 3, vl.data());
+        e.accept(1);
+        const float* row = vl.data();
+        next = int32_t(std::max_element(row, row + m5::geo::V) - row);
+    }
+    std::printf("a draft's top %d candidates start at its token%s: ok\n", m5::TOP_N,
+                vocab ? " (draft vocabulary)" : "");
 }
 
 int main(int argc, char** argv) {
@@ -91,6 +124,8 @@ int main(int argc, char** argv) {
     }
     try {
         drafts_at_a_full_cache(argv[1]);
+        draft_top_matches_the_draft(argv[1], nullptr);
+        if (const char* v = std::getenv("M5_DRAFT_VOCAB")) draft_top_matches_the_draft(argv[1], v);
         std::printf("all passed\n");
         return 0;
     } catch (const std::exception& x) {

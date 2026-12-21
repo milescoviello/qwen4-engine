@@ -41,6 +41,7 @@ struct q4_engine {
     bool profile = false;
     int drafts = 0;
     float draft_p = 0.5f;
+    bool draft_sample = false;
     std::vector<float> vtop_v;
     std::vector<int32_t> vtop_i;
     uint64_t drafted_tokens = 0, kept_tokens = 0;
@@ -116,14 +117,23 @@ struct q4_engine {
                             s.top_k, s.top_p, nullptr, -1, nullptr, 0);
     }
     int32_t draw(const q4_sampling& s) { return q4::draw(dist(logits.data(), s), rng); }
-    // each draft kept with the model's own probability of it: the output distribution is as without drafts
+    // the output distribution is as without drafts: a fixed draft is kept with the model's probability of it, one drawn
+    // from the drafter's q with min(1, p/q) and the rest of p drawn in its place
     int drafted(const q4_sampling& s, int32_t* out) {
         int32_t t[m5::Engine::VMAX] = {pending};
         int n = 0;
         const auto t0 = std::chrono::steady_clock::now();
+        q4::Dist q[m5::Engine::VMAX];
         for (float p = 1.f; n < drafts; ++n) {
-            const int32_t d = e->draft(t[n], n, &p);
+            int32_t d = e->draft(t[n], n, &p);
             if (p < draft_p) break;
+            if (draft_sample) {
+                float qv[TOPN];
+                int32_t qi[TOPN];
+                e->draft_top(qv, qi);
+                q[n] = q4::top_dist(qv, qi, TOPN, s.temperature, s.top_k, s.top_p, nullptr, -1, nullptr, 0);
+                d = q4::draw(q[n], rng);
+            }
             t[n + 1] = d;
         }
         const auto t1 = std::chrono::steady_clock::now();
@@ -141,7 +151,13 @@ struct q4_engine {
             verify_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         }
         const int kept = q4::settle_round(
-            t, T, s.stop, s.n_stop, [&](int i) { return q4::verify_fixed(dist_top(i, s), t[i + 1], rng); },
+            t, T, s.stop, s.n_stop,
+            [&](int i) {
+                if (!draft_sample) return q4::verify_fixed(dist_top(i, s), t[i + 1], rng);
+                std::vector<float> qp(q[i].p.begin(), q[i].p.end());
+                return q4::verify_drawn(dist_top(i, s), q[i].ids.data(), qp.data(), int(qp.size()), t[i + 1],
+                                        float(q[i].of(t[i + 1])), rng);
+            },
             [&] { return q4::draw(dist_top(T - 1, s), rng); }, out);
         e->accept(kept);
         drafted_tokens += n, kept_tokens += kept - 1;
@@ -188,6 +204,8 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         E->ctx = o->max_ctx;
         if (const char* d = std::getenv("M5_DRAFT")) E->drafts = std::clamp(std::atoi(d), 0, m5::Engine::VMAX - 1);
         if (const char* d = std::getenv("M5_DRAFT_P")) E->draft_p = float(std::atof(d));
+        if (const char* d = std::getenv("M5_DRAFT_SAMPLE")) E->draft_sample = std::atoi(d) != 0;
+        mo.draft_sample = E->draft_sample;
         mo.mtp = E->drafts > 0;  // the block and its buffers only when it drafts (its VRAM is the expert cache's else)
         E->profile = mo.profile;
         E->span = mo.span;

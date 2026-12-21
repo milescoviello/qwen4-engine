@@ -1,4 +1,5 @@
 #include <cfloat>
+#include <climits>
 
 #include "geo.hpp"
 #include "kern.cuh"
@@ -102,6 +103,22 @@ __global__ void __launch_bounds__(TOPN_THREADS) k_topn_parts(const float* x, flo
     if (threadIdx.x < TOP_N) cv[o + threadIdx.x] = v[threadIdx.x], ci[o + threadIdx.x] = id[threadIdx.x];
 }
 
+__global__ void __launch_bounds__(TOPN_THREADS)
+    k_topn_parts_listed(const float* x, const int* n, const int* ids, float* cv, int* ci) {
+    __shared__ float v[TOPN_PART];
+    __shared__ int id[TOPN_PART];
+    const int base = blockIdx.y * TOPN_PART, m = *n;
+    for (int i = threadIdx.x; i < TOPN_PART; i += TOPN_THREADS) {
+        const bool in = base + i < m;
+        v[i] = in ? x[base + i] : -INFINITY;
+        id[i] = in ? ids[base + i] : INT_MAX;
+    }
+    __syncthreads();
+    sort_ranked<TOPN_PART>(v, id);
+    const uint64_t o = uint64_t(blockIdx.y) * TOP_N;
+    if (threadIdx.x < TOP_N) cv[o + threadIdx.x] = v[threadIdx.x], ci[o + threadIdx.x] = id[threadIdx.x];
+}
+
 __global__ void __launch_bounds__(TOPN_THREADS) k_topn_join(const float* cv, const int* ci, float* tv, int* ti) {
     constexpr int N = TOPN_PARTS * TOP_N;
     __shared__ float v[N];
@@ -120,6 +137,12 @@ __global__ void __launch_bounds__(TOPN_THREADS) k_topn_join(const float* cv, con
 void top_n(const float* x, int rows, float* cand_v, int* cand_i, float* top_v, int* top_i, cudaStream_t st) {
     k_topn_parts<<<dim3(rows, TOPN_PARTS), TOPN_THREADS, 0, st>>>(x, cand_v, cand_i);
     k_topn_join<<<rows, TOPN_THREADS, 0, st>>>(cand_v, cand_i, top_v, top_i);
+}
+
+void top_n_listed(const float* x, const int* n, const int* ids, float* cand_v, int* cand_i, float* top_v, int* top_i,
+                  cudaStream_t st) {
+    k_topn_parts_listed<<<dim3(1, TOPN_PARTS), TOPN_THREADS, 0, st>>>(x, n, ids, cand_v, cand_i);
+    k_topn_join<<<1, TOPN_THREADS, 0, st>>>(cand_v, cand_i, top_v, top_i);
 }
 
 void argmax(const float* x, int n, int* out, cudaStream_t st) {

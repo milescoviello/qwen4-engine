@@ -45,6 +45,7 @@ struct Options {
     int heat_half_life = 1024;
     double heat_margin = 1.15;
     bool draft_card = false;
+    bool draft_sample = false;
     bool ram_copies = false;
     int cpu_threads = 12;
     int mv_max = 8;
@@ -105,6 +106,7 @@ public:
     static constexpr int VMAX = 4;
     static constexpr int MAX_IMAGE_ROWS = 8 * 55 * 55;
     int draft(int32_t tok, int step, float* p = nullptr);
+    void draft_top(float* v, int32_t* ids) const;
     void verify(const int32_t* tokens, int T, float* logits);
     void verify_top(const int32_t* tokens, int T, float* top_v, int32_t* top_i);
     void accept(int k);
@@ -224,6 +226,8 @@ private:
     std::vector<int> dv_ids_;
     std::vector<uint8_t> dv_in_;
     size_t dv_base_ = 0, dv_seen_ = 0, dv_sent_ = 0;
+    float *dtop_v_ = nullptr, *dtop_hv_ = nullptr;
+    int *dtop_i_ = nullptr, *dtop_hi_ = nullptr;
     int *dv_ids_d_ = nullptr, *dv_n_d_ = nullptr;
     void load_draft_vocab();
     void sync_draft_vocab();
@@ -322,6 +326,7 @@ private:
     std::vector<int> mtp_promote_;
     int32_t* drafted_h_ = nullptr;
     void draft_graph(int from_draft);
+    void draft_top_n(bool listed);
     int draft_one_graph(int step, float* p);
     const uint8_t** table_d_ = nullptr;
     const uint8_t** table_h_ = nullptr;
