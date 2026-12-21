@@ -118,7 +118,8 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   `q4sessionprompts` (real agent transcripts cut where the model speaks), the last two rendered by `q4serve render`.
   `train/m5mtp.py` tunes Mistral 5 Nano's MTP block toward the served model's sampling distribution (data from
   `core/build/m5taps` at the served precisions, `M5_Q8` / `M5_ACT8` / `M5_INT8`: tokens, final hidden rows, picks and
-  the top 32 logits, which the trainer filters as the server samples), its FP8-served matrices rounded in the forward
+  the top 32 logits, which the trainer filters as the server samples; a shared system prompt read once and restored
+  before each conversation, so the rows are those the served model sees after it), its FP8-served matrices rounded in the forward
   pass as the engine serves them, whole conversations held out (`--held-seq`, or every Kth with `--held-every K`) and scored by the share of drafts kept;
   `PREFIX.mask.npy` limits the loss to the positions it marks (the model's own replies); `--two W` adds the second
   draft's loss as served (its input the first step's output hidden and the model's own pick), and `--freeze-attn` keeps
