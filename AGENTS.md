@@ -84,7 +84,7 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   serves when built with `Q4_LIB_DIR` there and `Q4_MODEL` set to the checkpoint directory (one session, parked to a
   file and back like the Qwen engine's, `park.cpp` and `m5park`; a prompt fed a forward span a call, `q4_prompt_chunk`).
   Its attention caches grow with the conversation, 65,536 positions at a time, into address ranges reserved for the
-  whole window (`vmem.hpp`), the VRAM taken from the resident experts and given back after five idle minutes (`m5kv`); a prompt span's workspaces (`M5_SPAN` tokens, 8192) are mapped the same way only while a prompt reads. `M5_SMALL_PROMPT=N` reads a prompt of up to N tokens in decode-sized steps instead (its experts taken as decoding takes them: the resident set and the lent bank stay as they are). A prompt's reads take cold RAM slots; `M5_PROMPT_RAM=N` lets at most N be cold at a time (a further read takes the oldest cold slot), so prompts do not push out the experts decoding keeps in RAM.
+  whole window (`vmem.hpp`), the VRAM taken from the resident experts and given back after five idle minutes (`m5kv`); a prompt span's workspaces (`M5_SPAN` tokens, 8192) are mapped the same way only while a prompt reads. `M5_SMALL_PROMPT=N` reads a prompt of up to N tokens in decode-sized steps instead (its experts taken as decoding takes them: the resident set and the lent bank stay as they are). A prompt's reads take cold RAM slots; `M5_PROMPT_RAM=N` lets at most N be cold at a time (a further read takes the oldest cold slot), so prompts do not push out the experts decoding keeps in RAM. `M5_SPAN_CPU=N` has a span of up to 2,048 tokens compute each expert outside VRAM that has at most N of its tokens on the CPU from RAM instead of uploading it (an upload moves the whole expert for those few tokens); the CPU starts while the GPU runs the block's mixer.
   Its routed experts live in three tiers (`store.hpp`; each holds an expert's down projection by 32-column groups, so
   the kernels and the CPU read only the hidden columns its squared ReLU left nonzero): VRAM, pinned RAM (as much as leaves `M5_RAM_KEEP_MIB`
   available, 4096 by default, never under 3 x 512 slots: given back within a second when available RAM falls under it or
@@ -98,7 +98,7 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   (1 the GDP q k v gate, 2 the GDP out, 4 the output head, 8 / 16 / 32 / 64 a GDP part alone). Its MTP block drafts
   tokens (`mtp.cu`): `M5_DRAFT=N`
   makes N drafts a decoding round, verified in one pass and each kept with the model's own probability (off by
-  default; a draft step leaves out the experts still on their way from disk, whose reads go on for later steps); `m5draft` holds drafted greedy decoding to plain greedy decoding. `M5_DRAFT_SAMPLE=1` draws each draft from the MTP head's own distribution (its top 32 at the
+  default; a draft step leaves out the experts still on their way from disk, whose reads go on for later steps); `m5draft` holds drafted greedy decoding to plain greedy decoding. `m5span` holds a span read with `M5_SPAN_CPU` to the same span on the GPU alone. `M5_DRAFT_SAMPLE=1` draws each draft from the MTP head's own distribution (its top 32 at the
   request's temperature and filters) and keeps it with min(1, p/q), the rest of p drawn in its place, instead of drafting
   its argmax. `M5_DRAFT_CARD=1` drafts with the MTP
   experts the card holds only (the others promoted for later rounds); `M5_MTP_FILE` (`m5run --mtp-file`) puts tuned

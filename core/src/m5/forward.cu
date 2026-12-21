@@ -161,7 +161,7 @@ void Engine::moe_pairs(int layer, int T) {
     store_->fence(st_);
     for (int p : miss_) store_->prefetch_ram(layer * NE + ids_h_[p]);
     for (int p : miss_) store_->promote(layer * NE + ids_h_[p]);
-    cpu_jobs(layer, ids_h_);
+    cpu_jobs(layer, ids_h_, lat_h_, ycpu_h_);
     stats_.expert_uses += P;
     ck_cuda(cudaMemcpyAsync(slots_d_, slots_h_, uint64_t(o_.chunk) * K * (sizeof(void*) + sizeof(int)),
                             cudaMemcpyHostToDevice, st_),
@@ -169,7 +169,7 @@ void Engine::moe_pairs(int layer, int T) {
 }
 
 // jobs whose experts are still being read go last, so nothing waits for a read before it must
-void Engine::cpu_jobs(int layer, const int* ids) {
+void Engine::cpu_jobs(int layer, const int* ids, const float* lat, float* ycpu) {
     jobs_.clear();
     std::vector<int> keys, first;
     std::vector<char> ready;
@@ -186,8 +186,8 @@ void Engine::cpu_jobs(int layer, const int* ids) {
             ready.push_back(in_ram);
         }
         CpuJob& job = jobs_[k];
-        job.lat[job.n] = lat_h_ + uint64_t(p / K) * LAT;
-        job.y[job.n++] = ycpu_h_ + j * LAT;
+        job.lat[job.n] = lat + uint64_t(p / K) * LAT;
+        job.y[job.n++] = ycpu + j * LAT;
     }
     late_.clear();
     late_keys_.clear();
@@ -234,10 +234,10 @@ void Engine::shared_expert(const MoeW& m, int T) {
     proj(m.sh2, sh_, SH, u2_, E, T);
 }
 
-void Engine::moe_tail(const Block& b, int T, bool cpu) {
+void Engine::moe_tail(const Block& b, int T, const int* cpu, const float* ycpu) {
     const MoeW& m = moe_[b.moe_i];
     const BlockW& w = bw_[&b - blocks_.data()];
-    moe_sum(y_, cpu ? cpu_d_ : nullptr, ycpu_h_, wts_, acc_, T, st_);
+    moe_sum(y_, cpu, ycpu, wts_, acc_, T, st_);
     rms(acc_, LAT, m.lat_norm, accn_, LAT, LAT, 1, T, EPS, st_);
     proj(m.up, accn_, LAT, u_, E, T);
     add(u_, E, u2_, E, E, T, st_);
@@ -253,10 +253,12 @@ void Engine::moe_plan(const Block& b, int T) {
     // the experts RAM holds are claimed for this step before any read takes a RAM slot, which could be theirs; those
     // VRAM or read RAM holds go first, so they compute while the others are still read
     const void* w[NE] = {};
-    bool ready[NE] = {};
+    bool ready[NE] = {}, cpu[NE] = {};
+    span_cpu_ = span_cpu_on(T);
+    if (span_cpu_) span_cpu_pick(b.moe_i, count, cpu);
     int order[NE], n = 0;
     for (int e = 0; e < NE; ++e) {
-        if (count[e] == 0) continue;
+        if (count[e] == 0 || cpu[e]) continue;
         const int key = b.moe_i * NE + e;
         w[e] = store_->vram(key);
         ready[e] = w[e] || store_->ready_in_ram(key);
@@ -265,10 +267,11 @@ void Engine::moe_plan(const Block& b, int T) {
     }
     const int nready = n;
     for (int e = 0; e < NE; ++e) {
-        if (count[e] == 0 || ready[e]) continue;
+        if (count[e] == 0 || ready[e] || cpu[e]) continue;
         if (!w[e]) w[e] = store_->bank(b.moe_i * NE + e);
         order[n++] = e;
     }
+    if (span_cpu_) span_cpu_start(b.moe_i, T, cpu);
     int start[NE + 1], fill = 0;
     const void* wo[NE];
     for (int i = 0; i < n; ++i) start[i] = fill, fill += count[order[i]], wo[i] = w[order[i]];
@@ -276,6 +279,7 @@ void Engine::moe_plan(const Block& b, int T) {
     int at[NE];
     for (int i = 0; i < n; ++i) at[order[i]] = start[i];
     for (int p = 0; p < P; ++p) {
+        if (cpu[ids_h_[p]]) continue;
         const int i = at[ids_h_[p]]++;
         tok_h_[i] = p / K, pair_h_[i] = p;
     }
@@ -293,6 +297,43 @@ void Engine::moe_plan(const Block& b, int T) {
     planned_ = true;
 }
 
+void Engine::span_cpu_pick(int layer, const int* count, bool* cpu) {
+    int rows = 0;
+    for (int e = 0; e < NE; ++e) {
+        const int key = layer * NE + e;
+        if (count[e] == 0 || count[e] > o_.span_cpu || rows + count[e] > SPAN_CPU_ROWS || store_->vram(key)) continue;
+        cpu[e] = true;
+        rows += count[e];
+        if (store_->in_ram(key)) store_->prefetch_ram(key);
+    }
+}
+
+void Engine::span_cpu_start(int layer, int T, const bool* cpu) {
+    const int P = T * K;
+    miss_.clear();
+    for (int p = 0; p < P; ++p) {
+        scpu_h_[p] = cpu[ids_h_[p]] ? int(miss_.size()) : -1;
+        if (cpu[ids_h_[p]]) miss_.push_back(p);
+    }
+    span_cpu_ = !miss_.empty();
+    if (!span_cpu_) return;
+    cpu_jobs(layer, ids_h_, slat_h_, sycpu_h_);
+    stats_.span_cpu_pairs += miss_.size();
+}
+
+void Engine::span_cpu_late(int T) {
+    const double t0 = now_s();
+    for (int key : late_keys_) store_->ram_wait(key);
+    const double t1 = now_s();
+    cpu_->run(late_);
+    stats_.t_ram += t1 - t0;
+    stats_.t_cpu += now_s() - t1;
+    late_.clear();
+    late_keys_.clear();
+    ck_cuda(cudaMemcpyAsync(scpu_d_, scpu_h_, uint64_t(T) * K * 4, cudaMemcpyHostToDevice, st_), "CPU rows");
+    span_cpu_ = false;
+}
+
 void Engine::moe_grouped(const Block& b, int T) {
     if (!planned_) moe_plan(b, T);
     planned_ = false;
@@ -306,6 +347,11 @@ void Engine::moe_grouped(const Block& b, int T) {
         split_bf16(rl_ + NE, RX, latb_, LAT, T, st_);
     store_->fence(st_);
     experts_batches(T, 0, batches_ready_);
+    if (span_cpu_) {
+        const double c0 = now_s();
+        cpu_->run(jobs_);
+        stats_.t_cpu += now_s() - c0;
+    }
     double t0 = now_s();
     store_->wait(st_);
     stats_.t_bank += now_s() - t0;
@@ -339,6 +385,9 @@ void Engine::moe(const Block& b, int T) {
         proj(m.rx, rx_, E, rl_, RX, T);
         route(rl_, RX, m.bias, ids_, wts_, T, st_);
         ck_cuda(cudaMemcpyAsync(ids_h_, ids_, uint64_t(T) * K * 4, cudaMemcpyDeviceToHost, st_), "ids");
+        if (span_cpu_on(T))
+            ck_cuda(cudaMemcpy2DAsync(slat_h_, LAT * 4, rl_ + NE, RX * 4, LAT * 4, T, cudaMemcpyDeviceToHost, st_),
+                    "latents");
         ck_cuda(cudaStreamSynchronize(st_), "route");
     }
     // decoding's routing is what places the experts in the tiers (a prompt streams through the bank)
@@ -352,7 +401,12 @@ void Engine::moe(const Block& b, int T) {
     }
     shared_expert(m, T);
     if (small) experts_cpu();
-    moe_tail(b, T, small);
+    const bool on_cpu = span_cpu_;
+    if (on_cpu) span_cpu_late(T);
+    if (small)
+        moe_tail(b, T, cpu_d_, ycpu_h_);
+    else
+        moe_tail(b, T, on_cpu ? scpu_d_ : nullptr, sycpu_h_);
 }
 
 void Engine::dense(const Block& b, int T) {
@@ -403,6 +457,10 @@ void Engine::forward(const int32_t* tokens, int T) {
                 proj(m.rx, rx_, E, rl_, RX, T);
                 route(rl_, RX, m.bias, ids_, wts_, T, st_);
                 ck_cuda(cudaMemcpyAsync(ids_h_, ids_, uint64_t(T) * K * 4, cudaMemcpyDeviceToHost, st_), "ids");
+                if (span_cpu_on(T))
+                    ck_cuda(
+                        cudaMemcpy2DAsync(slat_h_, LAT * 4, rl_ + NE, RX * 4, LAT * 4, T, cudaMemcpyDeviceToHost, st_),
+                        "latents");
                 ck_cuda(cudaEventRecord(routed_, st_), "event");
             }
             for (int c0 = 0; c0 < T; c0 += o_.mix) {
@@ -472,7 +530,7 @@ void Engine::seg_pre(int i) {
         ck_cuda(cudaMemcpyAsync(emb_d_, emb_h_, uint64_t(gt_) * E * 2, cudaMemcpyHostToDevice, st_), "embed");
         embed(emb_d_, gt_, R_, st_);
     } else {
-        moe_tail(blocks_[moe_blocks_[i - 1]], gt_, true);
+        moe_tail(blocks_[moe_blocks_[i - 1]], gt_, cpu_d_, ycpu_h_);
         from = moe_blocks_[i - 1] + 1;
     }
     size_t to = i < n ? moe_blocks_[i] : blocks_.size();
@@ -613,7 +671,7 @@ void Engine::round_graph() {
         shared_expert(m, gt_);
         ck_cuda(cudaStreamWaitEvent(st_, join_, 0), "join");
         wait_host(done_h_ + b.moe_i, seq_d_, nmiss_d_, waited_h_, st_);
-        moe_tail(b, gt_, true);
+        moe_tail(b, gt_, cpu_d_, ycpu_h_);
     }
     read_rms(R_, readout_, final_norm_, xn_, gt_, st_);
     head(gt_, gt_ > 1);
@@ -687,7 +745,7 @@ void Engine::answer(int i) {
     for (int p = 0; p < P; ++p)
         if (!table_h_[i * NE + ids[p]]) miss_.push_back(p);
     if (!miss_.empty()) {
-        cpu_jobs(i, ids);
+        cpu_jobs(i, ids, lat_h_, ycpu_h_);
         if (rbell_h_ && i < int(moe_.size())) give_gpu(i);
         experts_cpu(i == int(moe_.size()));
         std::atomic_thread_fence(std::memory_order_release);

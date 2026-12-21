@@ -256,7 +256,7 @@ Engine::~Engine() {
     while (!snaps_.empty()) drop_snap(snaps_.begin());
     store_.reset();
     cpu_.reset();
-    for (void* p : {(void*)lat_h_, (void*)ycpu_h_, (void*)pos_h_})
+    for (void* p : {(void*)lat_h_, (void*)ycpu_h_, (void*)pos_h_, (void*)slat_h_, (void*)sycpu_h_, (void*)scpu_h_})
         if (p) cudaFreeHost(p);
     if (routed_) cudaEventDestroy(routed_);
     for (void* p : {(void*)emb_h_, (void*)ids_h_, (void*)slots_h_, (void*)tok_h_, (void*)pair_h_, (void*)tiles_h_})
@@ -522,6 +522,12 @@ void Engine::alloc_state() {
         ck_cuda(cudaMallocHost(&card_ids_h_, uint64_t(VMAX) * K * 4), "pinned");
     }
     ck_cuda(cudaMallocHost(&ycpu_h_, TD * K * LAT * 4), "pinned");
+    if (o_.span_cpu > 0) {
+        ck_cuda(cudaMallocHost(&slat_h_, uint64_t(SPAN_CPU_T) * LAT * 4), "pinned");
+        ck_cuda(cudaMallocHost(&sycpu_h_, uint64_t(SPAN_CPU_ROWS) * LAT * 4), "pinned");
+        ck_cuda(cudaMallocHost(&scpu_h_, uint64_t(SPAN_CPU_T) * K * 4), "pinned");
+        scpu_d_ = static_cast<int*>(dalloc(uint64_t(SPAN_CPU_T) * K * 4));
+    }
     ck_cuda(cudaEventCreateWithFlags(&routed_, cudaEventDisableTiming), "event");
     size_t freeb = 0, total = 0;
     ck_cuda(cudaMemGetInfo(&freeb, &total), "cudaMemGetInfo");

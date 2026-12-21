@@ -54,6 +54,7 @@ struct Options {
     bool graphs = true;
     int prompt_ram = 0;
     int small_prompt = 0;
+    int span_cpu = 0;
     bool one_graph = false;
     int gpu_ram = 0;
     bool stream_prio = false;
@@ -65,7 +66,7 @@ struct Options {
 
 struct Stats {
     uint64_t expert_uses = 0, cpu_experts = 0, gpu_ram_experts = 0, draft_skipped = 0;
-    uint64_t cpu_cols = 0, cpu_cols_read = 0;
+    uint64_t cpu_cols = 0, cpu_cols_read = 0, span_cpu_pairs = 0;
     double t_route = 0, t_ram = 0, t_cpu = 0;
     double t_bank = 0;
     double t_gdp = 0, t_attn = 0, t_moe = 0, t_dense = 0;
@@ -100,7 +101,7 @@ public:
     double mtp_agreement(const int32_t* tokens, int n, int from);
     void last_rows(int T, float* hidden, int32_t* picks);
     void hold_span(bool on) { span_hold_ = on; }
-    /// call before a conversation is read
+    /// the MTP block's cells fill as a conversation is read, so drafting is set before it
     void set_drafting(bool on) { drafting_ = on && o_.mtp; }
     bool drafting() const { return drafting_; }
     static constexpr int VMAX = 4;
@@ -183,7 +184,7 @@ private:
     void experts_gpu(int T, cudaStream_t s);
     void experts_cpu(bool draft = false);
     void shared_expert(const MoeW& m, int T);
-    void moe_tail(const Block& b, int T, bool cpu);
+    void moe_tail(const Block& b, int T, const int* cpu, const float* ycpu);
     void plain_block(size_t bi);
     void seg_pre(int i);
     void seg_post(int i);
@@ -345,12 +346,20 @@ private:
     void decode_round(const int32_t* toks, int T);
     void answer(int i);
     void wait_bell(int i);
-    void cpu_jobs(int layer, const int* ids);
+    void cpu_jobs(int layer, const int* ids, const float* lat, float* ycpu);
+    void span_cpu_pick(int layer, const int* count, bool* cpu);
+    void span_cpu_start(int layer, int T, const bool* cpu);
+    void span_cpu_late(int T);
     void give_gpu(int i);
     std::vector<cudaGraphExec_t> pre_[VMAX + 1], post_[VMAX + 1];
     int gt_ = 1;
     std::unique_ptr<CpuExperts> cpu_;
     float *lat_h_ = nullptr, *ycpu_h_ = nullptr;
+    static constexpr int SPAN_CPU_T = 2048, SPAN_CPU_ROWS = 4096;
+    float *slat_h_ = nullptr, *sycpu_h_ = nullptr;
+    int *scpu_h_ = nullptr, *scpu_d_ = nullptr;
+    bool span_cpu_ = false;
+    bool span_cpu_on(int T) const { return o_.span_cpu > 0 && T > o_.chunk && T <= SPAN_CPU_T; }
     cudaEvent_t routed_ = nullptr;
     std::vector<CpuJob> jobs_;
     std::vector<int> jobs_pair_;

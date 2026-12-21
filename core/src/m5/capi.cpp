@@ -197,6 +197,7 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         if (const char* g = std::getenv("M5_PRIO")) mo.stream_prio = std::atoi(g) != 0;
         if (const char* g = std::getenv("M5_SMALL_PROMPT")) mo.small_prompt = std::atoi(g);
         if (const char* g = std::getenv("M5_PROMPT_RAM")) mo.prompt_ram = std::max(0, std::atoi(g));
+        if (const char* g = std::getenv("M5_SPAN_CPU")) mo.span_cpu = std::max(0, std::atoi(g));
         if (const char* g = std::getenv("M5_RAM_COPIES")) mo.ram_copies = std::atoi(g) != 0;
         if (const char* a = std::getenv("M5_ACT8")) mo.act8 = std::strcmp(a, "0") != 0;
         if (const char* a = std::getenv("M5_INT8")) mo.int8 = std::strcmp(a, "0") != 0;
@@ -308,11 +309,12 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
             const m5::StoreStats& sb = E->e->store_stats();
             std::fprintf(stderr,
                          "m5: read %d tokens in %.2f s: waiting for streamed experts %.2f s; GDP %.2f, attention %.2f, "
-                         "MoE %.2f, dense %.2f s; %llu disk reads, %llu uploads\n",
+                         "MoE %.2f, dense %.2f s; %llu disk reads, %llu uploads, %llu pairs on the CPU\n",
                          n, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                          b.t_bank - a.t_bank, b.t_gdp - a.t_gdp, b.t_attn - a.t_attn, b.t_moe - a.t_moe,
                          b.t_dense - a.t_dense, (unsigned long long)(sb.disk_reads - sa.disk_reads),
-                         (unsigned long long)(sb.uploads - sa.uploads));
+                         (unsigned long long)(sb.uploads - sa.uploads),
+                         (unsigned long long)(b.span_cpu_pairs - a.span_cpu_pairs));
         }
         E->pending = E->draw(*s);
         *next = E->pending;
