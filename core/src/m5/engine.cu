@@ -541,8 +541,10 @@ void Engine::alloc_state() {
     if (!pool_mem_->resize(uint64_t(slots) * SLOT)) throw std::runtime_error("no VRAM for the expert pool");
     pool_ = pool_mem_->ptr();
     pool_res_ = slots - NE;
-    std::vector<std::array<Part, 4>> src = expert_parts(*ck_, blocks_, o_.mtp);
-    if (!o_.experts.empty()) src = expert_file_parts(o_.experts, src);
+    const bool file = !o_.experts.empty();
+    std::vector<std::array<Part, 4>> src = expert_parts(*ck_, blocks_, o_.mtp || file);
+    if (file) src = expert_file_parts(o_.experts, src);
+    if (file && !o_.mtp) src.resize(src.size() - NE);
     int64_t ram_mib = meminfo_mib("MemTotal");
     if (ram_mib < 0) throw std::runtime_error("cannot read the RAM size (/proc/meminfo)");
     uint64_t ram = ram_mib > o_.ram_keep_mib ? uint64_t(ram_mib - o_.ram_keep_mib) << 20 : 0;

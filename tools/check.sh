@@ -5,7 +5,8 @@ if [ "${1:-}" = --help ]; then
 tools/check.sh: format, -Werror build, the Rust crates' tests, kernel tests against the reference, the reference
 against the llama.cpp oracle, and negative controls that must fail. Needs Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB, the oracle
 dumps (Q4_ORACLE_DIR), the long-context oracle logits (Q4_ORACLE_LONG), a python with PyTorch (Q4_TRAIN_PYTHON) and a
-free GPU; M5_MODEL (a Mistral 5 Nano checkpoint directory) adds its tests.
+free GPU; M5_MODEL (a Mistral 5 Nano checkpoint directory) adds its tests, M5_EXPERTS (its m5repack expert file)
+the expert-file case.
 USAGE
     exit 0
 fi
