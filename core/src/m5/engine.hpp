@@ -248,6 +248,7 @@ private:
     void drop_snap(std::map<int, Snap>::iterator it);
     std::vector<AttnCache> cache_;
     int pos_ = 0;
+    int64_t pclock_ = 0;
     std::vector<int32_t> hist_;  // past pos_ after a restore
 
     static constexpr int SCORE_Q = 64;

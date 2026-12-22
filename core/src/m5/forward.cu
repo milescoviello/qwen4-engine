@@ -249,7 +249,7 @@ void Engine::moe_plan(const Block& b, int T) {
     int count[NE] = {}, last[NE] = {};
     for (int p = 0; p < P; ++p) ++count[ids_h_[p]], last[ids_h_[p]] = p / K;
     for (int e = 0; e < NE; ++e)
-        if (count[e]) store_->prompt_pos(b.moe_i * NE + e, pos_ + last[e]);
+        if (count[e]) store_->prompt_pos(b.moe_i * NE + e, pclock_ + last[e]);
     store_->begin_step();
     stats_.expert_uses += P;
     // the experts RAM holds are claimed for this step before any read takes a RAM slot, which could be theirs; those
@@ -860,6 +860,7 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
             live_left_ = n - i;
             forward(tokens + i, T);
             pos_ += T;
+            pclock_ += T;
         }
         live_read_ += n;
     } else {
@@ -876,6 +877,7 @@ int Engine::feed(const int32_t* tokens, int n, float* logits) {
             live_left_ = n - i;
             forward(tokens + i, T);
             pos_ += T;
+            pclock_ += T;
         }
         if (!span_hold_) span_fit(o_.chunk);
         live_read_ += n;

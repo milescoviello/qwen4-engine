@@ -245,24 +245,62 @@ void test_store(const Checkpoint& c) {
 void test_cold_by_prompt_pos(const Checkpoint& c) {
     std::vector<std::array<Part, 4>> src;
     store_layer(c, 5, NE, src);
+    store_layer(c, 41, NE, src);
+    uint8_t* pool;
+    cudaMalloc(&pool, SLOT);
+    std::vector<uint32_t> uses(2 * NE, 0);
+    const int64_t pos[5] = {100, 10, 50, 5, 200};
+    auto settle = [] { std::this_thread::sleep_for(std::chrono::milliseconds(100)); };
+    uint64_t grew = 0, at_cap = 0, decoding = 0;
+    {
+        Store st(2 * NE, std::move(src), pool, 1, 0, uint64_t(NE) * (SLOT + 4 * 4096), 4096, 8, uses.data());
+        st.set_cold_cap(4);
+        st.begin_step();
+        for (int k = 0; k < NE; ++k) st.ram(k);
+        settle();
+        {
+            const PromptReads reading(st);
+            for (int i = 0; i < 4; ++i) st.begin_step(), st.prompt_pos(NE + i, pos[i]), st.ram(NE + i);
+            settle();
+            for (int i = 0; i < 4; ++i) grew += !st.in_ram(NE + i);
+            st.begin_step();
+            st.prompt_pos(NE + 4, pos[4]);
+            st.ram(NE + 4);
+            settle();
+            const int gone = perturb ? 0 : 3;
+            for (int i = 0; i < 5; ++i) at_cap += st.in_ram(NE + i) == (i == gone);
+        }
+        st.begin_step();
+        st.ram(NE + 5);
+        settle();
+        for (int i : {0, 1, 2, 4, 5}) decoding += st.in_ram(NE + i) == (i == 1);
+    }
+    report_exact("store: under the cap a prompt's read takes a warm slot, its cold reads stay", grew);
+    report_exact("store: at the cap the cold slot a prompt routed least recently goes", at_cap);
+    report_exact("store: a decoding read takes the cold slot a prompt routed least recently", decoding);
+    cudaFree(pool);
+}
+void test_free_ram_first(const Checkpoint& c) {
+    std::vector<std::array<Part, 4>> src;
+    store_layer(c, 5, NE, src);
     uint8_t* pool;
     cudaMalloc(&pool, SLOT);
     std::vector<uint32_t> uses(NE, 0);
-    const int pos[5] = {100, 10, 50, 5, 200}, gone = perturb ? 0 : 3;
-    uint64_t wrong = 0;
+    uint64_t lost = 0;
     {
         Store st(NE, std::move(src), pool, 1, 0, uint64_t(NE) * (SLOT + 4 * 4096), 4096, 8, uses.data());
-        st.set_cold_cap(4);
-        const PromptReads reading(st);
-        st.begin_step();
-        for (int k = 0; k < 4; ++k) st.prompt_pos(k, pos[k]), st.ram(k);
+        {
+            const PromptReads reading(st);
+            for (int i = 0; i < 4; ++i) st.begin_step(), st.prompt_pos(i, 10 + i), st.ram(i);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         st.begin_step();
-        st.prompt_pos(4, pos[4]);
         st.ram(4);
-        for (int k = 0; k < 5; ++k) wrong += st.in_ram(k) == (k == gone);
+        st.ram(5);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        for (int i = 0; i < 4; ++i) lost += !st.in_ram(i);
     }
-    report_exact("store: a prompt's cold slot recycled is the one it routed least recently", wrong);
+    report_exact("store: decoding takes a free RAM slot before a prompt's cold one", lost != (perturb ? 1u : 0u));
     cudaFree(pool);
 }
 }  // namespace m5check

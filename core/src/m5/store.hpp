@@ -63,25 +63,23 @@ public:
     void set_grouped_source() { grouped_src_ = true; }
     const uint8_t* bank(int key);
     void fence(cudaStream_t st);
-    /// between steps, never while another call runs
+    // between steps, never while another call runs
     bool keep_ram(int64_t keep_mib, bool grow);
     void wait(cudaStream_t st);
     int resident_slots() const { return live_res_; }
-    /// between steps, after wait(): the copy stream must be done before the slots' memory is taken
+    // between steps, after wait(): the copy stream must be done before the slots' memory is taken
     void set_resident(int n);
-    /// between steps, after wait()
+    // between steps, after wait()
     void lend(bool on);
     void hold(int from, int to);
-    /// between steps
+    // between steps
     void reinstate();
     bool lent() const { return lent_; }
-    /// resident slots below n are stable (no prompt takes them back): RAM drops their experts' copies first, keeping
-    /// room for experts that are not in VRAM (all the pool's slots until set)
     void set_stable(int n) { stable_ = n; }
     void set_keep_copies(bool keep) { keep_copies_ = keep; }
     void set_prompt(bool on) { prompt_ = on; }
     void set_cold_cap(int cap) { cold_cap_ = cap; }
-    void prompt_pos(int key, int pos) { ppos_[key] = pos; }
+    void prompt_pos(int key, int64_t pos) { ppos_[key] = pos; }
     int vram_slots() const { return live_res_ + (lent_ ? nbank_ : 0); }
     int ram_slots() const { return live_.load(std::memory_order_relaxed); }
     int tiers(uint8_t* out, int cap) const;
@@ -96,7 +94,8 @@ private:
         void init(int n);
         void touch(int s) { order.splice(order.end(), order, pos[s]); }
         template <class Score>
-        int pick(uint64_t step, const std::vector<int>& busy, Score score) const;
+        int pick(uint64_t step, const std::vector<int>& busy, Score score,
+                 const std::vector<uint8_t>* skip = nullptr) const;
         int any(uint64_t step, const std::vector<int>& busy) const {
             for (int s : order)
                 if (stamp[s] != step && busy[s] == 0) return s;
@@ -120,6 +119,7 @@ private:
     static constexpr uint64_t kPage = 4096;
     int alloc_ram(int key, bool cold);
     int cold_victim();
+    int free_slot();
     int copy_victim();
     bool add_chunk(int c);
     bool drop_chunk(int c);
@@ -152,7 +152,7 @@ private:
     std::atomic<int> live_{0};
     std::vector<int> vram_of_, ram_of_;
     std::vector<uint8_t> was_ram_, lost_;
-    std::vector<int> ppos_;
+    std::vector<int64_t> ppos_;
     Lru vlru_, rlru_;
     std::unique_ptr<std::atomic<bool>[]> vready_, rready_;
     std::vector<cudaEvent_t> vev_;
@@ -164,8 +164,7 @@ private:
         int vslot;
     };
     std::vector<std::vector<Up>> waiting_;
-    std::vector<uint8_t> copying_;  // RAM slot -> filled by a copy down on the copy stream (an upload queued
-                                    // behind it waits for nothing)
+    std::vector<uint8_t> copying_;
     std::vector<int> left_;
     std::vector<uint8_t> failed_;
     bool grouped_src_ = false;
@@ -179,6 +178,7 @@ private:
     bool prompt_ = false;
     int cold_cap_ = 0, ncold_ = 0;
     std::vector<uint8_t> cold_;
+    std::vector<int> free_ram_;
     std::vector<uint32_t> cold_gen_;
     std::deque<std::pair<int, uint32_t>> cold_order_;
     std::vector<double> heat_;  // in units of gain_ (a hit now adds gain_, which doubles every half_life tokens)

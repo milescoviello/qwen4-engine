@@ -73,13 +73,13 @@ void Store::Lru::init(int n) {
 }
 
 template <class Score>
-int Store::Lru::pick(uint64_t step, const std::vector<int>& busy, Score score) const {
+int Store::Lru::pick(uint64_t step, const std::vector<int>& busy, Score score, const std::vector<uint8_t>* skip) const {
     int best = -1, seen = 0;
     using V = decltype(score(0));
     V bs = std::numeric_limits<V>::max();
     for (auto it = order.begin(); it != order.end() && seen < 32; ++it) {
         int s = *it;
-        if (stamp[s] == step || busy[s] != 0) continue;
+        if (stamp[s] == step || busy[s] != 0 || (skip && (*skip)[s])) continue;
         if (owner[s] < 0) return s;
         ++seen;
         V v = score(owner[s]);
@@ -288,6 +288,15 @@ int Store::cold_victim() {
     return s;
 }
 
+int Store::free_slot() {
+    while (!free_ram_.empty()) {
+        const int s = free_ram_.back();
+        free_ram_.pop_back();
+        if (rlru_.owner[s] < 0 && rbusy_[s] == 0) return s;
+    }
+    return -1;
+}
+
 int Store::alloc_ram(int key, bool cold) {
     int r;
     Lost why = Lost::other;
@@ -295,10 +304,15 @@ int Store::alloc_ram(int key, bool cold) {
         std::unique_lock<std::mutex> g(mu_);
         if (cold_.size() < rlru_.owner.size()) cold_.resize(rlru_.owner.size(), 0), cold_gen_.resize(cold_.size(), 0);
         for (int tries = 0;; ++tries) {
-            r = copy_victim();
-            const bool copy = r >= 0;
-            if (r < 0 && cold && cold_cap_ > 0 && ncold_ >= cold_cap_) r = cold_victim();
-            if (r < 0) r = rlru_.pick(step_, rbusy_, [&](int k) { return vram_of_[k] >= 0 ? -1.0 : heat_[k]; });
+            r = free_slot();
+            const bool fresh = r >= 0;
+            if (!fresh) r = copy_victim();
+            const bool copy = !fresh && r >= 0;
+            const bool capped = cold_cap_ > 0, grow = cold && capped && ncold_ < cold_cap_;
+            if (r < 0 && capped && !grow) r = cold_victim();
+            if (r < 0)
+                r = rlru_.pick(
+                    step_, rbusy_, [&](int k) { return vram_of_[k] >= 0 ? -1.0 : heat_[k]; }, grow ? &cold_ : nullptr);
             if (r < 0) r = rlru_.any(step_, rbusy_);
             if (r >= 0) {
                 if (!copy)
@@ -524,6 +538,7 @@ bool Store::add_chunk(int c) {
         rready_[r].store(false, std::memory_order_relaxed);
         rbusy_[r] = 0;
         rlru_.order.splice(rlru_.order.begin(), rlru_.order, rlru_.pos[r]);
+        free_ram_.push_back(r);
     }
     live_ += r1 - r0;
     return true;
@@ -536,6 +551,8 @@ bool Store::drop_chunk(int c) {
         for (int r = r0; r < r1; ++r)
             if (rbusy_[r] > 0) return false;
         for (int r = r0; r < r1; ++r) rbusy_[r] = -1;
+        free_ram_.erase(std::remove_if(free_ram_.begin(), free_ram_.end(), [&](int r) { return r >= r0 && r < r1; }),
+                        free_ram_.end());
     }
     for (int r = r0; r < r1; ++r) ck(cudaEventSynchronize(rev_[r]), "RAM slot");
     {
