@@ -497,9 +497,9 @@ static void test_select() {
     for (auto& x : iks) x = std::ldexp(1.f, -int(rnd() % 4) - 2);
     const AttnCache c{nullptr, nullptr, dev(ik), nullptr, nullptr, dev(iks), cap};
     int* dpos = dev(std::vector<int>{pos});
-    for (int T : {1, 3, 6, 12}) {
+    for (int T : {1, 3, 6, 12, 64}) {
         std::vector<float> qi(size_t(T) * IH * ID), wi(size_t(T) * IH);
-        for (size_t i = 0; i < qi.size(); ++i) qi[i] = float(std::sin(0.71 * i + T));
+        for (auto& x : qi) x = float(e4m3(uint8_t(rnd() % 127) | uint8_t(rnd() & 0x80)));
         for (size_t i = 0; i < wi.size(); ++i) wi[i] = float(0.5 + 0.25 * std::cos(1.3 * i));
         std::vector<double> want(size_t(T) * cap, 0.0);
         std::vector<float> got(size_t(T) * cap, 0.f);

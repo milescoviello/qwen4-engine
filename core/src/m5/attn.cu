@@ -1,5 +1,6 @@
 #include <cuda_fp8.h>
 
+#include <algorithm>
 #include <cfloat>
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
@@ -63,13 +64,13 @@ __global__ void k_index_query(float* qi, const float* ax, float* wi) {
     if (lane == 0) wi[t * IH + h] = ax[size_t(t) * AXR + AQ + AKV + ID + h] * s * rsqrtf(float(IH * ID));
 }
 
-constexpr int IS_ROWS = 4;  // query rows a block scores, each key read once for them
+constexpr int IS_ROWS = 4;
 
-__global__ void k_index_scores(const float* qi, const float* wi, AttnCache c, const int* posp, int T, float* scores,
-                               int sstride) {
+__global__ void k_index_scores_few(const float* qi, const float* wi, AttnCache c, const int* posp, int T, float* scores,
+                                   int sstride) {
     const int t0 = blockIdx.y * IS_ROWS, rows = min(IS_ROWS, T - t0), j = blockIdx.x * blockDim.x + threadIdx.x,
               pos = *posp;
-    if (pos + t0 + rows <= TOPK) return;  // a query with no more keys than it keeps reads them all
+    if (pos + t0 + rows <= TOPK) return;
     __shared__ float q[IS_ROWS][IH][ID], wh[IS_ROWS][IH];
     for (int i = threadIdx.x; i < rows * IH * ID; i += blockDim.x)
         q[i / (IH * ID)][(i / ID) % IH][i % ID] = qi[size_t(t0) * IH * ID + i];
@@ -158,11 +159,6 @@ __global__ void __launch_bounds__(1024) k_topk(const float* scores, int sstride,
     }
 }
 
-// Top-k as a radix select over many blocks (one block a query read every score one at a time): three passes of
-// 11, 11 and 10 bits each count the scores still in the running under their next bits, and one block a query picks the
-// bin the k-th largest falls in; then each block counts its chunk's scores above the threshold and equal to it, and
-// writes its picks at the place the earlier chunks' counts give: ascending index order, the lowest indices first among
-// equals, as one block reading them in order would.
 struct TopkRow {
     int hist[TOPK_BINS];
     uint32_t prefix, mask;
@@ -199,7 +195,6 @@ __global__ void __launch_bounds__(1024) k_topk_pick(const int* posp, TopkRow* ro
     if (n <= TOPK) return;
     TopkRow& r = rows[t];
     const int k = pass ? r.k : TOPK, bins = 1 << bits;
-    // two bins a thread from the top: the running count of scores above each
     int c[2], incl[2];
     for (int e = 0; e < 2; ++e) {
         const int b = bins - 1 - (2 * threadIdx.x + e);
@@ -292,6 +287,69 @@ __device__ __forceinline__ void fp8x16_bf16(const uint4& u, __nv_bfloat16* dst) 
 
 // q and the probabilities enter the BF16 tensor cores as two planes (rounding and rest) to keep fp32 accuracy; E4M3
 // keys and values convert to BF16 exactly.
+constexpr int IX_Q = 16, IX_K = 64, IX_S = ID + 8, IX_BLOCKS = 256;
+
+__device__ __forceinline__ void index_score_out(float* scores, int sstride, const AttnCache& c, int pos, int t, int j,
+                                                float v0, float v1) {
+    if (pos + t + 1 <= TOPK) return;
+    float* row = scores + size_t(t) * sstride;
+    if (j <= pos + t) row[j] = v0 * c.iks[j];
+    if (j + 1 <= pos + t) row[j + 1] = v1 * c.iks[j + 1];
+}
+
+__global__ void __launch_bounds__(256)
+    k_index_scores_mma(const float* qi, const float* wi, AttnCache c, const int* posp, int T, int stages, float* scores,
+                       int sstride) {
+    const int t0 = blockIdx.y * IX_Q, rows = min(IX_Q, T - t0), pos = *posp, tid = threadIdx.x, w = tid >> 5,
+              lane = tid & 31;
+    if (pos + t0 + rows <= TOPK) return;
+    const int last = pos + t0 + rows - 1;
+    __shared__ __align__(16) __nv_bfloat16 qs[IX_Q * IH][IX_S], ks[IX_K][IX_S];
+    __shared__ float wh[IX_Q][IH];
+    for (int i = tid; i < IX_Q * IH * ID; i += blockDim.x)
+        qs[i / ID][i % ID] = __float2bfloat16_rn(i / (IH * ID) < rows ? qi[size_t(t0) * IH * ID + i] : 0.f);
+    if (tid < IX_Q * IH) wh[tid / IH][tid % IH] = tid / IH < rows ? wi[t0 * IH + tid] : 0.f;
+    const int mtiles = (rows + 3) / 4, g = lane >> 2, h = g & 3;
+    for (int s = blockIdx.x; s < stages && s * IX_K <= last; s += gridDim.x) {
+        const int k0 = s * IX_K;
+        __syncthreads();
+        for (int i = tid; i < IX_K * (ID / 16); i += blockDim.x) {
+            const int r = i / (ID / 16), part = i % (ID / 16), j = k0 + r;
+            const uint4 u = j <= last ? *reinterpret_cast<const uint4*>(c.ik + size_t(j) * ID + part * 16) : uint4{};
+            fp8x16_bf16(u, &ks[r][part * 16]);
+        }
+        __syncthreads();
+        for (int item = w; item < mtiles * (IX_K / 16); item += blockDim.x / 32) {
+            const int mt = item % mtiles, np = item / mtiles;
+            float acc[2][4] = {};
+#pragma unroll
+            for (int kk = 0; kk < ID / 16; ++kk) {
+                uint32_t a[4], b[4];
+                ldsm4(a, &qs[mt * 16 + (lane & 15)][kk * 16 + (lane >> 4) * 8]);
+                ldsm4(b, &ks[np * 16 + (lane & 7) + (lane >> 4) * 8][kk * 16 + ((lane >> 3) & 1) * 8]);
+                const uint32_t b0[2] = {b[0], b[1]}, b1[2] = {b[2], b[3]};
+                mma_bf16(acc[0], a, b0);
+                mma_bf16(acc[1], a, b1);
+            }
+            const int qa = mt * 4 + (g >> 2), qb = qa + 2;
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                float v[4] = {wh[qa][h] * fmaxf(acc[nt][0], 0.f), wh[qa][h] * fmaxf(acc[nt][1], 0.f),
+                              wh[qb][h] * fmaxf(acc[nt][2], 0.f), wh[qb][h] * fmaxf(acc[nt][3], 0.f)};
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    v[e] += __shfl_xor_sync(~0u, v[e], 4);
+                    v[e] += __shfl_xor_sync(~0u, v[e], 8);
+                }
+                if (h != 0) continue;
+                const int j = k0 + np * 16 + nt * 8 + 2 * (lane & 3);
+                if (qa < rows) index_score_out(scores, sstride, c, pos, t0 + qa, j, v[0], v[1]);
+                if (qb < rows) index_score_out(scores, sstride, c, pos, t0 + qb, j, v[2], v[3]);
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(128) k_attn(const float* ax, AttnCache c, const int* sel, const int* posp, float* o) {
     const int t = blockIdx.x, p = *posp + t, tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2,
               t4 = lane & 3;
@@ -431,8 +489,6 @@ __global__ void __launch_bounds__(128) k_attn(const float* ax, AttnCache c, cons
     }
 }
 
-// decoding's attention (up to ATTN_SPLIT_T query tokens): each head's selected keys in ATTN_S splits, a block a split
-// (8 times the blocks, a serial value sum an eighth as long), each writing its max, sum and value sums, then joined
 __global__ void __launch_bounds__(256)
     k_attn_part(const float* ax, AttnCache c, const int* sel, const int* posp, float* part) {
     constexpr int PER = TOPK / ATTN_S;
@@ -441,7 +497,7 @@ __global__ void __launch_bounds__(256)
     const int n = min(p + 1, TOPK), s0 = sp * PER, cnt = min(n, s0 + PER) - s0;
     const bool all = p + 1 <= TOPK;
     float* out = part + (size_t(t * AH + h) * ATTN_S + sp) * (AD + 2);
-    if (cnt <= 0) {  // no keys in this split
+    if (cnt <= 0) {
         if (tid == 0) out[0] = -FLT_MAX, out[1] = 0.f;
         out[2 + tid] = 0.f;
         return;
@@ -520,8 +576,13 @@ void index_query(float* qi, const float* ax, float* wi, int T, cudaStream_t st) 
 }
 void index_scores(const float* qi, const float* wi, AttnCache c, const int* posp, int pos_max, int T, float* scores,
                   int sstride, cudaStream_t st) {
-    k_index_scores<<<dim3(blocks(pos_max + T, 256), (T + IS_ROWS - 1) / IS_ROWS), 256, 0, st>>>(qi, wi, c, posp, T,
-                                                                                                scores, sstride);
+    if (T <= IS_ROWS) {
+        k_index_scores_few<<<dim3(blocks(pos_max + T, 256), 1), 256, 0, st>>>(qi, wi, c, posp, T, scores, sstride);
+        return;
+    }
+    const int stages = (pos_max + T + IX_K - 1) / IX_K;
+    k_index_scores_mma<<<dim3(std::min(stages, IX_BLOCKS), (T + IX_Q - 1) / IX_Q), 256, 0, st>>>(
+        qi, wi, c, posp, T, stages, scores, sstride);
 }
 void topk(const float* scores, int sstride, const int* posp, int T, int* sel, int* work, cudaStream_t st) {
     if (T > TOPK_MANY) {
