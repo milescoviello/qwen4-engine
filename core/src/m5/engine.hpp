@@ -3,6 +3,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <list>
 #include <map>
 #include <memory>
@@ -37,6 +38,7 @@ struct Options {
     int draft_vocab_n = 16384;
     std::string hits;
     std::string experts;
+    std::string route_trace;
     int chunk = 64;
     int mix = 512;
     int span = 8192;
@@ -101,7 +103,7 @@ public:
     double mtp_agreement(const int32_t* tokens, int n, int from);
     void last_rows(int T, float* hidden, int32_t* picks);
     void hold_span(bool on) { span_hold_ = on; }
-    /// the MTP block's cells fill as a conversation is read, so drafting is set before it
+    // the MTP block's cells fill as a conversation is read, so drafting is set before it
     void set_drafting(bool on) { drafting_ = on && o_.mtp; }
     bool drafting() const { return drafting_; }
     static constexpr int VMAX = 4;
@@ -249,7 +251,9 @@ private:
     std::vector<AttnCache> cache_;
     int pos_ = 0;
     int64_t pclock_ = 0;
-    std::vector<int32_t> hist_;  // past pos_ after a restore
+    std::FILE* trace_ = nullptr;
+    std::vector<int16_t> trace_ids_;
+    std::vector<int32_t> hist_;
 
     static constexpr int SCORE_Q = 64;
     static constexpr int LOAD_THREADS = 16;  // 8 read only 2.5 GiB/s
@@ -346,6 +350,7 @@ private:
     void round_graph();
     void decode_round(const int32_t* toks, int T);
     void answer(int i);
+    void trace_routes(int kind, int layer, int T, const int* ids);
     void wait_bell(int i);
     void cpu_jobs(int layer, const int* ids, const float* lat, float* ycpu);
     void span_cpu_pick(int layer, const int* count, bool* cpu);
