@@ -101,6 +101,7 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
       ram_of_(keys, -1),
       was_ram_(keys, 0),
       lost_(keys, 0),
+      ppos_(keys, -1),
       heat_(keys, 0.0) {
     for (auto& p : src_)
         for (int i = 0; i < 3; ++i)
@@ -275,13 +276,16 @@ int Store::cold_victim() {
         if (cold_[s] && cold_gen_[s] == gen) break;
         cold_order_.pop_front();
     }
+    auto best = cold_order_.end();
     for (auto it = cold_order_.begin(); it != cold_order_.end(); ++it) {
         const auto [s, gen] = *it;
         if (!cold_[s] || cold_gen_[s] != gen || rbusy_[s] != 0 || rlru_.stamp[s] == step_) continue;
-        cold_order_.erase(it);
-        return s;
+        if (best == cold_order_.end() || ppos_[rlru_.owner[s]] < ppos_[rlru_.owner[best->first]]) best = it;
     }
-    return -1;
+    if (best == cold_order_.end()) return -1;
+    const int s = best->first;
+    cold_order_.erase(best);
+    return s;
 }
 
 int Store::alloc_ram(int key, bool cold) {

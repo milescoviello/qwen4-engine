@@ -81,6 +81,7 @@ public:
     void set_keep_copies(bool keep) { keep_copies_ = keep; }
     void set_prompt(bool on) { prompt_ = on; }
     void set_cold_cap(int cap) { cold_cap_ = cap; }
+    void prompt_pos(int key, int pos) { ppos_[key] = pos; }
     int vram_slots() const { return live_res_ + (lent_ ? nbank_ : 0); }
     int ram_slots() const { return live_.load(std::memory_order_relaxed); }
     int tiers(uint8_t* out, int cap) const;
@@ -151,6 +152,7 @@ private:
     std::atomic<int> live_{0};
     std::vector<int> vram_of_, ram_of_;
     std::vector<uint8_t> was_ram_, lost_;
+    std::vector<int> ppos_;
     Lru vlru_, rlru_;
     std::unique_ptr<std::atomic<bool>[]> vready_, rready_;
     std::vector<cudaEvent_t> vev_;

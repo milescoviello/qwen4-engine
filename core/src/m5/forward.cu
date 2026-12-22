@@ -246,8 +246,10 @@ void Engine::moe_tail(const Block& b, int T, const int* cpu, const float* ycpu) 
 
 void Engine::moe_plan(const Block& b, int T) {
     const int P = T * K;
-    int count[NE] = {};
-    for (int p = 0; p < P; ++p) ++count[ids_h_[p]];
+    int count[NE] = {}, last[NE] = {};
+    for (int p = 0; p < P; ++p) ++count[ids_h_[p]], last[ids_h_[p]] = p / K;
+    for (int e = 0; e < NE; ++e)
+        if (count[e]) store_->prompt_pos(b.moe_i * NE + e, pos_ + last[e]);
     store_->begin_step();
     stats_.expert_uses += P;
     // the experts RAM holds are claimed for this step before any read takes a RAM slot, which could be theirs; those

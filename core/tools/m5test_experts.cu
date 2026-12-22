@@ -7,6 +7,7 @@
 #include <future>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -239,6 +240,29 @@ void test_store(const Checkpoint& c) {
     report_exact("store VRAM copies", vram_differ);
     report_exact("store VRAM copies wanted back", back_differ);
     cudaStreamDestroy(s);
+    cudaFree(pool);
+}
+void test_cold_by_prompt_pos(const Checkpoint& c) {
+    std::vector<std::array<Part, 4>> src;
+    store_layer(c, 5, NE, src);
+    uint8_t* pool;
+    cudaMalloc(&pool, SLOT);
+    std::vector<uint32_t> uses(NE, 0);
+    const int pos[5] = {100, 10, 50, 5, 200}, gone = perturb ? 0 : 3;
+    uint64_t wrong = 0;
+    {
+        Store st(NE, std::move(src), pool, 1, 0, uint64_t(NE) * (SLOT + 4 * 4096), 4096, 8, uses.data());
+        st.set_cold_cap(4);
+        const PromptReads reading(st);
+        st.begin_step();
+        for (int k = 0; k < 4; ++k) st.prompt_pos(k, pos[k]), st.ram(k);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        st.begin_step();
+        st.prompt_pos(4, pos[4]);
+        st.ram(4);
+        for (int k = 0; k < 5; ++k) wrong += st.in_ram(k) == (k == gone);
+    }
+    report_exact("store: a prompt's cold slot recycled is the one it routed least recently", wrong);
     cudaFree(pool);
 }
 }  // namespace m5check
