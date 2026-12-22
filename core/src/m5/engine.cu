@@ -382,7 +382,7 @@ void Engine::load() {
     const uint64_t widest = wide_bytes_;
     out_ = upload_q8({bf("output.weight", {V, E})}, E, 4);
     wide_bytes_ = widest;
-    if (o_.mtp) draft_head_ = upload_q4(*bf("output.weight", {V, E}), E);
+    if (o_.mtp) draft_head_ = out_.fmt == Fmt::Q8 ? out_ : upload_q4(*bf("output.weight", {V, E}), E);
     if (o_.mtp && !o_.draft_vocab.empty()) load_draft_vocab();
     final_norm_ = vec("norm.weight", E);
     readout_ = vec("wide_residual_readout.read_logit", WR);

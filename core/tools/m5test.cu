@@ -308,7 +308,7 @@ static void test_grouped(const Checkpoint& c, int layer) {
     cudaFree(r0), cudaFree(r1), cudaFree(dt), cudaFree(dtok), cudaFree(dpair), cudaFree(dl), cudaFree(dh), cudaFree(dy);
 }
 
-static void test_q4_rows(const Mat& m, const float* dx, const std::vector<float>& full) {
+static void test_rows(const Mat& m, const float* dx, const std::vector<float>& full, const std::string& fmt) {
     std::vector<int> ids;
     for (int r = m.rows - 1; r >= 0; r -= 7) ids.push_back(r);
     const int n = int(ids.size()), cap = n + 100;
@@ -326,8 +326,8 @@ static void test_q4_rows(const Mat& m, const float* dx, const std::vector<float>
         wrong += y[i] != full[ids[i]];
         if (full[ids[i]] > full[ids[best]]) best = i;
     }
-    report("q4 matvec over listed rows (rows not the whole one's)", wrong, 0);
-    report("q4 listed rows' most likely id (wrong)", got != ids[best], 0);
+    report((fmt + " matvec over listed rows (rows not the whole one's)").c_str(), wrong, 0);
+    report((fmt + " listed rows' most likely id (wrong)").c_str(), got != ids[best], 0);
     cudaFree(di), cudaFree(dn), cudaFree(dout), cudaFree(dy), cudaFree(dp);
 }
 
@@ -379,7 +379,7 @@ static void test_q4(const Checkpoint& c, const std::string& name, int rows, int 
         std::vector<float> y(size_t(T) * rows);
         cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
         report((name + " q4 matvec T=" + std::to_string(T)).c_str(), rel(ref, y), 1e-5);
-        if (T == 1) test_q4_rows(m, dx, y);
+        if (T == 1) test_rows(m, dx, y, "q4");
         cudaFree(dx), cudaFree(dy);
     }
     cudaFree(dw), cudaFree(dq), cudaFree(ds);
@@ -460,6 +460,7 @@ static void test_q8(const Checkpoint& c, const std::string& name, int rows, int 
         cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
         std::string what = name + (T <= 8 ? " q8 matvec" : " q8 matmul") + (diff ? " (codes differ)" : "");
         report(what.c_str(), rel(ref, y) + double(diff), 1e-5);
+        if (T == 3) test_rows(m, dx, std::vector<float>(y.begin(), y.begin() + rows), "q8");
         if (T > 8) {
             int8_t* dx8;
             float* dxs;

@@ -238,29 +238,33 @@ static void bench_mixers() {
 }
 
 static void bench_draft_head() {
-    Mat m;
-    m.fmt = Fmt::Q4, m.rows = V, m.cols = E;
-    void* w = nullptr;
-    cudaMalloc(&w, size_t(V) * E / 2);
-    cudaMemset(w, 0x5a, size_t(V) * E / 2);
-    m.w = w;
-    float* sc = randf(size_t(V) * E / 32, 0.01f, 5);
-    m.f = sc;
-    float *x = randf(E, 1.f, 6), *y, *p;
-    int *out, n = 20480;
-    std::vector<int> ids(n);
-    for (int i = 0; i < n; ++i) ids[i] = int((uint64_t(i) * 2654435761u) % V);
-    int *di, *dn;
-    cudaMalloc(&di, size_t(n) * 4), cudaMalloc(&dn, 4), cudaMalloc(&y, size_t(V) * 4), cudaMalloc(&out, 4);
-    cudaMalloc(&p, 4);
-    cudaMemcpy(di, ids.data(), size_t(n) * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(dn, &n, 4, cudaMemcpyHostToDevice);
-    const double whole = timed([&] { mv(m, x, E, y, V, 1, nullptr), top_prob(y, V, out, p, nullptr); }, 200);
-    const double listed =
-        timed([&] { mv_rows(m, di, dn, 65536, x, y, nullptr), top_prob_listed(y, dn, di, out, p, nullptr); }, 200);
-    std::printf("draft head, 262,144 rows: %7.1f us; %d listed rows: %7.1f us (%.1f GB/s)\n", whole * 1e6, n,
-                listed * 1e6, double(n) * E / 2 / listed / 1e9);
-    cudaFree(w), cudaFree(sc), cudaFree(x), cudaFree(y), cudaFree(p), cudaFree(out), cudaFree(di), cudaFree(dn);
+    for (Fmt fmt : {Fmt::Q4, Fmt::Q8}) {
+        const size_t row = fmt == Fmt::Q4 ? E / 2 : E;
+        Mat m;
+        m.fmt = fmt, m.rows = V, m.cols = E;
+        void* w = nullptr;
+        cudaMalloc(&w, size_t(V) * row);
+        cudaMemset(w, 0x5a, size_t(V) * row);
+        m.w = w;
+        float* sc = randf(size_t(V) * E / 32, 0.01f, 5);
+        m.f = sc;
+        float *x = randf(E, 1.f, 6), *y, *p;
+        int *out, n = 20480;
+        std::vector<int> ids(n);
+        for (int i = 0; i < n; ++i) ids[i] = int((uint64_t(i) * 2654435761u) % V);
+        int *di, *dn;
+        cudaMalloc(&di, size_t(n) * 4), cudaMalloc(&dn, 4), cudaMalloc(&y, size_t(V) * 4), cudaMalloc(&out, 4);
+        cudaMalloc(&p, 4);
+        cudaMemcpy(di, ids.data(), size_t(n) * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dn, &n, 4, cudaMemcpyHostToDevice);
+        const double whole = timed([&] { mv(m, x, E, y, V, 1, nullptr), top_prob(y, V, out, p, nullptr); }, 200);
+        const double listed =
+            timed([&] { mv_rows(m, di, dn, 65536, x, y, nullptr), top_prob_listed(y, dn, di, out, p, nullptr); }, 200);
+        const double gbs = double(n) * row / listed / 1e9;
+        std::printf("draft head %s, 262,144 rows: %7.1f us; %d listed rows: %7.1f us (%.1f GB/s, %.0f%% of 862)\n",
+                    fmt == Fmt::Q4 ? "4-bit" : "8-bit", whole * 1e6, n, listed * 1e6, gbs, gbs / 8.62);
+        cudaFree(w), cudaFree(sc), cudaFree(x), cudaFree(y), cudaFree(p), cudaFree(out), cudaFree(di), cudaFree(dn);
+    }
 }
 
 static void bench_top_n() {

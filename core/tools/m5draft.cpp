@@ -66,6 +66,46 @@ static void draft_top_matches_the_draft(const char* dir, const char* vocab) {
                 vocab ? " (draft vocabulary)" : "");
 }
 
+static bool drafted_as_plain(const m5::Options& o, int n, bool perturb, const char* what) {
+    m5::Engine e(o);
+    const std::vector<int32_t> p = prompt_ids();
+    std::vector<int32_t> plain{e.feed(p.data(), int(p.size()))};
+    while (int(plain.size()) < n) plain.push_back(e.feed(&plain.back(), 1));
+    e.reset();
+    e.set_drafting(true);
+    std::vector<int32_t> drafted{e.feed(p.data(), int(p.size()))};
+    std::vector<float> vl;
+    int rounds = 0;
+    while (int(drafted.size()) < n) {
+        int32_t t[3] = {drafted.back()};
+        for (int d = 0; d < 2; ++d) t[d + 1] = e.draft(t[d], d);
+        vl.resize(3 * size_t(m5::geo::V));
+        e.verify(t, 3, vl.data());
+        int k = 1;
+        int32_t next = -1;
+        for (int d = 0; d < 2 && next < 0; ++d) {
+            const float* row = vl.data() + size_t(d) * m5::geo::V;
+            const int32_t a = int32_t(std::max_element(row, row + m5::geo::V) - row);
+            if (a == t[d + 1] || perturb)
+                drafted.push_back(t[d + 1]), ++k;
+            else
+                next = a;
+        }
+        if (next < 0) {
+            const float* row = vl.data() + 2 * size_t(m5::geo::V);
+            next = int32_t(std::max_element(row, row + m5::geo::V) - row);
+        }
+        e.accept(k);
+        drafted.push_back(next);
+        ++rounds;
+    }
+    drafted.resize(n);
+    const int same = int(std::mismatch(plain.begin(), plain.end(), drafted.begin()).first - plain.begin());
+    std::printf("drafted decoding%s: %d of %d tokens as without drafts, %.2f tokens a round\n", what, same, n,
+                double(n - 1) / rounds);
+    return same == n;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
@@ -78,43 +118,12 @@ int main(int argc, char** argv) {
         m5::Options o;
         o.dir = argv[1];
         o.ctx = 4096;
-        m5::Engine e(o);
-        const std::vector<int32_t> p = prompt_ids();
-        std::vector<int32_t> plain{e.feed(p.data(), int(p.size()))};
-        while (int(plain.size()) < n) plain.push_back(e.feed(&plain.back(), 1));
-        e.reset();
-        e.set_drafting(true);
-        std::vector<int32_t> drafted{e.feed(p.data(), int(p.size()))};
-        std::vector<float> vl;
-        int rounds = 0;
-        while (int(drafted.size()) < n) {
-            int32_t t[3] = {drafted.back()};
-            for (int d = 0; d < 2; ++d) t[d + 1] = e.draft(t[d], d);
-            vl.resize(3 * size_t(m5::geo::V));
-            e.verify(t, 3, vl.data());
-            int k = 1;
-            int32_t next = -1;
-            for (int d = 0; d < 2 && next < 0; ++d) {
-                const float* row = vl.data() + size_t(d) * m5::geo::V;
-                const int32_t a = int32_t(std::max_element(row, row + m5::geo::V) - row);
-                if (a == t[d + 1] || perturb)
-                    drafted.push_back(t[d + 1]), ++k;
-                else
-                    next = a;
-            }
-            if (next < 0) {
-                const float* row = vl.data() + 2 * size_t(m5::geo::V);
-                next = int32_t(std::max_element(row, row + m5::geo::V) - row);
-            }
-            e.accept(k);
-            drafted.push_back(next);
-            ++rounds;
-        }
-        drafted.resize(n);
-        const int same = int(std::mismatch(plain.begin(), plain.end(), drafted.begin()).first - plain.begin());
-        std::printf("drafted decoding: %d of %d tokens as without drafts, %.2f tokens a round\n", same, n,
-                    double(n - 1) / rounds);
-        if (same != n) {
+        m5::Options head8 = o;
+        head8.q8 = 4;
+        head8.one_graph = true;
+        if (const char* v = std::getenv("M5_DRAFT_VOCAB")) head8.draft_vocab = v;
+        if (!drafted_as_plain(o, n, perturb, "") ||
+            !drafted_as_plain(head8, n, perturb, " (one graph, drafts on the 8-bit head)")) {
             std::printf("1 FAILED\n");
             return 1;
         }
