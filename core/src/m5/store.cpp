@@ -100,6 +100,7 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
       vram_of_(keys, -1),
       ram_of_(keys, -1),
       was_ram_(keys, 0),
+      lost_(keys, 0),
       heat_(keys, 0.0) {
     for (auto& p : src_)
         for (int i = 0; i < 3; ++i)
@@ -285,15 +286,21 @@ int Store::cold_victim() {
 
 int Store::alloc_ram(int key, bool cold) {
     int r;
+    Lost why = Lost::other;
     {
         std::unique_lock<std::mutex> g(mu_);
         if (cold_.size() < rlru_.owner.size()) cold_.resize(rlru_.owner.size(), 0), cold_gen_.resize(cold_.size(), 0);
         for (int tries = 0;; ++tries) {
             r = copy_victim();
+            const bool copy = r >= 0;
             if (r < 0 && cold && cold_cap_ > 0 && ncold_ >= cold_cap_) r = cold_victim();
             if (r < 0) r = rlru_.pick(step_, rbusy_, [&](int k) { return vram_of_[k] >= 0 ? -1.0 : heat_[k]; });
             if (r < 0) r = rlru_.any(step_, rbusy_);
-            if (r >= 0) break;
+            if (r >= 0) {
+                if (!copy)
+                    why = !(cold || prompt_) ? Lost::decode_took : cold_[r] ? Lost::prompt_recycled : Lost::prompt_took;
+                break;
+            }
             if (tries == 5000) throw std::runtime_error("expert store: every RAM slot is in use");
             g.unlock();
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -304,7 +311,7 @@ int Store::alloc_ram(int key, bool cold) {
         if (cold_[r]) cold_[r] = 0, --ncold_;
         if (cold) cold_[r] = 1, ++ncold_, cold_order_.push_back({r, ++cold_gen_[r]});
     }
-    if (rlru_.owner[r] >= 0) ram_of_[rlru_.owner[r]] = -1;
+    if (rlru_.owner[r] >= 0) ram_of_[rlru_.owner[r]] = -1, lost_[rlru_.owner[r]] = uint8_t(why);
     ck(cudaEventSynchronize(rev_[r]), "RAM slot");
     rlru_.owner[r] = key;
     ram_of_[key] = r;
@@ -328,7 +335,7 @@ int Store::ram_slot(int key, bool cold) {
     r = alloc_ram(key, cold);
     if (cold) rlru_.order.splice(rlru_.order.begin(), rlru_.order, rlru_.pos[r]);
     ++stats_.disk_reads;
-    if (was_ram_[key]) ++stats_.disk_rereads;
+    if (was_ram_[key]) ++stats_.disk_rereads, ++stats_.rereads_after[lost_[key]];
     was_ram_[key] = 1;
     {
         std::lock_guard<std::mutex> g(mu_);
@@ -530,7 +537,7 @@ bool Store::drop_chunk(int c) {
     {
         std::lock_guard<std::mutex> g(mu_);
         for (int r = r0; r < r1; ++r) {
-            if (rlru_.owner[r] >= 0) ram_of_[rlru_.owner[r]] = -1;
+            if (rlru_.owner[r] >= 0) ram_of_[rlru_.owner[r]] = -1, lost_[rlru_.owner[r]] = uint8_t(Lost::given_back);
             rlru_.owner[r] = -1;
             if (r < int(cold_.size()) && cold_[r]) cold_[r] = 0, --ncold_;
             rlru_.order.splice(rlru_.order.end(), rlru_.order, rlru_.pos[r]);

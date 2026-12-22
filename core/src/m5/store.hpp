@@ -24,9 +24,12 @@ struct Part {
 
 int64_t meminfo_mib(const char* field);
 
+enum class Lost : uint8_t { other, prompt_recycled, prompt_took, decode_took, given_back, count };
+
 struct StoreStats {
     uint64_t vram_hits = 0, ram_hits = 0, disk_reads = 0, uploads = 0, demotions = 0, ram_given_back = 0;
     uint64_t disk_rereads = 0;
+    uint64_t rereads_after[size_t(Lost::count)] = {};
     uint64_t bank_ram = 0;
 };
 
@@ -38,7 +41,6 @@ public:
     Store(const Store&) = delete;
     Store& operator=(const Store&) = delete;
 
-    /// a new layer step: what it uses is not evicted until the next one
     void begin_step();
     const uint8_t* vram(int key);
     const uint8_t* ram(int key);
@@ -148,7 +150,7 @@ private:
     std::vector<uint8_t*> chunks_;
     std::atomic<int> live_{0};
     std::vector<int> vram_of_, ram_of_;
-    std::vector<uint8_t> was_ram_;
+    std::vector<uint8_t> was_ram_, lost_;
     Lru vlru_, rlru_;
     std::unique_ptr<std::atomic<bool>[]> vready_, rready_;
     std::vector<cudaEvent_t> vev_;

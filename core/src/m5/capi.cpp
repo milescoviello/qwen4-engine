@@ -73,6 +73,14 @@ struct q4_engine {
                      (unsigned long long)(sb.disk_reads - dec_sa.disk_reads),
                      (unsigned long long)(sb.disk_rereads - dec_sa.disk_rereads), b.g_pre - dec_a.g_pre,
                      b.g_post - dec_a.g_post, b.g_gap - dec_a.g_gap, b.g_wait - dec_a.g_wait);
+        auto lost = [&](m5::Lost w) {
+            return (unsigned long long)(sb.rereads_after[size_t(w)] - dec_sa.rereads_after[size_t(w)]);
+        };
+        std::fprintf(stderr,
+                     "m5: of those disk reads of experts RAM had held, %llu had been recycled from a prompt's cold "
+                     "slots, %llu taken by a prompt, %llu taken by decoding, %llu given back, %llu otherwise\n",
+                     lost(m5::Lost::prompt_recycled), lost(m5::Lost::prompt_took), lost(m5::Lost::decode_took),
+                     lost(m5::Lost::given_back), lost(m5::Lost::other));
         if (drafts > 0) {
             const uint64_t rounds = made_at[0];
             uint64_t steps = 0;
