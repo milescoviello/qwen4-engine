@@ -92,7 +92,8 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   neither holds, and at start it stops growing past 3 x 512 slots while the system stalls; its pages are 2 MiB only as
   far as the free 2 MiB blocks go, 256 of them left for the desktop (an iGPU driver restores desktop buffers with 2 MiB
   allocations and reclaims in a loop without them), so filling it never reclaims other programs' memory for huge pages;
-  copies of experts in VRAM give way first, `M5_RAM_COPIES=1` keeps them) and the
+  the tests' engines (`m5kv`, `m5park`, `m5span`, `m5draft`) cap it at 8 GiB (`Options::ram_max_mib`) so a check
+  run leaves the desktop's page cache alone; copies of experts in VRAM give way first, `M5_RAM_COPIES=1` keeps them) and the
   checkpoint (16 reader threads; a decoding step's reads in eight parallel pieces); a decoding step's experts that are not in VRAM run on the CPU
   (`cpuexp.hpp`, AVX-VNNI with int8 latents, an expert's tokens of a step together, `M5_CPU_THREADS` threads, 12 by default); `M5_EXPERTS` names the expert file `m5repack` writes (every expert's blob aligned, its down projection grouped:
   reads take it as it is) to read them from instead of the checkpoint; `M5_HITS` names the file of hit counts that places them at

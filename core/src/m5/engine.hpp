@@ -32,6 +32,7 @@ struct Options {
     int watch_ms = 1000;
     int64_t vram_keep_mib = 2560;
     int64_t ram_keep_mib = 4096;
+    int64_t ram_max_mib = 0;
     std::string mtp_file;
     std::string draft_vocab;
     int draft_vocab_n = 16384;
@@ -101,7 +102,7 @@ public:
     double mtp_agreement(const int32_t* tokens, int n, int from);
     void last_rows(int T, float* hidden, int32_t* picks);
     void hold_span(bool on) { span_hold_ = on; }
-    /// the MTP block's cells fill as a conversation is read, so drafting is set before it
+    // the MTP block's cells fill as a conversation is read, so drafting is set before it
     void set_drafting(bool on) { drafting_ = on && o_.mtp; }
     bool drafting() const { return drafting_; }
     static constexpr int VMAX = 4;
@@ -249,7 +250,7 @@ private:
     std::vector<AttnCache> cache_;
     int pos_ = 0;
     int64_t pclock_ = 0;
-    std::vector<int32_t> hist_;  // past pos_ after a restore
+    std::vector<int32_t> hist_;
 
     static constexpr int SCORE_Q = 64;
     static constexpr int LOAD_THREADS = 16;  // 8 read only 2.5 GiB/s

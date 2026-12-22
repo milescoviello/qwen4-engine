@@ -10,6 +10,7 @@ static std::vector<float> read_span(const char* dir, int span_cpu, bool perturb,
     m5::Options o;
     o.dir = dir;
     o.ctx = 4096;
+    o.ram_max_mib = 8192;
     o.q8 = 5;
     o.act8 = o.int8 = true;
     o.span_cpu = span_cpu;

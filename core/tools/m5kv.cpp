@@ -1,11 +1,3 @@
-// m5kv - Mistral 5's attention caches growing with the conversation. With the same experts in VRAM, a session whose
-// caches grow 1,024 positions at a time (in a prompt, in decoding, shrunk while idle and grown again) holds the same
-// states and cells as one mapped for its whole window. Growing 8,192 at a time takes VRAM from the resident experts
-// (more of them then run on the CPU, equal to the GPU's to rounding): the same greedy tokens, the slots back once the
-// caches shrink, a parked session unparked into smaller caches as it was, and unparks that grow the caches safe from
-// the idle watcher. Prompts: fixed pseudo-random ordinary tokens. Q4_PERTURB changes one prompt token of the growing
-// sessions.
-//   m5kv CHECKPOINT_DIR PARK_FILE
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -32,7 +24,6 @@ struct Run {
     uint64_t hash = 0;
 };
 
-// a prompt of n tokens, then decoding m (past the first block), n more read, 16 decoded
 static Run run(m5::Engine& e, int n, int m, bool perturb) {
     Run r;
     std::vector<int32_t> a = ids(n, 7), b = ids(n + n / 8, 11);
@@ -54,6 +45,7 @@ static m5::Options opts(const char* dir, int ctx, int step) {
     o.ctx = ctx;
     o.kv_step = step;
     o.kv_idle_s = 1;
+    o.ram_max_mib = 8192;
     return o;
 }
 
@@ -81,7 +73,8 @@ static void same_experts(const char* dir, bool perturb) {
     report("shrunk while idle, grown again: the same states and cells", grown[1].hash == whole[1].hash);
 }
 
-// 8,192 a time: the caches take resident expert slots as they grow and give them back when they shrink
+// 8,192 a time: the caches take resident expert slots as they grow and give them back when they shrink; the experts
+// that lose their slots run on the CPU, equal to the GPU only to rounding, so the states are not compared
 static void slots_move(const char* dir, const char* park, bool perturb) {
     Run whole, grown;
     {
