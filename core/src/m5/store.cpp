@@ -11,6 +11,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 
@@ -43,11 +44,16 @@ void ck(cudaError_t e, const char* what) {
 }
 
 constexpr uint64_t kChunk = 1ull << 30;
+constexpr uint64_t kHuge = 2ull << 20;
+constexpr int64_t kHugeLeftForDesktop = 256;
 
 uint8_t* pinned_chunk() {
-    void* p = std::aligned_alloc(2u << 20, kChunk);
+    void* p = std::aligned_alloc(kHuge, kChunk);
     if (p == nullptr) return nullptr;
-    madvise(p, kChunk, MADV_HUGEPAGE);
+    std::ifstream buddyinfo("/proc/buddyinfo");
+    const int64_t free_blocks = huge_blocks(buddyinfo, uint64_t(sysconf(_SC_PAGESIZE)));
+    const int64_t huge = std::clamp<int64_t>(free_blocks - kHugeLeftForDesktop, 0, int64_t(kChunk / kHuge));
+    if (huge > 0) madvise(p, uint64_t(huge) * kHuge, MADV_HUGEPAGE);
     std::memset(p, 0, kChunk);
     if (cudaHostRegister(p, kChunk, cudaHostRegisterDefault) != cudaSuccess) {
         cudaGetLastError();
@@ -63,6 +69,19 @@ void free_chunk(uint8_t* p) {
 }
 
 }  // namespace
+
+int64_t huge_blocks(std::istream& buddyinfo, uint64_t page) {
+    std::string line, word;
+    uint64_t bytes = 0;
+    while (std::getline(buddyinfo, line)) {
+        std::istringstream s(line);
+        for (int i = 0; i < 4; ++i) s >> word;
+        uint64_t n;
+        for (int order = 0; s >> n; ++order)
+            if ((page << order) >= kHuge) bytes += n * (page << order);
+    }
+    return int64_t(bytes / kHuge);
+}
 
 void Store::Lru::init(int n) {
     order.clear();
@@ -138,7 +157,9 @@ Store::Store(int keys, std::vector<std::array<Part, 4>> src, uint8_t* vram, int 
     for (auto& e : vev_) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
     for (size_t c = 0; c < chunks_.size(); ++c) {
         int64_t avail = meminfo_mib("MemAvailable");
-        if (avail < 0 || avail - int64_t(kChunk >> 20) < ram_keep_mib || !add_chunk(int(c))) break;
+        if (avail < 0 || avail - int64_t(kChunk >> 20) < ram_keep_mib) break;
+        if (live_ >= 3 * NE && memory_stall() >= kStallPct) break;
+        if (!add_chunk(int(c))) break;
     }
     if (live_ < NE) throw std::runtime_error("pinned RAM for the expert cache: less than one layer's experts");
     for (int i = 0; i < threads; ++i) threads_.emplace_back([this] { work(); });

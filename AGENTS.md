@@ -89,7 +89,10 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   the kernels and the CPU read only the hidden columns its squared ReLU left nonzero): VRAM, pinned RAM (as much as leaves `M5_RAM_KEEP_MIB`
   available, 4096 by default, never under 3 x 512 slots: given back within a second when available RAM falls under it or
   the system stalls on memory (`/proc/pressure/memory` some avg10 at 10% or more), grown back a GiB every 10 s while
-  neither holds; copies of experts in VRAM give way first, `M5_RAM_COPIES=1` keeps them) and the
+  neither holds, and at start it stops growing past 3 x 512 slots while the system stalls; its pages are 2 MiB only as
+  far as the free 2 MiB blocks go, 256 of them left for the desktop (an iGPU driver restores desktop buffers with 2 MiB
+  allocations and reclaims in a loop without them), so filling it never reclaims other programs' memory for huge pages;
+  copies of experts in VRAM give way first, `M5_RAM_COPIES=1` keeps them) and the
   checkpoint (16 reader threads; a decoding step's reads in eight parallel pieces); a decoding step's experts that are not in VRAM run on the CPU
   (`cpuexp.hpp`, AVX-VNNI with int8 latents, an expert's tokens of a step together, `M5_CPU_THREADS` threads, 12 by default); `M5_EXPERTS` names the expert file `m5repack` writes (every expert's blob aligned, its down projection grouped:
   reads take it as it is) to read them from instead of the checkpoint; `M5_HITS` names the file of hit counts that places them at

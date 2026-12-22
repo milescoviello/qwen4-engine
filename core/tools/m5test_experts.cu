@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -302,5 +303,13 @@ void test_free_ram_first(const Checkpoint& c) {
     }
     report_exact("store: decoding takes a free RAM slot before a prompt's cold one", lost != (perturb ? 1u : 0u));
     cudaFree(pool);
+}
+void test_huge_blocks() {
+    std::istringstream info(
+        "Node 0, zone      DMA      1      0      0      0      0      0      0      0      1      1      2\n"
+        "Node 0, zone   Normal  68841  34902  15224   7293   2767    483    918    752     52      3      5\n");
+    const int64_t dma = 1 + 2 * 2, normal = 3 + 5 * 2;
+    const int64_t want = dma + normal + (perturb ? 1 : 0);
+    report_exact("free 2 MiB blocks from buddyinfo", uint64_t(std::llabs(huge_blocks(info, 4096) - want)));
 }
 }  // namespace m5check

@@ -771,6 +771,7 @@ int main(int argc, char** argv) {
         test_store(c);
         test_cold_by_prompt_pos(c);
         test_free_ram_first(c);
+        test_huge_blocks();
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "m5test: %s\n", ex.what());
         return 1;

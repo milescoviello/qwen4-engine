@@ -79,5 +79,6 @@ void test_expert(const m5::Checkpoint& c, int layer, int e);
 void test_store(const m5::Checkpoint& c);
 void test_cold_by_prompt_pos(const m5::Checkpoint& c);
 void test_free_ram_first(const m5::Checkpoint& c);
+void test_huge_blocks();
 
 }  // namespace m5check

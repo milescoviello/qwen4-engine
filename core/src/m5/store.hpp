@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <istream>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -23,6 +24,7 @@ struct Part {
 };
 
 int64_t meminfo_mib(const char* field);
+int64_t huge_blocks(std::istream& buddyinfo, uint64_t page);
 
 enum class Lost : uint8_t { other, prompt_recycled, prompt_took, decode_took, given_back, count };
 
