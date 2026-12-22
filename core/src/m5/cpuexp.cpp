@@ -245,7 +245,7 @@ void CpuExperts::part() {
             for (int t = 0; t < job.n; ++t) xq[t] = &qlat_[size_t(j) * CpuJob::MAX + t];
             uint32_t m[UP / 32] = {};
             for (int r = r0; r < r0 + UP; ++r) {
-                row_dots_q8(job.src[0] + size_t(r) * (LAT / 2), job.src[1] + size_t(r) * (LAT / 32), xq, job.n, v);
+                row_dots_q8(job.w1_codes + size_t(r) * (LAT / 2), job.w1_scales + size_t(r) * (LAT / 32), xq, job.n, v);
                 for (int t = 0; t < job.n; ++t) {
                     const float u = v[t] > 0.f ? CLAMP * std::tanh(v[t] / CLAMP) : 0.f, hv = u * u;
                     h[size_t(t) * FE + r] = hv;
@@ -260,7 +260,7 @@ void CpuExperts::part() {
             while (up_done_[j].load(std::memory_order_acquire) < UPC) _mm_pause();
             const float* hs[CpuJob::MAX];
             for (int t = 0; t < job.n; ++t) hs[t] = h + size_t(t) * FE;
-            for (int r = r0; r < r0 + DN; r += 32) sparse_down(job.src[2], mask, hs, job.n, r, job.y);
+            for (int r = r0; r < r0 + DN; r += 32) sparse_down(job.grouped_down, mask, hs, job.n, r, job.y);
         }
     }
 }
@@ -288,6 +288,11 @@ void CpuExperts::work() {
     }
 }
 
+void nap_until(const volatile unsigned* w, unsigned want, uint64_t ticks) {
+    _umonitor(const_cast<unsigned*>(w));
+    if (*w != want) _umwait(1, __rdtsc() + ticks);
+}
+
 void CpuExperts::run(const std::vector<CpuJob>& jobs) {
     if (jobs.empty()) return;
     jobs_ = &jobs;
@@ -307,7 +312,10 @@ void CpuExperts::run(const std::vector<CpuJob>& jobs) {
     }
     cv_.notify_all();
     part();
-    while (left_.load(std::memory_order_acquire) > 0) _mm_pause();
+    while (left_.load(std::memory_order_acquire) > 0) {
+        _umonitor(&left_);
+        if (left_.load(std::memory_order_acquire) > 0) _umwait(1, __rdtsc() + 20000);
+    }
 }
 
 }  // namespace m5

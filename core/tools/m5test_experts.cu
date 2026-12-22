@@ -140,7 +140,7 @@ void test_expert(const Checkpoint& c, int layer, int e) {
     std::vector<CpuJob> jobs;
     for (int p = 0; p < K; ++p) {
         if (jobs.empty() || jobs.back().n == CpuJob::MAX)
-            jobs.push_back({{grouped.data(), grouped.data() + W1B, grouped.data() + DOWN}, 0, {}, {}});
+            jobs.push_back({grouped.data(), grouped.data() + W1B, grouped.data() + DOWN, 0, {}, {}});
         CpuJob& j = jobs.back();
         j.lat[j.n] = x.data() + size_t(p / K) * LAT;
         j.y[j.n++] = yc.data() + size_t(p) * LAT;

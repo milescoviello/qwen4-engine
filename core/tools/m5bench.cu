@@ -147,7 +147,7 @@ static void bench_cpu_experts(int threads, bool zero) {
             std::vector<CpuJob> v;
             for (int j = 0; j < J; ++j) {
                 const uint8_t* r = pool + size_t(next++ % POOL) * SLOT;
-                CpuJob c{{r, r + W1B, r + DOWN}, n, {}, {}};
+                CpuJob c{r, r + W1B, r + DOWN, n, {}, {}};
                 for (int t = 0; t < n; ++t) c.lat[t] = lat.data() + t * LAT, c.y[t] = y.data() + (j * 4 + t) * LAT;
                 v.push_back(c);
             }

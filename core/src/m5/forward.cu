@@ -180,7 +180,7 @@ void Engine::cpu_jobs(int layer, const int* ids, const float* lat, float* ycpu) 
         if (k == jobs_.size()) {
             bool in_ram;
             const uint8_t* r = store_->ram_at(key, in_ram);
-            jobs_.push_back({{r, r + W1B, r + DOWN}, 0, {}, {}});
+            jobs_.push_back({r, r + W1B, r + DOWN, 0, {}, {}});
             keys.push_back(key);
             first.push_back(p);
             ready.push_back(in_ram);
@@ -774,7 +774,7 @@ void Engine::give_gpu(int i) {
     for (size_t j = 0; j < jobs_.size(); ++j) {
         const bool take = jobs_[j].n == 1 && gpu < RAM_MAX && (gpu + 1) * o_.gpu_ram <= (cpu_left - gpu - 1) * 100;
         if (take)
-            row[jobs_pair_[j]] = jobs_[j].src[0], ++gpu;
+            row[jobs_pair_[j]] = jobs_[j].w1_codes, ++gpu;
         else
             jobs_[keep++] = jobs_[j];
     }
@@ -787,8 +787,8 @@ void Engine::give_gpu(int i) {
 void Engine::wait_bell(int i) {
     const volatile unsigned* b = bell_h_ + i;
     for (uint32_t n = 1; *b != seq_; ++n) {
-        _mm_pause();
-        if (n % 4096) continue;
+        nap_until(b, seq_, 20000);
+        if (n % 64) continue;
         const cudaError_t e = cudaStreamQuery(st_);
         if (e == cudaErrorNotReady || *b == seq_) continue;
         ck_cuda(e, "decoding step");
