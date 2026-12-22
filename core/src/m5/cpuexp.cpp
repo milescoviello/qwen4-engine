@@ -1,5 +1,6 @@
 #include "cpuexp.hpp"
 
+#include <cpuid.h>
 #include <immintrin.h>
 
 #include <algorithm>
@@ -212,6 +213,9 @@ void group_down_part(const uint8_t* rows, uint8_t* down, int g0, int g1) {
 
 CpuExperts::CpuExperts(int threads) {
     if (!__builtin_cpu_supports("avxvnni")) throw std::runtime_error("CPU experts: the CPU has no AVX-VNNI");
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || !(c & bit_WAITPKG))
+        throw std::runtime_error("CPU experts: the CPU has no WAITPKG (umwait)");
     for (int i = 0; i < threads; ++i) threads_.emplace_back([this] { work(); });
 }
 
@@ -261,15 +265,18 @@ void CpuExperts::part() {
     }
 }
 
-// a worker spins for new work for about 2 ms (decoding steps come back fast), then sleeps until woken
+// a worker waits for new work for about 2 ms (decoding steps come back fast), then sleeps until woken; it waits in
+// umwait's light sleep on gen_'s line, which the next job's store ends: as quick as spinning, without twelve cores at
+// full power heating the GPU that shares their cooling
 void CpuExperts::work() {
     uint64_t seen = 0;
     for (;;) {
-        auto t0 = std::chrono::steady_clock::now();
-        int spins = 0;
+        const auto t0 = std::chrono::steady_clock::now();
         while (gen_.load(std::memory_order_acquire) == seen && !stop_.load(std::memory_order_relaxed)) {
-            _mm_pause();
-            if (++spins % 1024 == 0 && std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(2)) {
+            _umonitor(&gen_);
+            if (gen_.load(std::memory_order_acquire) != seen) break;
+            _umwait(0, __rdtsc() + 200000);
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(2)) {
                 std::unique_lock<std::mutex> g(mu_);
                 cv_.wait(g, [&] { return stop_.load() || gen_.load() != seen; });
             }
