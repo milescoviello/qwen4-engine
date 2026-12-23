@@ -32,6 +32,7 @@ must_pass cargo test --release -p q4tok --test chat_ids
 must_fail cargo test --release -p q4tok --test chat_ids
 must_pass cargo test --release -p q4tok --test loops
 must_pass cargo test --release -p q4tok --test cached
+must_pass cargo test --release -p q4tok --test long_runs
 must_pass cargo test --release --workspace --lib --bins
 must_pass python3 bench/hard.py selftest
 if nvidia-smi --query-compute-apps=used_memory,process_name --format=csv,noheader,nounits |
