@@ -579,6 +579,7 @@ void Engine::alloc_state() {
     if (ram_mib < 0) throw std::runtime_error("cannot read the RAM size (/proc/meminfo)");
     uint64_t ram = ram_mib > o_.ram_keep_mib ? uint64_t(ram_mib - o_.ram_keep_mib) << 20 : 0;
     ram = std::min<uint64_t>(ram, uint64_t(src.size()) * SLOT);
+    if (o_.ram_max_mib > 0) ram = std::min<uint64_t>(ram, uint64_t(o_.ram_max_mib) << 20);
     uses_.assign(src.size(), 0);
     store_ = std::make_unique<Store>(int(src.size()), std::move(src), pool_, slots - NE, NE, ram, o_.ram_keep_mib,
                                      LOAD_THREADS, uses_.data());

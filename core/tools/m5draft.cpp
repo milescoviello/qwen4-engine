@@ -19,6 +19,7 @@ static void drafts_at_a_full_cache(const char* dir) {
     m5::Options o;
     o.dir = dir;
     o.ctx = 2 * o.kv_step;
+    o.ram_max_mib = 8192;
     o.one_graph = true;
     m5::Engine e(o);
     e.set_drafting(true);
@@ -41,6 +42,7 @@ static void draft_top_matches_the_draft(const char* dir, const char* vocab) {
     m5::Options o;
     o.dir = dir;
     o.ctx = 4096;
+    o.ram_max_mib = 8192;
     o.one_graph = true;
     o.draft_sample = true;
     if (vocab) o.draft_vocab = vocab;
@@ -168,6 +170,7 @@ int main(int argc, char** argv) {
         m5::Options o;
         o.dir = argv[1];
         o.ctx = 4096;
+        o.ram_max_mib = 8192;
         m5::Options head8 = o;
         head8.q8 = 4;
         head8.one_graph = true;
