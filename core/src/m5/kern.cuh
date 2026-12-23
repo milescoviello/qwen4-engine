@@ -7,7 +7,7 @@
 
 namespace m5 {
 
-enum class Fmt : uint8_t { BF16, FP8, Q8, C12, Q4, Q2 };
+enum class Fmt : uint8_t { BF16, FP8, Q8, C12, Q4 };
 
 struct Mat {
     Fmt fmt = Fmt::BF16;
@@ -15,7 +15,6 @@ struct Mat {
     const void* w = nullptr;
     const int8_t* s = nullptr;
     const float* f = nullptr;
-    const uint16_t* bf_scale = nullptr;
 };
 
 constexpr int MV_T = 8;
@@ -86,7 +85,6 @@ void bf16_to_f32(const uint16_t* x, float* y, int64_t n, cudaStream_t st);
 constexpr int Q8_STEPS = 30;
 void to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st);
 void to_q4(const uint16_t* w, uint8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st);
-void to_q2(const uint16_t* w, uint32_t* q, uint16_t* sc, int64_t rows, int cols, cudaStream_t st);
 void argmax(const float* x, int n, int* out, cudaStream_t st);
 void top_prob(const float* x, int n, int* out, float* p, cudaStream_t st);
 void top_prob_listed(const float* x, const int* n, const int* ids, int* out, float* p, cudaStream_t st);
@@ -96,10 +94,20 @@ void top_n_listed(const float* x, const int* n, const int* ids, float* cand_v, i
                   cudaStream_t st);
 
 constexpr int ROUGH_CAP = 4096;
+constexpr int ROUGH_TILE = 16;
+struct RoughMat {
+    uint32_t* codes = nullptr;
+    uint16_t* scales = nullptr;
+    int rows = 0;
+};
+void to_rough(const uint16_t* w, const RoughMat& m, cudaStream_t st);
+void rough_scores(const RoughMat& m, const int8_t* x, const float* x_scale, float* y, int ys, int T, cudaStream_t st);
 struct RoughHead {
-    Mat exact, rough;
+    Mat exact;
+    RoughMat rough;
     float margin;
-    float *scores, *bound, *y;
+    int8_t* x;
+    float *x_scale, *scores, *bound, *y;
     int *ids, *count;
 };
 void rough_top_n(const RoughHead& h, const float* x, int xs, int T, float* top_v, int* top_i, cudaStream_t st);

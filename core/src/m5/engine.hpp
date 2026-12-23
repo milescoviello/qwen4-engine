@@ -161,7 +161,7 @@ private:
     Mat upload_q8(const std::vector<const Tensor*>& parts, int cols, int bit);
     Mat to_int8(const std::vector<const Tensor*>& parts, int cols);
     Mat upload_q4(const Tensor& t, int cols);
-    Mat upload_q2(const Tensor& t, int cols);
+    RoughMat upload_rough(const Tensor& t);
     Mat upload_fp8(const std::vector<std::pair<const Tensor*, const Tensor*>>& parts, int cols);
     float* upload_f32(const Tensor& t);
     void upload_f32_to(float* d, const Tensor& t);

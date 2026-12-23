@@ -191,20 +191,6 @@ __global__ void mv_q8_rows(const int8_t* __restrict__ W, const float* __restrict
     mv16<1, 1>([&](int r, int i, float (&f)[16]) { q8_piece<false>(W, S, cols, ids[r], i, f); }, *n, cols, x, 0, y, 0);
 }
 
-__device__ __forceinline__ void q2_piece(const uint32_t* __restrict__ W, const uint16_t* __restrict__ S, int cols,
-                                         int row, int i, float (&f)[16]) {
-    const uint32_t q = __ldg(W + size_t(row) * (cols / 16) + i);
-    const float sc = bf(__ldg(S + size_t(row) * (cols / 32) + (i >> 1)));
-#pragma unroll
-    for (int j = 0; j < 16; ++j) f[j] = (float((q >> (2 * j)) & 3) - 1.5f) * sc;
-}
-
-template <int T, int RW>
-__global__ void mv_q2(const uint32_t* __restrict__ W, const uint16_t* __restrict__ S, int rows, int cols,
-                      const float* __restrict__ x, int xs, float* __restrict__ y, int ys) {
-    mv16<T, RW>([&](int row, int i, float (&f)[16]) { q2_piece(W, S, cols, row, i, f); }, rows, cols, x, xs, y, ys);
-}
-
 // the sums in xor-butterfly order, products and differences rounded alone, so the host reference repeats it bit for bit
 __global__ void k_to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t blocks) {
     int64_t b = int64_t(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5);
@@ -237,9 +223,6 @@ void mv_t(const Mat& m, const float* x, int xs, float* y, int ys, cudaStream_t s
             mv_fp8<T, RW><<<b8, 256, 0, st>>>(static_cast<const uint8_t*>(m.w), m.s, m.rows, m.cols, x, xs, y, ys);
         else if (m.fmt == Fmt::Q4)
             mv_q4<T, RW><<<b8, 256, 0, st>>>(static_cast<const uint8_t*>(m.w), m.f, m.rows, m.cols, x, xs, y, ys);
-        else if (m.fmt == Fmt::Q2)
-            mv_q2<T, RW>
-                <<<b8, 256, 0, st>>>(static_cast<const uint32_t*>(m.w), m.bf_scale, m.rows, m.cols, x, xs, y, ys);
         else
             mv_q8<T, RW><<<b8, 256, 0, st>>>(static_cast<const int8_t*>(m.w), m.f, m.rows, m.cols, x, xs, y, ys);
     }
@@ -917,29 +900,5 @@ void to_q4(const uint16_t* w, uint8_t* q, float* sc, int64_t rows, int cols, cud
 void to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st) {
     int64_t nb = rows * cols / 32;
     k_to_q8<<<blocks(nb, 8), 256, 0, st>>>(w, q, sc, nb);
-}
-
-constexpr int Q2_STEPS = 24;
-__global__ void k_to_q2(const uint16_t* w, uint32_t* q, uint16_t* sc, int64_t blocks) {
-    const int64_t b = int64_t(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    if (b >= blocks) return;
-    const float v = bf(w[b * 32 + lane]), m = warp_max(fabsf(v));
-    const auto level = [&](float s) { return s > 0.f ? fminf(fmaxf(floorf(v / s), -2.f), 1.f) + 2.f : 0.f; };
-    float best = 0.f, err = INFINITY;
-    for (int k = 1; k <= Q2_STEPS; ++k) {
-        const float s = bf(uint16_t(__float_as_uint(m * float(k) / Q2_STEPS) >> 16));
-        const float d = v - (level(s) - 1.5f) * s, e = warp_sum(d * d);
-        if (e < err) err = e, best = s;
-    }
-    uint32_t c = uint32_t(level(best)) << (2 * (lane & 15));
-    for (int o = 8; o; o >>= 1) c |= __shfl_xor_sync(0xffffffffu, c, o);
-    if ((lane & 15) == 0) q[b * 2 + (lane >> 4)] = c;
-    if (lane == 0) sc[b] = uint16_t(__float_as_uint(best) >> 16);
-}
-
-void to_q2(const uint16_t* w, uint32_t* q, uint16_t* sc, int64_t rows, int cols, cudaStream_t st) {
-    const int64_t nb = rows * cols / 32;
-    k_to_q2<<<blocks(nb, 8), 256, 0, st>>>(w, q, sc, nb);
 }
 }  // namespace m5

@@ -146,21 +146,18 @@ Mat Engine::upload_bf16(const std::vector<const Tensor*>& parts, int cols) {
     return m;
 }
 
-Mat Engine::upload_q2(const Tensor& t, int cols) {
-    Mat m;
-    m.fmt = Fmt::Q2;
+RoughMat Engine::upload_rough(const Tensor& t) {
+    RoughMat m;
     m.rows = int(t.shape[0]);
-    m.cols = cols;
-    auto* q = static_cast<uint32_t*>(dalloc(uint64_t(m.rows) * cols / 4));
-    auto* sc = static_cast<uint16_t*>(dalloc(uint64_t(m.rows) * cols / 32 * 2));
+    const uint64_t blocks = uint64_t(m.rows) * E / 32;
+    m.codes = static_cast<uint32_t*>(dalloc(blocks * 8));
+    m.scales = static_cast<uint16_t*>(dalloc(blocks * 2));
     void* tw = nullptr;
     ck_cuda(cudaMalloc(&tw, t.bytes), "cudaMalloc");
     h2d(tw, t.data, t.bytes);
-    to_q2(static_cast<const uint16_t*>(tw), q, sc, m.rows, cols, st_);
-    ck_cuda(cudaStreamSynchronize(st_), "to_q2");
+    to_rough(static_cast<const uint16_t*>(tw), m, st_);
+    ck_cuda(cudaStreamSynchronize(st_), "to_rough");
     cudaFree(tw);
-    m.w = q;
-    m.bf_scale = sc;
     return m;
 }
 
@@ -405,7 +402,7 @@ void Engine::load() {
         if (!o_.mtp || out_.fmt != Fmt::Q8)
             throw std::runtime_error("M5_ROUGH_HEAD: with drafts and the int8 output head (M5_Q8 bit 4)");
         rough_.exact = out_;
-        rough_.rough = upload_q2(*bf("output.weight", {V, E}), E);
+        rough_.rough = upload_rough(*bf("output.weight", {V, E}));
         rough_.margin = o_.rough_margin;
     }
     if (o_.mtp && !o_.draft_vocab.empty()) load_draft_vocab();
@@ -453,6 +450,8 @@ void Engine::alloc_state() {
         vtop_i_ = static_cast<int*>(dalloc(uint64_t(VMAX) * TOP_N * 4));
         if (o_.rough_head) {
             rough_.scores = vlogits_;
+            rough_.x = static_cast<int8_t*>(dalloc(uint64_t(VMAX) * E));
+            rough_.x_scale = f(uint64_t(VMAX) * E / 32);
             rough_.bound = f(VMAX);
             rough_.y = f(uint64_t(VMAX) * ROUGH_CAP);
             rough_.ids = static_cast<int*>(dalloc(uint64_t(VMAX) * ROUGH_CAP * 4));

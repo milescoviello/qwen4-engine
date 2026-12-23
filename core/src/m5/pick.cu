@@ -1,6 +1,7 @@
 #include <cfloat>
 #include <climits>
 
+#include "gemm.cuh"
 #include "geo.hpp"
 #include "kern.cuh"
 
@@ -168,7 +169,8 @@ __global__ void k_rough_rows(const float* scores, const float* bound, int* ids, 
 
 void rough_top_n(const RoughHead& h, const float* x, int xs, int T, float* top_v, int* top_i, cudaStream_t st) {
     static_assert(ROUGH_CAP <= TOPN_PART, "one part sorts a row's candidates");
-    mv(h.rough, x, xs, h.scores, V, T, st);
+    quant8(x, xs, h.x, h.x_scale, E, T, st);
+    rough_scores(h.rough, h.x, h.x_scale, h.scores, V, T, st);
     k_rough_bound<<<T, TOPN_THREADS, 0, st>>>(h.scores, h.margin, h.bound, h.count);
     k_rough_rows<<<dim3(TOPN_PARTS, T), 256, 0, st>>>(h.scores, h.bound, h.ids, h.count);
     for (int t = 0; t < T; ++t) {
