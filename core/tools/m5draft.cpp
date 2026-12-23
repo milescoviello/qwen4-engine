@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <functional>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 
@@ -66,6 +68,53 @@ static void draft_top_matches_the_draft(const char* dir, const char* vocab) {
                 vocab ? " (draft vocabulary)" : "");
 }
 
+static bool rough_head_finds_the_top(const m5::Options& head8, const char* ids_file, bool perturb) {
+    constexpr int V = m5::geo::V, N = m5::TOP_N, ROUNDS = 200;
+    m5::Options o = head8;
+    o.ctx = 65536;
+    o.rough_head = true;
+    if (perturb) o.rough_margin = -4.f;
+    m5::Engine e(o);
+    e.set_drafting(true);
+    std::vector<int32_t> p = prompt_ids();
+    if (ids_file) {
+        std::ifstream f(ids_file);
+        p.clear();
+        for (int32_t id; p.size() < 32768 && f >> id;) p.push_back(id), f.ignore(1, ',');
+    }
+    int32_t next = e.feed(p.data(), int(p.size()));
+    std::vector<float> all(3 * size_t(V));
+    int missed = 0, unlike = 0;
+    for (int r = 0; r < ROUNDS; ++r) {
+        int32_t t[3] = {next};
+        for (int d = 0; d < 2; ++d) t[d + 1] = e.draft(t[d], d);
+        float v[3 * N];
+        int32_t ids[3 * N];
+        e.verify_top(t, 3, v, ids);
+        e.verified_logits(all.data());
+        for (int k = 0; k < 3; ++k) {
+            const float* row = all.data() + size_t(k) * V;
+            std::vector<int32_t> best(V);
+            std::iota(best.begin(), best.end(), 0);
+            std::partial_sort(best.begin(), best.begin() + N, best.end(),
+                              [&](int32_t a, int32_t b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
+            for (int i = 0; i < N; ++i) {
+                missed += std::find(ids + k * N, ids + (k + 1) * N, best[i]) == ids + (k + 1) * N;
+                unlike += v[k * N + i] != row[ids[k * N + i]];
+            }
+        }
+        int k = 1;
+        while (k < 3 && ids[(k - 1) * N] == t[k]) ++k;
+        next = ids[(k - 1) * N];
+        e.accept(k);
+    }
+    std::printf(
+        "two-stage head, %d rows: %d of %d top tokens missed, %d logits unlike the full head's; at most %d "
+        "candidates a row, %d full reads\n",
+        3 * ROUNDS, missed, 3 * ROUNDS * N, unlike, e.stats().rough_rows, e.stats().rough_full);
+    return missed == 0 && unlike == 0;
+}
+
 static bool drafted_as_plain(const m5::Options& o, int n, bool perturb, const char* what) {
     m5::Engine e(o);
     const std::vector<int32_t> p = prompt_ids();
@@ -109,7 +158,8 @@ static bool drafted_as_plain(const m5::Options& o, int n, bool perturb, const ch
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
-                     "usage: m5draft CHECKPOINT_DIR [N]  (Q4_PERTURB=1 keeps every draft unverified: it must fail)\n");
+                     "usage: m5draft CHECKPOINT_DIR [N [PROMPT.ids]]  (Q4_PERTURB=1 keeps every draft unverified: it "
+                     "must fail)\n");
         return 2;
     }
     const int n = argc > 2 ? std::atoi(argv[2]) : 48;
@@ -123,7 +173,8 @@ int main(int argc, char** argv) {
         head8.one_graph = true;
         if (const char* v = std::getenv("M5_DRAFT_VOCAB")) head8.draft_vocab = v;
         if (!drafted_as_plain(o, n, perturb, "") ||
-            !drafted_as_plain(head8, n, perturb, " (one graph, drafts on the 8-bit head)")) {
+            !drafted_as_plain(head8, n, perturb, " (one graph, drafts on the 8-bit head)") ||
+            !rough_head_finds_the_top(head8, argc > 3 ? argv[3] : nullptr, perturb)) {
             std::printf("1 FAILED\n");
             return 1;
         }

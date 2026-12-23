@@ -499,6 +499,10 @@ void Engine::forward(const int32_t* tokens, int T) {
 
 // the multi-row matvec sums each row in the same order as one row alone
 void Engine::head(int T, bool verify) {
+    if (verify && T > 1 && o_.rough_head) {
+        rough_top_n(rough_, xn_, E, T, vtop_v_, vtop_i_, st_);
+        return;
+    }
     if (verify && T > 1) {
         mv(out_, xn_, E, vlogits_, V, T, st_);
         ck_cuda(

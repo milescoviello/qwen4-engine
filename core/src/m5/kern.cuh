@@ -7,15 +7,15 @@
 
 namespace m5 {
 
-enum class Fmt : uint8_t { BF16, FP8, Q8, C12, Q4 };
+enum class Fmt : uint8_t { BF16, FP8, Q8, C12, Q4, Q2 };
 
-/// 4-bit codes only for what does not decide the output (an MTP draft's head)
 struct Mat {
     Fmt fmt = Fmt::BF16;
     int rows = 0, cols = 0;
     const void* w = nullptr;
     const int8_t* s = nullptr;
     const float* f = nullptr;
+    const uint16_t* bf_scale = nullptr;
 };
 
 constexpr int MV_T = 8;
@@ -86,6 +86,7 @@ void bf16_to_f32(const uint16_t* x, float* y, int64_t n, cudaStream_t st);
 constexpr int Q8_STEPS = 30;
 void to_q8(const uint16_t* w, int8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st);
 void to_q4(const uint16_t* w, uint8_t* q, float* sc, int64_t rows, int cols, cudaStream_t st);
+void to_q2(const uint16_t* w, uint32_t* q, uint16_t* sc, int64_t rows, int cols, cudaStream_t st);
 void argmax(const float* x, int n, int* out, cudaStream_t st);
 void top_prob(const float* x, int n, int* out, float* p, cudaStream_t st);
 void top_prob_listed(const float* x, const int* n, const int* ids, int* out, float* p, cudaStream_t st);
@@ -93,5 +94,14 @@ constexpr int TOP_N = 32, TOP_N_CAND = 64 * TOP_N;
 void top_n(const float* x, int rows, float* cand_v, int* cand_i, float* top_v, int* top_i, cudaStream_t st);
 void top_n_listed(const float* x, const int* n, const int* ids, float* cand_v, int* cand_i, float* top_v, int* top_i,
                   cudaStream_t st);
+
+constexpr int ROUGH_CAP = 4096;
+struct RoughHead {
+    Mat exact, rough;
+    float margin;
+    float *scores, *bound, *y;
+    int *ids, *count;
+};
+void rough_top_n(const RoughHead& h, const float* x, int xs, int T, float* top_v, int* top_i, cudaStream_t st);
 
 }  // namespace m5

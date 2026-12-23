@@ -267,6 +267,28 @@ static void bench_draft_head() {
     }
 }
 
+static void bench_verify_head() {
+    Mat exact, rough;
+    exact.fmt = Fmt::Q8, rough.fmt = Fmt::Q2;
+    exact.rows = rough.rows = V, exact.cols = rough.cols = E;
+    void *w8, *w2, *s2;
+    cudaMalloc(&w8, size_t(V) * E), cudaMalloc(&w2, size_t(V) * E / 4), cudaMalloc(&s2, size_t(V) * E / 16);
+    cudaMemset(w8, 0x5a, size_t(V) * E), cudaMemset(w2, 0x6c, size_t(V) * E / 4),
+        cudaMemset(s2, 0x3c, size_t(V) * E / 16);
+    float* s8 = randf(size_t(V) * E / 32, 0.01f, 5);
+    exact.w = w8, exact.f = s8, rough.w = w2, rough.bf_scale = static_cast<const uint16_t*>(s2);
+    float *x = randf(size_t(3) * E, 1.f, 6), *y;
+    cudaMalloc(&y, size_t(3) * V * 4);
+    const double bytes8 = double(V) * E * 1.125, bytes2 = double(V) * E * 0.3125;
+    for (int T : {2, 3}) {
+        const double a = timed([&] { mv(exact, x, E, y, V, T, nullptr); }, 200);
+        const double b = timed([&] { mv(rough, x, E, y, V, T, nullptr); }, 200);
+        std::printf("verify head T=%d: int8 %7.1f us (%.0f%% of 862 GB/s), 2-bit %7.1f us (%.0f%%)\n", T, a * 1e6,
+                    bytes8 / a / 8.62e9, b * 1e6, bytes2 / b / 8.62e9);
+    }
+    cudaFree(w8), cudaFree(w2), cudaFree(s2), cudaFree(s8), cudaFree(x), cudaFree(y);
+}
+
 static void bench_top_n() {
     for (int rows : {2, 3, 4}) {
         float *x = randf(size_t(rows) * V, 4.f, 7), *cv, *tv;
@@ -315,6 +337,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string(argv[1]) == "select") {
         bench_select();
+        bench_verify_head();
         bench_top_n();
         bench_draft_head();
         return 0;
