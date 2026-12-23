@@ -115,6 +115,10 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   lowest, kept in the graph's nodes. `M5_GPU_RAM=PCT`
   (`m5run --gpu-ram PCT`) splits a one-graph step's misses: the GPU reads a block's single-token misses held in RAM in
   place over the bus while their estimated time (an expert at PCT percent of a CPU job's) stays under the CPU's.
+  `M5_ROUGH_HEAD=1` (off by default) reads the output head of a drafted round in two stages (`rough.cu`, `pick.cu`): a
+  2-bit copy (251 MB) scores every row on the int8 tensor cores, then the int8 head gives the logits of the rows within
+  `M5_ROUGH_MARGIN` (4) of the 32nd best; a round with more than 4,096 such rows reads the whole head. `m5draft` holds
+  its top 32 to the whole head's on a real prompt.
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
   `core/build/q4rows`); `train/check.py` holds it to the engine's drafter. Its prompts come from `crates/prompts`:
   `q4prompts` (tasks and files), `q4agentprompts` (agent sessions shaped like a captured request) and

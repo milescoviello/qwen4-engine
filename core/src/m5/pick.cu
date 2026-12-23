@@ -1,6 +1,7 @@
 #include <cfloat>
 #include <climits>
 
+#include "gemm.cuh"
 #include "geo.hpp"
 #include "kern.cuh"
 
@@ -132,7 +133,53 @@ __global__ void __launch_bounds__(TOPN_THREADS) k_topn_join(const float* cv, con
         tv[row * TOP_N + threadIdx.x] = v[threadIdx.x], ti[row * TOP_N + threadIdx.x] = id[threadIdx.x];
 }
 
+// disjoint groups' maxima: the TOP_N-th largest of them is at most the TOP_N-th largest score, so the bound never
+// passes over a row the rough scores rank in the top TOP_N
+constexpr int ROUGH_GROUPS = 1024, ROUGH_GROUP = V / ROUGH_GROUPS;
+__global__ void __launch_bounds__(TOPN_THREADS)
+    k_rough_bound(const float* scores, float margin, float* bound, int* count) {
+    __shared__ float v[ROUGH_GROUPS];
+    __shared__ int id[ROUGH_GROUPS];
+    const float* s = scores + uint64_t(blockIdx.x) * V;
+    for (int g = threadIdx.x; g < ROUGH_GROUPS; g += TOPN_THREADS) {
+        float m = -INFINITY;
+        for (int i = 0; i < ROUGH_GROUP; ++i) m = fmaxf(m, s[g * ROUGH_GROUP + i]);
+        v[g] = m, id[g] = g;
+    }
+    __syncthreads();
+    sort_ranked<ROUGH_GROUPS>(v, id);
+    if (threadIdx.x == 0) bound[blockIdx.x] = v[TOP_N - 1] - margin, count[blockIdx.x] = 0;
+}
+
+__global__ void k_rough_rows(const float* scores, const float* bound, int* ids, int* count) {
+    const int t = blockIdx.y, lane = threadIdx.x & 31;
+    const float* s = scores + uint64_t(t) * V;
+    const float b = bound[t];
+    for (int i = blockIdx.x * TOPN_PART + threadIdx.x; i < int(blockIdx.x + 1) * TOPN_PART; i += blockDim.x) {
+        const bool in = s[i] >= b;
+        const unsigned mask = __ballot_sync(0xffffffffu, in);
+        if (mask == 0) continue;
+        int at = lane == 0 ? atomicAdd(count + t, __popc(mask)) : 0;
+        at = __shfl_sync(0xffffffffu, at, 0) + __popc(mask & ((1u << lane) - 1));
+        if (in && at < ROUGH_CAP) ids[t * ROUGH_CAP + at] = i;
+    }
+}
+
 }  // namespace
+
+void rough_top_n(const RoughHead& h, const float* x, int xs, int T, float* top_v, int* top_i, cudaStream_t st) {
+    static_assert(ROUGH_CAP <= TOPN_PART, "one part sorts a row's candidates");
+    quant8(x, xs, h.x, h.x_scale, E, T, st);
+    rough_scores(h.rough, h.x, h.x_scale, h.scores, V, T, st);
+    k_rough_bound<<<T, TOPN_THREADS, 0, st>>>(h.scores, h.margin, h.bound, h.count);
+    k_rough_rows<<<dim3(TOPN_PARTS, T), 256, 0, st>>>(h.scores, h.bound, h.ids, h.count);
+    for (int t = 0; t < T; ++t) {
+        const int* ids = h.ids + t * ROUGH_CAP;
+        mv_rows(h.exact, ids, h.count + t, ROUGH_CAP, x + size_t(t) * xs, h.y + t * ROUGH_CAP, st);
+        k_topn_parts_listed<<<1, TOPN_THREADS, 0, st>>>(h.y + t * ROUGH_CAP, h.count + t, ids, top_v + t * TOP_N,
+                                                        top_i + t * TOP_N);
+    }
+}
 
 void top_n(const float* x, int rows, float* cand_v, int* cand_i, float* top_v, int* top_i, cudaStream_t st) {
     k_topn_parts<<<dim3(rows, TOPN_PARTS), TOPN_THREADS, 0, st>>>(x, cand_v, cand_i);

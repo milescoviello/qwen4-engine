@@ -234,18 +234,40 @@ void Engine::verify_pass(const int32_t* tokens, int T) {
 void Engine::verify(const int32_t* tokens, int T, float* logits) {
     std::lock_guard<std::recursive_mutex> run(run_mu_);
     verify_pass(tokens, T);
-    ck(cudaMemcpyAsync(logits, vlogits_, uint64_t(T) * V * 4, cudaMemcpyDeviceToHost, st_), "logits");
-    ck(cudaStreamSynchronize(st_), "verify");
     vread_ = T;
+    verified_logits(logits);
+}
+
+void Engine::verified_logits(float* logits) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
+    if (vread_ < 2) throw std::runtime_error("verified_logits: right after a verification");
+    if (o_.rough_head) mv(out_, xn_, E, vlogits_, V, vread_, st_);
+    ck(cudaMemcpyAsync(logits, vlogits_, uint64_t(vread_) * V * 4, cudaMemcpyDeviceToHost, st_), "logits");
+    ck(cudaStreamSynchronize(st_), "verify");
 }
 
 void Engine::verify_top(const int32_t* tokens, int T, float* top_v, int32_t* top_i) {
     std::lock_guard<std::recursive_mutex> run(run_mu_);
     verify_pass(tokens, T);
+    const auto read = [&] {
+        ck(cudaMemcpyAsync(top_v, vtop_v_, uint64_t(T) * TOP_N * 4, cudaMemcpyDeviceToHost, st_), "top logits");
+        ck(cudaMemcpyAsync(top_i, vtop_i_, uint64_t(T) * TOP_N * 4, cudaMemcpyDeviceToHost, st_), "top logits");
+        ck(cudaStreamSynchronize(st_), "verify");
+    };
+    if (o_.rough_head) {
+        ck(cudaMemcpyAsync(rough_count_h_, rough_.count, uint64_t(T) * 4, cudaMemcpyDeviceToHost, st_), "candidates");
+        read();
+        const int most = *std::max_element(rough_count_h_, rough_count_h_ + T);
+        stats_.rough_rows = std::max(stats_.rough_rows, most);
+        if (most <= ROUGH_CAP) {
+            vread_ = T;
+            return;
+        }
+        ++stats_.rough_full;
+        mv(out_, xn_, E, vlogits_, V, T, st_);
+    }
     top_n(vlogits_, T, vcand_v_, vcand_i_, vtop_v_, vtop_i_, st_);
-    ck(cudaMemcpyAsync(top_v, vtop_v_, uint64_t(T) * TOP_N * 4, cudaMemcpyDeviceToHost, st_), "top logits");
-    ck(cudaMemcpyAsync(top_i, vtop_i_, uint64_t(T) * TOP_N * 4, cudaMemcpyDeviceToHost, st_), "top logits");
-    ck(cudaStreamSynchronize(st_), "verify");
+    read();
     vread_ = T;
 }
 

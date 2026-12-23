@@ -56,6 +56,8 @@ struct Options {
     int small_prompt = 0;
     int span_cpu = 0;
     bool one_graph = false;
+    bool rough_head = false;
+    float rough_margin = 4.f;
     int gpu_ram = 0;
     bool stream_prio = false;
     bool profile = false;
@@ -72,6 +74,7 @@ struct Stats {
     double t_gdp = 0, t_attn = 0, t_moe = 0, t_dense = 0;
     double g_pre = 0, g_post = 0, g_gap = 0;
     double g_wait = 0;
+    int rough_rows = 0, rough_full = 0;
 };
 
 class Engine {
@@ -110,6 +113,7 @@ public:
     void draft_top(float* v, int32_t* ids) const;
     void verify(const int32_t* tokens, int T, float* logits);
     void verify_top(const int32_t* tokens, int T, float* top_v, int32_t* top_i);
+    void verified_logits(float* logits);
     void accept(int k);
     std::pair<double, std::string> check_proj(int T);
     int expert_slots() const { return store_->resident_slots(); }
@@ -157,6 +161,7 @@ private:
     Mat upload_q8(const std::vector<const Tensor*>& parts, int cols, int bit);
     Mat to_int8(const std::vector<const Tensor*>& parts, int cols);
     Mat upload_q4(const Tensor& t, int cols);
+    RoughMat upload_rough(const Tensor& t);
     Mat upload_fp8(const std::vector<std::pair<const Tensor*, const Tensor*>>& parts, int cols);
     float* upload_f32(const Tensor& t);
     void upload_f32_to(float* d, const Tensor& t);
@@ -223,6 +228,8 @@ private:
     std::vector<DenseW> dense_;
     Mat out_;
     Mat draft_head_;
+    RoughHead rough_{};
+    int* rough_count_h_ = nullptr;
     static constexpr int DV_CAP = 65536;
     std::vector<int> dv_ids_;
     std::vector<uint8_t> dv_in_;
