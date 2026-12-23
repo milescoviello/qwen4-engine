@@ -54,7 +54,9 @@ rules for working here.
   per attention layer for the next step, a power of 2, about 2.3 KB a pool; 0, the default, none) and `Q4_LOOP_GUARD` (1: sampled reasoning is kept from
   repeating itself or an earlier reply's reasoning, a stuck one ended, its filler words capped, and earlier replies'
   looped reasoning cut from the prompt: a sampling change off by default; DESIGN.md) set it up. `Q4_TOP_K` (20),
-  `Q4_TOP_P` (0.95) and `Q4_MIN_P` (0) are the sampling of a request that does not say. `q4serve render` prints the
+  `Q4_TOP_P` (0.95) and `Q4_MIN_P` (0) are the sampling of a request that does not say; `Q4_MODEL_NAME` is the name
+  clients see. A tool a client defers (`defer_loading`) enters the prompt where the client's tool search names it.
+  `q4serve render` prints the
   token ids of one request read on stdin. Its control panel is at
   `/` (and `/v1/status`): a live console (decode and prompt reading speed, how busy each expert is, VRAM, sessions,
   recent requests with counts only, totals with what counts against speed: reasoning loops ended, replies cut at

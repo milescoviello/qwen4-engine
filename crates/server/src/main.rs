@@ -166,7 +166,7 @@ fn prompt_of(a: &App, req: &api::Request) -> Result<Vec<i32>, Response> {
 }
 
 async fn count_tokens(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Response {
-    let parsed = api::parse(&body, 0).and_then(|mut r| see(a.vision, &mut r).map(|_| r));
+    let parsed = api::parse(&body, 0, a.tok.family).and_then(|mut r| see(a.vision, &mut r).map(|_| r));
     match parsed {
         Ok(req) => match render(&a.tok, &req.messages, &req.tools, req.effort, true, a.loop_guard) {
             Ok(t) => Json(json!({"input_tokens": t.len()})).into_response(),
@@ -194,8 +194,8 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
     let s = now_ns();
     let t_start = Instant::now();
     let parsed = match kind {
-        Api::Messages => api::parse(&body, s),
-        Api::Chat => openai::parse(&body, s),
+        Api::Messages => api::parse(&body, s, a.tok.family),
+        Api::Chat => openai::parse(&body, s, a.tok.family),
     };
     let mut req = match parsed {
         Ok(r) => r,
@@ -234,6 +234,7 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
         images,
         tx,
         at: Instant::now(),
+        side_request: req.tools.is_empty() && req.effort == Effort::Off,
     };
     if a.jobs.lock().unwrap().send(sched::Work::Job(job)).is_err() {
         return error(
@@ -334,7 +335,12 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
                         parser.push(t, &app.tok.token_bytes(t), &mut evs);
                     }
                 }
-                sched::Gen::Done(stop, r, closed, l) => {
+                sched::Gen::Done {
+                    stop,
+                    rounds: r,
+                    loop_closed: closed,
+                    lookups: l,
+                } => {
                     parser.finish(&mut evs);
                     (done, ended, rounds, looped, lookups) = (Ok(stop), true, r, closed, l);
                 }
@@ -490,7 +496,7 @@ fn render_stdin() {
         std::process::exit(1)
     });
     let vision = tok.family == Family::Mistral5;
-    let ids = api::parse(&body, 0)
+    let ids = api::parse(&body, 0, tok.family)
         .and_then(|mut r| see(vision, &mut r).map(|_| r))
         .and_then(|r| render(&tok, &r.messages, &r.tools, r.effort, true, loop_guard()).map_err(|e| e.0))
         .unwrap_or_else(|e| {
@@ -541,8 +547,6 @@ async fn main() {
         std::process::exit(1)
     });
     let id = |t: &str| tok.id(t).unwrap_or_else(|| panic!("the vocabulary has no {t}"));
-    // Qwen4 reads with its drafter and the prompt opens the reasoning; Mistral 5 (a checkpoint directory) has no
-    // drafter, opens its own reasoning and writes [TOOL_CALLS] name [ARGS] JSON calls
     let qwen = tok.family == Family::Qwen4;
     let (drafter, vocab) = if qwen {
         (Some(need("Q4_DF2")), Some(need("Q4_DF2_VOCAB")))
@@ -683,7 +687,7 @@ async fn main() {
         .route("/v1/messages/count_tokens", post(count_tokens))
         .with_state(app)
         .merge(chats)
-        .layer(DefaultBodyLimit::max(256 << 20)); // a 1M-token conversation is MBs of JSON, more with pictures
+        .layer(DefaultBodyLimit::max(256 << 20));
     let host = env("Q4_HOST", "127.0.0.1");
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
