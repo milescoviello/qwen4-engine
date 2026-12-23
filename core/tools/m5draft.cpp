@@ -157,6 +157,27 @@ static bool drafted_as_plain(const m5::Options& o, int n, bool perturb, const ch
     return same == n;
 }
 
+static std::vector<int32_t> undrafted(const char* dir, const char* experts, int n) {
+    m5::Options o;
+    o.dir = dir;
+    o.ctx = 4096;
+    o.mtp = false;
+    o.ram_max_mib = 8192;
+    if (experts) o.experts = experts;
+    m5::Engine e(o);
+    const std::vector<int32_t> p = prompt_ids();
+    std::vector<int32_t> out{e.feed(p.data(), int(p.size()))};
+    while (int(out.size()) < n) out.push_back(e.feed(&out.back(), 1));
+    return out;
+}
+
+static void undrafted_from_the_expert_file(const char* dir, const char* experts) {
+    const int n = 32;
+    if (undrafted(dir, experts, n) != undrafted(dir, nullptr, n))
+        throw std::runtime_error("without the MTP block, the expert file decodes otherwise than the checkpoint");
+    std::printf("without the MTP block, the expert file decodes as the checkpoint (%d tokens): ok\n", n);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
@@ -189,6 +210,7 @@ int main(int argc, char** argv) {
         drafts_at_a_full_cache(argv[1]);
         draft_top_matches_the_draft(argv[1], nullptr);
         if (const char* v = std::getenv("M5_DRAFT_VOCAB")) draft_top_matches_the_draft(argv[1], v);
+        if (const char* x = std::getenv("M5_EXPERTS")) undrafted_from_the_expert_file(argv[1], x);
         std::printf("all passed\n");
         return 0;
     } catch (const std::exception& x) {
