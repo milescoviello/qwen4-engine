@@ -1,11 +1,3 @@
-// q4sample: drafted tokens must follow the target's distribution p exactly. For pairs of a target p and a drafter q
-// (near, far, partly outside p, p a single token), draws a draft from q (or fixes it), verifies it, and compares the
-// tokens out with p by a chi-square test; Q4_PERTURB verifies with a q other than the one drawn from, which must fail.
-// The loop guard must cut a candidate that goes on into a cycle's third turn, a run, or an earlier reply's reasoning,
-// and leave one that says a phrase, a stretch or a block again (once more, or straight after itself); it must drop a
-// filler word past two in the reply's last 64 reasoning tokens; min-p must cut a candidate under its floor and keep
-// the rest's ratios; Q4_PERTURB skips all three, which must fail.
-//   q4sample
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -19,7 +11,6 @@ namespace {
 
 constexpr int NQ = 16, TRIALS = 2000000;
 
-// the chi-square statistic of counts against p, over p's support, and its degrees of freedom
 bool fits(const q4::Dist& p, const std::vector<long>& count, const char* what) {
     double chi = 0.0;
     for (size_t j = 0; j < p.ids.size(); ++j) {
@@ -41,8 +32,6 @@ std::vector<long> tally(const q4::Dist& p, int32_t t, std::vector<long> c) {
     return c;
 }
 
-// the loop guard: after a text, the model nearly sure (99%) of the token that goes on with what the text repeats,
-// a second token far behind; under the guard (before the top-p cut, which alone would leave the first) the second
 bool loop_guard(bool perturb) {
     const auto after = [&](const std::vector<int32_t>& text, int32_t on) {
         const float v[3] = {10.0f, 5.5f, 1.0f};
@@ -51,17 +40,13 @@ bool loop_guard(bool perturb) {
         return d.of(on);
     };
     std::vector<int32_t> cycle, phrase, run(40, 5), again, twice, listed;
-    for (int k = 0; k < 2 * 20 + 15; ++k) cycle.push_back(10 + k % 20);  // a 20-token cycle, twice and 15 on
-    for (int k = 0; k < 40; ++k) phrase.push_back(k < 6 || k >= 34 ? 50 + k % 6 : 200 + k);  // a 6-token phrase again
-    // a 20-token stretch said again after 30 other tokens, and straight after itself (a line checked, code rewritten)
+    for (int k = 0; k < 2 * 20 + 15; ++k) cycle.push_back(10 + k % 20);
+    for (int k = 0; k < 40; ++k) phrase.push_back(k < 6 || k >= 34 ? 50 + k % 6 : 200 + k);
     for (int k = 0; k < 20 + 30 + 15; ++k) again.push_back(k < 20 ? 100 + k : k < 50 ? 600 + k : 100 + k - 50);
     for (int k = 0; k < 20 + 15; ++k) twice.push_back(100 + k % 20);
-    // a listed line said twice (the text has it twice), then the next line, which starts the same way
     for (int k = 0; k < 20 + 20 + 4; ++k) listed.push_back(100 + k % 20);
     const double pc = after(cycle, 25), pp = after(phrase, 50), pr = after(run, 5), pg = after(again, 115),
                  pt = after(twice, 115), pl = after(listed, 104);
-    // an earlier reply's reasoning copied: in the history <think> A </think>, tool output O, <think>, then the reply
-    // goes on with A's first 20 tokens; a reply quoting 20 tokens of O is not held back
     constexpr int32_t B = 900, E = 901;
     std::vector<int32_t> h = {B};
     for (int k = 0; k < 40; ++k) h.push_back(300 + k);
@@ -81,12 +66,8 @@ bool loop_guard(bool perturb) {
     return ok;
 }
 
-// a stuck reasoning ends: 400 tokens cycling through a few short sentences in a varying order close the reasoning at
-// once; a healthy one (300 different tokens), code-like text (60 different tokens over and over), working with numbers
-// (14 different tokens, few phrases again), a table (few tokens, its phrases again, each line new) and a stuck earlier
-// reply's reasoning followed by a short healthy reply do not
 bool loop_close(bool perturb) {
-    constexpr int32_t E = 901, NL = 1;  // NL ends a line or a sentence
+    constexpr int32_t E = 901, NL = 1;
     std::vector<uint8_t> brk(4000, 0);
     brk[NL] = 1;
     const auto closes = [&](const std::vector<int32_t>& text) {
@@ -109,7 +90,6 @@ bool loop_close(bool perturb) {
         code.push_back(2000 + (int32_t)(r.uniform() * 60));
         numbers.push_back(3000 + (int32_t)(r.uniform() * 14));
     }
-    // a table: "k=<counter>: <value> sq <value>, mu=<sign> -> <value>" a line, the counter going up, few values
     for (int k = 10; table.size() < 400; ++k) {
         const int32_t v = 3000 + (int32_t)(r.uniform() * 3);
         const std::vector<int32_t> line = {20, 3000 + k / 10, 3000 + k % 10, 21, v, 22, v, 23, 24, 25, v, NL};
@@ -126,9 +106,6 @@ bool loop_close(bool perturb) {
     return ok;
 }
 
-// a filler spiral is capped: with four filler tokens in the reply's last 64, a fifth is no candidate; three there (as
-// sound reasoning has at most), or an earlier reply's (before its seal), leave it be; with only filler candidates, they
-// stay
 bool filler_cap(bool perturb) {
     const int32_t F[2] = {700, 701};
     const auto dist = [&](const std::vector<int32_t>& text, const int32_t* ids) {
@@ -138,8 +115,8 @@ bool filler_cap(bool perturb) {
     };
     std::vector<int32_t> spiral, once;
     for (int k = 0; k < 100; ++k) spiral.push_back(1000 + k), once.push_back(1000 + k);
-    spiral[90] = 700, spiral[80] = 701, spiral[70] = 700, spiral[60] = 701;  // four in the last 64
-    once[90] = 700, once[80] = 701, once[70] = 700, once[20] = 701;          // three in the last 64
+    spiral[90] = 700, spiral[80] = 701, spiral[70] = 700, spiral[60] = 701;
+    once[90] = 700, once[80] = 701, once[70] = 700, once[20] = 701;
     std::vector<int32_t> earlier = spiral;
     earlier.push_back(-1);
     for (int k = 0; k < 30; ++k) earlier.push_back(2000 + k);
@@ -152,8 +129,6 @@ bool filler_cap(bool perturb) {
     return ok;
 }
 
-// min-p: with probabilities 0.6, 0.3, 0.098, 0.002 and min_p 0.005 (a floor of 0.003), the last is no candidate and the
-// rest keep their ratios; min_p 0 leaves all four; Q4_PERTURB drops the floor, which must fail
 bool min_p_cut(bool perturb) {
     const double pr[4] = {0.6, 0.3, 0.098, 0.002};
     float v[4];
@@ -172,13 +147,11 @@ bool min_p_cut(bool perturb) {
 
 }  // namespace
 
-// a drafted round ends at a kept stop token, which becomes the pending token (nothing after it read): the rounds of a
-// fixed verifier, with Q4_PERTURB the stop tokens not passed (it fails)
 static bool round_stops(bool perturb) {
     const int32_t t[4] = {5, 6, 7, 8};
     struct Case {
         int32_t stop;
-        int reject;  // the draft index rejected (drawn as 9), -1 none
+        int reject;
         int n;
         int32_t out[4];
     };
@@ -203,7 +176,7 @@ int main() {
     struct Case {
         const char* name;
         double p_spread, q_spread;
-        int q_shift, q_step;  // q's c-th likeliest candidate is p's (q_shift + c * q_step) % 16-th
+        int q_shift, q_step;
         int np;
     };
     const Case cases[] = {{"q near p", 0.6, 0.55, 0, 1, 20},

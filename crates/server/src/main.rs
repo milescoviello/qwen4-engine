@@ -1,22 +1,3 @@
-//! q4serve: the engine behind the Anthropic Messages API (streaming, thinking, tool use), for Claude Code.
-//! Configuration from the environment: Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB (the files), Q4_PORT (8092), Q4_SESSIONS (4),
-//! Q4_CTX (cells a session, 262144), Q4_AUX_CTX (above 0: the cells of each session after the first instead, short
-//! sessions that side requests take), Q4_AUX_VRAM_CELLS (the most K/V cells each of those keeps in VRAM; 0: no limit),
-//! Q4_TOTAL_CTX (above 0: sessions sized as they are used, sharing that many cells, each up to Q4_CTX; a session past
-//! its fair share when the others need theirs gets the prompt-too-long error, so the client compacts), Q4_RAM_FREE_GB (the
-//! system RAM, GiB, the shared sessions leave available: they hold no more cells than that allows; 4), Q4_DECODE_SHARE
-//! (the GPU time sessions writing a reply get while another reads a prompt, 0.5; 0: a round a chunk), Q4_HOT_S (how long
-//! after its last request a resizable session keeps VRAM, 60), Q4_PARK and Q4_PARK_GB (where conversations of 8192
-//! tokens or more are parked when their session goes to another or the server stops, read back when a prompt goes on
-//! from them; default the user's cache folder, a folder a model file; up to 16 GB, 0: none), Q4_PARK_FREE_GB (the disk
-//! space parking leaves free, 20 GB),
-//! Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
-//! (VRAM left free once loaded, by fewer VRAM cells if needed: the desktop needs room to wake its screens; 500),
-//! Q4_TOP_K, Q4_TOP_P and Q4_MIN_P (the sampling of a request that does not set it: 20, 0.95, 0), Q4_MODEL_NAME,
-//! Q4_HOST (the address it listens on, 127.0.0.1; 0.0.0.0 for every interface the firewall lets through), Q4_CHATS (the panel's chats). The control panel is at /. Logs carry token counts only, never message text.
-//! `q4serve render` reads one request (JSON) on stdin and prints the prompt's token ids as the server would read
-//! them, comma-separated (only Q4_MODEL is needed): the drafter's training prompts come from it.
-
 mod api;
 mod blocks;
 mod openai;
@@ -50,18 +31,17 @@ struct App {
     marks: out::Marks,
     think_begin: u32,
     loop_guard: bool,
-    filler: ([i32; 8], i32), // the filler tokens the loop guard caps in reasoning, and how many
+    filler: ([i32; 8], i32),
     max_ctx: usize,
     sessions: usize,
     vram_cells: usize,
     model: String,
     log: panel::Log,
     t0: Instant,
-    replies: Mutex<replies::Replies>, // Mistral 5: the replies written, for prompts that send them back rewritten
-    vision: bool,                     // the engine reads images (its model has a vision encoder)
+    replies: Mutex<replies::Replies>,
+    vision: bool,
 }
 
-// the vocabulary's filler tokens ("Hmm", " hmm": an h and two or more m's) for the loop guard's cap on filler spirals
 fn filler_tokens(tok: &Tokenizer) -> ([i32; 8], i32) {
     let mut f = ([-1; 8], 0);
     for id in 0..tok.n_vocab() as u32 {
@@ -78,7 +58,6 @@ fn filler_tokens(tok: &Tokenizer) -> ([i32; 8], i32) {
     f
 }
 
-// Q4_LOOP_GUARD=1: sampled reasoning is kept out of loops, and an earlier reply's looped reasoning is cut from the prompt
 fn loop_guard() -> bool {
     match env("Q4_LOOP_GUARD", "0").as_str() {
         "0" => false,
@@ -145,7 +124,6 @@ async fn status(State(a): State<Arc<App>>) -> Json<Value> {
     }))
 }
 
-/// The request's images decoded, each message's ImageTokens set (an engine without vision reads NO_IMAGES there).
 fn see(vision: bool, req: &mut api::Request) -> Result<Vec<Arc<pixels::Image>>, String> {
     let sources = std::mem::take(&mut req.images);
     if sources.is_empty() {
@@ -198,7 +176,6 @@ async fn count_tokens(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Res
     }
 }
 
-/// the request's API: Anthropic Messages or OpenAI chat completions
 #[derive(Clone, Copy, PartialEq)]
 enum Api {
     Messages,
@@ -239,7 +216,6 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
     let n_prompt = prompt.len();
     let job = sched::Job {
         prompt,
-        // with Q4_LOOP_GUARD=1 a reply that reasons is kept from going round a loop of its own reasoning
         sampling: q4sys::Sampling {
             think_end: if a.loop_guard && req.effort != Effort::Off {
                 a.marks.think_end as i32
@@ -266,7 +242,7 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
             "the engine is not running",
         );
     }
-    // the scheduler's first word (the job started, or it does not fit beside the other sessions) before replying
+    // the status code goes out before the stream, so it waits for the scheduler to take or refuse the job
     let first = match rx.recv().await {
         Some(sched::Gen::Refused(m)) => {
             a.log.refused(&m);
@@ -310,8 +286,7 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
         let mut evicted = 0usize;
         let mut waited = 0f64;
         let mut lookups = None;
-        let (mut generated, mut calls) = (Vec::new(), Vec::new()); // the reply's tokens and tool call ids
-                                                                   // an event: named (the Messages API's) or data alone (chat completions')
+        let (mut generated, mut calls) = (Vec::new(), Vec::new());
         let send = |etx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>, name: String, v: String| {
             let ev = if name.is_empty() {
                 Event::default().data(v)
@@ -514,7 +489,6 @@ fn render_stdin() {
         eprintln!("q4serve render: not JSON: {e}");
         std::process::exit(1)
     });
-    // (Mistral 5 renders its images as the server does with vision: an image's tokens are its negative id)
     let vision = tok.family == Family::Mistral5;
     let ids = api::parse(&body, 0)
         .and_then(|mut r| see(vision, &mut r).map(|_| r))
@@ -639,7 +613,6 @@ async fn main() {
     let park_free: u64 = env("Q4_PARK_FREE_GB", "20").parse().expect("Q4_PARK_FREE_GB: GB");
     let park = (park_gb > 0).then(|| park_store(&model, park_gb, park_free));
     let parked = park.as_ref().map_or(0, |p| p.len());
-    // the replies table beside the parked files (their folder keeps only parked files): kept across restarts
     let replies_file = park.as_ref().map(|p| {
         let mut f = p.dir().as_os_str().to_owned();
         f.push(".replies.json");
@@ -739,8 +712,6 @@ async fn main() {
     }
 }
 
-// the parked conversations of this model file (its name, size and change time name their folder): Q4_PARK, else the
-// user's cache folder; up to Q4_PARK_GB, leaving Q4_PARK_FREE_GB of the disk free
 fn park_store(model: &str, gb: u64, free_gb: u64) -> park::Store {
     let meta = std::fs::metadata(model).unwrap_or_else(|e| {
         eprintln!("q4serve: {model}: {e}");

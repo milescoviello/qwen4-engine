@@ -1,6 +1,3 @@
-/* q4samp: sampled decoding speed through the C interface, as a client runs it: a prompt read, then N tokens sampled
- * (temperature 1, top-k 20, top-p 0.95, the seed given) in drafted rounds; tokens a round, time and tok/s.
- *   q4samp MODEL.gguf PACK VOCAB PROMPT.ids N [SEED] */
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>

@@ -128,8 +128,6 @@ struct q4_engine {
                             s.top_k, s.top_p, s.min_p, nullptr, -1, nullptr, 0);
     }
     int32_t draw(const q4_sampling& s) { return q4::draw(dist(logits.data(), s), rng); }
-    // the output distribution is as without drafts: a fixed draft is kept with the model's probability of it, one drawn
-    // from the drafter's q with min(1, p/q) and the rest of p drawn in its place
     int drafted(const q4_sampling& s, int32_t* out) {
         int32_t t[m5::Engine::VMAX] = {pending};
         int n = 0;
@@ -218,7 +216,7 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         if (const char* d = std::getenv("M5_DRAFT_P")) E->draft_p = float(std::atof(d));
         if (const char* d = std::getenv("M5_DRAFT_SAMPLE")) E->draft_sample = std::atoi(d) != 0;
         mo.draft_sample = E->draft_sample;
-        mo.mtp = E->drafts > 0;  // the block and its buffers only when it drafts (its VRAM is the expert cache's else)
+        mo.mtp = E->drafts > 0;
         E->profile = mo.profile;
         E->span = mo.span;
         try {

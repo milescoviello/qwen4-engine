@@ -1,5 +1,3 @@
-//! Anthropic Messages requests as the chat template's input (the OpenAI chat format: `openai.rs`).
-
 use q4sys::Sampling;
 use q4tok::template::{Effort, Message, Role, ToolCall, IMAGE_MARK};
 use serde_json::{Map, Value};
@@ -14,21 +12,16 @@ pub struct Request {
     pub max_tokens: usize,
     pub stream: bool,
     pub model: String,
-    /// the images IMAGE_MARK stands for in the messages, in order: an Anthropic image source, or {"type": "data_url",
-    /// "url": ...} from the OpenAI API
     pub images: Vec<Value>,
 }
 
-/// What the model reads in place of an image when the engine has no vision encoder.
 pub const NO_IMAGES: &str = "[an image was attached here; this server cannot see images]";
 
-/// client text without the image mark (it stands for the request's images only)
 pub fn clean(s: &str) -> String {
     s.replace(IMAGE_MARK, "")
 }
 
-/// blocks' text one after another: a newline between two texts, none at an image (as the model's own preprocessor
-/// puts text and image chunks together)
+/// No newline beside an image: the model's own preprocessor joins text and image chunks that way.
 pub fn join(parts: &[String]) -> String {
     let mut out = String::new();
     for (k, p) in parts.iter().enumerate() {
@@ -41,7 +34,6 @@ pub fn join(parts: &[String]) -> String {
     out
 }
 
-/// a content's text, an IMAGE_MARK where each image is (its source pushed to `images`)
 fn text_of(v: &Value, images: &mut Vec<Value>) -> String {
     match v {
         Value::String(s) => clean(s),
@@ -61,9 +53,7 @@ fn text_of(v: &Value, images: &mut Vec<Value>) -> String {
     }
 }
 
-/// effort: output_config.effort (Claude Code sends low, medium, high or max); off when thinking is disabled, or left out
-/// by a client that states an effort (Claude Code's side requests, such as the session title); the template takes off,
-/// low, high and xhigh
+/// Claude Code's side requests, such as the session title, state an effort but leave thinking out: they get none.
 pub fn effort(body: &Value) -> Effort {
     let stated = body["output_config"]["effort"].as_str();
     if body["thinking"]["type"] == "disabled" || (stated.is_some() && body["thinking"].is_null()) {
@@ -77,11 +67,10 @@ pub fn effort(body: &Value) -> Effort {
     }
 }
 
-/// Claude Code's billing metadata, first in its system prompt: a hash that differs between sessions and kinds of
-/// request, so rendered it would make every session's prompt part at its first line
+/// It holds a hash that differs between sessions and kinds of request: rendered, it would make every session's prompt
+/// part at its first line.
 const BILLING: &str = "x-anthropic-billing-header:";
 
-/// the system prompt without the client's billing metadata (its images as NO_IMAGES)
 fn system_of(v: &Value) -> String {
     let text = |v: &Value| text_of(v, &mut Vec::new()).replace(IMAGE_MARK, NO_IMAGES);
     match v {
@@ -137,8 +126,7 @@ pub fn parse(body: &Value, seed: u64) -> Result<Request, String> {
             _ => return Err("message content: a string or blocks".into()),
         };
         match role {
-            // a system message after the start (Claude Code's context) is a user turn of its own: the template takes a
-            // system message first only, and the prefix before it stays as it was for the cache
+            // the template takes a system message first only, and the prefix before a later one stays cached
             "system" => messages.push(Message::new(Role::User, text_of(content, &mut images))),
             "user" => {
                 let mut text = Vec::new();
@@ -210,8 +198,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // an image block is a mark in its message, flush against the text around it, its source kept in order; a mark in
-    // the client's text is taken out
     #[test]
     fn images_become_marks_in_order() {
         let png =
@@ -245,7 +231,6 @@ mod tests {
 
     #[test]
     fn effort_follows_the_client() {
-        // Claude Code's turns ask for thinking; its title request states an effort but no thinking
         assert_eq!(
             effort(&json!({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}})),
             Effort::High
@@ -258,7 +243,6 @@ mod tests {
             effort(&json!({"thinking": {"type": "disabled"}, "output_config": {"effort": "max"}})),
             Effort::Off
         );
-        // a client that says nothing gets the default; reasoning_effort alone keeps its level
         assert_eq!(effort(&json!({})), Effort::High);
         assert_eq!(effort(&json!({"reasoning_effort": "low"})), Effort::Low);
         assert_eq!(

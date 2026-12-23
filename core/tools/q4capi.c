@@ -1,10 +1,3 @@
-/* q4capi: the C interface from C. Greedy decoding through q4_decode must give the tokens of greedy decoding a token at
- * a time through q4_feed; a session restored to a checkpoint must repeat its tokens, and one started from another
- * session's checkpoint (q4_copy), or put in a session from a parked file (q4_park, q4_unpark), must give that
- * session's tokens; two sessions decoded together
- * must each give what they give alone, the second sized apart (on a longer prompt, with a VRAM ring of the fewest
- * cells, its older cells read from host memory) and refusing a prompt past its cells; sampling with one seed must
- * repeat itself. q4capi MODEL.gguf PACK VOCAB PROMPT.ids N */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +23,6 @@ static int read_ids(const char* path, int32_t* ids, int cap) {
     return n;
 }
 
-/* n tokens of session s after the prompt by drafted rounds (into out), sampling with q */
 static void decode(q4_engine* e, int s, const int32_t* p, int np, const q4_sampling* q, int32_t* out, int n) {
     int got = 0, cnt;
     int32_t t[Q4_DECODE_MAX];
@@ -51,8 +43,6 @@ int main(int argc, char** argv) {
     const int np = read_ids(argv[4], prompt, 65536), n = atoi(argv[5]);
     const int perturb = getenv("Q4_PERTURB") != NULL;
     if (np < 8 || n < 2 || n > 4096) return 2;
-    /* session 1: the prompt repeated past 700 tokens, its own cells for it and its tokens, 544 of them in VRAM
-       (Engine::kMinVramCells) */
     static int32_t lp[65536];
     int nl = 0;
     while (nl < 700) {
@@ -66,17 +56,14 @@ int main(int argc, char** argv) {
     const q4_sampling greedy = {0.0f, 1, 1.0f, 0.0f, 1, -1, -1, {0}, 0, {-1, -1}, 0},
                       warm = {1.0f, 20, 0.95f, 0.0f, 42, -1, -1, {0}, 0, {-1, -1}, 0};
     int failures = 0;
-    /* greedy a token at a time */
     need(q4_reset(e, 0, err, sizeof err) == 0, "reset");
     need(q4_feed(e, 0, prompt, np, &greedy, &a[0], err, sizeof err) == 0, "feed");
     for (int i = 1; i < n; ++i) need(q4_feed(e, 0, &a[i - 1], 1, &greedy, &a[i], err, sizeof err) == 0, "feed");
-    /* drafted greedy */
     decode(e, 0, prompt, np, &greedy, b, n);
     if (perturb) b[n / 2] ^= 1;
     const int same_greedy = memcmp(a, b, n * sizeof(int32_t)) == 0;
     printf("drafted greedy against a token at a time: %s (%d tokens)\n", same_greedy ? "the same" : "DIFFERENT", n);
     failures += !same_greedy;
-    /* a checkpoint after the prompt, decoded twice */
     {
         int32_t t[Q4_DECODE_MAX], next;
         int cnt, got = 0;
@@ -97,7 +84,6 @@ int main(int argc, char** argv) {
         printf("decoded again from a checkpoint: %s\n", ok ? "the same" : "DIFFERENT");
         failures += !ok;
     }
-    /* two sessions in one round each give their own greedy tokens (session 1 on the longer prompt) */
     {
         int32_t ref1[4096], x[2][4096], t[2 * Q4_DECODE_MAX];
         int cnt[2], got[2] = {0, 0};
@@ -120,8 +106,6 @@ int main(int argc, char** argv) {
                vram, ok ? "each the same as alone" : "DIFFERENT");
         failures += !ok;
     }
-    /* session 1 starts from session 0's checkpoint after the prompt's first half and reads the rest: the same tokens
-       as reading all of it */
     {
         int32_t t[Q4_DECODE_MAX], next;
         int cnt, got = 0;
@@ -141,8 +125,6 @@ int main(int argc, char** argv) {
         failures += !ok;
         need(q4_reset(e, 1, err, sizeof err) == 0, "reset");
     }
-    /* the same through a file: session 0 parked at that checkpoint, put in session 1 (its older cells in host
-       memory), which reads the rest; a cut file is refused */
     {
         int32_t t[Q4_DECODE_MAX], next;
         int cnt, got = 0, pos = -1;
@@ -166,7 +148,6 @@ int main(int argc, char** argv) {
         const int ok = pos == half && memcmp(c, a, n * sizeof(int32_t)) == 0;
         printf("a session parked to a file and put in another: %s\n", ok ? "the same" : "DIFFERENT");
         failures += !ok;
-        /* put in at its furthest checkpoint with both checkpoints back, then gone back to the earlier one */
         got = 0;
         need(q4_unpark(e, 1, path, half + 64, (const int[]){3, 2}, 2, &pos, err, sizeof err) == 0, "unpark");
         need(pos == half + 64 && q4_restore(e, 1, 2, err, sizeof err) == 0, "back to the earlier checkpoint");
@@ -195,7 +176,6 @@ int main(int argc, char** argv) {
         remove(path);
         need(q4_reset(e, 1, err, sizeof err) == 0, "reset");
     }
-    /* a prompt past the short session's cells fails with an error */
     {
         static int32_t longer[65536];
         int32_t next;
@@ -206,7 +186,6 @@ int main(int argc, char** argv) {
         failures += !ok;
         need(q4_reset(e, 1, err, sizeof err) == 0, "reset");
     }
-    /* sampling repeats itself for a seed */
     decode(e, 0, prompt, np, &warm, c, n);
     decode(e, 0, prompt, np, &warm, d, n);
     {
