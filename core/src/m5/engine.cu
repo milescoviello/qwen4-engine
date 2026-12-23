@@ -266,6 +266,7 @@ Engine::~Engine() {
     watch_cv_.notify_all();
     if (watch_.joinable()) watch_.join();
     if (st_) cudaStreamSynchronize(st_);
+    if (trace_) std::fclose(trace_);
     drop_graphs();
     if (store_) save_hits();
     while (!snaps_.empty()) drop_snap(snaps_.begin());
@@ -586,6 +587,8 @@ void Engine::alloc_state() {
     store_->set_heat(o_.heat_half_life, o_.heat_margin);
     store_->set_keep_copies(o_.ram_copies);
     store_->set_cold_cap(o_.prompt_ram);
+    if (!o_.route_trace.empty() && !(trace_ = std::fopen(o_.route_trace.c_str(), "wb")))
+        throw std::runtime_error(o_.route_trace + ": cannot write the route trace");
     if (o_.one_graph) {
         nkeys_ = int(uses_.size());
         const int nmoe = int(moe_.size());
@@ -923,6 +926,15 @@ void Engine::sync_draft_vocab() {
     const int n = int(dv_sent_);
     ck_cuda(cudaMemcpyAsync(dv_n_d_, &n, 4, cudaMemcpyHostToDevice, st_), "draft vocabulary");
     ck_cuda(cudaStreamSynchronize(st_), "draft vocabulary");
+}
+
+void Engine::trace_routes(int kind, int layer, int T, const int* ids) {
+    if (!trace_) return;
+    const int32_t head[5] = {kind, layer, T, store_->resident_slots(), store_->ram_slots()};
+    trace_ids_.assign(ids, ids + uint64_t(T) * K);
+    if (std::fwrite(head, sizeof(head), 1, trace_) != 1 ||
+        std::fwrite(trace_ids_.data(), 2, trace_ids_.size(), trace_) != trace_ids_.size())
+        throw std::runtime_error(o_.route_trace + ": the route trace could not be written");
 }
 
 }  // namespace m5

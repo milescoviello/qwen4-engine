@@ -3,6 +3,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <list>
 #include <map>
 #include <memory>
@@ -38,6 +39,7 @@ struct Options {
     int draft_vocab_n = 16384;
     std::string hits;
     std::string experts;
+    std::string route_trace;
     int chunk = 64;
     int mix = 512;
     int span = 8192;
@@ -257,6 +259,8 @@ private:
     std::vector<AttnCache> cache_;
     int pos_ = 0;
     int64_t pclock_ = 0;
+    std::FILE* trace_ = nullptr;
+    std::vector<int16_t> trace_ids_;
     std::vector<int32_t> hist_;
 
     static constexpr int SCORE_Q = 64;
@@ -354,6 +358,7 @@ private:
     void round_graph();
     void decode_round(const int32_t* toks, int T);
     void answer(int i);
+    void trace_routes(int kind, int layer, int T, const int* ids);
     void wait_bell(int i);
     void cpu_jobs(int layer, const int* ids, const float* lat, float* ycpu);
     void span_cpu_pick(int layer, const int* count, bool* cpu);

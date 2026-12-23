@@ -205,6 +205,7 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         if (const char* g = std::getenv("M5_PRIO")) mo.stream_prio = std::atoi(g) != 0;
         if (const char* g = std::getenv("M5_SMALL_PROMPT")) mo.small_prompt = std::atoi(g);
         if (const char* g = std::getenv("M5_PROMPT_RAM")) mo.prompt_ram = std::max(0, std::atoi(g));
+        if (const char* g = std::getenv("M5_ROUTE_TRACE")) mo.route_trace = g;
         if (const char* g = std::getenv("M5_SPAN_CPU")) mo.span_cpu = std::max(0, std::atoi(g));
         if (const char* g = std::getenv("M5_RAM_COPIES")) mo.ram_copies = std::atoi(g) != 0;
         if (const char* a = std::getenv("M5_ACT8")) mo.act8 = std::strcmp(a, "0") != 0;
