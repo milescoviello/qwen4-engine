@@ -1,27 +1,11 @@
-//! q4serve: the engine behind the Anthropic Messages API (streaming, thinking, tool use), for Claude Code.
-//! Configuration from the environment: Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB (the files), Q4_PORT (8092), Q4_SESSIONS (4),
-//! Q4_CTX (cells a session, 262144), Q4_AUX_CTX (above 0: the cells of each session after the first instead, short
-//! sessions that side requests take), Q4_AUX_VRAM_CELLS (the most K/V cells each of those keeps in VRAM; 0: no limit),
-//! Q4_TOTAL_CTX (above 0: sessions sized as they are used, sharing that many cells, each up to Q4_CTX; a session past
-//! its fair share when the others need theirs gets the prompt-too-long error, so the client compacts), Q4_RAM_FREE_GB (the
-//! system RAM, GiB, the shared sessions leave available: they hold no more cells than that allows; 4), Q4_DECODE_SHARE
-//! (the GPU time sessions writing a reply get while another reads a prompt, 0.5; 0: a round a chunk), Q4_HOT_S (how long
-//! after its last request a resizable session keeps VRAM, 60), Q4_PARK and Q4_PARK_GB (where conversations of 8192
-//! tokens or more are parked when their session goes to another or the server stops, read back when a prompt goes on
-//! from them; default the user's cache folder, a folder a model file; up to 16 GB, 0: none), Q4_PARK_FREE_GB (the disk
-//! space parking leaves free, 20 GB),
-//! Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
-//! (VRAM left free once loaded, by fewer VRAM cells if needed: the desktop needs room to wake its screens; 500),
-//! Q4_MODEL_NAME, Q4_HOST (the address it listens on, 127.0.0.1; 0.0.0.0 for every interface the firewall lets
-//! through), Q4_CHATS (the panel's chats). The control panel is at /. Logs carry token counts only, never message text.
-//! `q4serve render` reads one request (JSON) on stdin and prints the prompt's token ids as the server would read
-//! them, comma-separated (only Q4_MODEL is needed): the drafter's training prompts come from it.
-
 mod api;
 mod blocks;
+mod openai;
 mod out;
 mod panel;
 mod park;
+mod pixels;
+mod replies;
 mod sched;
 mod sizes;
 
@@ -35,8 +19,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use q4tok::template::{render, Effort};
-use q4tok::Tokenizer;
+use q4tok::template::{render, Effort, ImageTokens, IMAGE_MARK};
+use q4tok::{Family, Tokenizer};
 use serde_json::{json, Value};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -47,16 +31,17 @@ struct App {
     marks: out::Marks,
     think_begin: u32,
     loop_guard: bool,
-    filler: ([i32; 8], i32), // the filler tokens the loop guard caps in reasoning, and how many
+    filler: ([i32; 8], i32),
     max_ctx: usize,
     sessions: usize,
     vram_cells: usize,
     model: String,
     log: panel::Log,
     t0: Instant,
+    replies: Mutex<replies::Replies>,
+    vision: bool,
 }
 
-// the vocabulary's filler tokens ("Hmm", " hmm": an h and two or more m's) for the loop guard's cap on filler spirals
 fn filler_tokens(tok: &Tokenizer) -> ([i32; 8], i32) {
     let mut f = ([-1; 8], 0);
     for id in 0..tok.n_vocab() as u32 {
@@ -73,7 +58,6 @@ fn filler_tokens(tok: &Tokenizer) -> ([i32; 8], i32) {
     f
 }
 
-// Q4_LOOP_GUARD=1: sampled reasoning is kept out of loops, and an earlier reply's looped reasoning is cut from the prompt
 fn loop_guard() -> bool {
     match env("Q4_LOOP_GUARD", "0").as_str() {
         "0" => false,
@@ -134,7 +118,41 @@ async fn status(State(a): State<Arc<App>>) -> Json<Value> {
         "uptime_s": a.t0.elapsed().as_secs_f64(), "generated": st.generated, "read": st.read,
         "sessions": ses, "requests": a.log.json(), "totals": a.log.totals(), "lines": a.log.lines(),
         "experts": st.experts, "vram_mib": {"free": st.vram_mib.0, "total": st.vram_mib.1}, "budget": st.budget,
+        "expert_cells": {"total": st.cells.total, "uses": st.cells.uses, "tier": st.cells.tier},
+        "expert_tiers": {"vram": st.tiers[0], "ram": st.tiers[1], "file": st.tiers[2], "in_ram": st.tiers[3]},
+        "expert_bytes": st.expert_bytes, "lookups": st.lookups.map(|l| json!({"vram": l[0], "ram": l[1], "file": l[2]})),
     }))
+}
+
+fn see(vision: bool, req: &mut api::Request) -> Result<Vec<Arc<pixels::Image>>, String> {
+    let sources = std::mem::take(&mut req.images);
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !vision {
+        for m in &mut req.messages {
+            m.content = m.content.replace(IMAGE_MARK, api::NO_IMAGES);
+        }
+        return Ok(Vec::new());
+    }
+    let images = sources
+        .iter()
+        .map(|s| pixels::of_source(s).map(Arc::new))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut next = images.iter();
+    for m in &mut req.messages {
+        m.images = (0..m.content.matches(IMAGE_MARK).count())
+            .map(|_| {
+                next.next().map(|i| ImageTokens {
+                    cols: i.cols as u32,
+                    rows: i.rows as u32,
+                    id: i.id,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("more image marks than images")?;
+    }
+    Ok(images)
 }
 
 fn prompt_of(a: &App, req: &api::Request) -> Result<Vec<i32>, Response> {
@@ -148,7 +166,8 @@ fn prompt_of(a: &App, req: &api::Request) -> Result<Vec<i32>, Response> {
 }
 
 async fn count_tokens(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Response {
-    match api::parse(&body, 0) {
+    let parsed = api::parse(&body, 0).and_then(|mut r| see(a.vision, &mut r).map(|_| r));
+    match parsed {
         Ok(req) => match render(&a.tok, &req.messages, &req.tools, req.effort, true, a.loop_guard) {
             Ok(t) => Json(json!({"input_tokens": t.len()})).into_response(),
             Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e.0),
@@ -157,11 +176,36 @@ async fn count_tokens(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Res
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Api {
+    Messages,
+    Chat,
+}
+
 async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Response {
+    serve(a, body, Api::Messages).await
+}
+
+async fn chat_completions(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Response {
+    serve(a, body, Api::Chat).await
+}
+
+async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
     let s = now_ns();
     let t_start = Instant::now();
-    let req = match api::parse(&body, s) {
+    let parsed = match kind {
+        Api::Messages => api::parse(&body, s),
+        Api::Chat => openai::parse(&body, s),
+    };
+    let mut req = match parsed {
         Ok(r) => r,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &e),
+    };
+    if a.tok.family == Family::Mistral5 {
+        a.replies.lock().unwrap().apply(&mut req.messages);
+    }
+    let images = match see(a.vision, &mut req) {
+        Ok(i) => i,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &e),
     };
     let prompt = match prompt_of(&a, &req) {
@@ -172,7 +216,6 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
     let n_prompt = prompt.len();
     let job = sched::Job {
         prompt,
-        // with Q4_LOOP_GUARD=1 a reply that reasons is kept from going round a loop of its own reasoning
         sampling: q4sys::Sampling {
             think_end: if a.loop_guard && req.effort != Effort::Off {
                 a.marks.think_end as i32
@@ -188,7 +231,9 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         },
         max_tokens: req.max_tokens,
         client: body["metadata"]["user_id"].as_str().map(str::to_string),
+        images,
         tx,
+        at: Instant::now(),
     };
     if a.jobs.lock().unwrap().send(sched::Work::Job(job)).is_err() {
         return error(
@@ -197,7 +242,7 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
             "the engine is not running",
         );
     }
-    // the scheduler's first word (the job started, or it does not fit beside the other sessions) before replying
+    // the status code goes out before the stream, so it waits for the scheduler to take or refuse the job
     let first = match rx.recv().await {
         Some(sched::Gen::Refused(m)) => {
             a.log.refused(&m);
@@ -212,14 +257,20 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
             )
         }
     };
-    let mut parser = out::Parser::new(a.marks, req.effort != Effort::Off, req.schemas.clone(), s);
-    let id = format!("msg_{s:016x}");
+    // the Qwen4 prompt opens the reasoning; Mistral 5 opens its own ([THINK])
+    let opened = a.marks.think_begin.is_none() && req.effort != Effort::Off;
+    let mut parser = out::Parser::new(a.marks, opened, req.schemas.clone(), s);
+    let id = match kind {
+        Api::Messages => format!("msg_{s:016x}"),
+        Api::Chat => format!("chatcmpl-{s:016x}"),
+    };
     let model = if req.model.is_empty() {
         a.model.clone()
     } else {
         req.model.clone()
     };
     let app = a.clone();
+    let mut chunks = openai::Chunks::new(id.clone(), model.clone(), s / 1_000_000_000);
     let mid = id.clone();
     let (etx, erx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(256);
     let stream = req.stream;
@@ -233,8 +284,15 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
         let mut looped = false;
         let mut again = 0usize;
         let mut evicted = 0usize;
-        let send = |etx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>, name: String, v: Value| {
-            let ev = Event::default().event(name).data(v.to_string());
+        let mut waited = 0f64;
+        let mut lookups = None;
+        let (mut generated, mut calls) = (Vec::new(), Vec::new());
+        let send = |etx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>, name: String, v: String| {
+            let ev = if name.is_empty() {
+                Event::default().data(v)
+            } else {
+                Event::default().event(name).data(v)
+            };
             let etx = etx.clone();
             async move { etx.send(Ok(ev)).await.is_ok() }
         };
@@ -251,35 +309,63 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                     session: sl,
                     again: g,
                     evicted: ev,
+                    waited: w,
                 } => {
-                    (input, cached, session, again, evicted) = (i, c, sl, g, ev);
-                    if stream {
-                        let m = json!({"type": "message_start", "message": {"id": mid, "type": "message",
-                            "role": "assistant", "model": model, "content": [], "stop_reason": null,
-                            "stop_sequence": null, "usage": {"input_tokens": input - cached,
-                            "cache_read_input_tokens": cached, "output_tokens": 0}}});
-                        if !send(&etx, "message_start".into(), m).await {
-                            break;
-                        }
+                    (input, cached, session, again, evicted, waited) = (i, c, sl, g, ev, w);
+                    let first = match kind {
+                        Api::Messages => (
+                            "message_start",
+                            json!({"type": "message_start", "message": {"id": mid,
+                            "type": "message", "role": "assistant", "model": model, "content": [],
+                            "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": input - cached,
+                            "cache_read_input_tokens": cached, "output_tokens": 0}}}),
+                        ),
+                        Api::Chat => ("", chunks.start()),
+                    };
+                    if stream && !send(&etx, first.0.into(), first.1.to_string()).await {
+                        break;
                     }
                 }
                 sched::Gen::Tokens(ts) => {
                     t_first.get_or_insert_with(Instant::now);
                     for t in ts {
                         output += 1;
+                        generated.push(t);
                         parser.push(t, &app.tok.token_bytes(t), &mut evs);
                     }
                 }
-                sched::Gen::Done(stop, r, closed) => {
+                sched::Gen::Done(stop, r, closed, l) => {
                     parser.finish(&mut evs);
-                    (done, ended, rounds, looped) = (Ok(stop), true, r, closed);
+                    (done, ended, rounds, looped, lookups) = (Ok(stop), true, r, closed, l);
                 }
                 sched::Gen::Error(e) | sched::Gen::Refused(e) => (done, ended) = (Err(e), true),
             }
+            calls.extend(evs.iter().filter_map(|e| match e {
+                out::Ev::Tool(id, ..) => Some(id.clone()),
+                _ => None,
+            }));
+            if matches!(done, Ok(sched::Stop::End)) && app.tok.family == Family::Mistral5 {
+                app.replies.lock().unwrap().add(&calls, std::mem::take(&mut generated));
+            }
             for ev in evs {
-                for (name, v) in blocks.sse(ev) {
-                    if stream && !send(&etx, name, v).await {
-                        return (blocks, input, cached, output, Err("the client went away".to_string()));
+                let out = match kind {
+                    Api::Messages => blocks.sse(ev),
+                    Api::Chat => chunks.event(ev).map(|c| (String::new(), c)).into_iter().collect(),
+                };
+                for (name, v) in out {
+                    if stream && !send(&etx, name, v.to_string()).await {
+                        let gone = Err("the client went away".to_string());
+                        return (
+                            blocks,
+                            chunks,
+                            input,
+                            cached,
+                            output,
+                            gone.clone(),
+                            gone,
+                            Value::Null,
+                            Value::Null,
+                        );
                     }
                 }
             }
@@ -287,28 +373,53 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
                 break;
             }
         }
+        let first = t_first.unwrap_or_else(Instant::now);
+        // the prompt's time is its reading, not the wait for a session other conversations had
+        let (prefill_s, decode_s) = (
+            ((first - t_start).as_secs_f64() - waited).max(0.0),
+            first.elapsed().as_secs_f64(),
+        );
+        let (usage, timings) = (
+            openai::usage(input, cached, output),
+            openai::timings(input, cached, output, prefill_s, decode_s),
+        );
         if stream {
-            match &done {
-                Ok(stop) => {
+            match (&done, kind) {
+                (Ok(stop), Api::Messages) => {
                     let why = blocks::stop_reason(*stop, parser.tools);
                     let d = json!({"type": "message_delta", "delta": {"stop_reason": why, "stop_sequence": null},
                         "usage": {"output_tokens": output}});
-                    send(&etx, "message_delta".into(), d).await;
-                    send(&etx, "message_stop".into(), json!({"type": "message_stop"})).await;
+                    send(&etx, "message_delta".into(), d.to_string()).await;
+                    send(&etx, "message_stop".into(), json!({"type": "message_stop"}).to_string()).await;
                 }
-                Err(e) => {
+                (Err(e), Api::Messages) => {
                     let ev = json!({"type": "error", "error": {"type": "api_error", "message": e}});
-                    send(&etx, "error".into(), ev).await;
+                    send(&etx, "error".into(), ev.to_string()).await;
+                }
+                (Ok(stop), Api::Chat) => {
+                    let why = openai::finish_reason(*stop, parser.tools);
+                    for c in chunks.end(why, usage.clone(), timings.clone()) {
+                        send(&etx, String::new(), c.to_string()).await;
+                    }
+                    send(&etx, String::new(), "[DONE]".into()).await;
+                }
+                (Err(e), Api::Chat) => {
+                    let ev = json!({"error": {"type": "api_error", "message": e}});
+                    send(&etx, String::new(), ev.to_string()).await;
+                    send(&etx, String::new(), "[DONE]".into()).await;
                 }
             }
         }
-        let first = t_first.unwrap_or_else(Instant::now);
-        let (prefill_s, decode_s) = ((first - t_start).as_secs_f64(), first.elapsed().as_secs_f64());
-        let reason = done.map(|s| blocks::stop_reason(s, parser.tools).to_string());
+        let reason = done.clone().map(|s| blocks::stop_reason(s, parser.tools).to_string());
         let stop = reason.clone().unwrap_or_else(|e| format!("error: {e}"));
         let line = format!(
             "q4serve: request: {input} prompt tokens ({cached} cached) in {prefill_s:.2} s, \
-             {output} out in {decode_s:.2} s ({rounds} rounds), {stop}, session {session}{}{}{}",
+             {output} out in {decode_s:.2} s ({rounds} rounds), {stop}, session {session}{}{}{}{}",
+            if waited >= 0.05 {
+                format!(" after {waited:.2} s waiting for it")
+            } else {
+                String::new()
+            },
             if looped { ", reasoning loop closed" } else { "" },
             if again > 0 {
                 format!(", {again} read again")
@@ -334,12 +445,19 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
             rounds,
             prefill_s,
             decode_s,
+            waited,
             stop,
             looped,
             again,
             evicted,
+            lookups,
+            path: match kind {
+                Api::Messages => "/v1/messages",
+                Api::Chat => "/v1/chat/completions",
+            },
         });
-        (blocks, input, cached, output, reason)
+        let finish = done.map(|s| openai::finish_reason(s, parser.tools).to_string());
+        (blocks, chunks, input, cached, output, reason, finish, usage, timings)
     });
     if stream {
         return Sse::new(ReceiverStream::new(erx))
@@ -348,18 +466,20 @@ async fn messages(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Respons
     }
     drop(erx);
     match task.await {
-        Ok((blocks, input, cached, output, Ok(reason))) => Json(json!({"id": id, "type": "message",
-            "role": "assistant", "model": a.model, "content": blocks.content, "stop_reason": reason,
-            "stop_sequence": null, "usage": {"input_tokens": input - cached, "cache_read_input_tokens": cached,
-            "output_tokens": output}}))
+        Ok((blocks, _, input, cached, output, Ok(reason), _, _, _)) if kind == Api::Messages => Json(
+            json!({"id": id, "type": "message", "role": "assistant", "model": a.model,
+                "content": blocks.content, "stop_reason": reason, "stop_sequence": null,
+                "usage": {"input_tokens": input - cached, "cache_read_input_tokens": cached, "output_tokens": output}}),
+        )
         .into_response(),
-        Ok((_, _, _, _, Err(e))) => error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e),
+        Ok((_, chunks, .., Ok(finish), usage, timings)) => Json(chunks.whole(&finish, usage, timings)).into_response(),
+        Ok((.., Err(e), _, _)) => error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e.to_string()),
     }
 }
 
 fn render_stdin() {
-    let tok = Tokenizer::from_gguf(&need("Q4_MODEL")).unwrap_or_else(|e| {
+    let tok = Tokenizer::open(&need("Q4_MODEL")).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
         std::process::exit(1)
     });
@@ -369,13 +489,21 @@ fn render_stdin() {
         eprintln!("q4serve render: not JSON: {e}");
         std::process::exit(1)
     });
+    let vision = tok.family == Family::Mistral5;
     let ids = api::parse(&body, 0)
+        .and_then(|mut r| see(vision, &mut r).map(|_| r))
         .and_then(|r| render(&tok, &r.messages, &r.tools, r.effort, true, loop_guard()).map_err(|e| e.0))
         .unwrap_or_else(|e| {
             eprintln!("q4serve render: {e}");
             std::process::exit(1)
         });
-    println!("{}", ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+    println!(
+        "{}",
+        ids.iter()
+            .map(|&t| (t as i32).to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
 }
 
 #[tokio::main]
@@ -383,7 +511,7 @@ async fn main() {
     if std::env::args().nth(1).as_deref() == Some("render") {
         return render_stdin();
     }
-    let (model, drafter, vocab) = (need("Q4_MODEL"), need("Q4_DF2"), need("Q4_DF2_VOCAB"));
+    let model = need("Q4_MODEL");
     let port: u16 = env("Q4_PORT", "8092").parse().expect("Q4_PORT: a port");
     let sessions: usize = env("Q4_SESSIONS", "4").parse().expect("Q4_SESSIONS: 1 to 4");
     let max_ctx: usize = env("Q4_CTX", "262144").parse().expect("Q4_CTX: cells a session");
@@ -408,23 +536,44 @@ async fn main() {
     let park_gb: u64 = env("Q4_PARK_GB", "16").parse().expect("Q4_PARK_GB: GB");
     let vram_free: usize = env("Q4_VRAM_FREE_MIB", "500").parse().expect("Q4_VRAM_FREE_MIB: MiB");
     let loop_guard = loop_guard();
-    let tok = Tokenizer::from_gguf(&model).unwrap_or_else(|e| {
+    let tok = Tokenizer::open(&model).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
         std::process::exit(1)
     });
     let id = |t: &str| tok.id(t).unwrap_or_else(|| panic!("the vocabulary has no {t}"));
-    let think_begin = id("<think>");
-    let filler = filler_tokens(&tok);
-    let marks = out::Marks {
-        think_end: id("</think>"),
-        call: id("<tool_call>"),
-        call_end: id("</tool_call>"),
-        eos: tok.eos,
+    // Qwen4 reads with its drafter and the prompt opens the reasoning; Mistral 5 (a checkpoint directory) has no
+    // drafter, opens its own reasoning and writes [TOOL_CALLS] name [ARGS] JSON calls
+    let qwen = tok.family == Family::Qwen4;
+    let (drafter, vocab) = if qwen {
+        (Some(need("Q4_DF2")), Some(need("Q4_DF2_VOCAB")))
+    } else {
+        (None, None)
+    };
+    let (think_begin, filler, marks, open) = if qwen {
+        let marks = out::Marks {
+            think_begin: None,
+            think_end: id("</think>"),
+            call: id("<tool_call>"),
+            call_end: Some(id("</tool_call>")),
+            args: None,
+            eos: tok.eos,
+        };
+        (id("<think>"), filler_tokens(&tok), marks, id("<|im_start|>") as i32)
+    } else {
+        let marks = out::Marks {
+            think_begin: Some(id("[THINK]")),
+            think_end: id("[/THINK]"),
+            call: id("[TOOL_CALLS]"),
+            call_end: None,
+            args: Some(id("[ARGS]")),
+            eos: tok.eos,
+        };
+        (id("[THINK]"), ([-1; 8], 0), marks, id("[INST]") as i32)
     };
     let cfg = q4sys::Config {
         model: &model,
-        drafter: &drafter,
-        draft_vocab: &vocab,
+        drafter: drafter.as_deref(),
+        draft_vocab: vocab.as_deref(),
         sessions,
         max_ctx,
         vram_cells: vram,
@@ -438,6 +587,7 @@ async fn main() {
         std::process::exit(1)
     });
     let vram_cells = engine.vram_cells();
+    let vision = engine.has_vision();
     let sizes: Vec<String> = (0..sessions)
         .map(|i| {
             let (cells, vram) = engine.session_ctx(i);
@@ -456,18 +606,37 @@ async fn main() {
     let (jtx, jrx) = mpsc::channel();
     let eos = tok.eos as i32;
     let st = stats.clone();
-    let open = id("<|im_start|>") as i32;
     let hot = std::time::Duration::from_secs(hot_s);
     let call = marks.call as i32;
+    let img_end = if qwen { -1 } else { id("[IMG_END]") as i32 };
     let bytes: Vec<Vec<u8>> = (0..tok.n_vocab() as u32).map(|t| tok.token_bytes(t)).collect();
     let park_free: u64 = env("Q4_PARK_FREE_GB", "20").parse().expect("Q4_PARK_FREE_GB: GB");
     let park = (park_gb > 0).then(|| park_store(&model, park_gb, park_free));
     let parked = park.as_ref().map_or(0, |p| p.len());
+    let replies_file = park.as_ref().map(|p| {
+        let mut f = p.dir().as_os_str().to_owned();
+        f.push(".replies.json");
+        std::path::PathBuf::from(f)
+    });
+    let replies = match replies_file.as_deref().map(replies::Replies::load) {
+        Some(Ok(r)) => r,
+        Some(Err(e)) => {
+            eprintln!("q4serve: the replies table not read ({e}); starting without it");
+            replies::Replies::default()
+        }
+        None => replies::Replies::default(),
+    };
     let engine = std::thread::spawn(move || {
         sched::run(
             engine,
             jrx,
-            sched::Tokens { eos, open, call, bytes },
+            sched::Tokens {
+                eos,
+                open,
+                call,
+                img_end,
+                bytes,
+            },
             sched::Budget {
                 total,
                 ram_free,
@@ -490,9 +659,11 @@ async fn main() {
         max_ctx,
         sessions,
         vram_cells,
-        model: env("Q4_MODEL_NAME", "qwen4-35b-a3b"),
+        model: env("Q4_MODEL_NAME", if qwen { "qwen4-35b-a3b" } else { "nemochonk-nano" }),
         log: panel::Log::default(),
         t0: Instant::now(),
+        replies: Mutex::new(replies),
+        vision,
     });
     let chats = Router::new()
         .route("/panel/chats", get(panel::list))
@@ -501,12 +672,14 @@ async fn main() {
             get(panel::get).put(panel::put).delete(panel::delete),
         )
         .with_state(panel::chats_dir());
+    let kept = app.clone();
     let router = Router::new()
         .route("/", get(panel::page))
         .route("/v1/models", get(models))
         .route("/health", get(health))
         .route("/v1/status", get(status))
         .route("/v1/messages", post(messages))
+        .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages/count_tokens", post(count_tokens))
         .with_state(app)
         .merge(chats)
@@ -532,10 +705,13 @@ async fn main() {
         .await
         .expect("q4serve: server failed");
     let _ = engine.join();
+    if let Some(path) = replies_file {
+        if let Err(e) = kept.replies.lock().unwrap().save(&path) {
+            eprintln!("q4serve: the replies table not saved: {e}");
+        }
+    }
 }
 
-// the parked conversations of this model file (its name, size and change time name their folder): Q4_PARK, else the
-// user's cache folder; up to Q4_PARK_GB, leaving Q4_PARK_FREE_GB of the disk free
 fn park_store(model: &str, gb: u64, free_gb: u64) -> park::Store {
     let meta = std::fs::metadata(model).unwrap_or_else(|e| {
         eprintln!("q4serve: {model}: {e}");

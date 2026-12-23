@@ -4,7 +4,11 @@
 //! session's checkpoints to NAME.park; beside it NAME.idx holds the checkpoints' positions, the tokens to the
 //! furthest and the checkpoints' ids (little-endian i32 counts, then values; a file of before the ids reads with none).
 //! The least recently used files go once they pass the budget, or once the disk has less than its floor free (a file
-//! that would take it below parks not at all).
+//! that would take it below parks not at all). Up to PINS files, prefix-N.park, are pinned: conversations' starts (their
+//! tools, system prompt and the context the client sends before the user's words) that stay whatever parks after them,
+//! so a new conversation that starts the same way reads only its own words, after a restart too. A start replaces the
+//! pinned one with the same tools and system prompt (a client's next conversation in the same folder), else the least
+//! recently used when PINS are pinned.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -16,7 +20,11 @@ pub struct Parked {
     pub ids: Vec<i32>, // the checkpoints' ids, as stops (empty: not kept)
     bytes: u64,
     used: SystemTime,
+    pinned: bool,
 }
+
+const PIN: &str = "prefix";
+const PINS: usize = 4;
 
 pub struct Store {
     dir: PathBuf,
@@ -54,6 +62,10 @@ fn read_idx(p: &Path) -> Option<(Vec<usize>, Vec<i32>, Vec<i32>)> {
 }
 
 impl Store {
+    /// the folder the files are parked in
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
     /// The files parked in `dir` (made if missing); a file without its index, or the other way round, goes.
     pub fn open(dir: PathBuf, budget: u64, floor: u64) -> Result<Store, String> {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -64,7 +76,13 @@ impl Store {
             let (Some(stem), Some(ext)) = (path.file_stem(), path.extension()) else {
                 continue;
             };
-            next = next.max(stem.to_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) + 1);
+            let number = stem
+                .to_str()
+                .map(|s| s.strip_prefix(PIN).and_then(|n| n.strip_prefix('-')).unwrap_or(s));
+            next = next.max(number.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) + 1);
+            let pinned = stem
+                .to_str()
+                .is_some_and(|s| s == PIN || s.strip_prefix(PIN).is_some_and(|n| n.starts_with('-')));
             let (park, idx) = (path.with_extension("park"), path.with_extension("idx"));
             if ext != "park" {
                 if !park.exists() {
@@ -81,6 +99,7 @@ impl Store {
                     ids,
                     bytes: m.len(),
                     used: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    pinned,
                 }),
                 _ => {
                     let _ = std::fs::remove_file(&park);
@@ -139,9 +158,9 @@ impl Store {
         };
         // what a removal frees counts at once (the filesystem may report it later)
         let mut free = free;
-        self.items.sort_by_key(|p| std::cmp::Reverse(p.used));
+        self.items.sort_by_key(|p| (!p.pinned, std::cmp::Reverse(p.used)));
         while free < self.floor + need {
-            let Some(p) = self.items.pop() else {
+            let Some(p) = self.items.pop_if(|p| !p.pinned) else {
                 return false;
             };
             Store::remove(&p);
@@ -168,7 +187,7 @@ impl Store {
             .len();
         std::fs::write(&idx, b).map_err(|e| format!("{}: {e}", idx.display()))?;
         self.items.retain(|q| {
-            let covered = tokens.starts_with(&q.tokens) && q.stops.iter().all(|s| stops.contains(s));
+            let covered = !q.pinned && tokens.starts_with(&q.tokens) && q.stops.iter().all(|s| stops.contains(s));
             if covered {
                 Store::remove(q);
             }
@@ -181,8 +200,59 @@ impl Store {
             ids,
             bytes: size,
             used: SystemTime::now(),
+            pinned: false,
         });
         self.trim();
+        Ok(())
+    }
+
+    /// Whether a pinned start covers `start` (its tokens begin with all of start's).
+    pub fn covers(&self, start: &[i32]) -> bool {
+        self.items.iter().any(|p| p.pinned && p.tokens.starts_with(start))
+    }
+
+    /// The path for the engine to write a new pinned start to (`start`, whose system prompt ends at `body`): the pinned
+    /// start with the same first `body` tokens goes, else the least recently used once PINS are pinned.
+    pub fn pin_path(&mut self, start: &[i32], body: usize) -> PathBuf {
+        let same =
+            |p: &Parked| p.pinned && p.tokens.len() >= body && start.len() >= body && p.tokens[..body] == start[..body];
+        let gone = match self.items.iter().position(same) {
+            Some(k) => Some(k),
+            None if self.items.iter().filter(|p| p.pinned).count() >= PINS => self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.pinned)
+                .min_by_key(|(_, p)| p.used)
+                .map(|(k, _)| k),
+            None => None,
+        };
+        if let Some(k) = gone {
+            Store::remove(&self.items.remove(k));
+        }
+        self.next += 1;
+        self.dir.join(format!("{PIN}-{}.park", self.next - 1))
+    }
+
+    /// The start the engine wrote at `path` (from pin_path), pinned: no budget, floor or later file removes it.
+    pub fn pin(&mut self, path: PathBuf, stops: Vec<usize>, ids: Vec<i32>, tokens: Vec<i32>) -> Result<(), String> {
+        let idx = path.with_extension("idx");
+        let mut b = ints(&stops.iter().map(|&s| s as i32).collect::<Vec<_>>());
+        b.extend(ints(&tokens));
+        b.extend(ints(&ids));
+        let size = std::fs::metadata(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len();
+        std::fs::write(&idx, b).map_err(|e| format!("{}: {e}", idx.display()))?;
+        self.items.push(Parked {
+            path,
+            tokens,
+            stops,
+            ids,
+            bytes: size,
+            used: SystemTime::now(),
+            pinned: true,
+        });
         Ok(())
     }
 
@@ -208,14 +278,14 @@ impl Store {
         let _ = std::fs::remove_file(p.path.with_extension("idx"));
     }
 
-    // the least recently used go until the rest fit the budget
+    // the least recently used go until the rest fit the budget (the pinned start always stays)
     fn trim(&mut self) {
-        self.items.sort_by_key(|p| std::cmp::Reverse(p.used));
+        self.items.sort_by_key(|p| (!p.pinned, std::cmp::Reverse(p.used)));
         let mut total = 0;
         let mut keep = self.items.len();
         for (k, p) in self.items.iter().enumerate() {
             total += p.bytes;
-            if total > self.budget {
+            if !p.pinned && total > self.budget {
                 keep = k;
                 break;
             }
@@ -223,5 +293,73 @@ impl Store {
         for p in self.items.drain(keep..) {
             Store::remove(&p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Store;
+
+    fn file(p: &std::path::Path) {
+        std::fs::write(p, vec![0u8; 60]).unwrap();
+    }
+
+    // the pinned start stays past the budget, the disk floor and a later conversation that covers it; another start
+    // replaces it
+    #[test]
+    fn the_pinned_start_stays() {
+        let dir = std::env::temp_dir().join(format!("q4park-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let start = [1, 2, 3, 4, 5];
+        let mut s = Store::open(dir.clone(), 200, 0).unwrap();
+        let pin = s.pin_path(&start, 4);
+        file(&pin);
+        s.pin(pin, vec![4], vec![5], start.to_vec()).unwrap();
+        for k in 0..3 {
+            let p = s.path_new();
+            file(&p);
+            s.add(p, vec![4, 8], vec![0, 1], vec![1, 2, 3, 4, 5, 6, 7, 8, k])
+                .unwrap();
+        }
+        assert!(s.covers(&start));
+        assert_eq!(s.len(), 3, "the pinned start and the two newest within the budget");
+        assert_eq!(s.best(&[1, 2, 3, 4, 5, 9, 9]).map(|b| b.1), Some(4));
+        let mut tight = Store::open(dir.clone(), 200, u64::MAX / 2).unwrap();
+        assert!(tight.covers(&start), "pinned again after a restart");
+        assert!(!tight.room(1));
+        assert_eq!(tight.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // a start replaces the pinned one with the same system prompt; other starts are pinned beside it, the least
+    // recently used going past PINS
+    #[test]
+    fn a_pin_per_system_prompt() {
+        let dir = std::env::temp_dir().join(format!("q4park-pins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Store::open(dir.clone(), 0, 0).unwrap();
+        let pin = |s: &mut Store, start: Vec<i32>| {
+            let p = s.pin_path(&start, 3);
+            file(&p);
+            s.pin(p, vec![3, start.len()], vec![5, 6], start).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        pin(&mut s, vec![1, 2, 3, 10, 11]);
+        pin(&mut s, vec![1, 2, 3, 10, 11, 12, 13]);
+        assert_eq!(s.len(), 1, "the same system prompt: replaced");
+        assert!(s.covers(&[1, 2, 3, 10, 11, 12]) && !s.covers(&[1, 2, 3, 10, 9]));
+        for k in 0..super::PINS as i32 {
+            pin(&mut s, vec![1, 2, 4 + k, 20]);
+        }
+        assert_eq!(s.len(), super::PINS, "at most PINS");
+        assert!(!s.covers(&[1, 2, 3, 10]), "the least recently used went");
+        assert!(s.covers(&[1, 2, 7, 20]));
+        let reopened = Store::open(dir.clone(), 0, 0).unwrap();
+        assert_eq!(
+            reopened.len(),
+            super::PINS,
+            "pinned after a restart, past a zero budget"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

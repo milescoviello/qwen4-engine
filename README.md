@@ -1,12 +1,21 @@
 # qwen4-engine
 
-A decode engine for Qwen4-35B-A3B (an uncensored fine-tune, IQ4_NL or IQ4_XS GGUF) on an RTX 5090 Laptop GPU, for one
-session or up to four batched in each step. The decode path streams each layer's weights at close to full memory speed
-on the int8 tensor cores. The goals: about 600 tok/s on code in one session with a 1M window, 1000 tok/s in all across
-four sessions of 262k, 10,000 tok/s sustained cold prompt reading, with quality judged by how well it does on the hard
-benchmark (`bench/`).
+A decode engine for local models on an RTX 5090 Laptop GPU, on our own kernels.
 
-Status: the whole forward pass and the DFlash2 drafter run on our own kernels and match the reference, past 2,051
+Current focus: Mistral 5 Nano (an uncensored checkpoint, read straight from its safetensors; `core/src/m5/`, #245), one
+session served to Claude Code through `q4serve`. Goals: the best quality possible, 200 tok/s decode in real interactive
+agent sessions, 10,000 tok/s prompt reading with exact prompt math, and a 1M window whose cache grows as it is used. Its
+routed experts live in VRAM, pinned RAM and the checkpoint; the BF16 projections are stored in 12.5 bits a weight and
+decoded exactly.
+
+Paused, its caching work kept: Qwen4-35B-A3B (an uncensored fine-tune, IQ4_NL or IQ4_XS GGUF), one session or up to four
+batched in each step. Its decode path streams each layer's weights at close to full memory speed on the int8 tensor
+cores. Its goals: about 600 tok/s on code in one session with a 1M window, 1000 tok/s in all across four sessions of
+262k, 20,000 tok/s sustained cold prompt reading, with quality judged by how well it does on the hard benchmark
+(`bench/`), and its caching first: a conversation, a restart or a new conversation that starts like an earlier one is
+not read again.
+
+Qwen4 status: the whole forward pass and the DFlash2 drafter run on our own kernels and match the reference, past 2,051
 tokens too (QSA block selection). K/V is NVFP4 and the indexer keys E4M3 (the trained formats); about 650k cells fit
 in VRAM beside the weights, and longer windows keep the newest cells in a VRAM ring and read the rest from pinned host
 memory (`vram_cells`). Prompts are read in chunks of up to 512 tokens (a tail of 128 or more as one shorter chunk) a
@@ -44,7 +53,9 @@ rules for working here.
   left free once loaded, 500: fewer VRAM cells if needed), `Q4_STAGE_CACHE` (host K/V pools each session keeps in VRAM
   per attention layer for the next step, a power of 2, about 2.3 KB a pool; 0, the default, none) and `Q4_LOOP_GUARD` (1: sampled reasoning is kept from
   repeating itself or an earlier reply's reasoning, a stuck one ended, its filler words capped, and earlier replies'
-  looped reasoning cut from the prompt: a sampling change off by default; DESIGN.md) set it up. Its control panel is at
+  looped reasoning cut from the prompt: a sampling change off by default; DESIGN.md) set it up. `Q4_TOP_K` (20),
+  `Q4_TOP_P` (0.95) and `Q4_MIN_P` (0) are the sampling of a request that does not say. `q4serve render` prints the
+  token ids of one request read on stdin. Its control panel is at
   `/` (and `/v1/status`): a live console (decode and prompt reading speed, how busy each expert is, VRAM, sessions,
   recent requests with counts only, totals with what counts against speed: reasoning loops ended, replies cut at
   max_tokens, prompts refused, tokens read again that a cache held, conversations parked to make room for another; the

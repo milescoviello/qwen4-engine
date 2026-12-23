@@ -1,6 +1,5 @@
-// Token choice for drafted rounds. A fixed draft d (greedy, or copied from context) is kept with p(d), and a rejection
-// is drawn from p without d. A draft drawn from the drafter's distribution q is kept with min(1, p(d) / q(d)), and a
-// rejection is drawn from max(0, p - q) (speculative sampling). Either way each token follows p exactly.
+// A fixed draft d is kept with p(d), a rejection drawn from p without d; a draft drawn from q is kept with
+// min(1, p(d) / q(d)), a rejection drawn from max(0, p - q). Either way each token follows p exactly.
 #pragma once
 #include <algorithm>
 #include <cctype>
@@ -11,7 +10,6 @@
 
 namespace q4 {
 
-// xoshiro256**, seeded through splitmix64
 struct Rng {
     uint64_t s[4] = {};
     void seed(uint64_t x) {
@@ -41,7 +39,6 @@ struct Dist {
     }
 };
 
-// a draw from d, optionally without token `without`
 inline int32_t draw(const Dist& d, Rng& r, int32_t without = -1) {
     double z = 0.0;
     for (size_t i = 0; i < d.ids.size(); ++i) z += d.ids[i] == without ? 0.0 : d.p[i];
@@ -64,9 +61,8 @@ inline int32_t draw(const Dist& d, Rng& r, int32_t without = -1) {
 // reasoning restates what it checks, a third of real agent reasoning blocks hold such a repeat, and holding them back
 // cost answers.
 constexpr int kLoopFree = 12, kLoopMax = 64;
-constexpr size_t kLoopWindow = 8192;  // the reasoning's last tokens the guard looks back over
-// the reply's last 2 d + kLoopFree tokens (all after `start`) go round one stretch of d: twice, and kLoopFree tokens on
-// (a line said twice and the next starting the same way is no cycle yet)
+constexpr size_t kLoopWindow = 8192;
+// kLoopFree tokens past the second turn: a line said twice and the next starting the same way is no cycle yet
 inline bool loop_cycle(const std::vector<int32_t>& text, int start, int d) {
     const int n = (int)text.size();
     if (n - 2 * d - kLoopFree < start) return false;
@@ -77,7 +73,7 @@ inline bool loop_cycle(const std::vector<int32_t>& text, int start, int d) {
 inline void loop_penalties(const int32_t* ids, int k, const std::vector<int32_t>& text, float* pen) {
     const int n = (int)text.size();
     std::fill(pen, pen + k, 0.0f);
-    int start = n;  // the reply's own reasoning: after the last seal of an earlier reply's
+    int start = n;
     while (start > 0 && text[start - 1] != -1) --start;
     for (int i = n - 1; i >= kLoopFree; --i) {
         int m = 0;
@@ -89,9 +85,8 @@ inline void loop_penalties(const int32_t* ids, int k, const std::vector<int32_t>
     }
 }
 
-/// The text the loop guard looks back over: the reasoning (between `begin` and `end`) in the history before the reply
-/// at `from`, each span sealed by a -1 no token matches, then the reply; up to kLoopWindow tokens of each part. Tool
-/// output and the user's words are not in it: reasoning may quote them.
+/// Earlier replies' reasoning, each sealed by a -1 no token matches, then this reply. Tool output and the user's words
+/// are left out: reasoning may quote them.
 inline std::vector<int32_t> loop_text(const std::vector<int32_t>& h, size_t from, int32_t begin, int32_t end) {
     std::vector<int32_t> t;
     bool in = false;
@@ -121,7 +116,7 @@ inline std::vector<int32_t> loop_text(const std::vector<int32_t>& h, size_t from
 constexpr int kStuckWindow = 256, kStuckDistinct = 40, kStuckHold = 64, kStuckGram = 4, kStuckSaid = 64;
 inline bool loop_stuck(const std::vector<int32_t>& text, const std::vector<uint8_t>& brk) {
     const int n = (int)text.size();
-    int start = n;  // the reply's own reasoning: after the last seal of an earlier reply's
+    int start = n;
     while (start > 0 && text[start - 1] != -1) --start;
     if (n - start < kStuckWindow + kStuckHold) return false;
     const auto hash = [&](int b, int e) {
@@ -157,8 +152,7 @@ inline bool loop_stuck(const std::vector<int32_t>& text, const std::vector<uint8
     return stuck(n) && stuck(n - kStuckHold);
 }
 
-/// Per vocabulary id, nonzero for a token that ends a line or a sentence (loop_stuck's `brk`): its text holds a
-/// newline, or ends with '.', '!' or '?' and has no letter or digit. Byte-level BPE texts ('\xC4\x8A' is the newline).
+/// '\xC4\x8A' is the newline in byte-level BPE texts
 inline std::vector<uint8_t> line_breaks(const std::vector<std::string>& tokens) {
     std::vector<uint8_t> brk(tokens.size(), 0);
     for (size_t i = 0; i < tokens.size(); ++i) {
@@ -188,11 +182,7 @@ inline bool filler_full(const std::vector<int32_t>& text, const int32_t* filler,
     return c >= kFillerMax;
 }
 
-/// A row's distribution from its n largest logits v (ids id, largest first): greedy (temperature 0) its best token,
-/// else softmax at the temperature over the top_k, cut at top_p; with `guard` (the reasoning so far), under the loop
-/// guard, the `drop` tokens (nd of them) no candidates unless nothing else is; `close` (the token that ends the
-/// reasoning, when it is stuck in a loop: loop_stuck) alone, if not -1.
-inline Dist top_dist(const float* v0, const int32_t* id0, int n, float temperature, int top_k, float top_p,
+inline Dist top_dist(const float* v0, const int32_t* id0, int n, float temperature, int top_k, float top_p, float min_p,
                      const std::vector<int32_t>* guard, int32_t close, const int32_t* drop = nullptr, int nd = 0) {
     if (close >= 0) {
         Dist d;
@@ -229,6 +219,7 @@ inline Dist top_dist(const float* v0, const int32_t* id0, int n, float temperatu
     for (int j = 0; j < k; ++j) z += e[j] = std::exp((double)(v[j] - v[0]) / temperature);
     double c = 0.0;
     for (int j = 0; j < k; ++j) {
+        if (j > 0 && e[j] < double(min_p) * e[0]) break;
         d.ids.push_back(id[j]);
         d.p.push_back(e[j] / z);
         c += e[j] / z;
@@ -238,13 +229,25 @@ inline Dist top_dist(const float* v0, const int32_t* id0, int n, float temperatu
     return d;
 }
 
-/// The token at a fixed draft d: -1 when d is kept, else the token drawn in its place.
 inline int32_t verify_fixed(const Dist& p, int32_t d, Rng& r) {
     return r.uniform() < p.of(d) ? -1 : draw(p, r, d);
 }
 
-/// The token at draft d drawn from q (its nq candidates qt with probabilities qp, q(d) = qd): -1 when d is kept, else
-/// the token drawn in its place.
+/// A kept stop token ends the round as the new pending token, so that the next prompt finds a checkpoint there (#393).
+template <class Kept, class Last>
+int settle_round(const int32_t* t, int T, const int32_t* stop, int n_stop, Kept kept, Last last, int32_t* out) {
+    int n = 1;
+    for (int i = 0; i + 1 < T; ++i) {
+        const int32_t o = kept(i);
+        const bool ends = o >= 0 || std::find(stop, stop + n_stop, t[i + 1]) != stop + n_stop;
+        out[n - 1] = o >= 0 ? o : t[i + 1];
+        if (ends) return n;
+        ++n;
+    }
+    out[n - 1] = last();
+    return n;
+}
+
 inline int32_t verify_drawn(const Dist& p, const int32_t* qt, const float* qp, int nq, int32_t d, float qd, Rng& r) {
     if (r.uniform() * qd < p.of(d)) return -1;
     Dist res = p;

@@ -1,8 +1,10 @@
-//! The Qwen4 tokenizer from the GGUF: byte-level BPE (GPT-2 byte map, Qwen4's pre-tokenizer, a piece found whole in
-//! the vocabulary taken as it is) and the special tokens; plus the chat template (`template`).
+//! The Qwen4 tokenizer from the GGUF (byte-level BPE: GPT-2 byte map, Qwen4's pre-tokenizer, a piece found whole in
+//! the vocabulary taken as it is) or Mistral 5's from tekken.json (tiktoken-style BPE, Tekken's pre-tokenizer), and the
+//! special tokens; plus the chat templates (`template`).
 
 pub mod gguf;
 mod pretok;
+mod tekken;
 pub mod template;
 
 use std::collections::HashMap;
@@ -38,7 +40,15 @@ fn byte_chars() -> [char; 256] {
     map
 }
 
+/// Which model's tokenizer and chat template.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    Qwen4,
+    Mistral5,
+}
+
 pub struct Tokenizer {
+    pub family: Family,
     tokens: Vec<String>,
     ids: HashMap<String, u32>,
     ranks: HashMap<(String, String), u32>,
@@ -63,6 +73,29 @@ impl std::error::Error for Error {}
 
 fn err(m: &str) -> Error {
     Error(m.to_string())
+}
+
+/// Standard base64 (padding optional).
+fn base64(s: &str) -> Result<Vec<u8>, Error> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Ok(c - b'A'),
+        b'a'..=b'z' => Ok(c - b'a' + 26),
+        b'0'..=b'9' => Ok(c - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(err("tekken.json: bad base64")),
+    };
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0);
+    for &c in s.as_bytes().iter().filter(|&&c| c != b'=') {
+        acc = (acc << 6) | val(c)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Ok(out)
 }
 
 impl Tokenizer {
@@ -119,9 +152,89 @@ impl Tokenizer {
             })
             .collect();
         Ok(Tokenizer {
+            family: Family::Qwen4,
             tokens,
             ids,
             ranks,
+            specials,
+            bytes,
+            unbytes,
+            breaks,
+            eos,
+            cache: Mutex::new((HashMap::new(), 0)),
+            cuts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// A model's tokenizer: Mistral 5's from a checkpoint directory (its tekken.json), else Qwen4's from a GGUF.
+    pub fn open(path: &str) -> Result<Tokenizer, Error> {
+        if std::path::Path::new(path).is_dir() {
+            Tokenizer::from_tekken(&format!("{path}/tekken.json"))
+        } else {
+            Tokenizer::from_gguf(path)
+        }
+    }
+
+    /// From Mistral's tekken.json: the first default_num_special_tokens ids are the special tokens, then the vocabulary
+    /// by rank (each token's bytes base64), up to default_vocab_size ids in all.
+    pub fn from_tekken(path: &str) -> Result<Tokenizer, Error> {
+        let text = std::fs::read_to_string(path).map_err(|e| Error(format!("{path}: {e}")))?;
+        let j: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error(format!("{path}: {e}")))?;
+        let cfg = &j["config"];
+        let num = |k: &str| {
+            cfg[k]
+                .as_u64()
+                .map(|v| v as usize)
+                .ok_or_else(|| Error(format!("{path}: no config.{k}")))
+        };
+        let (n_special, n_vocab) = (num("default_num_special_tokens")?, num("default_vocab_size")?);
+        let vocab = j["vocab"].as_array().ok_or_else(|| err("tekken.json: no vocab"))?;
+        if n_vocab < n_special || vocab.len() < n_vocab - n_special {
+            return Err(err("tekken.json: vocabulary smaller than its size"));
+        }
+        let bytes = byte_chars();
+        let mut tokens: Vec<String> = (0..n_special).map(|i| format!("<SPECIAL_{i}>")).collect();
+        for s in j["special_tokens"].as_array().into_iter().flatten() {
+            if let (Some(r), Some(t)) = (s["rank"].as_u64(), s["token_str"].as_str()) {
+                if (r as usize) < n_special {
+                    tokens[r as usize] = t.to_string();
+                }
+            }
+        }
+        let mut specials: Vec<(String, u32)> = tokens.iter().cloned().zip(0u32..).collect();
+        specials.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
+        let mut ids = HashMap::new();
+        for v in &vocab[..n_vocab - n_special] {
+            let b = base64(
+                v["token_bytes"]
+                    .as_str()
+                    .ok_or_else(|| err("tekken.json: a token without bytes"))?,
+            )?;
+            let t: String = b.iter().map(|&c| bytes[c as usize]).collect();
+            ids.insert(t.clone(), tokens.len() as u32);
+            tokens.push(t);
+        }
+        let unbytes = bytes.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
+        let breaks = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                i >= n_special
+                    && (t.contains('\u{10A}')
+                        || (!t.bytes().any(|b| b.is_ascii_alphanumeric())
+                            && matches!(t.bytes().last(), Some(b'.' | b'!' | b'?'))))
+            })
+            .collect();
+        let eos = specials
+            .iter()
+            .find(|s| s.0 == "</s>")
+            .map(|s| s.1)
+            .ok_or_else(|| err("tekken.json: no </s>"))?;
+        Ok(Tokenizer {
+            family: Family::Mistral5,
+            tokens,
+            ids,
+            ranks: HashMap::new(),
             specials,
             bytes,
             unbytes,
@@ -143,7 +256,10 @@ impl Tokenizer {
 
     /// The id of a token's exact text (a special token, say).
     pub fn id(&self, text: &str) -> Option<u32> {
-        self.ids.get(text).copied()
+        match self.family {
+            Family::Qwen4 => self.ids.get(text).copied(),
+            Family::Mistral5 => self.specials.iter().find(|s| s.0 == text).map(|s| s.1),
+        }
     }
 
     fn bpe(&self, piece: &str, out: &mut Vec<u32>) {
@@ -156,7 +272,12 @@ impl Tokenizer {
         while sym.len() > 1 {
             let mut best: Option<(u32, usize)> = None;
             for i in 0..sym.len() - 1 {
-                if let Some(&r) = self.ranks.get(&(sym[i].clone(), sym[i + 1].clone())) {
+                // Qwen4: the GGUF's merge ranks; Tekken: the rank of the bytes the pair makes (its id)
+                let rank = match self.family {
+                    Family::Qwen4 => self.ranks.get(&(sym[i].clone(), sym[i + 1].clone())).copied(),
+                    Family::Mistral5 => self.ids.get(&format!("{}{}", sym[i], sym[i + 1])).copied(),
+                };
+                if let Some(r) = rank {
                     if best.is_none_or(|(br, _)| r < br) {
                         best = Some((r, i));
                     }
@@ -217,7 +338,11 @@ impl Tokenizer {
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
-        for piece in pretok::split(text) {
+        let pieces = match self.family {
+            Family::Qwen4 => pretok::split(text),
+            Family::Mistral5 => tekken::split(text),
+        };
+        for piece in pieces {
             self.bpe(&piece, &mut out);
         }
         out

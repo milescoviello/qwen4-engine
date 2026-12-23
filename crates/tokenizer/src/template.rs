@@ -1,9 +1,10 @@
-//! The Qwen4 chat template (the GGUF's tokenizer.chat_template), rendered to tokens: the structure as control tokens,
-//! each run of text between two of them tokenized whole, message text never read as control tokens.
+//! The chat templates (Qwen4's, the GGUF's tokenizer.chat_template; Mistral 5's, as mistral-common's tokenizer v15
+//! lays a request out), rendered to tokens: the structure as control tokens, each run of text between two of them
+//! tokenized whole, message text never read as control tokens.
 
 use serde_json::Value;
 
-use crate::{Error, Tokenizer};
+use crate::{Error, Family, Tokenizer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effort {
@@ -46,6 +47,22 @@ pub struct Message {
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
+    /// an assistant reply as the model generated it, its end token last: the Mistral 5 template renders it as is
+    pub raw: Option<Vec<u32>>,
+    /// the images IMAGE_MARK stands for in `content`, in order (Mistral 5)
+    pub images: Vec<ImageTokens>,
+}
+
+/// Where an image is in a message's content (one char per image; client text has it taken out).
+pub const IMAGE_MARK: char = '\u{FFFC}';
+
+/// An image's token grid and the id its [IMG] tokens take (negative: the engine reads the image's rows for them; as
+/// u32 in the rendered ids, the server's i32 cast gives it back).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageTokens {
+    pub cols: u32,
+    pub rows: u32,
+    pub id: i32,
 }
 
 impl Message {
@@ -56,6 +73,8 @@ impl Message {
             reasoning: String::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            raw: None,
+            images: Vec::new(),
         }
     }
 }
@@ -146,6 +165,35 @@ impl Out<'_> {
     }
     fn ids(&mut self, v: Vec<u32>) {
         self.pieces.push(Piece::Ids(v));
+    }
+    // a message's text with its images in place: per row, an [IMG] a cell then [IMG_BREAK]; the last one [IMG_END]
+    fn content(&mut self, text: &str, images: &[ImageTokens]) -> Result<(), Error> {
+        let mut parts = text.split(IMAGE_MARK);
+        self.tx(parts.next().unwrap_or(""));
+        let (mut seen, mut ids) = (0, None);
+        for part in parts {
+            let im = images
+                .get(seen)
+                .ok_or_else(|| Error("an image mark without its image".into()))?;
+            seen += 1;
+            let (brk, end) = *ids.get_or_insert(self.image_ids()?);
+            let mut v = Vec::with_capacity(((im.cols + 1) * im.rows) as usize);
+            for _ in 0..im.rows {
+                v.extend(std::iter::repeat_n(im.id as u32, im.cols as usize));
+                v.push(brk);
+            }
+            *v.last_mut().ok_or_else(|| Error("an image of no cells".into()))? = end;
+            self.ids(v);
+            self.tx(part);
+        }
+        if seen != images.len() {
+            return Err(Error(format!("{} images for {seen} image marks", images.len())));
+        }
+        Ok(())
+    }
+    fn image_ids(&self) -> Result<(u32, u32), Error> {
+        let id = |t: &str| self.tok.id(t).ok_or_else(|| Error(format!("no token {t}")));
+        Ok((id("[IMG_BREAK]")?, id("[IMG_END]")?))
     }
     fn tokens(self) -> Result<Vec<u32>, Error> {
         let mut out = Vec::new();
@@ -298,6 +346,12 @@ pub fn render(
     generate: bool,
     trim_loops: bool,
 ) -> Result<Vec<u32>, Error> {
+    if tok.family == Family::Mistral5 {
+        if trim_loops {
+            return Err(Error("the loop guard is not implemented for Mistral 5".into()));
+        }
+        return render_mistral5(tok, messages, tools, effort);
+    }
     let mut o = Out {
         tok,
         pieces: Vec::new(),
@@ -351,6 +405,80 @@ pub fn render(
         if effort == Effort::Off {
             o.sp("</think>");
         }
+    }
+    o.tokens()
+}
+
+/// Mistral 5's request (mistral-common, tokenizer v15): <s>, system prompts where they are, the tools and the model
+/// settings before the first user message, [INST] user [/INST], an assistant's [THINK] reasoning [/THINK], text and
+/// [TOOL_CALLS] name [ARGS] arguments closed by </s>, [TOOL_RESULTS] result [/TOOL_RESULTS]; the model's turn needs no
+/// opening token.
+fn render_mistral5(tok: &Tokenizer, messages: &[Message], tools: &[Value], effort: Effort) -> Result<Vec<u32>, Error> {
+    let level = match effort {
+        Effort::Off | Effort::Low => "low",
+        Effort::High => "high",
+        Effort::XHigh => "max",
+    };
+    let settings = |o: &mut Out| {
+        if !tools.is_empty() {
+            o.sp("[AVAILABLE_TOOLS]");
+            o.tx(&py_json(&Value::Array(tools.to_vec())));
+            o.sp("[/AVAILABLE_TOOLS]");
+        }
+        o.sp("[MODEL_SETTINGS]");
+        o.tx(&format!("{{\"reasoning_effort\": \"{level}\"}}"));
+        o.sp("[/MODEL_SETTINGS]");
+    };
+    let mut o = Out {
+        tok,
+        pieces: Vec::new(),
+    };
+    o.sp("<s>");
+    let mut set = false;
+    for m in ordered(messages) {
+        match m.role {
+            Role::System => {
+                o.sp("[SYSTEM_PROMPT]");
+                o.tx(&m.content);
+                o.sp("[/SYSTEM_PROMPT]");
+            }
+            Role::User => {
+                if !set {
+                    settings(&mut o);
+                    set = true;
+                }
+                o.sp("[INST]");
+                o.content(&m.content, &m.images)?;
+                o.sp("[/INST]");
+            }
+            Role::Assistant => {
+                if let Some(raw) = &m.raw {
+                    o.ids(raw.clone());
+                    continue;
+                }
+                if !m.reasoning.is_empty() {
+                    o.sp("[THINK]");
+                    o.tx(&m.reasoning);
+                    o.sp("[/THINK]");
+                }
+                o.tx(m.content.trim_end_matches(' '));
+                for c in &m.tool_calls {
+                    o.sp("[TOOL_CALLS]");
+                    o.tx(&c.name);
+                    o.sp("[ARGS]");
+                    o.tx(&py_json(&Value::Object(c.arguments.clone())));
+                }
+                o.sp("</s>");
+            }
+            Role::Tool => {
+                o.sp("[TOOL_RESULTS]");
+                o.content(&m.content, &m.images)?;
+                o.sp("[/TOOL_RESULTS]");
+            }
+        }
+    }
+    if !set {
+        settings(&mut o);
     }
     o.tokens()
 }

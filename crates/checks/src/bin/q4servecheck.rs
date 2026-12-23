@@ -10,7 +10,10 @@
 //! older one's cells; a prompt past its fair share gets the API's prompt-too-long error; the sizes never add up past
 //! the total; past the hot window only the session in use keeps VRAM. Then two sessions of 16384 cells: a third long
 //! conversation parks one of the first two to a file, which its next turn reads back, and after a stop a new server
-//! reads a conversation back from its file.
+//! reads a conversation back from its file. Then one session: a client's side request after its turn ended parks the
+//! conversation, whose next turn comes back from its file; and two new conversations whose first message starts with
+//! the same long context leave a checkpoint where they part, pinned at a stop, so a third after the restart reads only
+//! its own words.
 //!   q4servecheck Q4SERVE   (with Q4_MODEL, Q4_DF2 and Q4_DF2_VOCAB set)
 
 use std::io::{BufRead, BufReader};
@@ -23,6 +26,7 @@ use q4checks::{greedy, request, stream, text_of};
 use serde_json::{json, Value};
 
 static SERVER_PID: AtomicU32 = AtomicU32::new(0);
+static SERVER_LOG: Mutex<Option<Arc<Mutex<Vec<String>>>>> = Mutex::new(None);
 // the tokens that open a reply: a prompt the cache holds is read again from where its reply opens
 const OPENING: u64 = 8;
 
@@ -58,6 +62,7 @@ impl Server {
                 l.lock().unwrap().push(line);
             }
         });
+        *SERVER_LOG.lock().unwrap() = Some(log.clone());
         let srv = Server { port, chats, proc, log };
         for _ in 0..600 {
             if let Ok(r) = request(port, "GET", "/health", None) {
@@ -82,9 +87,16 @@ impl Server {
     }
 }
 
-// a failure stops the server it started too
+// a failure prints the last lines of the server it started, then stops it
 fn fail(name: &str, detail: &str) -> ! {
     eprintln!("serve_check: FAIL: {name} {detail}");
+    if let Some(log) = SERVER_LOG.lock().unwrap().as_ref() {
+        let log = log.lock().unwrap();
+        eprintln!("serve_check: the server's last lines:");
+        for line in &log[log.len().saturating_sub(40)..] {
+            eprintln!("  {line}");
+        }
+    }
     let pid = SERVER_PID.load(Ordering::SeqCst);
     if pid != 0 {
         let _ = Command::new("kill").arg(pid.to_string()).status();
@@ -655,6 +667,74 @@ fn run_park(binary: &str, env: &[(&str, &str)]) {
     srv.stop();
 }
 
+// one session: a long conversation ends its turn and a short side request of the same client (another system prompt,
+// as Claude Code's session title) takes the session; the conversation parks first, so its next turn comes back from
+// its file
+fn run_side(binary: &str, env: &[(&str, &str)]) {
+    let mut srv = Server::start(binary, env);
+    let r = conv("f", "harbor ", 9000);
+    let (st, a) = srv.post("/v1/messages", &r);
+    check(
+        "client f's long conversation ends its turn",
+        st == 200 && a["stop_reason"] == "end_turn",
+        || a.to_string(),
+    );
+    let mut side = greedy("Name a color.", 16);
+    side["system"] = json!("Write a short title for the conversation.");
+    side["metadata"] = json!({"user_id": "f"});
+    let (st, sa) = srv.post("/v1/messages", &side);
+    check("client f's side request", st == 200, || sa.to_string());
+    let logged = srv.log.lock().unwrap().iter().any(|l| l.contains("parked ("));
+    check(
+        "the conversation parks before the side request writes over it",
+        logged,
+        || srv.log.lock().unwrap().join("\n"),
+    );
+    let (st, t) = srv.post("/v1/messages", &turn(&r, &a, "Again."));
+    let cached = t["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "after the side request, its next turn comes back from its file",
+        st == 200 && cached + OPENING >= read(&a),
+        || t["usage"].to_string(),
+    );
+    srv.stop();
+}
+
+// three clients' first messages after the same long system prompt (an agent client's tools and instructions): the
+// same long context (a client's files and memory), then words of their own
+fn run_learned(binary: &str, env: &[(&str, &str)]) {
+    let first = |who: &str, words: &str| {
+        let mut r = greedy(&format!("{}{words}", "lantern ".repeat(9000)), 16);
+        r["system"] = json!(format!("{}You are an agent.", "harbor ".repeat(3000)));
+        r["metadata"] = json!({"user_id": who});
+        r
+    };
+    let mut srv = Server::start(binary, env);
+    for (who, words) in [("g", "Name a color."), ("h", "Name a fruit.")] {
+        let (st, a) = srv.post("/v1/messages", &first(who, words));
+        check(&format!("client {who}'s first message"), st == 200, || a.to_string());
+    }
+    let logged = |srv: &Server, what: &str| srv.log.lock().unwrap().iter().any(|l| l.contains(what));
+    check(
+        "the second conversation keeps a checkpoint where the two part",
+        logged(&srv, "where recent conversations part"),
+        || srv.log.lock().unwrap().join("\n"),
+    );
+    srv.term();
+    check("at the stop, that start is pinned", logged(&srv, "pinned"), || {
+        srv.log.lock().unwrap().join("\n")
+    });
+    let mut srv = Server::start(binary, env);
+    let (st, a) = srv.post("/v1/messages", &first("i", "Name a tree."));
+    let cached = a["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    check(
+        "after the restart, a third conversation reads only its own words",
+        st == 200 && cached + 32 >= read(&a),
+        || a["usage"].to_string(),
+    );
+    srv.stop();
+}
+
 // a free-disk floor the disk cannot keep: a third long conversation parks nothing, and the log says why
 fn run_park_floor(binary: &str, env: &[(&str, &str)]) {
     let mut srv = Server::start(binary, env);
@@ -694,6 +774,10 @@ fn main() {
     ];
     let mut srv = Server::start(&binary, &fixed);
     run(&srv);
+    srv.stop();
+    // the takeover case starts from four empty sessions: a session the earlier cases left waiting for its client's
+    // next tool turn is held from new conversations, which then share three sessions
+    let mut srv = Server::start(&binary, &fixed);
     run_takeover(&srv);
     run_interrupt(&srv);
     srv.stop();
@@ -713,6 +797,26 @@ fn main() {
         &binary,
         &[
             ("Q4_SESSIONS", "2"),
+            ("Q4_CTX", "16384"),
+            ("Q4_PARK", park),
+            ("Q4_PARK_FREE_GB", "0"),
+        ],
+    );
+    let _ = std::fs::remove_dir_all(park);
+    run_side(
+        &binary,
+        &[
+            ("Q4_SESSIONS", "1"),
+            ("Q4_CTX", "16384"),
+            ("Q4_PARK", park),
+            ("Q4_PARK_FREE_GB", "0"),
+        ],
+    );
+    let _ = std::fs::remove_dir_all(park);
+    run_learned(
+        &binary,
+        &[
+            ("Q4_SESSIONS", "1"),
             ("Q4_CTX", "16384"),
             ("Q4_PARK", park),
             ("Q4_PARK_FREE_GB", "0"),
