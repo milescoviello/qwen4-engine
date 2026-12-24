@@ -57,9 +57,13 @@ These come from the owner and override any other rule or measurement here. A cha
 The owner's process. Every report leads with the hard benchmark, the main benchmark.
 
 - **Pull request:** CI passes.
-- **Merge into main:** `tools/check.sh` passes, and `tools/speed.sh MAIN_TREE CHANGE_TREE` shows no replay (one
-  session, four sessions, four sessions at 250k, cold prompt reading) more than 1% below main in the same run, unless
-  the change gains hard-benchmark items beyond chance against main.
+- **Merge into main:** `tools/check.sh` passes, and so does the speed test of the engine the change touches, main and
+  the change in the same run, unless the change gains hard-benchmark items beyond chance against main:
+  - Mistral 5 Nano (`core/src/m5/`), the server or the tokenizer: a recorded agent session replayed on both builds as
+    served, in pairs that take turns going first, at temperature 0 so that both write the same text; on average neither
+    decoding nor prompt reading more than 2% below main.
+  - Qwen4's engine: `tools/speed.sh MAIN_TREE CHANGE_TREE` shows no replay (one session, four sessions, four sessions at
+    250k, cold prompt reading) more than 1% below main.
 - **Release** (a main commit into service): `tools/release.sh INSTALLED_DIR TOTAL` against the installed build, both
   served as they are used (four sessions sharing TOTAL cells, the loop guard on). Each of these blocks it:
   - the hard benchmark, one seed: its gates ([bench/BENCH.md](bench/BENCH.md)) against the installed build's run;
