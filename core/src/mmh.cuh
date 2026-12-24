@@ -1,9 +1,3 @@
-// The matmul over a prompt chunk on the fp16 tensor cores: the weights' integer codes as fp16 (exact), the windows'
-// activations rounded to fp16, each 32-block's sums scaled by its row scales (and offset by its minimums times the
-// activation sums) into fp32, as the window kernels do: equal to them up to the activations' rounding.
-// A block of 8 warps takes 8 * NT weight tiles (8 rows each) and G 16-token windows; the windows' activations of each
-// half super-block pass through shared memory once for all its warps (cp.async, two stages).
-//
 // Within each 16-wide K step a lane holds 4 consecutive K of one token (activations) and of one weight row: the tiled
 // weight formats give lane (n, c) of a 32-block the K 4c..4c+3 and 16+4c..16+4c+3 of row n, so the 32-block is two
 // m16n8k16 steps whose K order (slot 2c, 2c+1, 2c+8, 2c+9 <- K 4c..4c+3) is the same for both operands.
@@ -14,12 +8,13 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "int8mm.cuh"
 
 namespace q4::hgemm {
 
-constexpr int kWarps = 8, kHalf = 4;  // warps a block; 32-blocks a stage
+constexpr int kWarps = 8, kHalf = 4;
 
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
     const uint32_t d = (uint32_t)__cvta_generic_to_shared(dst);
@@ -37,7 +32,6 @@ __device__ __forceinline__ uint32_t h2(float a, float b) {
     const __half2 v = __floats2half2_rn(a, b);
     return *reinterpret_cast<const uint32_t*>(&v);
 }
-// bytes 0, 1 and 2, 3 of w each as an fp16 pair 1024 + byte, less k (exact)
 __device__ __forceinline__ void bytes_h2(uint32_t w, unsigned short k, uint32_t& lo, uint32_t& hi) {
     const uint32_t l = __byte_perm(w, 0x64646464u, 0x5140), h = __byte_perm(w, 0x64646464u, 0x5342);
     const __half2 kk = __halves2half2(__ushort_as_half(k), __ushort_as_half(k));
@@ -46,18 +40,14 @@ __device__ __forceinline__ void bytes_h2(uint32_t w, unsigned short k, uint32_t&
     lo = *reinterpret_cast<const uint32_t*>(&a);
     hi = *reinterpret_cast<const uint32_t*>(&b);
 }
-// four signed bytes as two fp16 pairs, exactly (v + 128 over 1024, less 1152)
 __device__ __forceinline__ void s8_h2(uint32_t w, uint32_t& lo, uint32_t& hi) {
     bytes_h2(w ^ 0x80808080u, 0x6480, lo, hi);
 }
-// four unsigned bytes as two fp16 pairs, exactly
 __device__ __forceinline__ void u8_h2(uint32_t w, uint32_t& lo, uint32_t& hi) {
     bytes_h2(w, 0x6400, lo, hi);
 }
 constexpr uint32_t kOnesH2 = 0x3C003C00u;
 
-// IQ4_XS: codes(b) gives row lane >> 2's codes of 32-block ib as fp16 pairs (b[0], b[1]: K 4c..4c+3; b[2], b[3]:
-// 16+4c..16+4c+3), scale the 32-block scales of rows 2c and 2c + 1 (lane (n, c)'s accumulator rows)
 struct HIq4 {
     static constexpr bool kMin = false;
     template <int NT>
@@ -82,7 +72,6 @@ struct HIq4 {
         return make_float2(0.0f, 0.0f);
     }
 };
-// IQ4_NL: as HIq4 with fp16 block scales
 struct HIq4Nl {
     static constexpr bool kMin = false;
     template <int NT>
@@ -108,12 +97,39 @@ struct HIq4Nl {
     }
 };
 
-// one 32-block of NT tiles against one window: its two 16-steps' activations (a[st]) times the codes, scaled per
-// row into acc (less the minimums times the activation sums sx, act_sums_h's, when the format has them)
+template <class F, class = void>
+struct Split16 : std::false_type {};
+template <class F>
+struct Split16<F, std::void_t<decltype(F::kSplit)>> : std::bool_constant<F::kSplit> {};
+
+template <class F, int NT>
+__device__ __forceinline__ void scales(const typename F::template Slab<NT>& s, int j, int ib, float2& lo, float2& hi) {
+    lo = F::scale(s, j, ib);
+    if constexpr (Split16<F>::value)
+        hi = F::scale_hi(s, j, ib);
+    else
+        hi = lo;
+}
+
 template <class F, int NT>
 __device__ __forceinline__ void block_sums(const uint32_t (&a)[2][4], const uint32_t (&b)[NT][4],
-                                           const float2 (&sc)[NT], const float2 (&mn)[NT], const float (&sx)[4],
-                                           float (&acc)[NT][4]) {
+                                           const float2 (&sc)[NT], const float2 (&sh)[NT], const float2 (&mn)[NT],
+                                           const float (&sx)[4], float (&acc)[NT][4]) {
+    if constexpr (Split16<F>::value) {
+        float p[2][NT][4] = {};
+#pragma unroll
+        for (int st = 0; st < 2; ++st)
+#pragma unroll
+            for (int j = 0; j < NT; ++j) mma_f16(p[st][j], a[st], b[j][2 * st], b[j][2 * st + 1]);
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                acc[j][u] = fmaf(p[0][j][u], (u & 1) ? sc[j].y : sc[j].x, acc[j][u]);
+                acc[j][u] = fmaf(p[1][j][u], (u & 1) ? sh[j].y : sh[j].x, acc[j][u]);
+            }
+        return;
+    }
     float p[NT][4] = {};
 #pragma unroll
     for (int st = 0; st < 2; ++st)
@@ -129,12 +145,8 @@ __device__ __forceinline__ void block_sums(const uint32_t (&a)[2][4], const uint
         }
 }
 
-// a window's activation sums for the formats with minimums: per 32-block kb the sums of each token's 32 fp16
-// activations as the tensor cores form them (two 16-steps against ones), 16 floats (token order) at sums[kb * 16]
 void act_sums_h(const uint2* frag, int nwin, int K, float* sums, cudaStream_t st);
 
-// one warp's NT weight tiles over all of K against MT 16-token tiles of activations, act.load(m, s, p0, p1) giving the
-// lane's fp16 pair of tile m's 16-step s, token planes 0 and 1: each weight fragment decoded once for the MT tiles
 template <class F, int NT, int MT, class A>
 __device__ __forceinline__ void tile_sums_h(const uint8_t* __restrict__ W, int64_t tile0, int nsb, const A& act,
                                             int lane, float (&acc)[MT][NT][4]) {
@@ -147,11 +159,11 @@ __device__ __forceinline__ void tile_sums_h(const uint8_t* __restrict__ W, int64
 #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
             uint32_t b[NT][4];
-            float2 sc[NT], mn[NT];
+            float2 sc[NT], sh[NT], mn[NT];
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
                 F::codes(cur, j, ib, b[j]);
-                sc[j] = F::scale(cur, j, ib);
+                scales<F, NT>(cur, j, ib, sc[j], sh[j]);
                 mn[j] = F::min(cur, j, ib);
             }
 #pragma unroll
@@ -163,36 +175,32 @@ __device__ __forceinline__ void tile_sums_h(const uint8_t* __restrict__ W, int64
                     act.load(m, sb * 16 + ib * 2 + st, p0, p1);
                     a[st][0] = p0.x, a[st][1] = p1.x, a[st][2] = p0.y, a[st][3] = p1.y;
                 }
-                block_sums<F, NT>(a, b, sc, mn, no_sums, acc[m]);
+                block_sums<F, NT>(a, b, sc, sh, mn, no_sums, acc[m]);
             }
         }
         if (sb + 1 < nsb) cur = nxt;
     }
 }
 
-// activations: per window, per 16-wide K step s, lane 4 (t & 7) + c holds token t's K 16s + 4c .. +3 as fp16, plane
-// t >> 3: frag[(win * 2 + plane) * K / 16 + s][lane] (uint2)
 template <int G>
-constexpr int kStage = G * 2 * 2 * kHalf * 32;  // uint2 a stage: windows, planes, two 16-steps a 32-block
+constexpr int kStage = G * 2 * 2 * kHalf * 32;
 template <int G>
 constexpr int kSmem = 2 * kStage<G> * 8;
 
-// F: as HIq4 (Slab<NT>, load, codes, scale, min, kMin)
-template <class F, int NT, int G>
+template <class F, int NT, int G, bool WINDOWS_FIRST>
 __global__ void __launch_bounds__(256)
     k_mmh(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint2* __restrict__ frag, int nwin,
           const float* __restrict__ sums, float* __restrict__ y) {
     extern __shared__ uint2 sm[];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int nsb = K / 256, ns = K / 16, nh = 2 * nsb;
-    const int64_t tile0 = ((int64_t)blockIdx.x * kWarps + warp) * NT;
-    const int w0 = blockIdx.y * G, nw = min(G, nwin - w0);
+    const int64_t tile0 = ((int64_t)(WINDOWS_FIRST ? blockIdx.y : blockIdx.x) * kWarps + warp) * NT;
+    const int w0 = (WINDOWS_FIRST ? blockIdx.x : blockIdx.y) * G, nw = min(G, nwin - w0);
     const bool mine = tile0 * 8 < n_out;
-    // stage h: [g][plane][step of the half super-block][lane]
     auto stage = [&](int h) {
         uint2* d = sm + (h & 1) * kStage<G>;
         const int s0 = h * 2 * kHalf;
-        for (int x = threadIdx.x; x < G * 2 * 2 * kHalf * 32 / 2; x += 256) {  // 16-byte copies: two lanes
+        for (int x = threadIdx.x; x < G * 2 * 2 * kHalf * 32 / 2; x += 256) {
             const int l2 = x % 16, st = (x / 16) % (2 * kHalf), pl = (x / (16 * 2 * kHalf)) & 1,
                       g = x / (32 * 2 * kHalf);
             if (g < nw)
@@ -227,11 +235,11 @@ __global__ void __launch_bounds__(256)
                 for (int i = 0; i < kHalf; ++i) {
                     const int ib = half * kHalf + i;
                     uint32_t b[NT][4];
-                    float2 sc[NT], mn[NT];
+                    float2 sc[NT], sh[NT], mn[NT];
 #pragma unroll
                     for (int j = 0; j < NT; ++j) {
                         F::codes(cur, j, ib, b[j]);
-                        sc[j] = F::scale(cur, j, ib);
+                        scales<F, NT>(cur, j, ib, sc[j], sh[j]);
                         mn[j] = F::min(cur, j, ib);
                     }
 #pragma unroll
@@ -250,7 +258,7 @@ __global__ void __launch_bounds__(256)
                             sx[0] = sx[1] = __ldg(sg);
                             sx[2] = sx[3] = __ldg(sg + 8);
                         }
-                        block_sums<F, NT>(a, b, sc, mn, sx, acc[g]);
+                        block_sums<F, NT>(a, b, sc, sh, mn, sx, acc[g]);
                     }
                 }
             __syncthreads();
@@ -270,7 +278,6 @@ __global__ void __launch_bounds__(256)
             }
 }
 
-// sums: act_sums_h's for the formats with minimums (filled here, nwin * K / 2 floats), else null
 template <class F, int G>
 void launch(const uint8_t* W, int64_t rows, int K, const uint2* frag, int nwin, float* y, cudaStream_t st,
             const char* what, float* sums = nullptr) {
@@ -280,12 +287,20 @@ void launch(const uint8_t* W, int64_t rows, int K, const uint2* frag, int nwin, 
     if (F::kMin) act_sums_h(frag, nwin, K, sums, st);
     static bool sized = false;
     if (!sized) {
-        cudaFuncSetAttribute(k_mmh<F, NT, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem<G>);
+        cudaFuncSetAttribute(k_mmh<F, NT, G, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem<G>);
+        cudaFuncSetAttribute(k_mmh<F, NT, G, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem<G>);
         sized = true;
     }
     const int64_t tiles = rows / 8, per = (int64_t)kWarps * NT;
-    const dim3 grid((unsigned)((tiles + per - 1) / per), (unsigned)((nwin + G - 1) / G));
-    k_mmh<F, NT, G><<<grid, 256, kSmem<G>, st>>>(W, rows, K, frag, nwin, sums, y);
+    const unsigned tile_blocks = (unsigned)((tiles + per - 1) / per), window_blocks = (unsigned)((nwin + G - 1) / G);
+    // blocks run in x order: windows first, those running together read the same weight tiles, so a large matrix comes
+    // from memory about once a call instead of once a window group (Muse Glimmer's, from 27M weights); Qwen4's, up to
+    // 25M, run 2 to 4% faster tiles first
+    if (rows * K > (25 << 20))
+        k_mmh<F, NT, G, true><<<dim3(window_blocks, tile_blocks), 256, kSmem<G>, st>>>(W, rows, K, frag, nwin, sums, y);
+    else
+        k_mmh<F, NT, G, false>
+            <<<dim3(tile_blocks, window_blocks), 256, kSmem<G>, st>>>(W, rows, K, frag, nwin, sums, y);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }

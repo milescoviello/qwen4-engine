@@ -6,7 +6,7 @@ tools/check.sh: format, -Werror build, the Rust crates' tests, kernel tests agai
 against the llama.cpp oracle, and negative controls that must fail. Needs Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB, the oracle
 dumps (Q4_ORACLE_DIR), the long-context oracle logits (Q4_ORACLE_LONG), a python with PyTorch (Q4_TRAIN_PYTHON) and a
 free GPU; M5_MODEL (a Mistral 5 Nano checkpoint directory) adds its tests, M5_EXPERTS (its m5repack expert file)
-the expert-file case.
+the expert-file case; MG_MODEL (the Muse Glimmer GGUF) and MG_DRAFTER (its DFlash2 pack) add Muse Glimmer's.
 USAGE
     exit 0
 fi
@@ -84,6 +84,15 @@ if [ -n "${M5_MODEL:-}" ]; then
     must_fail core/build/m5span "$M5_MODEL"
     must_pass cargo test --release -p q4tok --test tekken_ids
     must_fail cargo test --release -p q4tok --test tekken_ids
+fi
+if [ -n "${MG_MODEL:-}" ]; then
+    : "${MG_DRAFTER:?set MG_DRAFTER to the Muse Glimmer drafter pack}"
+    must_pass core/build/mgtest "$MG_MODEL"
+    must_fail core/build/mgtest
+    mapfile -t ids < <(seq 1000 1300)
+    must_pass core/build/mgrun "$MG_MODEL" --ctx 8192 --drafter "$MG_DRAFTER" --park-check "${TMPDIR:-/tmp}/mgpark.$$" \
+        "${ids[@]}"
+    rm -f "${TMPDIR:-/tmp}/mgpark.$$"
 fi
 must_pass core/build/q4capi "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128
 must_fail core/build/q4capi "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128

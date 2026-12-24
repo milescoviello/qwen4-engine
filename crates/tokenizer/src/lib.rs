@@ -38,6 +38,7 @@ fn byte_chars() -> [char; 256] {
 pub enum Family {
     Qwen4,
     Mistral5,
+    Muse,
 }
 
 pub struct Tokenizer {
@@ -94,9 +95,11 @@ impl Tokenizer {
     pub fn from_gguf(path: &str) -> Result<Tokenizer, Error> {
         let kv = gguf::metadata(path).map_err(|e| Error(format!("{path}: {e}")))?;
         let s = |k: &str| kv.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        if s("tokenizer.ggml.model") != "gpt2" || s("tokenizer.ggml.pre") != "qwen4" {
-            return Err(err("not a Qwen4 tokenizer (model gpt2, pre qwen4)"));
-        }
+        let family = match (s("tokenizer.ggml.model").as_str(), s("tokenizer.ggml.pre").as_str()) {
+            ("gpt2", "qwen4") => Family::Qwen4,
+            ("gpt2", "llama4") => Family::Muse,
+            _ => return Err(err("not a Qwen4 or Muse tokenizer (model gpt2, pre qwen4 or llama4)")),
+        };
         let arr = |k: &str| {
             kv.get(k)
                 .and_then(|v| v.as_array())
@@ -144,7 +147,7 @@ impl Tokenizer {
             })
             .collect();
         Ok(Tokenizer {
-            family: Family::Qwen4,
+            family,
             tokens,
             ids,
             pairs,
@@ -244,14 +247,14 @@ impl Tokenizer {
 
     pub fn id(&self, text: &str) -> Option<u32> {
         match self.family {
-            Family::Qwen4 => self.ids.get(text).copied(),
+            Family::Qwen4 | Family::Muse => self.ids.get(text).copied(),
             Family::Mistral5 => self.specials.iter().find(|s| s.0 == text).map(|s| s.1),
         }
     }
 
     fn merge(&self, a: u32, b: u32) -> Option<(u32, u32)> {
         match self.family {
-            Family::Qwen4 => self.pairs.get(&(a, b)).copied(),
+            Family::Qwen4 | Family::Muse => self.pairs.get(&(a, b)).copied(),
             Family::Mistral5 => {
                 let t = format!("{}{}", self.tokens[a as usize], self.tokens[b as usize]);
                 self.ids.get(&t).map(|&id| (id, id))
@@ -345,6 +348,7 @@ impl Tokenizer {
         let pieces = match self.family {
             Family::Qwen4 => pretok::split(text),
             Family::Mistral5 => tekken::split(text),
+            Family::Muse => tekken::split_o200k(text),
         };
         for piece in pieces {
             self.bpe(&piece, &mut out);

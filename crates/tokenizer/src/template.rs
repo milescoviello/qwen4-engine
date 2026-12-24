@@ -1,6 +1,4 @@
-//! The chat templates (Qwen4's, the GGUF's tokenizer.chat_template; Mistral 5's, as mistral-common's tokenizer v15
-//! lays a request out), rendered to tokens: the structure as control tokens, each run of text between two of them
-//! tokenized whole, message text never read as control tokens.
+mod muse;
 
 use serde_json::Value;
 
@@ -47,17 +45,12 @@ pub struct Message {
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
-    /// an assistant reply as the model generated it, its end token last: the Mistral 5 template renders it as is
     pub raw: Option<Vec<u32>>,
-    /// the images IMAGE_MARK stands for in `content`, in order (Mistral 5)
     pub images: Vec<ImageTokens>,
 }
 
-/// Where an image is in a message's content (one char per image; client text has it taken out).
 pub const IMAGE_MARK: char = '\u{FFFC}';
 
-/// An image's token grid and the id its [IMG] tokens take (negative: the engine reads the image's rows for them; as
-/// u32 in the rendered ids, the server's i32 cast gives it back).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImageTokens {
     pub cols: u32,
@@ -141,18 +134,40 @@ fn write_json(v: &Value, s: &mut String) {
     }
 }
 
+fn today() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let z = (secs / 86400) as i64 + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 enum Piece {
     Special(&'static str),
     Text(String),
     Ids(Vec<u32>),
 }
 
-struct Out<'a> {
+pub(crate) struct Out<'a> {
     tok: &'a Tokenizer,
     pieces: Vec<Piece>,
 }
 
 impl Out<'_> {
+    pub(crate) fn new(tok: &Tokenizer) -> Out<'_> {
+        Out {
+            tok,
+            pieces: Vec::new(),
+        }
+    }
     fn sp(&mut self, t: &'static str) {
         self.pieces.push(Piece::Special(t));
     }
@@ -166,7 +181,6 @@ impl Out<'_> {
     fn ids(&mut self, v: Vec<u32>) {
         self.pieces.push(Piece::Ids(v));
     }
-    // a message's text with its images in place: per row, an [IMG] a cell then [IMG_BREAK]; the last one [IMG_END]
     fn content(&mut self, text: &str, images: &[ImageTokens]) -> Result<(), Error> {
         let mut parts = text.split(IMAGE_MARK);
         self.tx(parts.next().unwrap_or(""));
@@ -208,13 +222,9 @@ impl Out<'_> {
     }
 }
 
-/// Where a reasoning's loop starts (its length when there is none), by the engine's loop guard's rule (`loop_stuck` in
-/// core/src/sample.hpp, which ends a reasoning there): the first point where the last STUCK_WINDOW tokens hold fewer than
-/// STUCK_DISTINCT distinct tokens, at least half of them end a STUCK_GRAM-token phrase said earlier in the window, and at
-/// least STUCK_SAID of them are in sentences or lines (ending at a token `brk` marks) said whole earlier in it; and so
-/// did the window STUCK_HOLD tokens before. Counting, tables and code use few tokens and repeat phrases too, but their
-/// lines change: they are kept. An earlier reply's loop left in the prompt primes more: in real agent sessions 0.3% of
-/// reasoning blocks loop with no loop earlier in the conversation, 14% after one, 40% or more after two.
+/// An earlier reply's loop left in the prompt primes more: in real agent sessions 0.3% of reasoning blocks loop with
+/// no loop earlier in the conversation, 14% after one, 40% or more after two. Counting, tables and code use few
+/// tokens and repeat phrases too, but their lines change: they are kept.
 pub fn loop_start(ids: &[u32], brk: impl Fn(u32) -> bool) -> usize {
     const STUCK_WINDOW: usize = 256;
     const STUCK_DISTINCT: usize = 40;
@@ -225,7 +235,6 @@ pub fn loop_start(ids: &[u32], brk: impl Fn(u32) -> bool) -> usize {
     if n < STUCK_WINDOW + STUCK_HOLD {
         return n;
     }
-    // under[e]: the window ending at e holds fewer than STUCK_DISTINCT distinct tokens (the cheap test, kept running)
     let mut count = std::collections::HashMap::<u32, u32>::new();
     let mut under = vec![false; n + 1];
     for e in 0..n {
@@ -302,7 +311,6 @@ fn tool_calls(o: &mut Out, calls: &[ToolCall]) {
     }
 }
 
-// tool results after an assistant turn, in the order of that turn's calls when every result names one of them
 fn ordered(messages: &[Message]) -> Vec<&Message> {
     let mut out = Vec::new();
     let mut calls: Vec<String> = Vec::new();
@@ -335,9 +343,6 @@ fn ordered(messages: &[Message]) -> Vec<&Message> {
     out
 }
 
-/// The prompt for `messages` (after the template's own system block: effort, then the tools), ending with the
-/// assistant's turn opened when `generate`; with `trim_loops`, an earlier reply's reasoning only up to where it went
-/// round a loop (loop_start).
 pub fn render(
     tok: &Tokenizer,
     messages: &[Message],
@@ -351,6 +356,12 @@ pub fn render(
             return Err(Error("the loop guard is not implemented for Mistral 5".into()));
         }
         return render_mistral5(tok, messages, tools, effort);
+    }
+    if tok.family == Family::Muse {
+        if trim_loops {
+            return Err(Error("the loop guard is not implemented for Muse Glimmer".into()));
+        }
+        return muse::render(tok, messages, tools, effort, generate, today());
     }
     let mut o = Out {
         tok,
@@ -409,10 +420,6 @@ pub fn render(
     o.tokens()
 }
 
-/// Mistral 5's request (mistral-common, tokenizer v15): <s>, system prompts where they are, the tools and the model
-/// settings before the first user message, [INST] user [/INST], an assistant's [THINK] reasoning [/THINK], text and
-/// [TOOL_CALLS] name [ARGS] arguments closed by </s>, [TOOL_RESULTS] result [/TOOL_RESULTS]; the model's turn needs no
-/// opening token.
 fn render_mistral5(tok: &Tokenizer, messages: &[Message], tools: &[Value], effort: Effort) -> Result<Vec<u32>, Error> {
     let level = match effort {
         Effort::Off | Effort::Low => "low",

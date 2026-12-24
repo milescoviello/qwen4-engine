@@ -23,10 +23,14 @@ These come from the owner and override any other rule or measurement here. A cha
   floor (the output head), else only with no hard-benchmark loss; the rest stay at their shipped precision or a lossless
   form of it (the 12.5-bit format); the routed experts stay as shipped (MXFP4). MTP drafting, which keeps the model's
   own distribution, is not held behind the hard benchmark: the fastest measured number of drafts serves.
+- Every model serves its full 1M-token window: past what VRAM holds, the cache lives in pinned RAM; the window is never
+  shrunk to fit.
 - Speed goals are averages over real use: output tokens over decoding seconds and new prompt tokens over reading
   seconds, across a whole agent session or benchmark run; a best single request is never the measure.
 - Every served model sees the images a client sends: its vision encoder loads only when a request carries an image and
   is freed afterwards, so it costs nothing otherwise.
+- Muse Glimmer 1.5 30B (dense, an uncensored checkpoint; Q5_K_L, the highest quant, in this engine): 300 tok/s decode and
+  10,000 tok/s prompt reading.
 - Real use is long interactive Claude Code sessions (many turns, tool calls, a growing context, compaction): real-use
   checks replay or drive those, not one-shot prompts.
 - Qwen4 (paused): 600 tok/s in one session with a 1M window, at full quality and deep context; 1000 tok/s in all
@@ -124,6 +128,14 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   2-bit copy (251 MB) scores every row on the int8 tensor cores, then the int8 head gives the logits of the rows within
   `M5_ROUGH_MARGIN` (4) of the 32nd best; a round with more than 4,096 such rows reads the whole head. `m5draft` holds
   its top 32 to the whole head's on a real prompt.
+- `core/src/mg/`: Muse Glimmer 1.5 30B (dense, #382) from its GGUF (Q5_K / Q6_K blocks resident as shipped, the Q8_0
+  head; the embedding in pinned host memory): `mgrun` runs it (`--logits`, `--gen`, `--bench`, `--act8` int8 prompt
+  matmuls, `--drafter` its DFlash2 pack from `train/df2_pack.py`), `mgtest` holds its kernels to CPU math (`MG_MODEL` and `MG_DRAFTER` in `tools/check.sh`), `mgref` is
+  its exact CPU reference; `capi.cpp` its `q4.h` as `core/build/mg/libq4.so` (one session; checkpoints keep the
+  windowed blocks' newest 2,048 cells). Its 1M window: the global blocks keep the newest positions that fit in VRAM
+  (`Q4_VRAM_FREE_MIB` left free) and every position in pinned RAM: a pass that reads keys older than the VRAM ring copies
+  them to the card in pieces, each once a pass (prompt passes, and decoding windows past the ring, which then run
+  outside the captured graphs). The DFlash2 drafter's kernels serve both models' geometries (`df2core.cuh`).
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
   `core/build/q4rows`); `train/check.py` holds it to the engine's drafter. Its prompts come from `crates/prompts`:
   `q4prompts` (tasks and files), `q4agentprompts` (agent sessions shaped like a captured request) and

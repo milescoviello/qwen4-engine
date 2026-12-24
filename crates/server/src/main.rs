@@ -201,7 +201,7 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
         Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &e),
     };
-    if a.tok.family == Family::Mistral5 {
+    if matches!(a.tok.family, Family::Mistral5 | Family::Muse) {
         a.replies.lock().unwrap().apply(&mut req.messages);
     }
     let images = match see(a.vision, &mut req) {
@@ -350,7 +350,7 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
                 out::Ev::Tool(id, ..) => Some(id.clone()),
                 _ => None,
             }));
-            if matches!(done, Ok(sched::Stop::End)) && app.tok.family == Family::Mistral5 {
+            if matches!(done, Ok(sched::Stop::End)) && matches!(app.tok.family, Family::Mistral5 | Family::Muse) {
                 app.replies.lock().unwrap().add(&calls, std::mem::take(&mut generated));
             }
             for ev in evs {
@@ -547,32 +547,54 @@ async fn main() {
         std::process::exit(1)
     });
     let id = |t: &str| tok.id(t).unwrap_or_else(|| panic!("the vocabulary has no {t}"));
-    let qwen = tok.family == Family::Qwen4;
-    let (drafter, vocab) = if qwen {
-        (Some(need("Q4_DF2")), Some(need("Q4_DF2_VOCAB")))
-    } else {
-        (None, None)
+    let tok_family = tok.family;
+    let (drafter, vocab) = match tok.family {
+        Family::Qwen4 => (Some(need("Q4_DF2")), Some(need("Q4_DF2_VOCAB"))),
+        Family::Muse => (std::env::var("Q4_DF2").ok(), None),
+        Family::Mistral5 => (None, None),
     };
-    let (think_begin, filler, marks, open) = if qwen {
-        let marks = out::Marks {
-            think_begin: None,
-            think_end: id("</think>"),
-            call: id("<tool_call>"),
-            call_end: Some(id("</tool_call>")),
-            args: None,
-            eos: tok.eos,
-        };
-        (id("<think>"), filler_tokens(&tok), marks, id("<|im_start|>") as i32)
-    } else {
-        let marks = out::Marks {
-            think_begin: Some(id("[THINK]")),
-            think_end: id("[/THINK]"),
-            call: id("[TOOL_CALLS]"),
-            call_end: None,
-            args: Some(id("[ARGS]")),
-            eos: tok.eos,
-        };
-        (id("[THINK]"), ([-1; 8], 0), marks, id("[INST]") as i32)
+    let (think_begin, filler, marks, open) = match tok.family {
+        Family::Qwen4 => {
+            let marks = out::Marks {
+                think_begin: None,
+                think_end: id("</think>"),
+                call: id("<tool_call>"),
+                call_end: Some(id("</tool_call>")),
+                args: None,
+                eos: tok.eos,
+                muse: None,
+            };
+            (id("<think>"), filler_tokens(&tok), marks, id("<|im_start|>") as i32)
+        }
+        Family::Mistral5 => {
+            let marks = out::Marks {
+                think_begin: Some(id("[THINK]")),
+                think_end: id("[/THINK]"),
+                call: id("[TOOL_CALLS]"),
+                call_end: None,
+                args: Some(id("[ARGS]")),
+                eos: tok.eos,
+                muse: None,
+            };
+            (id("[THINK]"), ([-1; 8], 0), marks, id("[INST]") as i32)
+        }
+        Family::Muse => {
+            let marks = out::Marks {
+                think_begin: None,
+                think_end: id("<|eom|>"),
+                call: u32::MAX,
+                call_end: None,
+                args: None,
+                // the GGUF's eos is <|end_of_text|>, which no turn ends with
+                eos: id("<|eot|>"),
+                muse: Some(out::MuseMarks {
+                    start: id("<|start|>"),
+                    message: id("<|message|>"),
+                    eom: id("<|eom|>"),
+                }),
+            };
+            (id("<|start|>"), ([-1; 8], 0), marks, id("<|start|>") as i32)
+        }
     };
     let cfg = q4sys::Config {
         model: &model,
@@ -608,11 +630,14 @@ async fn main() {
     }
     let stats = Arc::new(Mutex::new(sched::Stats::default()));
     let (jtx, jrx) = mpsc::channel();
-    let eos = tok.eos as i32;
+    let eos = marks.eos as i32;
     let st = stats.clone();
     let hot = std::time::Duration::from_secs(hot_s);
-    let call = marks.call as i32;
-    let img_end = if qwen { -1 } else { id("[IMG_END]") as i32 };
+    let call = if marks.muse.is_some() { -1 } else { marks.call as i32 };
+    let img_end = match tok_family {
+        Family::Mistral5 => id("[IMG_END]") as i32,
+        _ => -1,
+    };
     let bytes: Vec<Vec<u8>> = (0..tok.n_vocab() as u32).map(|t| tok.token_bytes(t)).collect();
     let park_free: u64 = env("Q4_PARK_FREE_GB", "20").parse().expect("Q4_PARK_FREE_GB: GB");
     let park = (park_gb > 0).then(|| park_store(&model, park_gb, park_free));
@@ -663,7 +688,14 @@ async fn main() {
         max_ctx,
         sessions,
         vram_cells,
-        model: env("Q4_MODEL_NAME", if qwen { "qwen4-35b-a3b" } else { "nemochonk-nano" }),
+        model: env(
+            "Q4_MODEL_NAME",
+            match tok_family {
+                Family::Qwen4 => "qwen4-35b-a3b",
+                Family::Mistral5 => "nemochonk-nano",
+                Family::Muse => "muse-glimmer",
+            },
+        ),
         log: panel::Log::default(),
         t0: Instant::now(),
         replies: Mutex::new(replies),
