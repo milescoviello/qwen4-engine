@@ -1,27 +1,41 @@
-//! The engine thread. Each request goes to the idle session whose tokens share the longest prefix with its prompt; the
-//! session goes back to its nearest checkpoint inside that prefix and reads the rest of the prompt in chunks, between
-//! batched rounds of the sessions that are generating. A session keeps two checkpoints near the ends of what it read
-//! last: within 16 tokens before the end of the last prompt (so the same prompt again still has tokens to read) and the
-//! end of its last reply. It also keeps one at the start of a prompt's second message and one at its third: where the
-//! template's block (the tools) and a system prompt end, which a new conversation shares with the last one.
+mod plan;
+mod run;
+#[cfg(test)]
+mod tests;
 
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use q4sys::{Engine, Sampling, DECODE_MAX};
+
+use crate::park::{Parked, Store};
+use crate::pixels::{Image, CELL};
+use crate::sizes::{self, up, Admit, Seat, STEP};
 use tokio::sync::mpsc::UnboundedSender;
 
-/// What a request hears back.
+use plan::*;
+pub use plan::{mem_available, Budget};
+pub use run::run;
+
 pub enum Gen {
     Start {
         input: usize,
         cached: usize,
+        session: usize,
+        again: usize,
+        evicted: usize,
+        waited: f64,
     },
     Tokens(Vec<u32>),
-    /// the reply ended; its decode rounds (every token after the first comes from one)
-    Done(Stop, usize),
+    Refused(String),
+    Done {
+        stop: Stop,
+        rounds: usize,
+        loop_closed: bool,
+        lookups: Option<[u64; 3]>,
+    },
     Error(String),
 }
 
@@ -36,12 +50,26 @@ pub struct Job {
     pub prompt: Vec<i32>,
     pub sampling: Sampling,
     pub max_tokens: usize,
-    /// the least cells its session holds (beside its prompt and output)
-    pub min_ctx: usize,
+    pub client: Option<String>,
+    pub images: Vec<Arc<Image>>,
     pub tx: UnboundedSender<Gen>,
+    pub at: Instant,
+    pub side_request: bool,
 }
 
-/// Per session, for the status endpoint and the panel.
+pub enum Work {
+    Job(Job),
+    Stop,
+}
+
+pub struct Tokens {
+    pub eos: i32,
+    pub open: i32,
+    pub call: i32,
+    pub img_end: i32,
+    pub bytes: Vec<Vec<u8>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SessionStat {
     pub busy: bool,
@@ -49,126 +77,526 @@ pub struct SessionStat {
     pub reading: usize,
     pub generated: usize,
     pub tok_s: f64,
+    pub cells: usize,
+    pub vram_cells: usize,
 }
 
 #[derive(Default)]
 pub struct Stats {
     pub sessions: Vec<SessionStat>,
     pub queued: usize,
-    /// tokens generated and prompt tokens read since the start
     pub generated: u64,
     pub read: u64,
+    pub experts: Vec<u64>,
+    pub cells: Cells,
+    pub tiers: [usize; 4],
+    pub expert_bytes: Option<u64>,
+    pub lookups: Option<[u64; 3]>,
+    pub vram_mib: (usize, usize),
+    pub budget: usize,
 }
-
-const FEED: usize = 512; // prompt tokens a session reads between two rounds (without prompt groups)
-
-// checkpoint ids: 0 and 1 near the ends of the last prompt and reply, PREFIX at the starts of a prompt's second and
-// third messages
-const PREFIX: [i32; 2] = [2, 3];
-// the shortest prompt start kept for a warm start (a shorter one reads about as fast as the warm start saves)
-const WARM_MIN: usize = 1024;
 
 struct Active {
     job: Job,
-    marks: Vec<usize>, // the starts of the prompt's second and third messages
+    marks: Vec<usize>,
+    opens: usize,
+    lasts: usize,
+    ends: usize,
+    prevs: usize,
     fed: usize,
+    feeds: usize,
     pending: Option<i32>,
+    called: bool,
     generated: usize,
     rounds: usize,
     t0: Instant,
+    writing: Option<Instant>,
+    lookups: Option<[u64; 3]>,
 }
 
-#[derive(Default)]
 struct Session {
     history: Vec<i32>,
-    ckpts: Vec<(usize, i32)>, // (position, id), oldest first
+    ckpts: Vec<(usize, i32)>,
     job: Option<Active>,
+    used: Instant,
+    client: Option<String>,
+    body: usize,
+    back: bool,
+    tool: bool,
 }
 
-fn common(a: &[i32], b: &[i32]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+impl Default for Session {
+    fn default() -> Session {
+        Session {
+            history: Vec::new(),
+            ckpts: Vec::new(),
+            job: None,
+            used: Instant::now(),
+            client: None,
+            body: 0,
+            back: false,
+            tool: false,
+        }
+    }
 }
 
-// the prompt through the opening token of its first message that is not a system message, when that is WARM_MIN
-// tokens or more
-fn warm_part(p: &[i32], open: i32, system: Option<i32>) -> Option<&[i32]> {
-    let k = (1..p.len()).find(|&k| p[k] == open && p.get(k + 1).copied() != system)?;
-    (k + 1 >= WARM_MIN).then(|| &p[..=k])
-}
-
-// the starts of a prompt's second and third messages (the token that opens a message)
-fn marks_of(prompt: &[i32], open: Option<i32>) -> Vec<usize> {
-    let Some(t) = open else { return Vec::new() };
-    (1..prompt.len()).filter(|&k| prompt[k] == t).take(2).collect()
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Fit {
+    reuse: usize,
+    loss: usize,
 }
 
 struct Sched {
     e: Engine,
-    eos: i32,
+    feed: usize,
+    t: Tokens,
     s: Vec<Session>,
     stats: Arc<Mutex<Stats>>,
     generated: u64,
     read: u64,
-    counts: Option<String>,
-    feed: usize,
-    open: Option<i32>,
-    system: Option<i32>,  // the role token of a system message
-    warm: Option<String>, // where a largest session's prompt start goes (warm_start)
-    warmed: Vec<i32>,
+    probed: Instant,
+    ended: u64,
+    total: usize,
+    most: usize,
+    caps: Vec<usize>,
+    hot: Vec<bool>,
+    hot_for: Duration,
+    park: Option<Store>,
+    starts: Vec<Vec<i32>>,
+    ram_free: u64,
+    cell: u64,
 }
 
 impl Sched {
-    // a checkpoint id near the ends for session i: a free one, else the older one's
-    fn end_id(&mut self, i: usize) -> i32 {
-        let s = &mut self.s[i];
-        match (0..2).find(|id| s.ckpts.iter().all(|c| c.1 != *id)) {
-            Some(id) => id,
-            None => {
-                let k = s.ckpts.iter().position(|c| c.1 < 2).unwrap();
-                s.ckpts.remove(k).1
-            }
+    fn keeps(&self, prompt: &[i32]) -> Vec<usize> {
+        self.s
+            .iter()
+            .map(|s| common(&s.history, prompt).min(prompt.len() - 1))
+            .collect()
+    }
+    fn own(&self, i: usize, keeps: &[usize]) -> usize {
+        self.s[i]
+            .ckpts
+            .iter()
+            .map(|c| c.0)
+            .filter(|&p| p <= keeps[i])
+            .max()
+            .unwrap_or(0)
+    }
+    fn shared(&self, i: usize, keeps: &[usize], own: usize, gone: &[usize]) -> Option<(usize, usize, i32)> {
+        (0..self.s.len())
+            .filter(|&j| j != i && !gone.contains(&j))
+            .flat_map(|j| {
+                self.s[j]
+                    .ckpts
+                    .iter()
+                    .filter(move |c| c.1 >= MARK && c.0 >= own + SHARE_MIN && c.0 <= keeps[j])
+                    .map(move |c| (c.0, j, c.1))
+            })
+            .max()
+    }
+    // a guess never decides whether a conversation parks: a client's side requests come between its turns too
+    fn over(&self, i: usize, job: &Job, body: usize, keeps: &[usize], guess: bool) -> bool {
+        let s = &self.s[i];
+        let held = s.history.len().saturating_sub(s.body);
+        if s.job.is_some() || held == 0 || keeps[i] > s.body {
+            return false;
+        }
+        let same = common(&job.prompt[body..], &s.history[s.body..]);
+        let again = same >= SHARE_MIN && 2 * same >= held;
+        again || (guess && !s.back && job.client.is_some() && job.client == s.client)
+    }
+    fn fit(&self, i: usize, job: &Job, body: usize, keeps: &[usize], parked: usize) -> Fit {
+        let s = &self.s[i];
+        let own = self.own(i, keeps);
+        let (reuse, lost) = match self.shared(i, keeps, own, &[]) {
+            Some((at, _, _)) if at >= parked => (at, s.history.len()),
+            _ if parked > own => (parked, s.history.len()),
+            _ => (own, s.history.len() - own),
+        };
+        let loss = if s.job.is_some() {
+            lost
+        } else if self.over(i, job, body, keeps, true) {
+            0
+        } else if s.used.elapsed() >= STALE {
+            lost / 10
+        } else if s.back && own <= s.body {
+            lost
+        } else {
+            lost / 4
+        };
+        let loss = if self.park.is_some() && lost >= PARK_MIN {
+            loss / 16
+        } else {
+            loss
+        };
+        Fit { reuse, loss }
+    }
+
+    fn pick(&self, job: &Job) -> Option<usize> {
+        let prompt = &job.prompt;
+        let n = prompt.len();
+        let keeps = self.keeps(prompt);
+        let body = body(prompt, &marks(prompt, self.t.open));
+        let parked = self.park.as_ref().and_then(|p| p.best(prompt)).map_or(0, |b| b.1);
+        let cells = |i: usize| self.e.session_ctx(i).0;
+        let room = |i: usize| self.total > 0 || cells(i) > n + DECODE_MAX;
+        let most = (0..self.s.len()).map(cells).max().unwrap_or(0);
+        let holds: Vec<usize> = if (0..self.s.len()).any(room) {
+            (0..self.s.len()).filter(|&i| room(i)).collect()
+        } else {
+            (0..self.s.len()).filter(|&i| cells(i) == most).collect()
+        };
+        let cost = |f: Fit| n - f.reuse + f.loss;
+        let fit = |i: usize| self.fit(i, job, body, &keeps, parked);
+        let key = |i: usize| (cost(fit(i)), std::cmp::Reverse(self.e.session_ctx(i).1));
+        let hold = hold(self.park.is_some());
+        let held = |i: usize| {
+            let s = &self.s[i];
+            s.tool
+                && job.at.elapsed() < AGED
+                && s.used.elapsed() < hold
+                && self.own(i, &keeps) <= s.body
+                && !self.over(i, job, body, &keeps, true)
+        };
+        let idle = holds
+            .iter()
+            .copied()
+            .filter(|&i| self.s[i].job.is_none() && !held(i))
+            .min_by_key(|&i| key(i))?;
+        let busy = holds
+            .iter()
+            .copied()
+            .filter(|&i| self.s[i].job.is_some())
+            .min_by_key(|&i| key(i));
+        match busy {
+            Some(b) if cost(fit(b)) + WAIT_OVER < cost(fit(idle)) => None,
+            _ => Some(idle),
         }
     }
 
-    fn save(&mut self, i: usize) -> Result<(), String> {
+    fn reuse(&self, job: &Job) -> usize {
+        let keeps = self.keeps(&job.prompt);
+        let parked = self.park.as_ref().and_then(|p| p.best(&job.prompt)).map_or(0, |b| b.1);
+        (0..self.s.len()).map(|i| self.own(i, &keeps)).fold(parked, usize::max)
+    }
+
+    fn busy(&self, j: usize) -> bool {
+        self.s[j].job.is_some()
+    }
+    fn active(&self, j: usize) -> bool {
+        self.busy(j) || (self.caps[j] > 0 && self.s[j].used.elapsed() < ACTIVE)
+    }
+    fn kept(&self, j: usize) -> usize {
+        if self.busy(j) {
+            self.caps[j]
+        } else if self.s[j].history.is_empty() {
+            0
+        } else {
+            up(self.e.position(j) + DECODE_MAX + 1).min(self.most)
+        }
+    }
+
+    fn size_for(&self, i: usize, n: usize, max_tokens: usize) -> Admit {
+        let seats: Vec<Seat> = (0..self.s.len())
+            .map(|j| Seat {
+                busy: self.busy(j),
+                active: self.active(j),
+                kept: self.kept(j),
+                used: self.s[j].used,
+                back: self.s[j].back,
+                cap: self.caps[j],
+            })
+            .collect();
+        sizes::size_for(&seats, i, n, max_tokens, self.budget(), self.most)
+    }
+
+    fn budget(&self) -> usize {
+        let held: usize = self.s.iter().map(|s| s.history.len()).sum();
+        ram_budget(self.total, held, mem_available().unwrap_or(0), self.ram_free, self.cell)
+    }
+
+    fn lay(&mut self, caps: Vec<usize>, i: usize) -> Result<(), String> {
+        let hot: Vec<bool> = (0..caps.len())
+            .map(|j| caps[j] > 0 && (j == i || self.busy(j) || self.s[j].used.elapsed() < self.hot_for))
+            .collect();
+        if caps != self.caps || hot != self.hot {
+            let t = Instant::now();
+            self.e.layout(&caps, &hot)?;
+            let vram: Vec<usize> = (0..caps.len()).map(|j| self.e.session_ctx(j).1).collect();
+            eprintln!(
+                "q4serve: sessions resized in {:.0} ms: cells {caps:?}, in VRAM {vram:?}",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+            (self.caps, self.hot) = (caps, hot);
+        }
+        Ok(())
+    }
+
+    fn grow(&mut self, i: usize) -> bool {
+        let c = (self.caps[i] + STEP).min(self.most);
+        let others: usize = (0..self.s.len()).filter(|&j| j != i).map(|j| self.caps[j]).sum();
+        let total = self.budget();
+        if total == 0 || c <= self.caps[i] || others + c > total {
+            return false;
+        }
+        let mut caps = self.caps.clone();
+        caps[i] = c;
+        self.lay(caps, i)
+            .map_err(|e| eprintln!("q4serve: a session growing: {e}"))
+            .is_ok()
+    }
+
+    fn aligned(&self, mut job: Job) -> Job {
+        let best = self
+            .s
+            .iter()
+            .map(|s| {
+                let p = align(&job.prompt, &s.history, &self.t.bytes);
+                (common(&s.history, &p), p)
+            })
+            .max_by_key(|x| x.0);
+        if let Some((_, p)) = best {
+            job.prompt = p;
+        }
+        job
+    }
+
+    fn save_as(&mut self, i: usize, mark: Option<i32>) -> Result<(), String> {
         let pos = self.e.position(i);
-        if self.s[i].ckpts.iter().any(|c| c.0 == pos) {
+        let s = &mut self.s[i];
+        if s.ckpts.iter().any(|c| c.0 == pos) {
             return Ok(());
         }
-        let id = self.end_id(i);
+        let id = match mark {
+            Some(id) => {
+                s.ckpts.retain(|c| c.1 != id);
+                id
+            }
+            None => match (0..MARK).find(|id| s.ckpts.iter().all(|c| c.1 != *id)) {
+                Some(id) => id,
+                None => {
+                    let k = s.ckpts.iter().position(|c| c.1 < MARK).unwrap();
+                    s.ckpts.remove(k).1
+                }
+            },
+        };
         self.e.save(i, id)?;
         self.s[i].ckpts.push((pos, id));
         Ok(())
     }
+    fn save(&mut self, i: usize) -> Result<(), String> {
+        self.save_as(i, None)
+    }
+    fn park_session(&mut self, j: usize) {
+        self.pin_start(j);
+        let s = &self.s[j];
+        let Some(store) = self.park.as_mut() else { return };
+        if s.history.len() < PARK_MIN || s.ckpts.is_empty() || s.job.is_some() {
+            return;
+        }
+        let (ids, stops): (Vec<i32>, Vec<usize>) = s.ckpts.iter().map(|c| (c.1, c.0)).unzip();
+        let top = stops.iter().copied().max().unwrap_or(0);
+        if !store.room(park_bytes(top, ids.len())) {
+            eprintln!("q4serve: session {j} not parked: the disk is short of its free floor (Q4_PARK_FREE_GB)");
+            return;
+        }
+        let path = store.path_new();
+        let t = Instant::now();
+        let r = self
+            .e
+            .park(j, &ids, &path)
+            .and_then(|_| store.add(path.clone(), stops, ids, s.history[..top].to_vec()));
+        match r {
+            Ok(()) => eprintln!(
+                "q4serve: session {j} parked ({top} tokens) in {:.2} s, {} parked",
+                t.elapsed().as_secs_f64(),
+                store.len()
+            ),
+            Err(e) => {
+                eprintln!("q4serve: parking session {j}: {e}");
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    fn pin_start(&mut self, j: usize) {
+        let s = &self.s[j];
+        if s.job.is_some() || !s.ckpts.iter().any(|c| c.1 >= MARK && c.0 == s.body) {
+            return;
+        }
+        let mut pins: Vec<(usize, i32)> = s.ckpts.iter().copied().filter(|c| c.1 >= MARK).collect();
+        pins.sort_unstable();
+        let at = pins.last().map_or(0, |c| c.0);
+        let (start, body) = (s.history[..at].to_vec(), s.body);
+        let Some(store) = self.park.as_mut() else { return };
+        let covered = store.covers(&start);
+        if at < SHARE_MIN || covered || !store.room(park_bytes(at, pins.len())) {
+            return;
+        }
+        let (stops, ids): (Vec<usize>, Vec<i32>) = pins.into_iter().unzip();
+        let path = store.pin_path(&start, body);
+        let r = self
+            .e
+            .park(j, &ids, &path)
+            .and_then(|_| store.pin(path.clone(), stops, ids, start));
+        match r {
+            Ok(()) => eprintln!("q4serve: the start of session {j}'s conversation ({at} tokens) pinned"),
+            Err(e) => {
+                eprintln!("q4serve: pinning session {j}'s start: {e}");
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    // the file stays parked: a prompt may share only its start, or the session be lost before it parks again
+    fn unpark(&mut self, i: usize, p: Parked, at: usize, prompt: &[i32]) -> Result<usize, String> {
+        let t = Instant::now();
+        let pos = match self.e.unpark(i, &p.path, at, &p.ids) {
+            Ok(pos) => pos,
+            Err(e) => {
+                Store::remove(&p);
+                return Err(e);
+            }
+        };
+        eprintln!(
+            "q4serve: session {i} unparked ({pos} tokens) in {:.2} s",
+            t.elapsed().as_secs_f64()
+        );
+        let mut back: Vec<(usize, i32)> = p.stops.iter().copied().zip(p.ids.iter().copied()).collect();
+        back.retain(|c| c.0 <= pos && c.1 >= 0);
+        back.sort_unstable();
+        self.s[i].ckpts = back;
+        self.s[i].history = prompt[..pos].to_vec();
+        if let Some(store) = self.park.as_mut() {
+            store.back(p);
+        }
+        Ok(pos)
+    }
 
-    fn start(&mut self, i: usize, job: Job) {
+    fn start(&mut self, i: usize, job: Job, plan: Option<(Vec<usize>, Vec<usize>)>) {
+        let waited = job.at.elapsed().as_secs_f64();
         let n = job.prompt.len();
-        let keep = common(&self.s[i].history, &job.prompt).min(n - 1);
+        let keeps = self.keeps(&job.prompt);
         let from = self.s[i]
             .ckpts
             .iter()
-            .filter(|c| c.0 <= keep)
+            .filter(|c| c.0 <= keeps[i])
             .max_by_key(|c| c.0)
             .copied();
-        let r = match from {
-            Some((pos, id)) => self.e.restore(i, id).map(|_| pos),
-            None => self.e.reset(i).map(|_| 0),
+        let own = from.map_or(0, |c| c.0);
+        let body_of = body(&job.prompt, &marks(&job.prompt, self.t.open));
+        let gone = plan.as_ref().map_or(&[][..], |p| &p.1[..]);
+        let copy = self.shared(i, &keeps, own, gone);
+        let parked = self.park.as_ref().and_then(|p| p.best(&job.prompt));
+        let parked = parked.filter(|&(_, at)| at >= SHARE_MIN && at > own.max(copy.map_or(0, |c| c.0)));
+        // out of the store at once: what is parked next may not push it out
+        let parked = parked.and_then(|(k, at)| Some((self.park.as_mut()?.take(k), at)));
+        let copy = copy.filter(|_| parked.is_none());
+        let mut evicted = plan
+            .as_ref()
+            .map_or(0, |p| p.1.iter().filter(|&&j| !self.s[j].history.is_empty()).count());
+        if (copy.is_some() || parked.is_some() || own <= self.s[i].body) && !self.over(i, &job, body_of, &keeps, false)
+        {
+            evicted += !self.s[i].history.is_empty() as usize;
+            self.park_session(i);
+        }
+        let r = match (copy, &parked, from) {
+            (None, None, Some((pos, id))) => self.e.restore(i, id).map(|_| pos),
+            _ => self.e.reset(i).map(|_| 0),
         };
+        let r = r.and_then(|pos| match plan {
+            Some((caps, evict)) => {
+                for j in evict {
+                    self.park_session(j);
+                    self.s[j] = Session::default();
+                }
+                self.lay(caps, i).map(|_| pos)
+            }
+            None => Ok(pos),
+        });
+        let r = match (copy, parked) {
+            (Some((at, j, id)), _) => r.and_then(|_| {
+                self.e.copy_session(j, id, i).map(|_| {
+                    self.s[i].ckpts.clear();
+                    self.s[i].history = job.prompt[..at].to_vec();
+                    at
+                })
+            }),
+            (None, Some((p, at))) => match r {
+                // a file that cannot be read (an older format, damaged): the prompt is read from its start
+                Ok(_) => self.unpark(i, p, at, &job.prompt).or_else(|e| {
+                    eprintln!("q4serve: session {i}: a parked file could not be read ({e}); reading the prompt");
+                    self.s[i].ckpts.clear();
+                    self.s[i].history.clear();
+                    self.e.reset(i).map(|_| 0)
+                }),
+                Err(e) => {
+                    if let Some(store) = self.park.as_mut() {
+                        store.back(p);
+                    }
+                    Err(e)
+                }
+            },
+            (None, None) => r,
+        };
+        let again = r.as_ref().map_or(0, |&pos| self.why_read(i, &job.prompt, pos));
+        let lookups = if self.s.len() == 1 {
+            self.e.expert_lookups()
+        } else {
+            None
+        };
+        let r = r.and_then(|pos| self.see(i, &job, pos).map(|_| pos));
         let s = &mut self.s[i];
         match r {
             Ok(pos) => {
                 // a later checkpoint is of tokens this job writes over
                 s.ckpts.retain(|c| c.0 <= pos);
                 s.history.truncate(pos);
-                let _ = job.tx.send(Gen::Start { input: n, cached: pos });
+                let _ = job.tx.send(Gen::Start {
+                    input: n,
+                    cached: pos,
+                    session: i,
+                    again,
+                    evicted,
+                    waited,
+                });
+                let mut marks = marks(&job.prompt, self.t.open);
+                let opens = (1..n).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(n - 1);
+                let body_at = body(&job.prompt, &marks);
+                let lasts = (1..opens).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(0);
+                let prevs = (1..lasts).rev().find(|&k| job.prompt[k] == self.t.open).unwrap_or(0);
+                let ends = (lasts..opens)
+                    .rev()
+                    .find(|&k| job.prompt[k] == self.t.eos)
+                    .unwrap_or(lasts);
+                (s.client, s.body, s.back, s.tool) = (job.client.clone(), body_at, false, false);
+                let learned = learned_mark(&job.prompt, body_at, opens, self.t.open, &self.starts);
+                if conversation_start(&job.prompt, body_at, opens, self.t.open) {
+                    self.starts.retain(|x| x[..] != job.prompt[..opens]);
+                    self.starts.insert(0, job.prompt[..opens].to_vec());
+                    self.starts.truncate(STARTS);
+                }
+                if let Some(at) = learned.filter(|&at| at > pos && !marks.contains(&at)) {
+                    eprintln!("q4serve: session {i}: a checkpoint at {at}, where recent conversations part");
+                    marks.push(at);
+                    marks.sort_unstable();
+                }
+                let s = &mut self.s[i];
                 s.job = Some(Active {
-                    marks: marks_of(&job.prompt, self.open),
                     job,
+                    marks,
+                    opens,
+                    lasts,
+                    ends,
+                    prevs,
                     fed: pos,
+                    feeds: 0,
                     pending: None,
+                    writing: None,
+                    called: false,
                     generated: 0,
                     rounds: 0,
                     t0: Instant::now(),
+                    lookups,
                 });
             }
             Err(e) => {
@@ -177,17 +605,41 @@ impl Sched {
         }
     }
 
-    // ends session i's job; the session keeps what it read and a checkpoint there
+    fn see(&mut self, i: usize, job: &Job, pos: usize) -> Result<(), String> {
+        if job.images.is_empty() {
+            return Ok(());
+        }
+        for (a, b, img) in image_spans(&job.prompt, self.t.img_end, &job.images)? {
+            if b <= pos {
+                continue;
+            }
+            let skip = job.prompt[a..pos.max(a)].iter().filter(|&&t| t < 0).count();
+            let (h, w) = (img.rows * CELL, img.cols * CELL);
+            self.e.image(i, &img.pixels, h, w, skip)?;
+        }
+        Ok(())
+    }
+
     fn finish(&mut self, i: usize, why: Result<Stop, String>) {
         let Some(a) = self.s[i].job.take() else { return };
-        if let Some(path) = &self.counts {
-            if let Err(e) = self.e.expert_counts().and_then(|c| write_profile(path, &c)) {
-                eprintln!("q4serve: expert counts: {e}");
-            }
-        }
+        self.s[i].used = Instant::now();
+        self.s[i].back = a.called || matches!(why, Ok(Stop::Gone | Stop::MaxTokens));
+        self.s[i].tool = a.called && matches!(why, Ok(Stop::End));
+        self.ended += 1;
         let saved = if why.is_ok() { self.save(i) } else { Ok(()) };
         let _ = a.job.tx.send(match (why, saved) {
-            (Ok(stop), Ok(())) => Gen::Done(stop, a.rounds),
+            (Ok(stop), Ok(())) => {
+                let own = a
+                    .lookups
+                    .zip(self.e.expert_lookups())
+                    .map(|(s, e)| [e[0] - s[0], e[1] - s[1], e[2] - s[2]]);
+                Gen::Done {
+                    stop,
+                    rounds: a.rounds,
+                    loop_closed: self.e.loop_closed(i),
+                    lookups: own,
+                }
+            }
             (Err(e), _) | (_, Err(e)) => {
                 let _ = self.e.reset(i);
                 self.s[i] = Session::default();
@@ -196,7 +648,6 @@ impl Sched {
         });
     }
 
-    // sends a session's new tokens, up to the end token or max_tokens; Some when that ends its job
     fn emit(&mut self, i: usize, toks: &[i32]) -> Option<Stop> {
         let a = self.s[i].job.as_mut().unwrap();
         let mut out = Vec::new();
@@ -204,7 +655,8 @@ impl Sched {
         for &t in toks {
             out.push(t as u32);
             a.generated += 1;
-            if t == self.eos {
+            a.called |= t == self.t.call;
+            if t == self.t.eos {
                 stop = Some(Stop::End);
                 break;
             }
@@ -220,44 +672,67 @@ impl Sched {
         stop
     }
 
-    // the next `feed` tokens of session i's prompt, with checkpoints on the way: at its marks and the last multiple of
-    // 16 before its end, each a multiple of 16 on from where this feed starts
+    fn why_read(&self, i: usize, prompt: &[i32], pos: usize) -> usize {
+        let shared = |h: &[i32]| h.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let around = |h: &[i32], n: usize| h[n.saturating_sub(6)..(n + 6).min(h.len())].to_vec();
+        let live = self.s.iter().enumerate().map(|(j, s)| {
+            let stops = s.ckpts.iter().map(|c| c.0).collect::<Vec<_>>();
+            let n = shared(&s.history);
+            (n, format!("session {j}"), stops, around(&s.history, n))
+        });
+        let parked = self.park.as_ref().and_then(|p| p.most_shared(prompt));
+        let best = live
+            .chain(parked.map(|(n, stops, there)| (n, "a parked file".to_string(), stops, there)))
+            .max_by_key(|x| x.0);
+        let shared = best.as_ref().map_or(0, |b| b.0.min(prompt.len().saturating_sub(1)));
+        // shared only as far as the tools and system prompt: another conversation's, not this one read again
+        if shared <= body(prompt, &marks(prompt, self.t.open)) {
+            return 0;
+        }
+        if let Some((n, from, stops, there)) = best.filter(|b| b.0 > pos) {
+            eprintln!(
+                "q4serve: session {i} reads from {pos}: the prompt shares {n} tokens with {from}, its checkpoints at \
+                 {stops:?}; tokens about the parting: there {there:?}, here {:?}",
+                around(prompt, n)
+            );
+        }
+        shared.saturating_sub(pos)
+    }
+
     fn read(&mut self, i: usize) {
-        let a = self.s[i].job.as_ref().unwrap();
-        let n = a.job.prompt.len();
-        let (fed, end) = (a.fed, a.fed.saturating_add(self.feed).min(n));
-        let at = |m: usize| fed + (m - fed) / 16 * 16;
-        let mut marks: Vec<(usize, i32)> = Vec::new();
-        for (k, &m) in a.marks.iter().enumerate() {
-            if m > fed && at(m) > fed && at(m) <= end && at(m) < n && marks.last().is_none_or(|l| l.0 < at(m)) {
-                marks.push((at(m), PREFIX[k]));
-            }
+        let (a, feed) = (self.s[i].job.as_ref().unwrap(), self.feed);
+        let (n, opens, lasts, ends, prevs) = (a.job.prompt.len(), a.opens, a.lasts, a.ends, a.prevs);
+        let mut end = chunk_end(a.fed, feed, n, [prevs, lasts, ends, opens]);
+        let mark = a.marks.iter().position(|&m| m > a.fed && m <= end);
+        if let Some(k) = mark {
+            end = a.marks[k];
         }
-        let chunk = a.job.prompt[fed..end].to_vec();
+        let chunk = a.job.prompt[a.fed..end].to_vec();
         let smp = a.job.sampling;
-        if end == n && n > fed + 1 && at(n - 1) > fed && marks.last().is_none_or(|l| l.0 < at(n - 1)) {
-            let id = self.end_id(i);
-            marks.push((at(n - 1), id));
-        }
-        match self.e.feed_marked(i, &chunk, &marks, &smp) {
+        match self.e.feed(i, &chunk, &smp) {
             Ok(next) => {
-                let s = &mut self.s[i];
-                for &(p, id) in &marks {
-                    s.ckpts.retain(|c| c.1 != id);
-                    s.ckpts.push((p, id));
-                }
-                s.history.extend_from_slice(&chunk);
+                self.s[i].history.extend_from_slice(&chunk);
                 self.read += chunk.len() as u64;
-                self.s[i].job.as_mut().unwrap().fed = end;
-                if end == n && self.e.session_ctx(i) == self.e.max_ctx() {
-                    self.keep_warm(i);
-                }
                 let a = self.s[i].job.as_mut().unwrap();
+                (a.fed, a.feeds) = (end, a.feeds + 1);
+                if let Some(k) = mark.filter(|_| end < n) {
+                    if let Err(e) = self.save_as(i, Some(MARK + k as i32)) {
+                        self.finish(i, Err(e));
+                        return;
+                    }
+                }
                 if end == n {
+                    let a = self.s[i].job.as_mut().unwrap();
+                    eprintln!("q4serve: session {i} read its prompt in {} calls", a.feeds);
                     a.pending = Some(next);
+                    a.writing = Some(Instant::now());
                     a.t0 = Instant::now();
                     if let Some(stop) = self.emit(i, &[next]) {
                         self.finish(i, Ok(stop));
+                    }
+                } else if end == opens || end == ends || end == lasts || end == prevs || end + 1 == n {
+                    if let Err(e) = self.save(i) {
+                        self.finish(i, Err(e));
                     }
                 }
             }
@@ -265,32 +740,10 @@ impl Sched {
         }
     }
 
-    // session i's prompt through the opening token of its first message that is not a system message (the
-    // template's block and a system prompt, which new conversations share) to the warm file, by a rename, when it
-    // changed
-    fn keep_warm(&mut self, i: usize) {
-        let (Some(path), Some(open), Some(a)) = (self.warm.clone(), self.open, self.s[i].job.as_ref()) else {
-            return;
-        };
-        let Some(start) = warm_part(&a.job.prompt, open, self.system).map(|s| s.to_vec()) else {
-            return;
-        };
-        if start == self.warmed {
-            return;
-        }
-        let tmp = format!("{path}.tmp");
-        let text = serde_json::to_string(&start).expect("token ids serialize");
-        match std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)) {
-            Ok(()) => self.warmed = start,
-            Err(e) => eprintln!("q4serve: warm file {path}: {e}"),
-        }
-    }
-
-    // one batched round for the sessions generating
     fn round(&mut self, ids: &[usize]) {
         let mut go = Vec::new();
         for &i in ids {
-            if self.e.position(i) + DECODE_MAX + 1 > self.e.session_ctx(i) {
+            if self.e.position(i) + DECODE_MAX + 1 > self.e.session_ctx(i).0 && !self.grow(i) {
                 self.finish(i, Ok(Stop::MaxTokens));
             } else {
                 go.push(i);
@@ -324,8 +777,52 @@ impl Sched {
         }
     }
 
-    fn publish(&self, queued: usize) {
+    fn publish(&mut self, queued: usize) {
+        let probe = self.probed.elapsed() >= Duration::from_millis(500);
+        let experts = if probe {
+            self.probed = Instant::now();
+            match self.e.expert_hits().and_then(|h| Ok((self.e.expert_tiers()?, h))) {
+                Ok((t, h)) => {
+                    let per = self.e.experts_per_layer();
+                    let mut sum = vec![0u64; per];
+                    for (k, v) in h.iter().enumerate() {
+                        sum[k % per] += *v as u64;
+                    }
+                    let mut tiers = [0usize; 4];
+                    for &x in &t {
+                        tiers[match x {
+                            0 | 1 => 0,
+                            2 => 1,
+                            _ => 2,
+                        }] += 1;
+                        tiers[3] += matches!(x, 1 | 2) as usize;
+                    }
+                    Some((sum, Cells::of(&h, &t), tiers))
+                }
+                Err(e) => {
+                    eprintln!("q4serve: the panel's expert counts: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let vram = if probe {
+            q4sys::vram_info()
+                .map_err(|e| eprintln!("q4serve: the panel's VRAM figures: {e}"))
+                .ok()
+        } else {
+            None
+        };
         let mut st = self.stats.lock().unwrap();
+        if let Some((sum, cells, tiers)) = experts {
+            (st.experts, st.cells, st.tiers) = (sum, cells, tiers);
+            (st.expert_bytes, st.lookups) = (self.e.expert_bytes(), self.e.expert_lookups());
+        }
+        if let Some(v) = vram {
+            st.vram_mib = v;
+            st.budget = self.budget();
+        }
         (st.queued, st.generated, st.read) = (queued, self.generated, self.read);
         st.sessions = (0..self.s.len())
             .map(|i| {
@@ -335,167 +832,14 @@ impl Sched {
                     position: self.e.position(i),
                     reading: a.map_or(0, |a| a.job.prompt.len() - a.fed),
                     generated: a.map_or(0, |a| a.generated),
-                    tok_s: a.map_or(0.0, |a| a.generated as f64 / a.t0.elapsed().as_secs_f64().max(1e-3)),
+                    tok_s: a.map_or(0.0, |a| {
+                        a.writing
+                            .map_or(0.0, |w| a.generated as f64 / w.elapsed().as_secs_f64().max(1e-3))
+                    }),
+                    cells: self.e.session_ctx(i).0,
+                    vram_cells: self.e.session_ctx(i).1,
                 }
             })
             .collect();
-    }
-}
-
-/// Runs the engine until every sender of `rx` is gone.
-/// With `counts`, each layer's routed expert counts go to that file (an expert profile) after every job; with prompt
-/// groups (`group` above 1) a session reads its whole prompt between two rounds.
-/// `open`: the token that opens a message (checkpoints at the starts of a prompt's second and third) and `system` the
-/// role token of a system message after it; `warm`: the file a largest session's prompt start goes to (see
-/// `warm_start`).
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    e: Engine,
-    rx: Receiver<Job>,
-    eos: i32,
-    open: Option<i32>,
-    system: Option<i32>,
-    stats: Arc<Mutex<Stats>>,
-    counts: Option<String>,
-    group: usize,
-    warm: Option<String>,
-) {
-    let n = e.sessions();
-    let mut s = Sched {
-        e,
-        eos,
-        s: (0..n).map(|_| Session::default()).collect(),
-        stats,
-        generated: 0,
-        read: 0,
-        counts,
-        // with prompt groups the whole prompt at once: the drafter reads only its last positions
-        feed: if group > 1 { usize::MAX } else { FEED },
-        open,
-        system,
-        warm,
-        warmed: Vec::new(),
-    };
-    let mut queue: VecDeque<Job> = VecDeque::new();
-    s.publish(0);
-    loop {
-        // wait for work only when there is none; then take whatever else has come in
-        if queue.is_empty() && s.s.iter().all(|x| x.job.is_none()) {
-            match rx.recv() {
-                Ok(j) => queue.push_back(j),
-                Err(_) => return,
-            }
-        }
-        while let Ok(j) = rx.try_recv() {
-            queue.push_back(j);
-        }
-        // queued jobs to the smallest sessions that hold their prompt and output (else the longest), waiting when those
-        // are busy: a side request never takes the conversation's session; among them the least work and loss (the
-        // prompt left to read plus the cached tokens written over)
-        while let Some(job) = queue.front() {
-            let need = (job.prompt.len() + job.max_tokens + DECODE_MAX + 1).max(job.min_ctx);
-            let cap = (0..n)
-                .map(|i| s.e.session_ctx(i))
-                .filter(|&c| c >= need)
-                .min()
-                .unwrap_or_else(|| s.e.max_ctx());
-            let best = (0..n)
-                .filter(|&i| s.s[i].job.is_none() && s.e.session_ctx(i) == cap)
-                .min_by_key(|&i| {
-                    let c = common(&s.s[i].history, &job.prompt);
-                    (job.prompt.len() - c) + (s.s[i].history.len() - c)
-                });
-            let Some(i) = best else { break };
-            let job = queue.pop_front().unwrap();
-            s.start(i, job);
-        }
-        // a client that went away while its prompt is read
-        for i in 0..n {
-            if s.s[i].job.as_ref().is_some_and(|a| a.job.tx.is_closed()) {
-                s.finish(i, Ok(Stop::Gone));
-            }
-        }
-        if let Some(i) = (0..n).find(|&i| s.s[i].job.as_ref().is_some_and(|a| a.pending.is_none())) {
-            s.read(i);
-        }
-        let gen: Vec<usize> = (0..n)
-            .filter(|&i| s.s[i].job.as_ref().is_some_and(|a| a.pending.is_some()))
-            .collect();
-        if !gen.is_empty() {
-            s.round(&gen);
-        }
-        s.publish(queue.len());
-    }
-}
-
-// one line of 256 counts a layer (the engine's expert profile), written whole by a rename
-fn write_profile(path: &str, c: &[u64]) -> Result<(), String> {
-    let text: String = c
-        .chunks(256)
-        .map(|l| l.iter().map(u64::to_string).collect::<Vec<_>>().join(" ") + "\n")
-        .collect();
-    let tmp = format!("{path}.tmp");
-    std::fs::write(&tmp, text)
-        .and_then(|_| std::fs::rename(&tmp, path))
-        .map_err(|e| e.to_string())
-}
-
-/// A job for the largest session that reads the prompt start kept in the warm file (by an earlier run), so the first
-/// conversation after a start finds it cached; None without a file. The receiver ends with the job.
-pub fn warm_start(path: &str) -> Option<(Job, tokio::sync::mpsc::UnboundedReceiver<Gen>)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let prompt: Vec<i32> = match serde_json::from_str(&text) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("q4serve: warm file {path}: {e}");
-            return None;
-        }
-    };
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let sampling = Sampling {
-        temperature: 0.0,
-        top_k: 1,
-        top_p: 1.0,
-        seed: 0,
-    };
-    let job = Job {
-        prompt,
-        sampling,
-        max_tokens: 1,
-        min_ctx: usize::MAX,
-        tx,
-    };
-    Some((job, rx))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const OPEN: i32 = 1;
-    const SYSTEM: i32 = 2;
-    const USER: i32 = 3;
-
-    // a message: the opening token, its role and n tokens of text
-    fn message(role: i32, n: usize) -> Vec<i32> {
-        let mut m = vec![OPEN, role];
-        m.extend(std::iter::repeat_n(9, n));
-        m
-    }
-
-    #[test]
-    fn warm_part_ends_at_the_first_message_that_is_not_a_system_message() {
-        let p = [message(SYSTEM, 600), message(SYSTEM, 600), message(USER, 10)].concat();
-        let part = warm_part(&p, OPEN, Some(SYSTEM)).expect("a long system start");
-        assert_eq!(part.len(), 2 * 602 + 1);
-        assert_eq!(*part.last().unwrap(), OPEN);
-        assert_eq!(p[part.len()], USER);
-    }
-
-    #[test]
-    fn warm_part_skips_a_short_start() {
-        // the template's block alone before the user's message, as when a request has no system prompt
-        let p = [message(SYSTEM, 12), message(USER, 5000)].concat();
-        assert_eq!(warm_part(&p, OPEN, Some(SYSTEM)), None);
     }
 }

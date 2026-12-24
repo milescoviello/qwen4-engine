@@ -1,6 +1,5 @@
-// capi.cpp - see q4.h. Sampling: a row's distribution is the softmax of its top_k logits at the temperature, cut to the
-// smallest prefix holding top_p; a draft d is kept with probability p(d) (the drafter proposes deterministically, so
-// this is exact), a rejected row draws from p without d, and a fully kept window draws one more from its last row.
+#include <sys/statvfs.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -10,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "df2.hpp"
@@ -39,37 +39,26 @@ constexpr double ROW_MIN[2] = {0.3, 0.4};
 constexpr int LOOKUP_MIN = 8, MAXD = Q4_DECODE_MAX - 1;
 constexpr float LOOKUP_DOUBT = 0.5f;
 
-// a row's distribution from its top TOPN logits (largest first)
-Dist dist(const float* v, const int32_t* id, const q4_sampling& s) {
-    Dist d;
-    if (s.temperature <= 0.0f) {
-        d.ids = {id[0]};
-        d.p = {1.0};
-        return d;
-    }
-    const int k = std::min(std::max(s.top_k, 1), TOPN);
-    double z = 0.0;
-    std::vector<double> e(k);
-    for (int j = 0; j < k; ++j) z += e[j] = std::exp((double)(v[j] - v[0]) / s.temperature);
-    double c = 0.0;
-    for (int j = 0; j < k; ++j) {
-        d.ids.push_back(id[j]);
-        d.p.push_back(e[j] / z);
-        c += e[j] / z;
-        if (c >= s.top_p) break;
-    }
-    for (auto& p : d.p) p /= c;
-    return d;
+Dist dist(const float* v, const int32_t* id, const q4_sampling& s, const std::vector<int32_t>* guard = nullptr,
+          bool stuck = false) {
+    const bool full = guard != nullptr && s.n_filler > 0 && q4::filler_full(*guard, s.filler, s.n_filler);
+    return q4::top_dist(v, id, TOPN, s.temperature, s.top_k, s.top_p, s.min_p, guard, stuck ? s.think_end : -1,
+                        full ? s.filler : nullptr, full ? s.n_filler : 0);
 }
 
 struct Session {
     int32_t pending = -1;
     bool seeded = false;
     Rng rng;
-    std::map<int, std::pair<int32_t, size_t>> saved;  // checkpoint id -> its pending token and context length
-    q4::Lookup look;                                  // the tokens the session has read
-    double copy_rate = 0.9;                           // the rate a copied draft is kept
+    std::map<int, std::pair<int32_t, size_t>> saved;
+    q4::Lookup look;
+    double copy_rate = 0.9;
+    size_t reply_from = 0;
+    bool reasoning = false;
+    bool closed = false;
     void seed_once(const q4_sampling& s) {
+        if (s.n_filler < 0 || s.n_filler > 8) throw std::runtime_error("q4_sampling: 0 to 8 filler tokens");
+        if (s.n_stop < 0 || s.n_stop > 2) throw std::runtime_error("q4_sampling: 0 to 2 stop tokens");
         if (!seeded) rng.seed(s.seed), seeded = true;
     }
 };
@@ -96,39 +85,48 @@ struct q4_engine {
     q4::Engine e;
     std::unique_ptr<q4::Drafter> d;
     std::vector<Session> ses;
-    int max_ctx, ntap;
-    int rounds = 0;  // decode rounds, for adapting the experts in VRAM
+    std::vector<uint8_t> brk;
+    int max_ctx, ntap, rounds = 0;
 
     static q4::EngineOptions opts(const q4_options& o) {
         q4::EngineOptions eo;
         eo.gguf = o.model;
         eo.slots = o.sessions;
         eo.max_ctx = o.max_ctx;
-        // with a VRAM margin the K/V is sized after the drafter loads (fit_vram), up to the cells asked
+        eo.aux_ctx = o.aux_ctx;
+        eo.aux_vram = o.aux_vram;
+        eo.resizable = o.resizable != 0;
+        // with a VRAM margin fit_vram sizes the K/V once the drafter is loaded
         eo.vram_cells = o.vram_free_mib > 0 ? q4::Engine::kMinVramCells : o.vram_cells;
         eo.expert_vram_mib = o.expert_vram_mib;
-        eo.count_experts = o.count_experts != 0;
+        if (o.expert_profile != nullptr) eo.expert_profile = o.expert_profile;
         eo.prefill_chunks = std::max(1, o.prefill_chunks);
         eo.adapt_experts = o.adapt_experts != 0;
-        eo.aux_ctx = o.aux_ctx;
         eo.cpu_experts = o.cpu_experts;
-        eo.attn_tok = o.attn_tok;
-        if (o.expert_profile != nullptr) eo.expert_profile = o.expert_profile;
+        eo.row_attention = o.row_attention != 0;
+        // a tap is the next layer's attention input
         if (o.drafter != nullptr)
-            for (int t : q4::Df2Pack(o.drafter).cfg_ints("taps"))
-                eo.taps.push_back(t + 1);  // a tap is the next layer's attention input
+            for (int t : q4::Df2Pack(o.drafter).cfg_ints("taps")) eo.taps.push_back(t + 1);
         return eo;
     }
     explicit q4_engine(const q4_options& o) : f(o.model), e(opts(o)), ses(o.sessions), max_ctx(o.max_ctx) {
+        const auto tokens = f.meta().find("tokenizer.ggml.tokens");
+        if (tokens == f.meta().end() || !std::holds_alternative<std::vector<std::string>>(tokens->second))
+            throw std::runtime_error("q4_open: the model has no tokenizer.ggml.tokens");
+        brk = q4::line_breaks(std::get<std::vector<std::string>>(tokens->second));
         const q4::DeviceTable emb = e.token_embedding();
-        if (o.drafter != nullptr)
-            d = std::make_unique<q4::Drafter>(
-                o.drafter,
-                q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, o.draft_vocab, o.expert_vram_mib > 0},
-                o.sessions);
-        // plus what the first steps still allocate (their graphs, about 150 MiB measured)
+        if (o.drafter != nullptr) {
+            q4::DrafterTarget target{emb.data, emb.type, emb.row_bytes, &f, o.draft_vocab};
+            target.host_codebooks = o.expert_vram_mib > 0;
+            d = std::make_unique<q4::Drafter>(o.drafter, target, o.sessions);
+        }
+        if (o.resizable && d) {
+            for (int s = 0; s < o.sessions; ++s) d->close(s);
+            e.set_session_extra(d->session_bytes());
+        }
+        // the first steps still allocate graphs and buffers: up to 330 MiB measured with four sessions busy
         if (o.vram_free_mib > 0)
-            e.fit_vram((uint64_t)(o.vram_free_mib + 256) << 20,
+            e.fit_vram((uint64_t)(o.vram_free_mib + 512) << 20,
                        o.vram_cells > 0 && o.vram_cells < o.max_ctx ? o.vram_cells : o.max_ctx);
         ntap = (int)opts(o).taps.size();
     }
@@ -142,8 +140,9 @@ extern "C" {
 
 q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
     try {
-        if (o == nullptr || o->model == nullptr || (o->drafter == nullptr) != (o->draft_vocab == nullptr))
-            throw std::runtime_error("q4_open: a model, and a drafter with its draft_vocab or neither");
+        if (o == nullptr || o->model == nullptr) throw std::runtime_error("q4_open: the model is needed");
+        if ((o->drafter == nullptr) != (o->draft_vocab == nullptr))
+            throw std::runtime_error("q4_open: a drafter and its draft_vocab come together");
         return new q4_engine(*o);
     } catch (const std::exception& x) {
         set_err(err, len, x.what());
@@ -159,11 +158,61 @@ int q4_n_vocab(const q4_engine* e) {
 int q4_max_ctx(const q4_engine* e) {
     return e->max_ctx;
 }
-int q4_session_ctx(const q4_engine* e, int session) {
-    return session >= 0 && session < (int)e->ses.size() ? e->e.session_ctx(session) : -1;
+int q4_prompt_chunk(const q4_engine* e) {
+    return e->e.group_chunks() * q4::Engine::kChunk;
 }
 int q4_vram_cells(const q4_engine* e) {
     return e->e.vram_cells();
+}
+int q4_session_ctx(const q4_engine* e, int session, int* vram) {
+    if (session < 0 || session >= (int)e->ses.size()) return -1;
+    *vram = e->e.vram_cells(session);
+    return e->e.session_ctx(session);
+}
+int64_t q4_cell_host_bytes(const q4_engine* e) {
+    return (int64_t)e->e.cell_host_bytes();
+}
+int q4_expert_hits(const q4_engine* e, uint32_t* out, int cap) {
+    try {
+        const std::vector<uint32_t> h = e->e.expert_hits();
+        std::copy(h.begin(), h.begin() + std::min<size_t>(h.size(), (size_t)std::max(cap, 0)), out);
+        return (int)h.size();
+    } catch (const std::exception&) {
+        return -1;
+    }
+}
+int q4_experts_per_layer(const q4_engine*) {
+    return 256;
+}
+int q4_expert_tiers(const q4_engine* e, uint8_t* out, int cap) {
+    try {
+        const std::vector<uint8_t> t = e->e.expert_tiers();
+        std::copy(t.begin(), t.begin() + std::min<size_t>(t.size(), (size_t)std::max(cap, 0)), out);
+        return (int)t.size();
+    } catch (const std::exception&) {
+        return -1;
+    }
+}
+int64_t q4_expert_bytes(const q4_engine*) {
+    return -1;
+}
+int q4_expert_lookups(const q4_engine*, uint64_t*) {
+    return -1;
+}
+int q4_vram_info(int* free_mib, int* total_mib) {
+    size_t f = 0, t = 0;
+    if (cudaMemGetInfo(&f, &t) != cudaSuccess) return -1;
+    *free_mib = (int)(f >> 20);
+    *total_mib = (int)(t >> 20);
+    return 0;
+}
+int q4_loop_closed(const q4_engine* e, int session) {
+    return session >= 0 && session < (int)e->ses.size() && e->ses[session].closed ? 1 : 0;
+}
+int64_t q4_disk_free(const char* path) {
+    struct statvfs v{};
+    if (path == nullptr || statvfs(path, &v) != 0) return -1;
+    return (int64_t)v.f_bavail * (int64_t)v.f_frsize;
 }
 int q4_sessions(const q4_engine* e) {
     return (int)e->ses.size();
@@ -174,76 +223,47 @@ int q4_position(const q4_engine* e, int session) {
 
 int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sampling* s, int32_t* next, char* err,
             size_t len) {
-    return q4_feed_marked(E, session, tokens, n, nullptr, nullptr, 0, s, next, err, len);
-}
-
-int q4_feed_marked(q4_engine* E, int session, const int32_t* tokens, int n, const int* marks, const int* ids,
-                   int nmarks, const q4_sampling* s, int32_t* next, char* err, size_t len) {
     return guard(err, len, [&] {
         Session& se = E->at(session);
         if (n < 1 || tokens == nullptr || s == nullptr || next == nullptr)
             throw std::runtime_error("q4_feed: tokens, a sampler and next are needed");
-        constexpr int kSnaps = 8;
-        const int start = E->e.pos(session);
-        if (nmarks < 0 || nmarks > kSnaps || (nmarks > 0 && (marks == nullptr || ids == nullptr)))
-            throw std::runtime_error("q4_feed: up to 8 marks, each with its checkpoint id");
-        for (int m = 0; m < nmarks; ++m)
-            if (marks[m] <= start || marks[m] > start + n || (marks[m] - start) % MAXROWS != 0 ||
-                (m > 0 && marks[m] <= marks[m - 1]))
-                throw std::runtime_error("q4_feed: marks ascend in the feed, each a multiple of 16 on from its start");
         se.seed_once(*s);
-        const size_t look0 = se.look.size();
         for (int i = 0; i < n; ++i) se.look.push(tokens[i]);
-        // a mark's checkpoint has no pending token (a feed always follows its restore)
-        auto saved = [&](int m) { se.saved[ids[m]] = {-1, look0 + (size_t)(marks[m] - start)}; };
         float v[MAXROWS * TOPN];
         int32_t id[MAXROWS * TOPN];
-        // a draft attends the kWindow positions before it and a row's K/V come from its own taps: rows before the last
-        // kWindow of the feed are skipped
-        const int keep = E->e.pos(session) + n - q4::Drafter::kWindow;
-        // groups or chunks a layer at a time, the rest in steps; the drafter's context 16 rows at a time. A mark in a
-        // group is its snapshot; a chunk or step stops at one, saved there.
-        for (int i = 0, T = 0, mi = 0; i < n; i += T) {
-            const int p0 = E->e.pos(session), G = E->e.group_chunks();
-            int snaps[kSnaps], ns = 0;
-            for (int m = mi; m < nmarks && ns < kSnaps; ++m) snaps[ns++] = marks[m] - p0;
-            const int gn = G > 1 ? q4::Engine::group_plan(n - i, G, snaps, ns) : 0;
-            const int C = std::min(q4::Engine::chunk_size(n - i), mi < nmarks ? marks[mi] - p0 : n);
-            if (gn > 0) {
-                T = gn;
-                int taken = 0;
-                while (taken < ns && snaps[taken] <= T) ++taken;
-                E->e.prefill_group(session, tokens + i, T, snaps, ids + mi, taken);
-                if (i + T < n) E->e.prestage_group(session, tokens + i + T, n - i - T);
-                for (; taken > 0; --taken) saved(mi++);
-                for (int r = 0; r < T && E->d; r += MAXROWS)
-                    if (p0 + r + MAXROWS > keep)
-                        E->d->context(E->e.group_taps(r), MAXROWS, p0 + r, E->e.stream(), session);
-            } else if (C > 0) {
+        // a draft attends only the kWindow positions before it, and a row's K/V come from its own taps alone
+        const int needed_from = E->e.pos(session) + n - q4::Drafter::kWindow;
+        for (int i = 0, T = 0; i < n; i += T) {
+            const int p0 = E->e.pos(session), chunks = E->e.group_chunks();
+            const int G = chunks > 1 ? q4::Engine::group_size(n - i, chunks) : 0;
+            const int C = G > 0 ? G : q4::Engine::chunk_size(n - i);
+            if (C > 0) {
                 T = C;
-                E->e.prefill_chunk(session, tokens + i, C);
+                if (G > 0)
+                    E->e.prefill_group(session, tokens + i, G);
+                else
+                    E->e.prefill_chunk(session, tokens + i, C);
                 for (int r = 0; r < C && E->d; r += MAXROWS)
-                    if (p0 + r + MAXROWS > keep)
+                    if (p0 + r + MAXROWS > needed_from)
                         E->d->context(E->e.chunk_taps() + (size_t)r * E->ntap * 2048, MAXROWS, p0 + r, E->e.stream(),
                                       session);
             } else {
-                T = std::min({MAXROWS, n - i, mi < nmarks ? marks[mi] - p0 : n});
+                T = std::min(MAXROWS, n - i);
                 const int32_t* tk[MAXS] = {};
                 int Ts[MAXS] = {};
                 tk[session] = tokens + i, Ts[session] = T;
                 E->e.step_batch(tk, Ts, false);
-                if (E->d && p0 + T > keep) E->d->context(E->e.taps(), T, p0, E->e.stream(), session);
-            }
-            if (mi < nmarks && E->e.pos(session) == marks[mi]) {
-                E->e.save(session, ids[mi]);
-                saved(mi++);
+                if (E->d) E->d->context(E->e.taps(), T, p0, E->e.stream(), session);
             }
             if (i + T == n) {
-                const int last = std::min(T, MAXROWS) - 1;  // a chunk leaves its last 16 rows
+                const int last = std::min(T, MAXROWS) - 1;  // a chunk leaves only its last 16 rows
                 E->e.topn(v, id);
                 se.pending = draw(dist(v + last * TOPN, id + last * TOPN, *s), se.rng);
             }
         }
+        se.reply_from = se.look.size();
+        se.reasoning = s->think_end >= 0;
+        se.closed = false;
         *next = se.pending;
     });
 }
@@ -262,17 +282,22 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             se.seed_once(s[i]);
             slot[i] = sessions[i], anchor[i] = se.pending, at[i] = E->e.pos(sessions[i]);
         }
-        // a sampling session's drafts are drawn from the drafter's distribution q (speculative sampling: each kept
-        // with min(1, p / q), a rejection drawn from max(0, p - q)), so the output follows the target's sampling
-        // exactly
+        int32_t cp[MAXS][MAXD];
+        int kc[MAXS];
+        for (int i = 0; i < n; ++i) {
+            Session& se = E->ses[slot[i]];
+            se.look.push(anchor[i]);
+            kc[i] = se.look.drafts(LOOKUP_MIN, MAXD, cp[i]);
+            int32_t w[MAXD + 1] = {anchor[i]};
+            std::copy(cp[i], cp[i] + kc[i], w + 1);
+            E->e.prefetch_rows(slot[i], w, kc[i] + 1);
+        }
         q4::DraftSampling dsamp[MAXS];
         for (int i = 0; i < n; ++i)
             if (s[i].temperature > 0.0f)
                 dsamp[i] = q4::DraftSampling{s[i].temperature, s[i].top_p, std::min(s[i].top_k, TOPK_DRAFT),
                                              (uint32_t)E->ses[slot[i]].rng.next()};
         if (E->d) E->d->draft_batch(slot, anchor, at, n, dsamp);
-        // each session's drafts within DRAFT_CONF and ROW_MIN, or a copy from its context; past the step's rows, the
-        // likeliest kept first
         int32_t dr[MAXS][MAXD];
         float pr[MAXS][MAXD];
         q4::DraftQ dq[MAXS];
@@ -282,32 +307,23 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
         for (int i = 0; i < n; ++i) {
             Session& se = E->ses[slot[i]];
             const bool sampled = s[i].temperature > 0.0f;
+            if (E->d) E->d->read(dr[i], pr[i], slot[i], sampled ? &dq[i] : nullptr);
             const auto sure = [&](const float* p) {
                 int w = 0;
                 for (double c = 1.0; w < K && p[w] >= DRAFT_CONF && c * p[w] >= ROW_MIN[n > 1];) c *= p[w++];
                 return w;
             };
+            want[i] = E->d ? sure(pr[i]) : 0;
             // the copy is checked against the greedy walk: a choice made on drawn drafts would bias the ones left
-            const int32_t* gd = nullptr;
-            const float* gp = nullptr;
-            int gw = 0;
-            if (E->d) {
-                E->d->read(dr[i], pr[i], slot[i], sampled ? &dq[i] : nullptr);
-                want[i] = sure(pr[i]);
-                gd = sampled ? dq[i].best : dr[i];
-                gp = sampled ? dq[i].best_p : pr[i];
-                gw = sampled ? sure(gp) : want[i];
-            }
-            se.look.push(anchor[i]);
-            int32_t cp[MAXD];
-            const int kc = se.look.drafts(LOOKUP_MIN, MAXD, cp);
+            const int32_t* gd = sampled ? dq[i].best : dr[i];
+            const float* gp = sampled ? dq[i].best_p : pr[i];
+            const int gw = E->d && sampled ? sure(gp) : want[i];
             int agree = 0;
-            while (agree < std::min(gw, kc) && cp[agree] == gd[agree]) ++agree;
-            // with no drafter every copy is a draft
-            if (kc > gw && (!E->d || (gw > 0 && agree == gw) || gp[0] < LOOKUP_DOUBT)) {
-                std::copy(cp, cp + kc, dr[i]);
-                std::fill(pr[i], pr[i] + kc, (float)se.copy_rate);
-                want[i] = kc, copied[i] = true;
+            while (agree < std::min(gw, kc[i]) && cp[i][agree] == gd[agree]) ++agree;
+            if (kc[i] > gw && (!E->d || (gw > 0 && agree == gw) || gp[0] < LOOKUP_DOUBT)) {
+                std::copy(cp[i], cp[i] + kc[i], dr[i]);
+                std::fill(pr[i], pr[i] + kc[i], (float)se.copy_rate);
+                want[i] = kc[i], copied[i] = true;
             }
             kept[i] = 1.0;
         }
@@ -339,13 +355,24 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             int m = 0;
             int32_t nt = -1;
             const bool sampled = s[i].temperature > 0.0f && !copied[i];
+            std::vector<int32_t> tx;
+            if (se.reasoning) tx = q4::loop_text(se.look.tokens(), se.reply_from, s[i].think_begin, s[i].think_end);
+            const auto row = [&](int r) {
+                const bool stuck = se.reasoning && s[i].think_end >= 0 && q4::loop_stuck(tx, E->brk);
+                se.closed = se.closed || stuck;
+                return dist(v + (base + r) * TOPN, id + (base + r) * TOPN, s[i], se.reasoning ? &tx : nullptr, stuck);
+            };
             for (; m < k[i] && nt < 0; ++m) {
-                const Dist pd = dist(v + (base + m) * TOPN, id + (base + m) * TOPN, s[i]);
+                const Dist pd = row(m);
                 nt = sampled ? q4::verify_drawn(pd, dq[i].tok[m], dq[i].q[m], TOPK_DRAFT, dr[i][m], dq[i].of[m], se.rng)
                              : q4::verify_fixed(pd, dr[i][m], se.rng);
+                if (nt < 0 && std::find(s[i].stop, s[i].stop + s[i].n_stop, dr[i][m]) != s[i].stop + s[i].n_stop)
+                    nt = dr[i][m];
+                if (nt < 0 && se.reasoning) tx.push_back(dr[i][m]);
             }
             if (nt >= 0) --m;
-            if (nt < 0) nt = draw(dist(v + (base + m) * TOPN, id + (base + m) * TOPN, s[i]), se.rng);
+            if (nt < 0) nt = draw(row(m), se.rng);
+            for (int j = 0; j <= m && se.reasoning; ++j) se.reasoning = (j < m ? dr[i][j] : nt) != s[i].think_end;
             for (int j = 0; j < m; ++j) out[i * Q4_DECODE_MAX + j] = dr[i][j];
             out[i * Q4_DECODE_MAX + m] = nt;
             nout[i] = m + 1;
@@ -356,8 +383,8 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             se.pending = nt;
         }
         E->e.accept_batch(acc);
-        // every 16 rounds (about half a second) at most 96 swaps (about 20 ms of copies): a new kind of text settles
-        // within its first few hundred tokens, and a settled one swaps little
+        // about every half second, at most some 20 ms of copies: a new kind of text settles within its first few
+        // hundred tokens, and a settled one moves little
         if (++E->rounds % 16 == 0) E->e.adapt_experts(96);
     });
 }
@@ -379,11 +406,58 @@ int q4_restore(q4_engine* E, int session, int id, char* err, size_t len) {
         se.look.truncate(it->second.second);
     });
 }
-int q4_expert_counts(q4_engine* E, uint64_t* out, size_t n, char* err, size_t len) {
+int q4_copy(q4_engine* E, int src, int id, int dst, char* err, size_t len) {
     return guard(err, len, [&] {
-        const std::vector<uint64_t> c = E->e.expert_counts();
-        if (out == nullptr || n < c.size()) throw std::runtime_error("q4_expert_counts: room for 10240 counts needed");
-        std::copy(c.begin(), c.end(), out);
+        const Session& s = E->at(src);
+        const auto it = s.saved.find(id);
+        if (it == s.saved.end()) throw std::runtime_error("q4_copy: no such checkpoint");
+        E->at(dst);
+        E->e.copy_session(src, id, dst);
+        Session d;
+        d.pending = it->second.first;
+        d.look = s.look;
+        d.look.truncate(it->second.second);
+        E->ses[dst] = std::move(d);
+    });
+}
+int q4_park(q4_engine* E, int session, const int* ids, int n, const char* path, char* err, size_t len) {
+    return guard(err, len, [&] {
+        const Session& s = E->at(session);
+        if (path == nullptr || ids == nullptr || n < 1) throw std::runtime_error("q4_park: checkpoints and a path");
+        for (int i = 0; i < n; ++i)
+            if (s.saved.find(ids[i]) == s.saved.end()) throw std::runtime_error("q4_park: no such checkpoint");
+        E->e.park(session, std::vector<int>(ids, ids + n), path);
+    });
+}
+int q4_unpark(q4_engine* E, int session, const char* path, int upto, const int* ids, int n, int* position, char* err,
+              size_t len) {
+    return guard(err, len, [&] {
+        E->at(session);
+        if (path == nullptr || position == nullptr || n < 0 || (n > 0 && ids == nullptr))
+            throw std::runtime_error("q4_unpark: a path, position and n ids are needed");
+        const std::vector<int> want(ids, ids + n);
+        const std::vector<int32_t> t = E->e.unpark(session, want, path, upto);
+        Session d;
+        for (int32_t x : t) d.look.push(x);
+        for (int id : want)
+            if (const int p = E->e.checkpoint_position(session, id); id >= 0 && p >= 0) d.saved[id] = {-1, (size_t)p};
+        E->ses[session] = std::move(d);
+        *position = (int)t.size();
+    });
+}
+int q4_layout(q4_engine* E, const int* cells, const int* hot, char* err, size_t len) {
+    return guard(err, len, [&] {
+        bool h[MAXS] = {};
+        for (size_t i = 0; i < E->ses.size(); ++i) {
+            h[i] = hot[i] != 0;
+            if (E->d && cells[i] == 0) E->d->close((int)i);
+        }
+        E->e.layout(cells, h);
+        for (size_t i = 0; i < E->ses.size(); ++i)
+            if (cells[i] == 0)
+                E->ses[i] = Session{};
+            else if (E->d)
+                E->d->open((int)i);
     });
 }
 int q4_reset(q4_engine* E, int session, char* err, size_t len) {
@@ -392,6 +466,18 @@ int q4_reset(q4_engine* E, int session, char* err, size_t len) {
         E->e.reset(session);
         se = Session{};
     });
+}
+int q4_wait(q4_engine* E, char* err, size_t len) {
+    return guard(err, len, [&] {
+        if (cudaStreamSynchronize(E->e.stream()) != cudaSuccess) throw std::runtime_error("q4_wait: the stream failed");
+    });
+}
+int q4_has_vision(const q4_engine*) {
+    return 0;
+}
+int q4_image(q4_engine*, int, const float*, int, int, int, char* err, size_t len) {
+    set_err(err, len, "Qwen4: no vision encoder in this engine yet");
+    return -1;
 }
 
 }  // extern "C"

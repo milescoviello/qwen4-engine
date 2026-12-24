@@ -6,6 +6,7 @@
 
 #include "mma.cuh"
 #include "mmh.cuh"
+#include "mmq.cuh"
 #include "mq5.cuh"
 
 namespace q4 {
@@ -58,7 +59,7 @@ template <int NT>
 struct Q5Slab {
     uint4 q[NT][2];
     uint2 hb[NT];
-    uint4 h[NT][2];  // headers of rows 2c and 2c + 1
+    uint4 h[NT][2];
 };
 
 template <int NT>
@@ -79,7 +80,6 @@ __device__ __forceinline__ uint32_t pick(const uint4& v, int i) {
     return (i & 3) == 0 ? v.x : (i & 3) == 1 ? v.y : (i & 3) == 2 ? v.z : v.w;
 }
 
-// d * sc and dmin * m of 32-block ib from a row header (bytes 4-15: the 6-bit scale and min codes)
 __device__ __forceinline__ void q5_scale(const uint4& h, int ib, float& dsc, float& dm) {
     auto sb = [&](int i) { return (pick(make_uint4(h.y, h.z, h.w, 0u), i >> 2) >> (8 * (i & 3))) & 0xFFu; };
     uint32_t sc, m;
@@ -124,7 +124,6 @@ __global__ void __launch_bounds__(32 * KS)
             const float4 sc = __ldg(scp + kb * 8);
             const int a[4] = {(int)f0.x, (int)f1.x, (int)f0.y, (int)f1.y};
             const int ar[4] = {(int)f0.z, (int)f1.z, (int)f0.w, (int)f1.w};
-            // the sum of each token's activations over this 32-block, for the min term
             int si[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
             int sr[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
             mma_s8(si, a, kOnes, kOnes);
@@ -174,8 +173,6 @@ __global__ void __launch_bounds__(32 * KS)
         }
 }
 
-// Q5_K for the fp16 chunk matmul (mmh.cuh): row lane >> 2's weights d q - m of 32-block ib, its (d, m) from the lane
-// holding that row's header
 struct HQ5 {
     template <int NT>
     using Slab = Q5Slab<NT>;
@@ -208,10 +205,42 @@ struct HQ5 {
     }
 };
 
+struct Q5I {
+    template <int NT>
+    using Slab = Q5Slab<NT>;
+    static constexpr bool kMin = true;
+    template <int NT>
+    __device__ __forceinline__ static void load(Slab<NT>& s, const uint8_t* W, int64_t tile0, int nsb, int sb,
+                                                int lane) {
+        load_q5<NT>(s, W, tile0, nsb, sb, lane);
+    }
+    template <int NT>
+    __device__ __forceinline__ static int2 codes8(const Slab<NT>& s, int j, int ib) {
+        const uint32_t w = pick(ib < 4 ? s.q[j][0] : s.q[j][1], ib);
+        const uint32_t hb = ((ib < 4 ? s.hb[j].x : s.hb[j].y) >> (8 * (ib & 3))) & 0xFFu;
+        return make_int2((int)((w & 0x0F0F0F0Fu) | spread4(hb & 0xFu)),
+                         (int)(((w >> 4) & 0x0F0F0F0Fu) | spread4(hb >> 4)));
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 scale(const Slab<NT>& s, int j, int ib) {
+        return HQ5::scale<NT>(s, j, ib);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 min(const Slab<NT>& s, int j, int ib) {
+        return HQ5::min<NT>(s, j, ib);
+    }
+};
+
 }  // namespace
 
-void mmh_q5k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, int nwin, float* y, cudaStream_t st) {
-    hgemm::launch<HQ5, 8>(W, n_out, K, frag, nwin, y, st, "mmh q5k");
+void mmq_q5k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, const float2* sc, int nwin, float* y,
+             cudaStream_t st) {
+    i8q::launch<Q5I, 8>(W, n_out, K, frag, sc, nwin, y, st, "mmq q5k");
+}
+
+void mmh_q5k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, int nwin, float* sums, float* y,
+             cudaStream_t st) {
+    hgemm::launch<HQ5, 8>(W, n_out, K, frag, nwin, y, st, "mmh q5k", sums);
 }
 
 uint64_t tiled_q5k_bytes(int64_t n_out, int K) {

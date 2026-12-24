@@ -1,14 +1,3 @@
-// q4prefill: a prompt read in chunks (Engine::prefill_chunk, as chunk_size picks them; the rest in steps) against the
-// same prompt read in 16-token steps (the chunks' matmuls on fp16 tensor cores: equal up to rounding): over the last 16
-// rows the mean KL of the steps' top 32 against the chunks' logits for those tokens, and their argmaxes; the greedy
-// continuations shown; and the speed of both. With Q4_PERTURB the chunked side's last row is changed, which must fail.
-// With ORACLE (logits.f32 from position Q4_ORACLE_FROM on, as q4engine reads them) both are also compared with the
-// oracle: the last 16 rows of the prompt cut after a whole number of chunks and 16, 144, 272 or 400 tokens (the longer
-// tails read as one shorter chunk; every such cut the oracle covers), read both ways, the mean KL(oracle || engine) of
-// each; the chunked side may be worse by at most 10% of the steps' KL plus two standard errors of the per-row
-// differences (both sides round differently from the oracle: over 64 rows either one drifts by +-15%).
-// Q4_VRAM_CELLS=n keeps n K/V cells in VRAM, the older ones read from pinned host memory.
-//   q4prefill MODEL.gguf PROMPT.ids [N [ORACLE]]
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -43,7 +32,6 @@ std::vector<float> load(const std::string& p) {
     return v;
 }
 
-// KL(oracle || engine) of one row over the whole vocabulary
 double kl_row(const float* r, const float* a, int V) {
     const float mr = *std::max_element(r, r + V), ma = *std::max_element(a, a + V);
     double zr = 0, za = 0;
@@ -56,7 +44,6 @@ double kl_row(const float* r, const float* a, int V) {
     return kl;
 }
 
-// the first n tokens of p (chunked or in steps), the last 16 of them by forward: their logits [16][V]
 std::vector<float> last_logits(q4::Engine& e, const std::vector<int32_t>& p, size_t n, bool chunked) {
     e.reset();
     size_t i = 0;
@@ -74,7 +61,6 @@ struct Result {
     double seconds;
 };
 
-// the prompt (chunked or in steps), the last row's top 32, then n greedy tokens a step at a time
 Result run(q4::Engine& e, const std::vector<int32_t>& p, bool chunked, int n) {
     e.reset();
     cudaDeviceSynchronize();
@@ -87,7 +73,7 @@ Result run(q4::Engine& e, const std::vector<int32_t>& p, bool chunked, int n) {
         last = (int)std::min<size_t>(16, p.size() - i);
         e.forward_device(p.data() + i, last);
     }
-    if (last == 0) last = 16;  // the prompt ended on a chunk: its last 16 rows
+    if (last == 0) last = 16;
     Result r;
     std::vector<float> v(16 * 32);
     std::vector<int32_t> id(16 * 32);
@@ -109,25 +95,35 @@ Result run(q4::Engine& e, const std::vector<int32_t>& p, bool chunked, int n) {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: q4prefill MODEL.gguf PROMPT.ids [N]\n");
+        std::fprintf(
+            stderr, "%s\n",
+            R"USAGE(q4prefill: a prompt read in chunks (Engine::prefill_chunk, as chunk_size picks them; the rest in steps) against the
+same prompt read in 16-token steps (the chunks' matmuls on fp16 tensor cores: equal up to rounding): over the last 16
+rows the mean KL of the steps' top 32 against the chunks' logits for those tokens, and their argmaxes; the greedy
+continuations shown; and the speed of both. With Q4_PERTURB the chunked side's last row is changed, which must fail.
+With ORACLE (logits.f32 from position Q4_ORACLE_FROM on, as q4engine reads them) both are also compared with the
+oracle: the last 16 rows of the prompt cut after a whole number of chunks and 16, 144, 272 or 400 tokens (the longer
+tails read as one shorter chunk; every such cut the oracle covers), read both ways, the mean KL(oracle || engine) of
+each; the chunked side may be worse by at most 10% of the steps' KL plus two standard errors of the per-row
+differences (both sides round differently from the oracle: over 64 rows either one drifts by +-15%).
+Q4_VRAM_CELLS=n keeps n K/V cells in VRAM, the older ones read from pinned host memory.
+  q4prefill MODEL.gguf PROMPT.ids [N [ORACLE]])USAGE");
         return 2;
     }
     const auto p = read_ids(argv[2]);
     const int n = argc > 3 ? std::atoi(argv[3]) : 32;
     q4::EngineOptions o;
     o.gguf = argv[1];
-    q4::expert_options_from_env(o);
+    q4::engine_options_from_env(o);
     o.max_ctx = ((int)p.size() + n + 64 + 63) / 64 * 64;
     if (const char* v = std::getenv("Q4_VRAM_CELLS")) o.vram_cells = std::atoi(v);
     q4::Engine e(o);
-    run(e, p, true, 1);  // warm-up: graphs captured
+    run(e, p, true, 1);
     run(e, p, false, 1);
     const Result s = run(e, p, false, n), c0 = run(e, p, true, n);
     Result c = c0;
     const int rows = (int)s.v.size() / 32;
     if (std::getenv("Q4_PERTURB")) c.v[(rows - 1) * 32] -= 5.0f;
-    // KL(steps || chunks) on the steps' top 32 of each row: the chunks' logit for each of those tokens (its 32nd best
-    // where the token is not in its top 32)
     double kl = 0;
     int agree = 0;
     for (int r = 0; r < rows; ++r) {

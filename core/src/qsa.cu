@@ -4,9 +4,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "mma.cuh"
 #include "ops.cuh"
@@ -125,24 +125,31 @@ __global__ void __launch_bounds__(SC_THREADS)
     uint32_t* __restrict__ hist = qs.sc[sl].hist;
     iq += (int64_t)R->r0[sl] * IH * ID;
     __shared__ uint32_t h[MT * 4 * BINS];
+    // the window's query rows (token, head) in e4m3, 4 to a word: read once by the block, coalesced, each value
+    // converted once (rows padded to 36 words so a fragment's 16-byte reads of 8 rows fall in different banks)
+    __shared__ __align__(16) uint32_t qw[MT * 16][36];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, c = lane & 3;
     for (int i = threadIdx.x; i < MT * 4 * BINS; i += SC_THREADS) h[i] = 0;
+    for (int i = threadIdx.x; i < MT * 16 * (ID / 4); i += SC_THREADS) {
+        const int r = i / (ID / 4), w = i % (ID / 4);
+        uint32_t wd = 0;
+        if (r / IH < T) {
+            const float4 v = *reinterpret_cast<const float4*>(iq + (int64_t)r * ID + 4 * w);
+            wd = (uint32_t)e4m3(v.x) | (uint32_t)e4m3(v.y) << 8 | (uint32_t)e4m3(v.z) << 16 | (uint32_t)e4m3(v.w) << 24;
+        }
+        qw[r][w] = wd;
+    }
+    __syncthreads();
     uint32_t qa[MT][2][8];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
         for (int hf = 0; hf < 2; ++hf) {
-            const int R = 16 * mt + gid + 8 * hf, t = R / IH, hh = R % IH;
-            const float* q = iq + ((int64_t)t * IH + hh) * ID + 32 * c;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                uint32_t wd = 0;
-#pragma unroll
-                for (int b = 0; b < 4; ++b) wd |= (uint32_t)(t < T ? e4m3(q[4 * i + b]) : 0) << (8 * b);
-                qa[mt][hf][i] = wd;
-            }
+            const uint32_t* row = qw[16 * mt + gid + 8 * hf] + 8 * c;
+            const uint4 a = *reinterpret_cast<const uint4*>(row), b = *reinterpret_cast<const uint4*>(row + 4);
+            qa[mt][hf][0] = a.x, qa[mt][hf][1] = a.y, qa[mt][hf][2] = a.z, qa[mt][hf][3] = a.w;
+            qa[mt][hf][4] = b.x, qa[mt][hf][5] = b.y, qa[mt][hf][6] = b.z, qa[mt][hf][7] = b.w;
         }
-    __syncthreads();
     const float scale = rsqrtf((float)ID);
     const int nw = nb * (SC_THREADS / 32);
     for (int gr0 = blockIdx.x * (SC_THREADS / 32) + warp; gr0 < ngr; gr0 += SC_UN * nw) {
@@ -403,6 +410,68 @@ __device__ __forceinline__ int union_size(const QsaUnion& u, int pos, int T) {
     return (pos + T) / IGROUP <= TOP ? (pos + T) / IGROUP + 1 : *u.count;
 }
 
+// the stage: a session's union entry e at entry r0 * TOP + session + e (its rows' picks, at most TOP a row, and one
+// more for a short context's own pools); an entry is a pool's K cells then its V cells, AKV heads each
+constexpr int SPOOL = 2 * IGROUP * AKV * qsa::KVROW, SENTRIES = MAXQT * TOP + MAXS;
+__device__ __forceinline__ const uint8_t* staged(const QsaSessions& qs, const StepRows* R, int sl, int e, int isv,
+                                                 int c, int kvh) {
+    return qs.stage + (int64_t)(R->r0[sl] * TOP + sl + e) * SPOOL + ((isv * IGROUP + c) * AKV + kvh) * qsa::KVROW;
+}
+// the first cell a window ending at n_all reads from the ring (older ones only the host copy holds); 0 without one
+__device__ __forceinline__ int ring_from(const KvCache& kv, const StepRows* R, int sl, int n_all) {
+    return kv.hk == nullptr ? 0 : n_all + max(MAXQT, R->ahead[sl]) - kv.ring;
+}
+
+// each session's union pools with cells only the host copy holds, copied to the stage at their union entries: a warp
+// a pool (blockIdx.y: the session), many in flight, so PCIe runs near its bandwidth (the attention reads them in
+// chunk-sized bites, a few at a time)
+__global__ void __launch_bounds__(256) k_stage(QsaSessions qs, const StepRows* R) {
+    const int sl = blockIdx.y, T = R->T[sl];
+    const KvCache kv = qs.kv[sl];
+    if (T == 0 || kv.hk == nullptr) return;
+    const int pos = R->pos[sl], n_all = pos + T, nu = union_size(qs.sc[sl].u, pos, T);
+    const bool dense = n_all / IGROUP <= TOP;
+    const int from = ring_from(kv, R, sl, n_all), lane = threadIdx.x & 31;
+    constexpr int W = IGROUP * AKV * qsa::KVROW / 16;  // uint4 of a pool's K (or V)
+    for (int e = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; e < nu; e += (gridDim.x * blockDim.x) >> 5) {
+        const int g = dense ? e : qs.sc[sl].u.pools[e];
+        if (IGROUP * g >= from) continue;
+        const int64_t src = (int64_t)IGROUP * g * AKV * qsa::KVROW;
+        uint4* dst = reinterpret_cast<uint4*>(qs.stage + (int64_t)(R->r0[sl] * TOP + sl + e) * SPOOL);
+        const int slot = g & (qs.cpools - 1);
+        if (qs.cpools > 0 && qs.ctag[sl][slot] == g) {
+            const uint4* c = reinterpret_cast<const uint4*>(qs.cache[sl] + (int64_t)slot * SPOOL);
+            for (int j = lane; j < 2 * W; j += 32) dst[j] = c[j];
+            continue;
+        }
+        for (int j = lane; j < 2 * W; j += 32)
+            dst[j] = reinterpret_cast<const uint4*>((j < W ? kv.hk : kv.hv) + src)[j % W];
+        if (qs.cpools > 0 && lane == 0) atomicMax(qs.cwin[sl] + slot, g);
+    }
+}
+
+// after k_stage: each cache slot claimed this step takes its winner (the largest pool id that came from the host for
+// it) from the stage, so two pools of one slot never mix; the claims go back to -1
+__global__ void __launch_bounds__(256) k_stage_keep(QsaSessions qs, const StepRows* R) {
+    const int sl = blockIdx.y, T = R->T[sl];
+    const KvCache kv = qs.kv[sl];
+    if (T == 0 || kv.hk == nullptr || qs.cpools == 0) return;
+    const int pos = R->pos[sl], n_all = pos + T, nu = union_size(qs.sc[sl].u, pos, T);
+    const bool dense = n_all / IGROUP <= TOP;
+    const int from = ring_from(kv, R, sl, n_all), lane = threadIdx.x & 31;
+    constexpr int W = IGROUP * AKV * qsa::KVROW / 16;
+    for (int e = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; e < nu; e += (gridDim.x * blockDim.x) >> 5) {
+        const int g = dense ? e : qs.sc[sl].u.pools[e];
+        const int slot = g & (qs.cpools - 1);
+        if (IGROUP * g >= from || qs.cwin[sl][slot] != g) continue;
+        const uint4* src = reinterpret_cast<const uint4*>(qs.stage + (int64_t)(R->r0[sl] * TOP + sl + e) * SPOOL);
+        uint4* c = reinterpret_cast<uint4*>(qs.cache[sl] + (int64_t)slot * SPOOL);
+        for (int j = lane; j < 2 * W; j += 32) c[j] = src[j];
+        __syncwarp();
+        if (lane == 0) qs.ctag[sl][slot] = g, qs.cwin[sl][slot] = -1;
+    }
+}
+
 // Attention over each session's union on the fp16 tensor cores, in chunks of ACH cells (ACP pools). Block (b, kv head,
 // token group; the groups of every session in turn) holds the group's 2 MT tokens x the kv head's 8 q heads as MT row
 // tiles of 16 and takes chunks b, b + ACB, ... (the same split for every step, so a row's result never depends on the
@@ -440,7 +509,7 @@ __global__ void __launch_bounds__(MT * AQ * 32)
     const bool dense = (pos + T) / IGROUP <= TOP;
     // cells from here are still in the ring: a slot holds the newest cell stored in it, and a window may have stored
     // up to MAXQT cells past its end (a cut verify window), a prompt chunk all of its own
-    const int in_ring = kv.hk == nullptr ? 0 : n_all + max(MAXQT, R->ahead[sl]) - kv.ring;
+    const int in_ring = ring_from(kv, R, sl, n_all);
     for (int i = threadIdx.x; i < 256; i += NT) {
         auto level = [](uint32_t code) {
             const uint32_t lv = code & 7u;
@@ -460,9 +529,10 @@ __global__ void __launch_bounds__(MT * AQ * 32)
             const int e = ch * ACP + c / IGROUP;
             const int cell = un < AUNITS && e < nu ? IGROUP * (dense ? e : u.pools[e]) + c % IGROUP : n_all;
             if (cell < n_all) {
-                const bool r = cell >= in_ring;
-                const uint8_t* base = isv ? (r ? kv.v : kv.hv) : (r ? kv.k : kv.hk);
-                const uint8_t* row = base + ((int64_t)(r ? cell % kv.ring : cell) * AKV + kvh) * qsa::KVROW;
+                // the ring's newest cells, the rest from the stage (k_stage copied every pool with an older cell)
+                const uint8_t* row = cell >= in_ring
+                                         ? (isv ? kv.v : kv.k) + ((int64_t)(cell % kv.ring) * AKV + kvh) * qsa::KVROW
+                                         : staged(qs, R, sl, e, isv, c % IGROUP, kvh);
                 rc[x] = *reinterpret_cast<const uint4*>(row + 16 * j);
                 rs2[x] = *reinterpret_cast<const uint16_t*>(row + AD / 2 + 2 * j);
             } else {
@@ -639,20 +709,252 @@ __global__ void __launch_bounds__(MT * AQ * 32)
     }
 }
 
-// a token's pools (k_attn_tok's lists): its picks and its own partial pool
-constexpr int TOKL = TOP + 8;
-// a staged pool (k_stage_host): its cells' K and then V rows of both kv heads
-constexpr int SROW = AKV * qsa::KVROW, SPOOL = IGROUP * 2 * SROW;
+// each window row's picks among its session's union in union order, its own partial pool last (k_attn_tok's lists):
+// block (row) of LW warps, warp w over a contiguous share of the entries, 32 at a time
+constexpr int LW = 8;
+__global__ void __launch_bounds__(LW * 32) k_qsa_lists(QsaSessions qs, const StepRows* R) {
+    const int row = blockIdx.y, sl = R->rslot[row], t = row - R->r0[sl], p = R->rpos[row];
+    const int T = R->T[sl], pos = R->pos[sl], own = (p + 1) / IGROUP;
+    if ((pos + T) / IGROUP <= TOP) return;  // dense: k_attn_tok takes pool r directly
+    const QsaUnion u = qs.sc[sl].u;
+    const int gA = (pos + 1) / IGROUP, gB = (pos + T) / IGROUP, ne = *u.count - (gB - gA) + own - gA;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, per = (ne + LW - 1) / LW;
+    const int e0 = min(warp * per, ne), e1 = min(e0 + per, ne);
+    auto picked = [&](int e) { return e < e1 && (e == ne - 1 || (__ldg(u.masks + e) >> t & 1u)); };
+    __shared__ int wc[LW];
+    int c = 0;
+    for (int e = e0; e < e1; e += 32) c += __popc(__ballot_sync(0xffffffffu, picked(e + lane)));
+    if (lane == 0) wc[warp] = c;
+    __syncthreads();
+    int at = 0, n = 0;
+    for (int w = 0; w < LW; ++w) at += w < warp ? wc[w] : 0, n += wc[w];
+    int32_t* out = u.lists + (int64_t)t * (TOP + 1);
+    for (int e = e0; e < e1; e += 32) {
+        const bool pk = picked(e + lane);
+        const uint32_t b = __ballot_sync(0xffffffffu, pk);
+        if (pk) out[at + __popc(b & ((1u << lane) - 1))] = e + lane;
+        at += __popc(b);
+    }
+    if (threadIdx.x == 0) u.lcount[t] = n;
+}
+
+// A prompt chunk's attention, each window row over its own pools, on the fp16 tensor cores. A row's pools are the union
+// entries it picked, and its own partial pool (p + 1) / 4 (in a short context every pool to there); block (slice, row)
+// takes the row's pools of rank [SP slice, SP (slice + 1)), so what a row computes depends on its own pools alone,
+// never on the rows beside it, and no row computes on the other rows' cells (a window's rows pick nearly disjoint pools
+// deep in a context: its union is up to 16 times a row's). Warp (kv head, quarter) takes 8 of them, 16 cells at a time:
+// the NVFP4 K rows dequantized into its shared memory (exact in fp16), scores of the kv head's 8 q heads (fp16, rows
+// 0-7 of a 16-row tile) against them, the running max and sum, then V the same way and P V (P in fp16). The kv head's 4
+// warps are combined into one partial per (slice, row, q head) for the merge. Rounding-level against the exact path.
+constexpr int SP = 32, NSL = (TOP + 1 + SP - 1) / SP, AWQ = 4, ACC = 16;  // ACC: cells a warp's step
+constexpr int AT_THREADS = AKV * AWQ * 32;
+constexpr size_t AT_SMEM = (size_t)AKV * AWQ * ACC * AD * sizeof(__half);  // a warp's K or V of a step
+static_assert(SP == AWQ * 8 && 8 * IGROUP == 2 * ACC, "a warp: 8 pools, two steps of 16 cells");
+static_assert(AT_SMEM >= (size_t)AKV * AWQ * 8 * AD * sizeof(float) / 2, "the combine fits");
+__global__ void __launch_bounds__(AT_THREADS)
+    k_attn_tok(const float* __restrict__ qg, QsaSessions qs, const StepRows* R, float* __restrict__ part) {
+    extern __shared__ __align__(16) __half sh[];
+    __shared__ int list[SP], s_cnt;  // the slice's union entries (dense: pools)
+    __shared__ __half2 lut[256];     // a code byte as its two E2M1 levels
+    __shared__ float wm[AKV * AWQ][8], wl[AKV * AWQ][8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, c4 = lane & 3;
+    const int kvh = warp / AWQ, wq = warp % AWQ, mi = lane >> 3, rr = lane & 7;
+    const int row = blockIdx.y, slice = blockIdx.x, sl = R->rslot[row], t = row - R->r0[sl], p = R->rpos[row];
+    const KvCache kv = qs.kv[sl];
+    const QsaUnion u = qs.sc[sl].u;
+    const int T = R->T[sl], pos = R->pos[sl], n_all = pos + T, own = (p + 1) / IGROUP;
+    const bool dense = (pos + T) / IGROUP <= TOP;
+    // cells from here are still in the ring: a slot holds the newest cell stored in it, and a window may have stored
+    // up to MAXQT cells past its end (a cut verify window), a prompt chunk all of its own
+    const int in_ring = ring_from(kv, R, sl, n_all);
+    for (int i = threadIdx.x; i < 256; i += AT_THREADS) {
+        auto level = [](uint32_t code) {
+            const uint32_t lv = code & 7u;
+            const float mag = lv < 4u ? 0.5f * lv : lv < 6u ? (float)lv - 2.0f : 2.0f * lv - 8.0f;
+            return code & 8u ? -mag : mag;
+        };
+        lut[i] = __floats2half2_rn(level(i & 15u), level(i >> 4));
+    }
+    // the slice's pools: rank r of the row's list. Dense, pool r; else k_qsa_lists' entries of the row: the union
+    // entries to the own pool's (the window's pools follow the picked ones, from gA on) that it picked, and the own
+    // pool
+    {
+        const int r0 = SP * slice;
+        if (dense) {
+            if (threadIdx.x < SP) list[threadIdx.x] = r0 + (int)threadIdx.x;
+            if (threadIdx.x == 0) s_cnt = own + 1;
+        } else {
+            if (threadIdx.x < SP && r0 + (int)threadIdx.x <= TOP)
+                list[threadIdx.x] = __ldg(u.lists + (int64_t)t * (TOP + 1) + r0 + threadIdx.x);
+            if (threadIdx.x == 0) s_cnt = __ldg(u.lcount + t);
+        }
+    }
+    __syncthreads();
+    const int np = max(0, min(SP, s_cnt - SP * slice));  // the slice's pools
+    auto pool = [&](int e) { return dense ? e : __ldg(u.pools + e); };
+    // the kv head's 8 q heads as the tile's rows: A fragments of k-step s, rows 0-7 hi, 8-15 lo
+    uint32_t qa[AD / 16][4];
+    {
+        const float* q = qg + (int64_t)row * AH * 2 * AD + (kvh * (AH / AKV) + gid) * 2 * AD;
+#pragma unroll
+        for (int s = 0; s < AD / 16; ++s)
+#pragma unroll
+            for (int x = 0; x < 2; ++x) {
+                const float2 v = *reinterpret_cast<const float2*>(q + 16 * s + 8 * x + 2 * c4);
+                const __half2 h = __floats2half2_rn(v.x, v.y);
+                qa[s][2 * x] = *reinterpret_cast<const uint32_t*>(&h);
+                qa[s][2 * x + 1] = 0u;
+            }
+    }
+    __half* buf = sh + (size_t)warp * ACC * AD;
+    const float scale = rsqrtf((float)AD);
+    float m = -INFINITY, l = 0.0f, o[AD / 8][2];
+#pragma unroll
+    for (int j = 0; j < AD / 8; ++j) o[j][0] = o[j][1] = 0.0f;
+    // a step's 16 cells (pools 8 wq + 4 st .. + 4 of the slice) dequantized from K (isv 0) or V into buf: a lane takes
+    // units of 32 dims (16 code bytes, 2 scales)
+    auto fill = [&](int st, int isv) {
+#pragma unroll
+        for (int x = 0; x < ACC * (AD / 32) / 32; ++x) {
+            const int un = lane + 32 * x, j = un % (AD / 32), c = un / (AD / 32), k = 8 * wq + 4 * st + c / IGROUP;
+            const int e = k < np ? list[k] : 0, cell = k < np ? IGROUP * pool(e) + c % IGROUP : n_all;
+            uint4 rc = make_uint4(0, 0, 0, 0);
+            uint32_t rs2 = 0;
+            if (cell <= p) {
+                // the ring's newest cells, the rest from the stage (k_stage copied every pool with an older cell)
+                const uint8_t* rw = cell >= in_ring
+                                        ? (isv ? kv.v : kv.k) + ((int64_t)(cell % kv.ring) * AKV + kvh) * qsa::KVROW
+                                        : staged(qs, R, sl, e, isv, c % IGROUP, kvh);
+                rc = *reinterpret_cast<const uint4*>(rw + 16 * j);
+                rs2 = *reinterpret_cast<const uint16_t*>(rw + AD / 2 + 2 * j);
+            }
+            const uint32_t w[4] = {rc.x, rc.y, rc.z, rc.w};
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                const __half2 sf = __half2half2(__nv_cvt_fp8_to_halfraw((uint8_t)(rs2 >> (8 * hf)), __NV_E4M3));
+                __align__(16) __half2 v[8];
+#pragma unroll
+                for (int y = 0; y < 8; ++y) v[y] = __hmul2(lut[w[2 * hf + y / 4] >> (8 * (y % 4)) & 255u], sf);
+                *reinterpret_cast<uint4*>(swz(buf, c, 4 * j + 2 * hf)) = *reinterpret_cast<const uint4*>(v);
+                *reinterpret_cast<uint4*>(swz(buf, c, 4 * j + 2 * hf + 1)) = *reinterpret_cast<const uint4*>(v + 4);
+            }
+        }
+        __syncwarp();
+    };
+    for (int st = 0; st < 2 && 8 * wq + 4 * st < np; ++st) {
+        fill(st, 0);
+        // scores: 2 n-tiles of 8 cells, both query parts in the tile's rows
+        float sc[2][4] = {};
+#pragma unroll
+        for (int s = 0; s < AD / 16; ++s) {
+            uint32_t b[4];
+            ldsm4(b, swz(buf, rr + 8 * (mi >> 1), 2 * s + (mi & 1)));
+            mma_f16(sc[0], qa[s], b[0], b[1]);
+            mma_f16(sc[1], qa[s], b[2], b[3]);
+        }
+        __syncwarp();
+        // head gid's scores of cells 8 n + 2 c4 + i (rows gid and gid + 8 added), visibility, running max and sum
+        float v[2][2], mx = -INFINITY;
+#pragma unroll
+        for (int n = 0; n < 2; ++n)
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int c = 8 * n + 2 * c4 + i, k = 8 * wq + 4 * st + c / IGROUP;
+                const bool vis = k < np && IGROUP * pool(list[k]) + c % IGROUP <= p;
+                v[n][i] = vis ? (sc[n][i] + sc[n][2 + i]) * scale : -INFINITY;
+                mx = fmaxf(mx, v[n][i]);
+            }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+        const float mn = fmaxf(m, mx), corr = mn == -INFINITY ? 1.0f : __expf(m - mn);
+        m = mn;
+        float rs = 0.0f;
+#pragma unroll
+        for (int n = 0; n < 2; ++n)
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                v[n][i] = v[n][i] == -INFINITY ? 0.0f : __expf(v[n][i] - m);
+                rs += v[n][i];
+            }
+        rs += __shfl_xor_sync(0xffffffffu, rs, 1);
+        rs += __shfl_xor_sync(0xffffffffu, rs, 2);
+        l = l * corr + rs;
+#pragma unroll
+        for (int j = 0; j < AD / 8; ++j) o[j][0] *= corr, o[j][1] *= corr;
+        // P as the A fragment (rows 0-7; 8-15 zero), then P V over the 256 dims
+        uint32_t pa[4];
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const __half2 h = __floats2half2_rn(v[n][0], v[n][1]);
+            pa[2 * n] = *reinterpret_cast<const uint32_t*>(&h);
+            pa[2 * n + 1] = 0u;
+        }
+        fill(st, 1);
+#pragma unroll
+        for (int jp = 0; jp < AD / 16; ++jp) {
+            uint32_t b[4];
+            ldsm4t(b, swz(buf, rr + 8 * (mi & 1), 2 * jp + (mi >> 1)));
+            float t0[4] = {}, t1[4] = {};
+            mma_f16(t0, pa, b[0], b[1]);
+            mma_f16(t1, pa, b[2], b[3]);
+            o[2 * jp][0] += t0[0] + t0[2], o[2 * jp][1] += t0[1] + t0[3];
+            o[2 * jp + 1][0] += t1[0] + t1[2], o[2 * jp + 1][1] += t1[1] + t1[3];
+        }
+        __syncwarp();
+    }
+    // the kv head's 4 warps into one partial per q head, in warp order
+    if (c4 == 0) wm[warp][gid] = m, wl[warp][gid] = l;
+    __syncthreads();
+    float M = -INFINITY;
+#pragma unroll
+    for (int w = 0; w < AWQ; ++w) M = fmaxf(M, wm[kvh * AWQ + w][gid]);
+    const float f = m == -INFINITY ? 0.0f : __expf(m - M);
+    float* so = reinterpret_cast<float*>(sh) + (size_t)warp * 8 * AD / 2;  // [8 heads][AD / 2]: this warp's dims half
+    __syncthreads();
+    for (int hfd = 0; hfd < 2; ++hfd) {
+        // half hfd of the dims: each warp's scaled O into its own slot, then warp wq sums its quarter of the heads x
+        // dims
+#pragma unroll
+        for (int j = 0; j < AD / 16; ++j) {
+            const int jj = hfd * (AD / 16) + j;
+            so[gid * (AD / 2) + 8 * j + 2 * c4] = o[jj][0] * f;
+            so[gid * (AD / 2) + 8 * j + 2 * c4 + 1] = o[jj][1] * f;
+        }
+        __syncthreads();
+        for (int i = lane; i < 2 * (AD / 2); i += 32) {
+            const int hd = 2 * wq + i / (AD / 2), d = i % (AD / 2);
+            float acc = 0.0f;
+#pragma unroll
+            for (int w = 0; w < AWQ; ++w)
+                acc += reinterpret_cast<const float*>(sh)[(size_t)(kvh * AWQ + w) * 8 * AD / 2 + hd * (AD / 2) + d];
+            float* out =
+                part + (((int64_t)slice * AKV + kvh) * (AH / AKV) * MAXQT + (int64_t)hd * MAXQT + row) * (AD + 2);
+            out[2 + hfd * (AD / 2) + d] = acc;
+            if (hfd == 0 && d == 0) {
+                // head hd's max over its warps, and its sum at that max
+                float Mh = -INFINITY, L = 0.0f;
+#pragma unroll
+                for (int w = 0; w < AWQ; ++w) Mh = fmaxf(Mh, wm[kvh * AWQ + w][hd]);
+#pragma unroll
+                for (int w = 0; w < AWQ; ++w) {
+                    const float mw = wm[kvh * AWQ + w][hd];
+                    L += mw == -INFINITY ? 0.0f : wl[kvh * AWQ + w][hd] * __expf(mw - Mh);
+                }
+                out[0] = Mh, out[1] = L;
+            }
+        }
+        __syncthreads();
+    }
+}
 
 // the partials of a (row, q head) merged, times the head's gate: block (q head, row), warp w takes partials w,
-// w + 8, ... for 8 dims a lane, then the warps' sums are added; TOK: k_attn_tok's ns partials
-template <bool TOK = false>
-__global__ void __launch_bounds__(256)
-    k_attn_merge(const float* __restrict__ qg, const float* __restrict__ part, QsaSessions qs, const StepRows* R,
-                 float* __restrict__ out, int ns = 0) {
+// w + 8, ... for 8 dims a lane, then the warps' sums are added
+template <bool TOK>
+__global__ void __launch_bounds__(256) k_attn_merge(const float* __restrict__ qg, const float* __restrict__ part,
+                                                    QsaSessions qs, const StepRows* R, float* __restrict__ out) {
     const int h = blockIdx.x, t = blockIdx.y, kvh = h / (AH / AKV), warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int sl = R->rslot[t];
-    const int nb = TOK ? ns : min(ACB, (union_size(qs.sc[sl].u, R->pos[sl], R->T[sl]) + ACP - 1) / ACP);
+    const int nb = TOK ? NSL : min(ACB, (union_size(qs.sc[sl].u, R->pos[sl], R->T[sl]) + ACP - 1) / ACP);
     auto at = [&](int b) {
         return part +
                (((int64_t)b * AKV + kvh) * (AH / AKV) * MAXQT + (int64_t)(h % (AH / AKV)) * MAXQT + t) * (AD + 2);
@@ -679,263 +981,6 @@ __global__ void __launch_bounds__(256)
     for (int w = 0; w < 8; ++w) Lt += wl[w], o += so[w][d];
     const float g = qg[(int64_t)t * AH * 2 * AD + h * 2 * AD + AD + d];
     out[(int64_t)t * AH * AD + h * AD + d] = o / Lt * sigm(g);
-}
-
-// row blockIdx.x's pools in pool order: the union's entries it picked and its own partial pool (the cells k_attn_part
-// lets it see), into list[row][..] and their union indices into list[MAXQT * TOKL + row * TOKL + ..]; n[row] -1 while
-// the window is dense (every pool to its own, left implicit)
-__global__ void __launch_bounds__(256) k_tok_list(QsaSessions qs, const StepRows* R, int* list, int* n) {
-    const int row = blockIdx.x, sl = R->rslot[row], t = row - R->r0[sl], pos = R->pos[sl], T = R->T[sl];
-    if ((pos + T) / IGROUP <= TOP) {
-        if (threadIdx.x == 0) n[row] = -1;
-        return;
-    }
-    const QsaUnion u = qs.sc[sl].u;
-    const int nu = *u.count, own = (pos + t + 1) / IGROUP, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    __shared__ int wc[8], base;
-    if (threadIdx.x == 0) base = 0;
-    for (int i0 = 0; i0 < nu; i0 += blockDim.x) {
-        const int i = i0 + threadIdx.x;
-        const bool keep = i < nu && ((u.masks[i] >> t & 1u) || u.pools[i] == own);
-        const unsigned b = __ballot_sync(0xffffffffu, keep);
-        if (lane == 0) wc[warp] = __popc(b);
-        __syncthreads();
-        int at = base + __popc(b & ((1u << lane) - 1u)), total = 0;
-        for (int w = 0; w < 8; ++w) at += w < warp ? wc[w] : 0, total += wc[w];
-        if (keep) list[row * TOKL + at] = u.pools[i], list[(MAXQT + row) * TOKL + at] = i;
-        __syncthreads();
-        if (threadIdx.x == 0) base += total;
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) n[row] = base;
-}
-
-// The window's pools with cells in host memory (below in_ring), every cell as k_attn_tok reads it, into stage at the
-// session's entries (from r0 * TOKL): the union's pools cross PCIe once for all the rows that picked them. Block
-// (b, slot), a warp a pool.
-__global__ void __launch_bounds__(256) k_stage_host(QsaSessions qs, const StepRows* R, uint8_t* stage) {
-    const int sl = blockIdx.y, T = R->T[sl], pos = R->pos[sl], n_all = pos + T;
-    const KvCache kv = qs.kv[sl];
-    if (T == 0 || kv.hk == nullptr) return;
-    const int in_ring = n_all + max(MAXQT, R->ahead[sl]) - kv.ring;
-    if (in_ring <= 0) return;
-    const bool dense = (pos + T) / IGROUP <= TOP;
-    const QsaUnion u = qs.sc[sl].u;
-    const int nu = dense ? (pos + T) / IGROUP + 1 : *u.count, lane = threadIdx.x & 31;
-    const int nw = gridDim.x * blockDim.x / 32;
-    uint8_t* to = stage + (int64_t)R->r0[sl] * TOKL * SPOOL;
-    for (int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32; i < nu; i += nw) {
-        const int g = dense ? i : u.pools[i];
-        if (IGROUP * g >= in_ring) continue;
-        for (int x = lane; x < SPOOL / 16; x += 32) {
-            const int c = x / (2 * SROW / 16), isv = x / (SROW / 16) % 2, o = x % (SROW / 16), cell = IGROUP * g + c;
-            uint4 v = make_uint4(0, 0, 0, 0);
-            if (cell < n_all) {
-                const bool r = cell >= in_ring;
-                const uint8_t* base = isv ? (r ? kv.v : kv.hv) : (r ? kv.k : kv.hk);
-                v = reinterpret_cast<const uint4*>(base + (int64_t)(r ? cell % kv.ring : cell) * SROW)[o];
-            }
-            reinterpret_cast<uint4*>(to + (int64_t)i * SPOOL)[x] = v;
-        }
-    }
-}
-
-// Attention of one token over its own pools (k_tok_list) on the fp16 tensor cores: block (split, kv head, row) takes
-// the token's chunks of ACH cells split, split + gridDim.x, ..., so a row's result depends on its own pools alone. The
-// tile's 16 rows are the kv head's 8 q heads' high parts and then their low parts (q = hi + lo, as k_attn_part), so
-// one MMA gives both and a lane adds rows gid and gid + 8; P V the same way with P = hi + lo. Loading, dequantizing
-// and the visibility rule as k_attn_part, cells in host memory from stage (k_stage_host); the gridDim.x partials
-// (empty ones -inf) for k_attn_merge<true>.
-__global__ void __launch_bounds__(AQ * 32)
-    k_attn_tok(const float* __restrict__ qg, QsaSessions qs, const StepRows* R, const int* __restrict__ list,
-               const int* __restrict__ nlist, const uint8_t* __restrict__ stage, float* __restrict__ part) {
-    constexpr int NT = AQ * 32, UPT = (AUNITS + NT - 1) / NT, KS = AD / 16 / AQ;
-    extern __shared__ __align__(16) __half sh[];
-    __half *ks = sh, *vs = ks + ACH * AD;
-    float* sp = reinterpret_cast<float*>(vs + ACH * AD);  // [AQ][16][SPS] partial scores
-    __shared__ int c_cell[ACH];
-    __shared__ __half2 lut[256];
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, c4 = lane & 3, dq = warp;
-    const int row = blockIdx.z, kvh = blockIdx.y, sl = R->rslot[row], t = row - R->r0[sl];
-    const int pos = R->pos[sl], T = R->T[sl], p = pos + t, n_all = pos + T;
-    const KvCache kv = qs.kv[sl];
-    const int nl = nlist[row], np = nl >= 0 ? nl : (p + 1) / IGROUP + 1, nch = (np + ACP - 1) / ACP;
-    const int *pl = list + row * TOKL, *pi = list + (MAXQT + row) * TOKL;
-    const uint8_t* staged = stage + (int64_t)R->r0[sl] * TOKL * SPOOL;
-    const int in_ring = kv.hk == nullptr ? 0 : n_all + max(MAXQT, R->ahead[sl]) - kv.ring;
-    for (int i = threadIdx.x; i < 256; i += NT) {
-        auto level = [](uint32_t code) {
-            const uint32_t lv = code & 7u;
-            const float mag = lv < 4u ? 0.5f * lv : lv < 6u ? (float)lv - 2.0f : 2.0f * lv - 8.0f;
-            return code & 8u ? -mag : mag;
-        };
-        lut[i] = __floats2half2_rn(level(i & 15u), level(i >> 4));
-    }
-    uint4 rc[UPT];
-    uint32_t rs2[UPT];
-    // cell c of chunk ch; its pool's list entry
-    auto cell_of = [&](int c, int ch, int& e) {
-        e = ch * ACP + c / IGROUP;
-        return e < np ? IGROUP * (nl >= 0 ? pl[e] : e) + c % IGROUP : n_all;
-    };
-    auto load = [&](int ch) {
-#pragma unroll
-        for (int x = 0; x < UPT; ++x) {
-            const int un = threadIdx.x + NT * x, j = un % (AD / 32), c = un / (AD / 32) % ACH,
-                      isv = un / (AD / 32) / ACH;
-            int e = 0;
-            const int cell = un < AUNITS ? cell_of(c, ch, e) : n_all;
-            if (cell < n_all) {
-                // a cell in host memory: its pool's copy at the pool's union entry (the pool itself while dense)
-                const int64_t at = nl >= 0 ? pi[e] : e;
-                const uint8_t* rw = cell >= in_ring
-                                        ? (isv ? kv.v : kv.k) + ((int64_t)(cell % kv.ring) * AKV + kvh) * qsa::KVROW
-                                        : staged + at * SPOOL + (c % IGROUP * 2 + isv) * SROW + kvh * qsa::KVROW;
-                rc[x] = *reinterpret_cast<const uint4*>(rw + 16 * j);
-                rs2[x] = *reinterpret_cast<const uint16_t*>(rw + AD / 2 + 2 * j);
-            } else {
-                rc[x] = make_uint4(0, 0, 0, 0), rs2[x] = 0;
-            }
-        }
-    };
-    if (blockIdx.x < nch) load(blockIdx.x);
-    // rows gid (high parts) and gid + 8 (low parts) of q head kvh * 8 + gid, for k-steps KS dq ..
-    uint32_t qa[KS][4];
-    {
-        const float* q = qg + (int64_t)row * AH * 2 * AD + (kvh * (AH / AKV) + gid) * 2 * AD;
-#pragma unroll
-        for (int i = 0; i < KS; ++i)
-#pragma unroll
-            for (int hh = 0; hh < 2; ++hh) {
-                const int d = 16 * (KS * dq + i) + 2 * c4 + 8 * hh;
-                const float2 v = *reinterpret_cast<const float2*>(q + d);
-                const __half2 h = __floats2half2_rn(v.x, v.y);
-                const float2 hf = __half22float2(h);
-                const __half2 lo = __floats2half2_rn(v.x - hf.x, v.y - hf.y);
-                qa[i][2 * hh] = *reinterpret_cast<const uint32_t*>(&h);
-                qa[i][2 * hh + 1] = *reinterpret_cast<const uint32_t*>(&lo);
-            }
-    }
-    float m = -INFINITY, l = 0.0f, o[8][4];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
-    const float scale = rsqrtf((float)AD);
-    const int mi = lane >> 3, rr = lane & 7;
-    float* spw = sp + dq * 16 * SPS;
-    for (int ch = blockIdx.x; ch < nch; ch += gridDim.x) {
-        __syncthreads();
-#pragma unroll
-        for (int x = 0; x < UPT; ++x) {
-            const int un = threadIdx.x + NT * x, j = un % (AD / 32), c = un / (AD / 32) % ACH,
-                      isv = un / (AD / 32) / ACH;
-            if (un >= AUNITS) break;
-            const uint32_t w[4] = {rc[x].x, rc[x].y, rc[x].z, rc[x].w};
-#pragma unroll
-            for (int hf = 0; hf < 2; ++hf) {
-                const __half2 sf = __half2half2(__nv_cvt_fp8_to_halfraw((uint8_t)(rs2[x] >> (8 * hf)), __NV_E4M3));
-                __align__(16) __half2 v[8];
-#pragma unroll
-                for (int y = 0; y < 8; ++y) v[y] = __hmul2(lut[w[2 * hf + y / 4] >> (8 * (y % 4)) & 255u], sf);
-                __half* base = isv ? vs : ks;
-                *reinterpret_cast<uint4*>(swz(base, c, 4 * j + 2 * hf)) = *reinterpret_cast<const uint4*>(v);
-                *reinterpret_cast<uint4*>(swz(base, c, 4 * j + 2 * hf + 1)) = *reinterpret_cast<const uint4*>(v + 4);
-            }
-        }
-        if (threadIdx.x < ACH) {
-            int e;
-            const int cell = cell_of(threadIdx.x, ch, e);
-            c_cell[threadIdx.x] = cell < n_all ? cell : -1;
-        }
-        if (ch + (int)gridDim.x < nch) load(ch + gridDim.x);
-        __syncthreads();
-        // the warp's quarter of the dims: 16 rows (high, low parts) x the chunk's 32 cells
-        float sc[4][4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
-#pragma unroll
-        for (int i = 0; i < KS; ++i) {
-            const int s = KS * dq + i;
-#pragma unroll
-            for (int nq = 0; nq < 2; ++nq) {
-                uint32_t b[4];
-                ldsm4(b, swz(ks, 16 * nq + rr + 8 * (mi >> 1), 2 * s + (mi & 1)));
-                mma_f16(sc[2 * nq], qa[i], b[0], b[1]);
-                mma_f16(sc[2 * nq + 1], qa[i], b[2], b[3]);
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-            *reinterpret_cast<float2*>(spw + gid * SPS + 8 * j + 2 * c4) =
-                make_float2(sc[j][0] + sc[j][2], sc[j][1] + sc[j][3]);
-        __syncthreads();
-        // head gid's scores of cells 8 j + 2 c4 + x, the quarters added
-        float hs[4][2];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            hs[j][0] = hs[j][1] = 0.0f;
-#pragma unroll
-            for (int q = 0; q < AQ; ++q) {
-                const float2 a = *reinterpret_cast<const float2*>(sp + (q * 16 + gid) * SPS + 8 * j + 2 * c4);
-                hs[j][0] += a.x, hs[j][1] += a.y;
-            }
-        }
-        float mx = -INFINITY;
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-#pragma unroll
-            for (int x = 0; x < 2; ++x) {
-                const int cell = c_cell[8 * j + 2 * c4 + x];
-                hs[j][x] = cell >= 0 && cell <= p ? hs[j][x] * scale : -INFINITY;
-                mx = fmaxf(mx, hs[j][x]);
-            }
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-        const float mn = fmaxf(m, mx), corr = mn == -INFINITY ? 1.0f : __expf(m - mn);
-        m = mn;
-        float rsum = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-#pragma unroll
-            for (int x = 0; x < 2; ++x) {
-                hs[j][x] = hs[j][x] == -INFINITY ? 0.0f : __expf(hs[j][x] - m);
-                rsum += hs[j][x];
-            }
-        rsum += __shfl_xor_sync(0xffffffffu, rsum, 1);
-        rsum += __shfl_xor_sync(0xffffffffu, rsum, 2);
-        l = l * corr + rsum;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) o[j][0] *= corr, o[j][1] *= corr, o[j][2] *= corr, o[j][3] *= corr;
-        // P V for the warp's quarter of the dims: A rows gid = P's high parts, gid + 8 its low parts
-#pragma unroll
-        for (int kk = 0; kk < 2; ++kk) {
-            uint32_t pa[4];
-#pragma unroll
-            for (int hh = 0; hh < 2; ++hh) {
-                const float* sv = hs[2 * kk + hh];
-                const __half2 h = __floats2half2_rn(sv[0], sv[1]);
-                const float2 hf = __half22float2(h);
-                const __half2 lo = __floats2half2_rn(sv[0] - hf.x, sv[1] - hf.y);
-                pa[2 * hh] = *reinterpret_cast<const uint32_t*>(&h);
-                pa[2 * hh + 1] = *reinterpret_cast<const uint32_t*>(&lo);
-            }
-#pragma unroll
-            for (int jp = 0; jp < 4; ++jp) {
-                uint32_t b[4];
-                ldsm4t(b, swz(vs, 16 * kk + rr + 8 * (mi & 1), (AD / 4 * dq + 16 * jp) / 8 + (mi >> 1)));
-                mma_f16(o[2 * jp], pa, b[0], b[1]);
-                mma_f16(o[2 * jp + 1], pa, b[2], b[3]);
-            }
-        }
-    }
-    float* out =
-        part + (((int64_t)blockIdx.x * AKV + kvh) * (AH / AKV) * MAXQT + (int64_t)gid * MAXQT + row) * (AD + 2);
-    if (dq == 0 && c4 == 0) out[0] = m, out[1] = l;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int d = AD / 4 * dq + 8 * j + 2 * c4;
-        out[2 + d] = o[j][0] + o[j][2];
-        out[3 + d] = o[j][1] + o[j][3];
-    }
 }
 
 template <class P>
@@ -970,19 +1015,43 @@ void score(const float* iq, const QsaSessions& qs, const StepRows* rows, int slo
 
 }  // namespace
 
-QsaScratch qsa_alloc(int max_cells) {
+namespace {
+// the scratch's arrays for caches of up to max_cells cells, each from 256 bytes on; with `at`, placed there
+size_t qsa_lay(int max_cells, uint8_t* at, QsaScratch* s) {
+    const size_t ld = max_cells / IGROUP + 1;
+    size_t off = 0;
+    auto take = [&](auto*& p, size_t n) {
+        if (at != nullptr) p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(at + off);
+        off += (n * sizeof(*p) + 255) / 256 * 256;
+    };
+    QsaScratch t;
+    QsaScratch& x = s != nullptr ? *s : t;
+    x.ld = (int)ld;
+    take(x.score, MAXQT * ld);
+    take(x.hist, (size_t)MAXQT * BINS);
+    take(x.cand, MAXQT * ld);
+    take(x.sel, ld);
+    take(x.any, ld / 32 + 1);
+    take(x.done, 1 + 2 * MAXQT);
+    take(x.u.pools, ld);
+    take(x.u.masks, ld);
+    take(x.u.count, 1);
+    take(x.u.lists, (size_t)MAXQT * (TOP + 1));
+    take(x.u.lcount, MAXQT);
+    return off;
+}
+}  // namespace
+
+size_t qsa_scratch_bytes(int max_cells) {
+    return qsa_lay(max_cells, nullptr, nullptr);
+}
+QsaScratch qsa_place(int max_cells, uint8_t* at) {
     QsaScratch s;
-    s.ld = max_cells / IGROUP + 1;
-    s.score = zalloc<float>((size_t)MAXQT * s.ld);
-    s.hist = zalloc<uint32_t>((size_t)MAXQT * BINS);
-    s.cand = zalloc<uint64_t>((size_t)MAXQT * s.ld);
-    s.sel = zalloc<uint32_t>(s.ld);
-    s.any = zalloc<uint32_t>(s.ld / 32 + 1);
-    s.done = zalloc<uint32_t>(1 + 2 * MAXQT);
-    s.u.pools = zalloc<int32_t>(s.ld);
-    s.u.masks = zalloc<uint32_t>(s.ld);
-    s.u.count = zalloc<int32_t>(1);
+    qsa_lay(max_cells, at, &s);
     return s;
+}
+QsaScratch qsa_alloc(int max_cells) {
+    return qsa_place(max_cells, zalloc<uint8_t>(qsa_scratch_bytes(max_cells)));
 }
 
 void op_pool_keys(const float* k, const float* w, const QsaSessions& qs, const StepRows* rows, int T, cudaStream_t st) {
@@ -1005,7 +1074,7 @@ void op_qsa_select(const float* iq, const QsaSessions& qs, const StepRows* rows,
 }
 
 uint64_t attn_part_floats() {
-    return (uint64_t)ACB * AKV * (AH / AKV) * MAXQT * (AD + 2);
+    return (uint64_t)std::max(NSL, ACB) * AKV * (AH / AKV) * MAXQT * (AD + 2);
 }
 void op_store_kv(const float* k, const float* v, const QsaSessions& qs, const StepRows* rows, int T, cudaStream_t st) {
     k_store_kv<<<(2 * T * AKV * KVG + 127) / 128, 128, 0, st>>>(k, v, qs, rows, T);
@@ -1024,43 +1093,48 @@ void attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int
     const int nz = (T + TG - 1) / TG + slots - 1;
     k_attn_part<MT><<<dim3(ACB, AKV, nz), MT * AQ * 32, smem, st>>>(qg, qs, rows, part);
 }
-void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, float* part,
-                  float* out, cudaStream_t st) {
+uint64_t stage_bytes() {
+    return (uint64_t)SENTRIES * SPOOL;
+}
+uint64_t stage_cache_bytes(int pools) {
+    const auto up = [](uint64_t b) { return (b + 255) / 256 * 256; };
+    return up((uint64_t)pools * SPOOL) + 2 * up((uint64_t)pools * 4);
+}
+void stage_cache_clear(const QsaSessions& qs, int sl, cudaStream_t st) {
+    if (qs.cpools == 0 || qs.ctag[sl] == nullptr) return;
+    if (cudaMemsetAsync(qs.ctag[sl], 0xFF, (size_t)qs.cpools * 4, st) != cudaSuccess ||
+        cudaMemsetAsync(qs.cwin[sl], 0xFF, (size_t)qs.cpools * 4, st) != cudaSuccess)
+        throw std::runtime_error("stage_cache_clear: memset");
+}
+void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, int tile_rows,
+                  float* part, float* out, cudaStream_t st, bool exact) {
     if (T < 1 || T > MAXQT || slots < 1 || slots > MAXS) throw std::runtime_error("op_attention: 1 to 16 rows");
-    if (T <= 2)
+    if (qs.stage == nullptr) throw std::runtime_error("op_attention: no stage");
+    k_stage<<<dim3(SENTRIES / 8 / MAXS + 1, slots), 256, 0, st>>>(qs, rows);
+    if (qs.cpools > 0) k_stage_keep<<<dim3(SENTRIES / 8 / MAXS + 1, slots), 256, 0, st>>>(qs, rows);
+    if (!exact) {
+        static const bool attr =
+            cudaFuncSetAttribute(k_attn_tok, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)AT_SMEM) == cudaSuccess;
+        if (!attr) throw std::runtime_error("op_attention: cannot set the shared memory size");
+        k_qsa_lists<<<dim3(1, T), LW * 32, 0, st>>>(qs, rows);
+        k_attn_tok<<<dim3(NSL, T), AT_THREADS, AT_SMEM, st>>>(qg, qs, rows, part);
+        k_attn_merge<true><<<dim3(AH, T), 256, 0, st>>>(qg, part, qs, rows, out);
+        check("attention");
+        return;
+    }
+    // the tiles sized for tile_rows, about the rows a session has: a group holds one session's tokens and nz groups
+    // cover any split, so four sessions of a few rows each fill small blocks (two a multiprocessor) instead of a
+    // quarter of big ones
+    const int per = tile_rows;
+    if (per <= 2)
         attention<1>(qg, qs, rows, T, slots, part, st);
-    else if (T <= 4)
+    else if (per <= 4)
         attention<2>(qg, qs, rows, T, slots, part, st);
-    else if (T <= 6)
+    else if (per <= 6)
         attention<3>(qg, qs, rows, T, slots, part, st);
     else
         attention<4>(qg, qs, rows, T, slots, part, st);
-    k_attn_merge<<<dim3(AH, T), 256, 0, st>>>(qg, part, qs, rows, out);
-    check("attention");
-}
-
-uint64_t attn_tok_ints() {
-    return (uint64_t)MAXQT * (2 * TOKL + 1);
-}
-uint64_t attn_tok_stage_bytes() {
-    return (uint64_t)MAXQT * TOKL * SPOOL;
-}
-void op_attention_tok(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, float* part,
-                      int* lists, uint8_t* stage, float* out, cudaStream_t st) {
-    if (T < 1 || T > MAXQT || slots < 1 || slots > MAXS) throw std::runtime_error("op_attention: 1 to 16 rows");
-    constexpr size_t smem = 2 * ACH * AD * sizeof(__half) + AQ * 16 * SPS * sizeof(float);
-    // the same split for a row whatever the window (Q4_ATTN_SPLIT to try others)
-    static const int ns = [] {
-        const char* v = std::getenv("Q4_ATTN_SPLIT");
-        return v ? std::max(1, std::min(ACB, std::atoi(v))) : 16;
-    }();
-    k_tok_list<<<T, 256, 0, st>>>(qs, rows, lists, lists + 2 * MAXQT * TOKL);
-    // only sessions with cells in host memory have anything to copy
-    bool host = false;
-    for (int s = 0; s < MAXS; ++s) host = host || qs.kv[s].hk != nullptr;
-    if (host) k_stage_host<<<dim3(16, MAXS), 256, 0, st>>>(qs, rows, stage);
-    k_attn_tok<<<dim3(ns, AKV, T), AQ * 32, smem, st>>>(qg, qs, rows, lists, lists + 2 * MAXQT * TOKL, stage, part);
-    k_attn_merge<true><<<dim3(AH, T), 256, 0, st>>>(qg, part, qs, rows, out, ns);
+    k_attn_merge<false><<<dim3(AH, T), 256, 0, st>>>(qg, part, qs, rows, out);
     check("attention");
 }
 

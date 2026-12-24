@@ -1,9 +1,8 @@
-//! The Qwen4 chat template (the GGUF's tokenizer.chat_template), rendered to tokens: the structure as control tokens,
-//! each run of text between two of them tokenized whole, message text never read as control tokens.
+mod muse;
 
 use serde_json::Value;
 
-use crate::{Error, Tokenizer};
+use crate::{Error, Family, Tokenizer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effort {
@@ -46,6 +45,17 @@ pub struct Message {
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
+    pub raw: Option<Vec<u32>>,
+    pub images: Vec<ImageTokens>,
+}
+
+pub const IMAGE_MARK: char = '\u{FFFC}';
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageTokens {
+    pub cols: u32,
+    pub rows: u32,
+    pub id: i32,
 }
 
 impl Message {
@@ -56,6 +66,8 @@ impl Message {
             reasoning: String::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            raw: None,
+            images: Vec::new(),
         }
     }
 }
@@ -122,17 +134,40 @@ fn write_json(v: &Value, s: &mut String) {
     }
 }
 
+fn today() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let z = (secs / 86400) as i64 + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 enum Piece {
     Special(&'static str),
     Text(String),
+    Ids(Vec<u32>),
 }
 
-struct Out<'a> {
+pub(crate) struct Out<'a> {
     tok: &'a Tokenizer,
     pieces: Vec<Piece>,
 }
 
 impl Out<'_> {
+    pub(crate) fn new(tok: &Tokenizer) -> Out<'_> {
+        Out {
+            tok,
+            pieces: Vec::new(),
+        }
+    }
     fn sp(&mut self, t: &'static str) {
         self.pieces.push(Piece::Special(t));
     }
@@ -143,16 +178,100 @@ impl Out<'_> {
             self.pieces.push(Piece::Text(t.to_string()));
         }
     }
+    fn ids(&mut self, v: Vec<u32>) {
+        self.pieces.push(Piece::Ids(v));
+    }
+    fn content(&mut self, text: &str, images: &[ImageTokens]) -> Result<(), Error> {
+        let mut parts = text.split(IMAGE_MARK);
+        self.tx(parts.next().unwrap_or(""));
+        let (mut seen, mut ids) = (0, None);
+        for part in parts {
+            let im = images
+                .get(seen)
+                .ok_or_else(|| Error("an image mark without its image".into()))?;
+            seen += 1;
+            let (brk, end) = *ids.get_or_insert(self.image_ids()?);
+            let mut v = Vec::with_capacity(((im.cols + 1) * im.rows) as usize);
+            for _ in 0..im.rows {
+                v.extend(std::iter::repeat_n(im.id as u32, im.cols as usize));
+                v.push(brk);
+            }
+            *v.last_mut().ok_or_else(|| Error("an image of no cells".into()))? = end;
+            self.ids(v);
+            self.tx(part);
+        }
+        if seen != images.len() {
+            return Err(Error(format!("{} images for {seen} image marks", images.len())));
+        }
+        Ok(())
+    }
+    fn image_ids(&self) -> Result<(u32, u32), Error> {
+        let id = |t: &str| self.tok.id(t).ok_or_else(|| Error(format!("no token {t}")));
+        Ok((id("[IMG_BREAK]")?, id("[IMG_END]")?))
+    }
     fn tokens(self) -> Result<Vec<u32>, Error> {
         let mut out = Vec::new();
         for p in self.pieces {
             match p {
                 Piece::Special(t) => out.push(self.tok.id(t).ok_or_else(|| Error(format!("no token {t}")))?),
-                Piece::Text(t) => out.extend(self.tok.encode(&t)),
+                Piece::Text(t) => out.extend(self.tok.encode_cached(&t)),
+                Piece::Ids(v) => out.extend(v),
             }
         }
         Ok(out)
     }
+}
+
+/// An earlier reply's loop left in the prompt primes more: in real agent sessions 0.3% of reasoning blocks loop with
+/// no loop earlier in the conversation, 14% after one, 40% or more after two. Counting, tables and code use few
+/// tokens and repeat phrases too, but their lines change: they are kept.
+pub fn loop_start(ids: &[u32], brk: impl Fn(u32) -> bool) -> usize {
+    const STUCK_WINDOW: usize = 256;
+    const STUCK_DISTINCT: usize = 40;
+    const STUCK_HOLD: usize = 64;
+    const STUCK_GRAM: usize = 4;
+    const STUCK_SAID: usize = 64;
+    let n = ids.len();
+    if n < STUCK_WINDOW + STUCK_HOLD {
+        return n;
+    }
+    let mut count = std::collections::HashMap::<u32, u32>::new();
+    let mut under = vec![false; n + 1];
+    for e in 0..n {
+        *count.entry(ids[e]).or_insert(0) += 1;
+        if e >= STUCK_WINDOW {
+            let c = count.get_mut(&ids[e - STUCK_WINDOW]).unwrap();
+            *c -= 1;
+            if *c == 0 {
+                count.remove(&ids[e - STUCK_WINDOW]);
+            }
+        }
+        under[e + 1] = e + 1 >= STUCK_WINDOW && count.len() < STUCK_DISTINCT;
+    }
+    let said_again = |end: usize| {
+        let w = &ids[end - STUCK_WINDOW..end];
+        let mut seen = std::collections::HashSet::new();
+        let again = (STUCK_GRAM - 1..w.len())
+            .filter(|&i| !seen.insert(&w[i + 1 - STUCK_GRAM..=i]))
+            .count();
+        if 2 * again < STUCK_WINDOW {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let (mut said, mut s0) = (0, 0);
+        for i in 0..w.len() {
+            if brk(w[i]) {
+                if !seen.insert(&w[s0..=i]) {
+                    said += i + 1 - s0;
+                }
+                s0 = i + 1;
+            }
+        }
+        said >= STUCK_SAID
+    };
+    (STUCK_WINDOW + STUCK_HOLD..=n)
+        .find(|&e| under[e] && under[e - STUCK_HOLD] && said_again(e) && said_again(e - STUCK_HOLD))
+        .map_or(n, |e| e - STUCK_WINDOW - STUCK_HOLD)
 }
 
 fn tools_block(o: &mut Out, tools: &[Value]) {
@@ -192,7 +311,6 @@ fn tool_calls(o: &mut Out, calls: &[ToolCall]) {
     }
 }
 
-// tool results after an assistant turn, in the order of that turn's calls when every result names one of them
 fn ordered(messages: &[Message]) -> Vec<&Message> {
     let mut out = Vec::new();
     let mut calls: Vec<String> = Vec::new();
@@ -225,15 +343,26 @@ fn ordered(messages: &[Message]) -> Vec<&Message> {
     out
 }
 
-/// The prompt for `messages` (after the template's own system block: effort, then the tools), ending with the
-/// assistant's turn opened when `generate`.
 pub fn render(
     tok: &Tokenizer,
     messages: &[Message],
     tools: &[Value],
     effort: Effort,
     generate: bool,
+    trim_loops: bool,
 ) -> Result<Vec<u32>, Error> {
+    if tok.family == Family::Mistral5 {
+        if trim_loops {
+            return Err(Error("the loop guard is not implemented for Mistral 5".into()));
+        }
+        return render_mistral5(tok, messages, tools, effort);
+    }
+    if tok.family == Family::Muse {
+        if trim_loops {
+            return Err(Error("the loop guard is not implemented for Muse Glimmer".into()));
+        }
+        return muse::render(tok, messages, tools, effort, generate, today());
+    }
     let mut o = Out {
         tok,
         pieces: Vec::new(),
@@ -259,7 +388,9 @@ pub fn render(
                 o.sp("<|im_start|>");
                 o.tx("assistant\n");
                 o.sp("<think>");
-                if !(effort == Effort::Off && reasoning.is_empty()) {
+                if trim_loops {
+                    o.ids(tok.encode_loop_trimmed(reasoning));
+                } else if !(effort == Effort::Off && reasoning.is_empty()) {
                     o.tx(reasoning);
                 }
                 o.sp("</think>");
@@ -285,6 +416,76 @@ pub fn render(
         if effort == Effort::Off {
             o.sp("</think>");
         }
+    }
+    o.tokens()
+}
+
+fn render_mistral5(tok: &Tokenizer, messages: &[Message], tools: &[Value], effort: Effort) -> Result<Vec<u32>, Error> {
+    let level = match effort {
+        Effort::Off | Effort::Low => "low",
+        Effort::High => "high",
+        Effort::XHigh => "max",
+    };
+    let settings = |o: &mut Out| {
+        if !tools.is_empty() {
+            o.sp("[AVAILABLE_TOOLS]");
+            o.tx(&py_json(&Value::Array(tools.to_vec())));
+            o.sp("[/AVAILABLE_TOOLS]");
+        }
+        o.sp("[MODEL_SETTINGS]");
+        o.tx(&format!("{{\"reasoning_effort\": \"{level}\"}}"));
+        o.sp("[/MODEL_SETTINGS]");
+    };
+    let mut o = Out {
+        tok,
+        pieces: Vec::new(),
+    };
+    o.sp("<s>");
+    let mut set = false;
+    for m in ordered(messages) {
+        match m.role {
+            Role::System => {
+                o.sp("[SYSTEM_PROMPT]");
+                o.tx(&m.content);
+                o.sp("[/SYSTEM_PROMPT]");
+            }
+            Role::User => {
+                if !set {
+                    settings(&mut o);
+                    set = true;
+                }
+                o.sp("[INST]");
+                o.content(&m.content, &m.images)?;
+                o.sp("[/INST]");
+            }
+            Role::Assistant => {
+                if let Some(raw) = &m.raw {
+                    o.ids(raw.clone());
+                    continue;
+                }
+                if !m.reasoning.is_empty() {
+                    o.sp("[THINK]");
+                    o.tx(&m.reasoning);
+                    o.sp("[/THINK]");
+                }
+                o.tx(m.content.trim_end_matches(' '));
+                for c in &m.tool_calls {
+                    o.sp("[TOOL_CALLS]");
+                    o.tx(&c.name);
+                    o.sp("[ARGS]");
+                    o.tx(&py_json(&Value::Object(c.arguments.clone())));
+                }
+                o.sp("</s>");
+            }
+            Role::Tool => {
+                o.sp("[TOOL_RESULTS]");
+                o.content(&m.content, &m.images)?;
+                o.sp("[/TOOL_RESULTS]");
+            }
+        }
+    }
+    if !set {
+        settings(&mut o);
     }
     o.tokens()
 }

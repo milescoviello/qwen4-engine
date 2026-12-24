@@ -14,8 +14,11 @@ use serde_json::{json, Value};
 
 const PAGE: &str = include_str!("panel.html");
 const KEEP: usize = 64; // requests the panel shows
+const LINES: usize = 200; // log lines it keeps
 
 pub struct Record {
+    pub id: u64, // set by Log::push: requests served before it
+    pub session: usize,
     pub at_ms: u64,
     pub input: usize,
     pub cached: usize,
@@ -23,30 +26,137 @@ pub struct Record {
     pub rounds: usize,
     pub prefill_s: f64,
     pub decode_s: f64,
+    pub waited: f64, // seconds it waited for a session other conversations had (not in prefill_s)
     pub stop: String,
+    pub looped: bool,              // the loop guard ended its reasoning
+    pub again: usize,              // prompt tokens read again that a cache or a parked file held
+    pub evicted: usize,            // other conversations whose cache it took (parked to a file first when they can be)
+    pub lookups: Option<[u64; 3]>, // its expert lookups served from VRAM, host RAM, the model file (when counted)
+    pub path: &'static str,        // the API route it came by
+}
+
+/// Totals since the server started, the best single request's speeds (64+ tokens out; 512+ read), and what counts
+/// against speed: reasoning loops the guard ended, replies cut at max_tokens, prompts refused as too long, tokens
+/// read again that a cache or a parked file held (and the reading time they took, in proportion), and the
+/// conversations whose cache another one took
+#[derive(Default)]
+struct Totals {
+    looped: u64,
+    cut: u64,
+    refused: u64,
+    again: u64,
+    again_s: f64,
+    evicted: u64,
+    requests: u64,
+    input: u64,
+    cached: u64,
+    output: u64,
+    rounds: u64,
+    prefill_s: f64,
+    decode_s: f64,
+    waited: f64,
+    best_decode: f64,
+    best_read: f64,
+    best_decode_req: (u64, u64, usize), // the best request's id, start (ms) and tokens out / read
+    best_read_req: (u64, u64, usize),
 }
 
 #[derive(Default)]
-pub struct Log(Mutex<VecDeque<Record>>);
+struct Inner {
+    recent: VecDeque<Record>,
+    totals: Totals,
+    lines: VecDeque<(u64, String)>,
+}
+
+#[derive(Default)]
+pub struct Log(Mutex<Inner>);
 
 impl Log {
-    pub fn push(&self, r: Record) {
-        let mut q = self.0.lock().unwrap();
-        if q.len() == KEEP {
-            q.pop_front();
+    pub fn push(&self, mut r: Record) {
+        let mut g = self.0.lock().unwrap();
+        let t = &mut g.totals;
+        r.id = t.requests;
+        t.requests += 1;
+        (t.input, t.cached, t.output) = (
+            t.input + r.input as u64,
+            t.cached + r.cached as u64,
+            t.output + r.output as u64,
+        );
+        (t.rounds, t.prefill_s, t.decode_s) = (
+            t.rounds + r.rounds as u64,
+            t.prefill_s + r.prefill_s,
+            t.decode_s + r.decode_s,
+        );
+        t.waited += r.waited;
+        t.looped += r.looped as u64;
+        t.cut += (r.stop == "max_tokens") as u64;
+        t.again += r.again as u64;
+        t.evicted += r.evicted as u64;
+        if r.input > r.cached {
+            t.again_s += r.prefill_s * r.again.min(r.input - r.cached) as f64 / (r.input - r.cached) as f64;
         }
-        q.push_back(r);
+        if r.output >= 64 && r.decode_s > 0.0 && r.output as f64 / r.decode_s > t.best_decode {
+            t.best_decode = r.output as f64 / r.decode_s;
+            t.best_decode_req = (r.id, r.at_ms, r.output);
+        }
+        let read = r.input - r.cached;
+        if read >= 512 && r.prefill_s > 0.0 && read as f64 / r.prefill_s > t.best_read {
+            t.best_read = read as f64 / r.prefill_s;
+            t.best_read_req = (r.id, r.at_ms, read);
+        }
+        if g.recent.len() == KEEP {
+            g.recent.pop_front();
+        }
+        g.recent.push_back(r);
+    }
+
+    /// a prompt refused as too long beside the other sessions (counted, and a line in the log)
+    pub fn refused(&self, why: &str) {
+        self.0.lock().unwrap().totals.refused += 1;
+        eprintln!("q4serve: refused: {why}");
+    }
+
+    /// a line for the panel's log (the last LINES kept)
+    pub fn line(&self, at_ms: u64, text: &str) {
+        let mut g = self.0.lock().unwrap();
+        if g.lines.len() == LINES {
+            g.lines.pop_front();
+        }
+        g.lines.push_back((at_ms, text.to_string()));
     }
 
     pub fn json(&self) -> Value {
-        let q = self.0.lock().unwrap();
+        let g = self.0.lock().unwrap();
         Value::Array(
-            q.iter()
+            g.recent
+                .iter()
                 .rev()
                 .map(|r| {
-                    json!({"at_ms": r.at_ms, "input": r.input, "cached": r.cached, "output": r.output,
-                           "rounds": r.rounds, "prefill_s": r.prefill_s, "decode_s": r.decode_s, "stop": r.stop})
+                    json!({"id": r.id, "session": r.session, "at_ms": r.at_ms, "input": r.input, "cached": r.cached,
+                           "output": r.output, "rounds": r.rounds, "prefill_s": r.prefill_s, "decode_s": r.decode_s,
+                           "waited_s": r.waited, "stop": r.stop, "looped": r.looped, "again": r.again, "evicted": r.evicted,
+                           "lookups": r.lookups, "path": r.path})
                 })
+                .collect(),
+        )
+    }
+
+    pub fn totals(&self) -> Value {
+        let t = &self.0.lock().unwrap().totals;
+        json!({"requests": t.requests, "input": t.input, "cached": t.cached, "output": t.output, "rounds": t.rounds,
+               "prefill_s": t.prefill_s, "decode_s": t.decode_s, "waited_s": t.waited, "best_decode": t.best_decode,
+               "best_read": t.best_read, "best_decode_req": t.best_decode_req, "best_read_req": t.best_read_req,
+               "loops_closed": t.looped, "max_tokens": t.cut, "refused": t.refused,
+               "read_again": t.again, "read_again_s": t.again_s, "evicted": t.evicted})
+    }
+
+    pub fn lines(&self) -> Value {
+        let g = self.0.lock().unwrap();
+        Value::Array(
+            g.lines
+                .iter()
+                .rev()
+                .map(|(at, l)| json!({"at_ms": at, "text": l}))
                 .collect(),
         )
     }

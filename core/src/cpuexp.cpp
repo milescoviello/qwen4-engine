@@ -17,11 +17,10 @@ namespace {
 // tiled IQ4_NL (mmv.cu): per (8 rows, super-block of 256) 1024 B of codes in B-fragment order, lane (n, c) owning 32
 // B (block ib's word ib holds the codes of k = 4c..4c+3 in its low half, 4c+16..4c+19 in its high half, a nibble
 // each), then the 8 rows' fp16 block scales, 16 B a row
-constexpr int kTile = 1152, kCodes = 1024, kTileGroup = 16;  // tiles a work item
+constexpr int kTile = 1152, kCodes = 1024, kTileGroup = 16;
 
 #define Q4_CPU __attribute__((target("avx2,fma,f16c,avxvnni")))
 
-// r[i] = column i of the 8x8 matrix of rows r
 Q4_CPU inline void transpose8(__m256 (&r)[8]) {
     const __m256 t0 = _mm256_unpacklo_ps(r[0], r[1]), t1 = _mm256_unpackhi_ps(r[0], r[1]);
     const __m256 t2 = _mm256_unpacklo_ps(r[2], r[3]), t3 = _mm256_unpackhi_ps(r[2], r[3]);
@@ -40,11 +39,10 @@ Q4_CPU inline void transpose8(__m256 (&r)[8]) {
 // one token's activations for the dots: per super-block, per (c, half h) of a lane's codes, the 8 blocks' 4 bytes of
 // qx (then qr) at those k, plus 128 (the dots' unsigned operand)
 struct Act {
-    uint32_t x[8][8][8], r[8][8][8];  // [super-block][2c + h][block]
-    float dx[64], dr[64];             // [block]
+    uint32_t x[8][8][8], r[8][8][8];
+    float dx[64], dr[64];
 };
 
-// token t's Act from QAct fragments frag[plane][kb][lane][4 words] and scales scale[kb][row][4]
 void act_of(const uint32_t* frag, const float* scale, int nkb, int t, Act& a) {
     const int p = t / 8, g = t % 8;
     for (int kb = 0; kb < nkb; ++kb) {
@@ -60,7 +58,6 @@ void act_of(const uint32_t* frag, const float* scale, int nkb, int t, Act& a) {
     }
 }
 
-// tiles [t0, t1) of the matrix at w for tokens tok[0..n) (acts a), into y[token][rows]: the int8 kernel's sums
 Q4_CPU void tiles(const uint8_t* w, int rows, int K, int ks, int t0, int t1, const int* tok, int n, const Act* const* a,
                   float* y) {
     const int nsb = K / 256;
@@ -138,10 +135,9 @@ struct CpuExperts {
     std::atomic<bool> quit{false};
     std::mutex m;
     std::condition_variable cv;
-    int sleeping = 0;  // under m
-    // the pass: its shape, items and per slot its routed tokens; the activations shared by every slot (or none).
-    // next packs the pass's number, its item count and the next item: a worker claims an item by compare-and-swap,
-    // so one still leaving a pass can take nothing from the next
+    int sleeping = 0;
+    // next packs the pass's number, its item count and the next item: a worker claims an item by compare-and-swap, so
+    // one still leaving a pass can take nothing from the next
     static constexpr int kItems = CpuIo::kSlots * 256 / kTileGroup;
     const CpuPass* p = nullptr;
     CpuIo* io = nullptr;
@@ -150,7 +146,6 @@ struct CpuExperts {
     Act shared[16];
     std::atomic<uint64_t> next{0};
     std::atomic<int> done{0};
-    // cpu_experts_watch
     std::thread watcher;
     CpuPass wp[2];
     CpuIo* wio[2] = {};
@@ -180,7 +175,7 @@ struct CpuExperts {
             v = next.load(std::memory_order_acquire);
         }
     }
-    // runs a watched pass when its seq moves; spins while passes come (a decode step brings 80), naps after 5 ms idle
+    // a decode step brings 80 passes, so it spins until none has come for 5 ms
     void watch() {
         uint32_t last[2] = {};
         auto idle = std::chrono::steady_clock::now();
@@ -205,7 +200,7 @@ struct CpuExperts {
     void worker() {
         uint64_t seen = gen.load(std::memory_order_acquire);
         for (;;) {
-            // spin a while for the next pass (a decode step brings one every few hundred microseconds), then sleep
+            // a decode step brings a pass every few hundred microseconds
             auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; gen.load(std::memory_order_acquire) == seen && !quit.load(); ++i) {
                 _mm_pause();

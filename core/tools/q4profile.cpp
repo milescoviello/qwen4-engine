@@ -1,7 +1,3 @@
-// q4profile: each layer's experts routed in the greedy steps after each prompt (the prompt read in chunks) counted and
-// written as an expert profile (place.hpp); prints each prompt's greedy tokens and the speed of its steps.
-//   q4profile MODEL.gguf OUT_PROFILE IDS...
-// Q4_PROFILE_STEPS greedy steps after each prompt (256); Q4_EXPERT_VRAM_MIB and Q4_EXPERT_PROFILE place the experts.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -29,7 +25,11 @@ static std::vector<int32_t> read_ids(const char* path) {
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: q4profile MODEL.gguf OUT_PROFILE IDS...\n");
+        std::fprintf(
+            stderr,
+            "usage: q4profile MODEL.gguf OUT_PROFILE IDS...\n"
+            "Counts each layer's experts over Q4_PROFILE_STEPS (256) greedy steps after each prompt into an expert\n"
+            "profile, for Q4_EXPERT_PROFILE.\n");
         return 2;
     }
     const int steps = std::getenv("Q4_PROFILE_STEPS") ? std::atoi(std::getenv("Q4_PROFILE_STEPS")) : 256;
@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
     o.gguf = argv[1];
     o.max_ctx = (int)((longest + steps + 16 + 63) / 64 * 64);
     o.count_experts = true;
-    q4::expert_options_from_env(o);
+    q4::engine_options_from_env(o);
     q4::Engine e(o);
     size_t vfree = 0, vtotal = 0;
     cudaMemGetInfo(&vfree, &vtotal);
@@ -84,8 +84,6 @@ int main(int argc, char** argv) {
         for (int32_t t : out) std::printf(" %d", t);
         std::printf("\n");
     }
-    // the time of one step for several window sizes after 16 tokens of the last prompt (the round cost a draft policy
-    // weighs)
     e.reset();
     e.forward_device(prompts.back().data(), std::min<int>(16, (int)prompts.back().size()));
     for (int T : {1, 2, 3, 4, 6, 8, 12, 16}) {

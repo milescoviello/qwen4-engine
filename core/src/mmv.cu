@@ -1,4 +1,3 @@
-// mmv.cu - see mmv.cuh.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -23,8 +22,6 @@ __device__ __forceinline__ float wmax(float v) {
     return v;
 }
 
-// one warp per (token, 32-block); lane k writes its two int8 terms into the A-fragment slots
-// SWIGLU: x holds per token [gate(K) | up(K)] and the value quantized is silu(gate) * up
 template <bool SWIGLU>
 __global__ void k_quant_act(const float* __restrict__ x, int T, int K, int nt, uint8_t* frag, float* scale,
                             const int* count, int64_t x_stride) {
@@ -62,7 +59,6 @@ __global__ void k_quant_act(const float* __restrict__ x, int T, int K, int nt, u
     }
 }
 
-// the GGUF word (byte j: code of k = 4c+j in the low nibble, of 4c+16+j in the high one) to the tiled one
 __device__ __forceinline__ uint32_t iq4_selectors(uint32_t g) {
     uint32_t w = 0;
 #pragma unroll
@@ -112,7 +108,7 @@ __global__ void k_tile_iq4nl(const uint8_t* __restrict__ src, int64_t n_out, int
     uint4* q = reinterpret_cast<uint4*>(t + 32 * lane);
     q[0] = make_uint4(w[0], w[1], w[2], w[3]);
     q[1] = make_uint4(w[4], w[5], w[6], w[7]);
-    if (c < 2) {  // lanes c 0, 1 of row n: its scales of blocks 4c .. 4c + 3
+    if (c < 2) {
         uint16_t d[4];
 #pragma unroll
         for (int k = 0; k < 4; ++k)
@@ -141,9 +137,7 @@ __global__ void k_tile_q8(const uint8_t* __restrict__ src, int64_t n_out, int ns
     }
 }
 
-// tiles [blockIdx.x * NT, +NT); KS warps split the super-blocks and add their sums in warp order
 // HI: tokens 8..15 present (T > 8); without them the second half of the activation fragment is zeros and not read
-// AT: each matrix at its own address (b.at)
 template <class F, int NT, int KS, bool HI, bool AT>
 __global__ void __launch_bounds__(32 * KS)
     k_mmv_int8(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ frag,
@@ -188,8 +182,6 @@ __global__ void __launch_bounds__(32 * KS)
         }
 }
 
-// the host pass of a split batch: each block takes its share of the tiles of every matrix in host memory in turn,
-// with k_mmv_int8's sums
 template <class F, int NT, int KS, bool HI>
 __global__ void __launch_bounds__(32 * KS)
     k_mmv_int8_host(int64_t n_out, int K, const uint4* __restrict__ frag, const float4* __restrict__ scale, int T,
@@ -233,8 +225,8 @@ __global__ void __launch_bounds__(32 * KS)
     }
 }
 
-// k_mmv_int8 for two windows of activations on the same weights (rows 0..15 from a, then up to 16 more from b): each
-// warp runs its tiles against a, then against b while they are still in cache, so the weights stream from memory once
+// each warp runs its tiles against a, then against b while they are still in cache, so the weights stream from memory
+// once
 template <class F, int NT, int KS>
 __global__ void __launch_bounds__(32 * KS)
     k_mmv_int8_pair(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ fa,
@@ -268,6 +260,45 @@ __global__ void __launch_bounds__(32 * KS)
                 const int64_t row = (tile0 + j) * 8 + 2 * c + (u & 1);
                 if (t < (h ? Tb : Ta) && row < n_out) (h ? yb : ya)[(int64_t)t * n_out + row] = v;
             }
+}
+
+template <class F, int NT, int KS>
+__global__ void __launch_bounds__(32 * KS)
+    k_mmv_int8_routed(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ frag,
+                      const float4* __restrict__ scale, float* __restrict__ y, MmvBatch b, const int* __restrict__ ntok,
+                      const int* __restrict__ tok) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, n = lane >> 2, c = lane & 3;
+    const int nsb = K / 256, nkb = K / 32;
+    const int64_t ctas_per_mat = (n_out / 8) / NT;
+    const int slot = (int)(blockIdx.x / ctas_per_mat);
+    if (slot >= *b.count) return;
+    const int64_t tile_local = (blockIdx.x % ctas_per_mat) * NT,
+                  tile0 = (int64_t)b.ids[slot] * (n_out / 8) + tile_local;
+    frag += slot * b.frag_stride;
+    scale += slot * b.scale_stride;
+    y += slot * b.y_stride;
+    const int nt = ntok[slot], s0 = (nsb * warp) / KS, s1 = (nsb * (warp + 1)) / KS;
+    __shared__ float red[KS][NT * 2][32];
+    for (int g0 = 0; g0 < nt; g0 += 8) {
+        const int tk = tok[slot * 16 + min(g0 + n, nt - 1)];
+        float acc[NT][4] = {};
+        i8::tile_sums_routed<F, NT>(W, tile0, nsb, s0, s1, frag, scale, nkb, lane, tk, acc);
+        if (g0 > 0) __syncthreads();
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int u = 0; u < 2; ++u) red[warp][j * 2 + u][lane] = acc[j][u];
+        __syncthreads();
+        if (warp == 0 && g0 + n < nt)
+#pragma unroll
+            for (int j = 0; j < NT; ++j)
+#pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    float v = red[0][j * 2 + u][lane];
+                    for (int w = 1; w < KS; ++w) v += red[w][j * 2 + u][lane];
+                    y[(int64_t)tk * n_out + (tile_local + j) * 8 + 2 * c + u] = v;
+                }
+    }
 }
 
 void check(const char* w) {
@@ -358,6 +389,30 @@ void mmv_int8(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, co
     }
 }
 
+// a tile a warp (more blocks for the few tokens each slot has); the warps split K as mmv_int8 does
+template <class F>
+void mmv_int8_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                     const int* ntok, const int* tok, cudaStream_t st) {
+    if (rows % 8 != 0 || K % 256 != 0 || a.K != K || b.ids == nullptr || b.count == nullptr)
+        throw std::runtime_error("mmv routed: rows a multiple of 8, K of 256, slot ids and a count");
+    const unsigned grid = (unsigned)(rows / 8 * n_slots);
+    if (K < 1024)
+        k_mmv_int8_routed<F, 1, 1><<<grid, 32, 0, st>>>(W, rows, K, a.frag, a.scale, y, b, ntok, tok);
+    else
+        k_mmv_int8_routed<F, 1, 4><<<grid, 128, 0, st>>>(W, rows, K, a.frag, a.scale, y, b, ntok, tok);
+    check("int8 routed");
+}
+
+void mmv_iq4nl_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                      const int* ntok, const int* tok, cudaStream_t st) {
+    mmv_int8_routed<Iq4NlFmt>(W, rows, K, a, y, b, n_slots, ntok, tok, st);
+}
+
+void mmv_iq4xs_routed(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y, const MmvBatch& b, int n_slots,
+                      const int* ntok, const int* tok, cudaStream_t st) {
+    mmv_int8_routed<Iq4Fmt>(W, rows, K, a, y, b, n_slots, ntok, tok, st);
+}
+
 uint64_t tiled_iq4nl_bytes(int64_t n_out, int K) {
     return (uint64_t)((n_out + 7) / 8) * (K / 256) * Iq4NlFmt::kTile;
 }
@@ -400,19 +455,29 @@ void mmv_q8(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cud
     mmv_int8<Q8Fmt>(W, n_out, K, a, y, MmvBatch{}, 1, st);
 }
 
-void mmv_q8_pair(const uint8_t* W, int64_t n_out, int K, const QAct& a, const QAct& b, float* ya, float* yb,
-                 cudaStream_t st) {
+template <class F>
+void mmv_pair(const uint8_t* W, int64_t n_out, int K, const QAct& a, const QAct& b, float* ya, float* yb,
+              cudaStream_t st) {
     constexpr int NT = 2;
     if (n_out % (8 * NT) != 0 || K % 256 != 0 || a.K != K || b.K != K || a.T != 16 || b.T < 1 || b.T > 16)
-        throw std::runtime_error("mmv_q8_pair: rows a multiple of 16, K of 256, 16 tokens in a and 1 to 16 in b");
+        throw std::runtime_error("mmv pair: rows a multiple of 16, K of 256, 16 tokens in a and 1 to 16 in b");
     const unsigned grid = (unsigned)(n_out / 8 / NT);
     if (K < 1024)
-        k_mmv_int8_pair<Q8Fmt, NT, 1>
-            <<<grid, 32, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, b.frag, b.scale, b.T, ya, yb);
+        k_mmv_int8_pair<F, NT, 1><<<grid, 32, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, b.frag, b.scale, b.T, ya, yb);
     else
-        k_mmv_int8_pair<Q8Fmt, NT, 4>
+        k_mmv_int8_pair<F, NT, 4>
             <<<grid, 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, b.frag, b.scale, b.T, ya, yb);
     check("int8 pair");
+}
+
+void mmv_q8_pair(const uint8_t* W, int64_t n_out, int K, const QAct& a, const QAct& b, float* ya, float* yb,
+                 cudaStream_t st) {
+    mmv_pair<Q8Fmt>(W, n_out, K, a, b, ya, yb, st);
+}
+
+void mmv_iq4nl_pair(const uint8_t* W, int64_t n_out, int K, const QAct& a, const QAct& b, float* ya, float* yb,
+                    cudaStream_t st) {
+    mmv_pair<Iq4NlFmt>(W, n_out, K, a, b, ya, yb, st);
 }
 
 }  // namespace q4

@@ -5,6 +5,8 @@
 #include <string>
 
 #include "mma.cuh"
+#include "mmh.cuh"
+#include "mmq.cuh"
 #include "mq6.cuh"
 
 namespace q4 {
@@ -66,8 +68,8 @@ template <int NT>
 struct Q6Slab {
     uint4 lo[NT][2];
     uint4 hi[NT];
-    uint4 sc[NT][2];  // int8 scales of rows 2c and 2c + 1
-    uint32_t d[NT];   // their d, fp16 pair
+    uint4 sc[NT][2];
+    uint32_t d[NT];
 };
 
 template <int NT>
@@ -94,7 +96,6 @@ __device__ __forceinline__ float sc8(const uint4& v, int g) {
 }
 
 // HI: tokens 8..15 present (T > 8); without them the second half of the activation fragment is zeros and not read
-// one warp's sums for tiles [tile0, tile0 + NT) over super-blocks [s0, s1) against a window's int8 activations
 template <int NT, bool HI>
 __device__ __forceinline__ void q6_sums(const uint8_t* __restrict__ W, int64_t tile0, int nsb, int s0, int s1,
                                         const uint4* __restrict__ frag, const float4* __restrict__ scale, int nkb,
@@ -113,7 +114,6 @@ __device__ __forceinline__ void q6_sums(const uint8_t* __restrict__ W, int64_t t
             const int kb = sb * 8 + ib;
             const uint4 f0 = __ldg(f0p + kb * 32), f1 = HI ? __ldg(f1p + kb * 32) : make_uint4(0, 0, 0, 0);
             const float4 sc = __ldg(scp + kb * 8);
-            // per token, the activation sums of the two 16-value groups (for the -32 offset)
             float sx[2][2];
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
@@ -154,7 +154,6 @@ __device__ __forceinline__ void q6_sums(const uint8_t* __restrict__ W, int64_t t
     }
 }
 
-// the warps' sums (red [KS][2][NT * 4][32]) of windows h < H added in warp order, window h's rows below T[h] to y[h]
 template <int NT, int KS, int H>
 __device__ __forceinline__ void q6_out(float (&red)[KS][2][NT * 4][32], int64_t tile0, int64_t n_out, const int (&T)[2],
                                        float* const (&y)[2]) {
@@ -200,7 +199,85 @@ __global__ void __launch_bounds__(32 * KS)
     q6_out<NT, KS, H>(red, tile0, n_out, T, y);
 }
 
+struct HQ6 {
+    template <int NT>
+    using Slab = Q6Slab<NT>;
+    static constexpr bool kMin = false, kSplit = true;
+    template <int NT>
+    __device__ __forceinline__ static void load(Slab<NT>& s, const uint8_t* W, int64_t tile0, int nsb, int sb,
+                                                int lane) {
+        load_q6<NT>(s, W, tile0, nsb, sb, lane);
+    }
+    template <int NT>
+    __device__ __forceinline__ static void codes(const Slab<NT>& s, int j, int ib, uint32_t (&b)[4]) {
+        const uint32_t lo = pick(ib < 4 ? s.lo[j][0] : s.lo[j][1], ib);
+        const uint32_t h = pick(s.hi[j], ib >> 1) >> (4 * (ib & 1));
+        const uint32_t w0 = (lo & 0x0F0F0F0Fu) | ((h & 0x03030303u) << 4);
+        const uint32_t w1 = ((lo >> 4) & 0x0F0F0F0Fu) | (((h >> 2) & 0x03030303u) << 4);
+        hgemm::s8_h2(__vsub4(w0, 0x20202020u), b[0], b[1]);
+        hgemm::s8_h2(__vsub4(w1, 0x20202020u), b[2], b[3]);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 group(const Slab<NT>& s, int j, int g) {
+        const float dA = __half2float(__ushort_as_half((unsigned short)(s.d[j] & 0xFFFFu)));
+        const float dB = __half2float(__ushort_as_half((unsigned short)(s.d[j] >> 16)));
+        return make_float2(dA * sc8(s.sc[j][0], g), dB * sc8(s.sc[j][1], g));
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 scale(const Slab<NT>& s, int j, int ib) {
+        return group<NT>(s, j, 2 * ib);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 scale_hi(const Slab<NT>& s, int j, int ib) {
+        return group<NT>(s, j, 2 * ib + 1);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 min(const Slab<NT>&, int, int) {
+        return make_float2(0.0f, 0.0f);
+    }
+};
+
+struct Q6I {
+    template <int NT>
+    using Slab = Q6Slab<NT>;
+    static constexpr bool kMin = false, kSplit = true;
+    template <int NT>
+    __device__ __forceinline__ static void load(Slab<NT>& s, const uint8_t* W, int64_t tile0, int nsb, int sb,
+                                                int lane) {
+        load_q6<NT>(s, W, tile0, nsb, sb, lane);
+    }
+    template <int NT>
+    __device__ __forceinline__ static int2 codes8(const Slab<NT>& s, int j, int ib) {
+        const uint32_t lo = pick(ib < 4 ? s.lo[j][0] : s.lo[j][1], ib);
+        const uint32_t h = pick(s.hi[j], ib >> 1) >> (4 * (ib & 1));
+        const uint32_t w0 = (lo & 0x0F0F0F0Fu) | ((h & 0x03030303u) << 4);
+        const uint32_t w1 = ((lo >> 4) & 0x0F0F0F0Fu) | (((h >> 2) & 0x03030303u) << 4);
+        return make_int2((int)__vsub4(w0, 0x20202020u), (int)__vsub4(w1, 0x20202020u));
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 scale(const Slab<NT>& s, int j, int ib) {
+        return HQ6::group<NT>(s, j, 2 * ib);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 scale_hi(const Slab<NT>& s, int j, int ib) {
+        return HQ6::group<NT>(s, j, 2 * ib + 1);
+    }
+    template <int NT>
+    __device__ __forceinline__ static float2 min(const Slab<NT>&, int, int) {
+        return make_float2(0.0f, 0.0f);
+    }
+};
+
 }  // namespace
+
+void mmq_q6k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, const float2* sc, int nwin, float* y,
+             cudaStream_t st) {
+    i8q::launch<Q6I, 8>(W, n_out, K, frag, sc, nwin, y, st, "mmq q6k");
+}
+
+void mmh_q6k(const uint8_t* W, int64_t n_out, int K, const uint2* frag, int nwin, float* y, cudaStream_t st) {
+    hgemm::launch<HQ6, 8>(W, n_out, K, frag, nwin, y, st, "mmh q6k");
+}
 
 uint64_t tiled_q6k_bytes(int64_t n_out, int K) {
     return (uint64_t)((n_out + 7) / 8) * (K / 256) * kTile;
@@ -218,6 +295,17 @@ void mmv_q6k(const uint8_t* W, int64_t n_out, int K, const QAct& a, float* y, cu
     const bool hi = a.T > 8;
     const uint4* nf = nullptr;
     const float4* ns = nullptr;
+    // a deep matrix of few rows (Muse Glimmer's FFN down): 16 rows a block, 8 warps over K, so the card fills
+    if (n_out < 16384 && K >= 8192) {
+        if (hi)
+            k_mmv_q6k<2, 8, true, 1>
+                <<<(unsigned)(n_out / 16), 256, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, nf, ns, 0, y, nullptr);
+        else
+            k_mmv_q6k<2, 8, false, 1>
+                <<<(unsigned)(n_out / 16), 256, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, nf, ns, 0, y, nullptr);
+        check("q6k");
+        return;
+    }
     if (n_out % 32 == 0 && hi)
         k_mmv_q6k<4, 4, true, 1>
             <<<(unsigned)(n_out / 32), 128, 0, st>>>(W, n_out, K, a.frag, a.scale, a.T, nf, ns, 0, y, nullptr);

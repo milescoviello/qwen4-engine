@@ -18,11 +18,14 @@ constexpr int RING = 32;   // raw indexer key rows kept (row p at p % RING): a w
 constexpr int KVROW = geo::AD / 2 + geo::AD / 16;
 }  // namespace qsa
 
-/// The union a session's attention reads: count pools, each with the mask of the window tokens that picked it.
+/// The union a session's attention reads: count pools, each with the mask of the window tokens that picked it; and
+/// per window row its picks among them in union order (lists[row][TOP + 1], lcount[row] of them).
 struct QsaUnion {
     int32_t* pools;
     uint32_t* masks;
     int32_t* count;
+    int32_t* lists;
+    int32_t* lcount;
 };
 
 /// A session's device scratch of the selection for caches of up to max_cells cells; hist, sel, any and done stay zero
@@ -38,6 +41,10 @@ struct QsaScratch {
     QsaUnion u{};
 };
 QsaScratch qsa_alloc(int max_cells);
+/// The bytes of a session's scratch for caches of up to max_cells cells, and the scratch placed at `at` (zeroed, that
+/// many bytes, 256-byte aligned).
+size_t qsa_scratch_bytes(int max_cells);
+QsaScratch qsa_place(int max_cells, uint8_t* at);
 
 /// A layer's NVFP4 K and V for a session. Cell c is at slot c % ring of k and v (device memory). With hk / hv (device
 /// pointers to mapped pinned host memory holding every cell) the ring keeps only the newest cells: a window ending at
@@ -49,13 +56,27 @@ struct KvCache {
 };
 
 /// A QSA layer's per-session pieces for a step: the selection scratch (shared by the layers), the pooled keys
-/// (pooled[g][ID]), the raw-key ring (RING rows of ID) and the K/V.
+/// (pooled[g][ID]), the raw-key ring (RING rows of ID) and the K/V; and the stage (shared by the layers,
+/// stage_bytes()), where a step's union pools that only host memory holds are gathered before its attention reads them.
 struct QsaSessions {
     QsaScratch sc[geo::MAXS];
     uint8_t* pooled[geo::MAXS] = {};
     float* ring[geo::MAXS] = {};
     KvCache kv[geo::MAXS];
+    uint8_t* stage = nullptr;
+    // each session's cache of host pools, cpools slots (a power of 2; 0: none) by pool id: the pools' bytes as the
+    // stage holds them, the pool each slot holds (-1: none) and a step's claim on each slot (-1 between steps)
+    uint8_t* cache[geo::MAXS] = {};
+    int32_t* ctag[geo::MAXS] = {};
+    int32_t* cwin[geo::MAXS] = {};
+    int cpools = 0;
 };
+/// Bytes of a session's cache of `pools` host pools in one layer (its pools, tags and claims, each 256-aligned).
+uint64_t stage_cache_bytes(int pools);
+/// Session sl's cached pools forgotten (its cells may change: a reset, a restore, a copy, an unpark).
+void stage_cache_clear(const QsaSessions& qs, int sl, cudaStream_t st);
+/// The stage's bytes: every pool a step's rows can pick (the K and V of both kv heads, a pool's cells).
+uint64_t stage_bytes();
 
 /// Each row's raw indexer key (k [T][ID]) into its session's ring, and the pooled key of every group of 4 a row
 /// completes: the mean of its 4 raw keys, RMS-normed (weight w), roped at the group's first position, as E4M3 bytes
@@ -77,17 +98,11 @@ void op_store_kv(const float* k, const float* v, const QsaSessions& qs, const St
 
 /// Floats of the partials op_attention needs.
 uint64_t attn_part_floats();
-/// op_attention with each row's attention over its own pools alone (in a fixed order, so a row's result does not
-/// depend on the rows beside it), a quarter or so of the work of the window's union at long contexts; lists:
-/// attn_tok_ints() ints of scratch. Rounding as k_attn_part's, the cells' grouping its own. Cells in host memory are
-/// first copied, once for the window, into stage (attn_tok_stage_bytes(); the same bytes, so the same results).
-uint64_t attn_tok_ints();
-uint64_t attn_tok_stage_bytes();
-void op_attention_tok(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, float* part,
-                      int* lists, uint8_t* stage, float* out, cudaStream_t st);
 /// Each session's gated attention over its union: its token t at p = pos + t sees cell c of pool g when c <= p and t
-/// picked g or g is its own partial pool (p + 1) / 4.
-void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, float* part,
-                  float* out, cudaStream_t st);
+/// picked g or g is its own partial pool (p + 1) / 4. Not `exact` (a prompt chunk's full window): each token over its
+/// own pools only (deep in a context a window's union is many times a token's), with fp16 queries and probabilities,
+/// rounding-level against the exact path.
+void op_attention(const float* qg, const QsaSessions& qs, const StepRows* rows, int T, int slots, int tile_rows,
+                  float* part, float* out, cudaStream_t st, bool exact = true);
 
 }  // namespace q4

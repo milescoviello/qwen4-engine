@@ -1,8 +1,3 @@
-// q4engine: the fast path on an id file in windows of W tokens, against the oracle's logits (KL, argmax), then the
-// time of one window step for several window sizes.
-//   q4engine MODEL.gguf IDS ORACLE_DIR [W]
-// With Q4_ORACLE_FROM=N the oracle's logits start at position N (q4oracle's option of the same name) and only
-// positions from N are compared.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -30,7 +25,13 @@ static std::vector<float> load(const std::string& p) {
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: q4engine MODEL.gguf IDS ORACLE_DIR [W]\n");
+        std::fprintf(
+            stderr, "%s\n",
+            R"USAGE(q4engine: the fast path on an id file in windows of W tokens, against the oracle's logits (KL, argmax), then the
+time of one window step for several window sizes.
+  q4engine MODEL.gguf IDS ORACLE_DIR [W]
+With Q4_ORACLE_FROM=N the oracle's logits start at position N (q4oracle's option of the same name) and only
+positions from N are compared.)USAGE");
         return 2;
     }
     std::vector<int32_t> toks;
@@ -48,7 +49,7 @@ int main(int argc, char** argv) {
     const int from = std::getenv("Q4_ORACLE_FROM") ? std::atoi(std::getenv("Q4_ORACLE_FROM")) : 0;
     q4::EngineOptions o;
     o.gguf = argv[1];
-    q4::expert_options_from_env(o);
+    q4::engine_options_from_env(o);
     o.max_ctx = std::max(2048, ((int)toks.size() + 16 + 63) / 64 * 64);
     q4::Engine e(o);
     const int V = e.n_vocab(), N = (int)toks.size(), NC = N - from;
@@ -102,7 +103,6 @@ int main(int argc, char** argv) {
     std::printf("device argmax differs from the logits' argmax at %d of %d rows\n", argmax_diff, N);
     std::printf("window %d: argmax agreement %d / %d, mean KL(oracle||engine) %.5f, non-finite %ld\n", W, agree, NC, kl,
                 bad);
-    // one step per window size, after the prompt (all positions accepted)
     for (int T : {1, 4, 8, 9, 16}) {
         e.reset();
         e.forward(toks.data(), 16, lg.data());

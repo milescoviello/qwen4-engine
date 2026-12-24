@@ -5,6 +5,7 @@ Trainable: fc, the norms, every layer's matrices and conv base kernels, the sele
 target): the token embedding rows and the output head rows of the draft vocabulary.
 """
 
+import re
 import struct
 
 import numpy as np
@@ -15,9 +16,12 @@ N, L, NH, NKV, HD, FF, WIN, B = 2048, 5, 16, 2, 128, 6144, 2048, 8
 NG, RANK, TOPK, THETA, EPS = N // 16, 256, 16, 1e7, 1e-6
 
 
+from iq4nl import IQ4NL, iq4nl_decode, iq4nl_encode  # noqa: F401
+
+
 class Pack:
     """A DF2P v1 pack: "DF2P", version, index length, a text index ("cfg KEY VALUE", "t NAME DTYPE ROWS COLS OFFSET
-    BYTES"), then the tensors (q8_0 in GGUF blocks of 34 bytes, f32 or bf16)."""
+    BYTES"), then the tensors (q8_0 in GGUF blocks of 34 bytes, iq4_nl in blocks of 18, f32 or bf16)."""
 
     def __init__(self, path):
         with open(path, "rb") as f:
@@ -40,10 +44,40 @@ class Pack:
             return torch.from_numpy(raw.view(np.float32).reshape(rows, cols).copy()).squeeze(-1)
         if dtype == "bf16":
             return torch.from_numpy(raw.view(np.uint16).reshape(rows, cols).copy().view(np.int16)).view(torch.bfloat16)
+        if dtype == "iq4_nl":
+            return torch.from_numpy(iq4nl_decode(np.asarray(raw), rows, cols))
         blocks = raw.reshape(-1, 34)
         d = blocks[:, :2].copy().view(np.float16).astype(np.float32)
         q = blocks[:, 2:].copy().view(np.int8).astype(np.float32)
         return torch.from_numpy((d * q).reshape(rows, cols))
+
+    def to_iq4nl(self, path, only=None):
+        """A copy of this pack with its q8_0 matrices (those whose name matches the regex `only`, if given) as iq4_nl
+        (the drafter's weights in 4.5 bits instead of 8.5; its drafts are checked by the target, so the output does
+        not change)"""
+        out, meta = bytearray(), {}
+        for name, (dtype, rows, cols, off, nbytes) in self.tensors.items():
+            raw = np.asarray(self.data[self.start + off : self.start + off + nbytes])
+            if dtype == "q8_0" and (only is None or re.search(only, name)):
+                b = raw.reshape(-1, 34)
+                x = b[:, :2].copy().view(np.float16).astype(np.float32) * b[:, 2:].copy().view(np.int8)
+                blob, dtype = iq4nl_encode(x.reshape(rows, cols)), "iq4_nl"
+            else:
+                blob = raw.tobytes()
+            meta[name] = (dtype, len(out), len(blob))
+            out += blob
+        index = []
+        for line in self.index.splitlines(keepends=True):
+            p = line.split()
+            if p and p[0] == "t":
+                p[2], p[5], p[6] = meta[p[1]][0], str(meta[p[1]][1]), str(meta[p[1]][2])
+                line = " ".join(p) + line[len(line.rstrip("\n")) :]
+            index.append(line)
+        idx = "".join(index).encode()
+        with open(path, "wb") as f:
+            f.write(struct.pack("<4sII", b"DF2P", 1, len(idx)))
+            f.write(idx)
+            f.write(out)
 
     def write(self, path, values):
         """A copy of this pack with the tensors in `values` (name -> float tensor) replaced, q8_0 ones requantized
@@ -203,16 +237,19 @@ class DFlash2(torch.nn.Module):
         return ce, sel, acc1, accs
 
     def walk(self, fn, anchors):
-        """The engine's draft: the selector's greedy walk over the draft rows from each block's anchor ([nb, ND])."""
+        """The engine's draft: the selector's greedy walk over the draft rows from each block's anchor ([nb, ND]),
+        and the first step's candidates and their scores ([nb, TOPK] each)."""
         logits = fn.float() @ self.head.t()
         top = logits.topk(TOPK, -1)
         hs = fn.float() @ self.w("candidate_selector.hidden_projection.weight").float().t()
-        prev, out = anchors, []
+        prev, out, first = anchors, [], None
         for i in range(fn.shape[1]):
             cand = self.vocab[top.indices[:, i]]
             pred = self.w("candidate_selector.predecessor_codebook")[prev].float()
             succ = self.w("candidate_selector.successor_codebook")[cand].float()
             score = top.values[:, i] + torch.einsum("nkr,nr->nk", succ, pred * hs[:, i])
+            if i == 0:
+                first = (cand, score)
             prev = cand.gather(-1, score.argmax(-1, keepdim=True)).squeeze(-1)
             out.append(prev)
-        return torch.stack(out, 1)
+        return torch.stack(out, 1), first

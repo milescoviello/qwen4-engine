@@ -7,46 +7,83 @@
 <link rel="icon" href="data:,">
 <style>
 :root {
-  --bg: #0e1014; --panel: #161920; --line: #262a33; --text: #d8dbe2; --dim: #8a909c; --accent: #8fb4ff;
-  --good: #7fd49b; --warn: #e6c36a; --bad: #ef7f7f; --mono: ui-monospace, "JetBrains Mono", Menlo, monospace;
+  --bg: #0b0c0f; --panel: #121419; --line: #22252d; --text: #e4e6eb; --dim: #8a8f9a; --faint: #5b606b;
+  --accent: #ff8a3d; --accent2: #ffb36b; --read: #9aa3b5; --good: #7fd49b; --bad: #ef7f7f;
+  --mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, monospace;
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
-header { display: flex; align-items: center; gap: 18px; padding: 0 18px; height: 52px;
+html, body { height: 100%; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 system-ui, sans-serif;
+  display: flex; flex-direction: column; }
+header { display: flex; align-items: center; gap: 16px; padding: 0 22px; height: 54px; flex: none;
   border-bottom: 1px solid var(--line); }
-header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .02em; }
-header .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); display: inline-block; }
-header .dot.on { background: var(--good); }
-header .stat { color: var(--dim); font-family: var(--mono); font-size: 12px; }
-header .stat b { color: var(--text); font-weight: 600; }
-nav { margin-left: auto; display: flex; gap: 4px; }
-nav button, .btn { background: none; border: 1px solid var(--line); color: var(--dim); padding: 5px 12px;
-  border-radius: 6px; cursor: pointer; font: inherit; }
-nav button.on, .btn:hover { color: var(--text); border-color: #3a404c; background: var(--panel); }
-main { padding: 16px 18px; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
-.card h3 { margin: 0 0 8px; font-size: 12px; color: var(--dim); font-weight: 500; text-transform: uppercase;
-  letter-spacing: .06em; display: flex; justify-content: space-between; }
-.pill { font-size: 11px; padding: 1px 8px; border-radius: 10px; text-transform: none; letter-spacing: 0;
-  background: #20242c; color: var(--dim); }
-.pill.gen { background: #1d3326; color: var(--good); }
-.pill.read { background: #332d1a; color: var(--warn); }
-.big { font-family: var(--mono); font-size: 22px; }
-.small { font-family: var(--mono); font-size: 12px; color: var(--dim); }
-.bar { height: 6px; background: #20242c; border-radius: 3px; margin: 8px 0 4px; overflow: hidden; }
-.bar i { display: block; height: 100%; background: var(--accent); width: 0; }
-section { margin-top: 16px; }
-section > h2 { font-size: 12px; color: var(--dim); font-weight: 500; text-transform: uppercase; letter-spacing: .06em;
-  margin: 0 0 8px; }
-canvas { width: 100%; height: 160px; display: block; }
+.logo { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 16px; letter-spacing: .01em; }
+.logo i { width: 18px; height: 18px; border-radius: 50%; display: inline-block;
+  background: radial-gradient(circle at 50% 50%, var(--accent) 0 30%, transparent 32%),
+  conic-gradient(var(--line) 0 100%); box-shadow: inset 0 0 0 2px #3a2a20; }
+.model { color: var(--dim); padding-left: 16px; border-left: 1px solid var(--line); }
+.model b { color: var(--text); font-weight: 500; }
+.state { color: var(--good); } .state.busy { color: var(--accent); } .state.down { color: var(--bad); }
+nav { margin-left: auto; display: flex; gap: 18px; }
+nav button { background: none; border: none; color: var(--dim); cursor: pointer; font: inherit; padding: 4px 0; }
+nav button.on { color: var(--text); }
+nav button sup { color: var(--accent); font-size: 10px; margin-left: 3px; }
+#console { flex: 1; overflow-y: auto; padding: 0 22px; }
+.top { display: grid; grid-template-columns: 1fr 1fr 1fr; border-bottom: 1px solid var(--line); }
+.top > div { padding: 22px 22px 18px 0; min-width: 0; }
+.top > div + div { padding-left: 22px; }
+.label { font-family: var(--mono); font-size: 11px; color: var(--dim); text-transform: uppercase;
+  letter-spacing: .08em; }
+.label span { text-transform: none; color: var(--faint); letter-spacing: 0; margin-left: 6px; }
+.huge { font-family: var(--mono); font-size: 76px; line-height: 1; font-weight: 500; color: var(--accent);
+  margin: 18px 0 8px; letter-spacing: -.03em; transition: color .4s; }
+.huge small { font-size: 15px; color: var(--dim); letter-spacing: 0; margin-left: 6px; }
+.huge.hot { color: var(--accent2); }
+.mid { font-family: var(--mono); font-size: 36px; line-height: 1; margin: 18px 0 8px; }
+.mid small { font-size: 13px; color: var(--dim); margin-left: 6px; }
+.sub { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+canvas.spark { width: 100%; height: 120px; display: block; margin-top: 12px; }
+#hex { width: 100%; height: 190px; display: block; margin-top: 10px; }
+.vram { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 10px; font-family: var(--mono); font-size: 12px; }
+.vram div { white-space: nowrap; }
+.vram div { color: var(--dim); } .vram b { color: var(--text); font-weight: 500; display: block; font-size: 15px; }
+.tabs { display: flex; gap: 22px; padding-top: 14px; border-bottom: 1px solid var(--line); }
+.tabs button { background: none; border: none; border-bottom: 2px solid transparent; color: var(--dim);
+  padding: 6px 0 9px; cursor: pointer; font: inherit; }
+.tabs button.on { color: var(--text); border-bottom-color: var(--accent); }
+.tabs button sup { color: var(--faint); font-size: 10px; margin-left: 4px; }
+.pane { display: none; padding: 14px 0 24px; } .pane.on { display: block; }
+.cols { display: grid; grid-template-columns: 1.35fr 1fr 1fr 1fr; gap: 26px; }
+h4 { margin: 0 0 8px; font-family: var(--mono); font-size: 11px; font-weight: 500; color: var(--dim);
+  text-transform: uppercase; letter-spacing: .08em; }
+h4 span { color: var(--faint); text-transform: none; letter-spacing: 0; margin-left: 6px; }
 table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
-th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--line); }
-th { color: var(--dim); font-weight: 500; }
-th:first-child, td:first-child, td.l { text-align: left; }
-.legend { display: flex; gap: 14px; font-size: 12px; color: var(--dim); margin-bottom: 6px; }
-.legend i { display: inline-block; width: 10px; height: 3px; vertical-align: middle; margin-right: 5px; }
-#chat { display: none; height: calc(100vh - 52px); }
+th, td { text-align: right; padding: 6px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--dim); font-weight: 400; }
+th:first-child, td:first-child, td.l, th.l { text-align: left; }
+td.id { color: var(--accent); text-align: left; }
+.kv { font-family: var(--mono); font-size: 12px; }
+.kv div { display: flex; justify-content: space-between; padding: 4px 0; }
+.kv div span:first-child { color: var(--dim); }
+.kv + h4 { margin-top: 16px; }
+#bars { width: 100%; height: 170px; display: block; }
+.legend { display: flex; gap: 14px; font-size: 11px; color: var(--dim); font-family: var(--mono); margin-bottom: 4px; }
+.legend i { display: inline-block; width: 9px; height: 9px; vertical-align: -1px; margin-right: 5px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+.card .row { display: flex; justify-content: space-between; align-items: baseline; }
+.pill { font-family: var(--mono); font-size: 11px; padding: 1px 8px; border-radius: 10px; background: #1c1f26;
+  color: var(--dim); }
+.pill.gen { background: #3a2516; color: var(--accent2); } .pill.read { background: #23262e; color: var(--read); }
+.bar { height: 5px; background: #1c1f26; border-radius: 3px; margin: 10px 0 6px; overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--accent); }
+.big { font-family: var(--mono); font-size: 24px; margin-top: 8px; }
+#logs div { font-family: var(--mono); font-size: 12px; padding: 3px 0; border-bottom: 1px solid #17191e;
+  color: var(--dim); white-space: pre-wrap; } #logs div b { color: var(--faint); font-weight: 400; margin-right: 10px; }
+footer { flex: none; height: 30px; display: flex; align-items: center; gap: 14px; padding: 0 22px;
+  border-top: 1px solid var(--line); font-family: var(--mono); font-size: 11px; color: var(--dim); }
+footer .live { color: var(--text); } footer .right { margin-left: auto; }
+#chat { display: none; flex: 1; min-height: 0; }
 #chat.on { display: grid; grid-template-columns: 240px 1fr; }
 #chats { border-right: 1px solid var(--line); overflow-y: auto; padding: 10px; }
 #chats .item { padding: 7px 9px; border-radius: 6px; cursor: pointer; color: var(--dim); display: flex;
@@ -70,34 +107,91 @@ textarea { flex: 1; background: var(--panel); color: var(--text); border: 1px so
 select, input[type=number] { background: var(--panel); color: var(--text); border: 1px solid var(--line);
   border-radius: 6px; padding: 5px; font: inherit; }
 #compose .opts { max-width: 860px; margin: 6px auto 0; display: flex; gap: 12px; font-size: 12px; color: var(--dim); }
+.btn { background: none; border: 1px solid var(--line); color: var(--dim); padding: 5px 12px; border-radius: 6px; cursor: pointer; font: inherit; }
+.btn:hover { color: var(--text); background: var(--panel); }
+
+/* narrow screens: one column, smaller figures, tables scroll sideways */
+@media (max-width: 1000px) {
+  .top { grid-template-columns: 1fr 1fr; }
+  .top > div:last-child { grid-column: 1 / -1; padding-left: 0; border-top: 1px solid var(--line); }
+  .cols { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 640px) {
+  header { height: auto; flex-wrap: wrap; gap: 6px 14px; padding: 10px 14px; }
+  .model { border-left: none; padding-left: 0; width: 100%; order: 3; font-size: 12px; }
+  nav { margin-left: auto; gap: 14px; }
+  #console { padding: 0 14px; }
+  .top { grid-template-columns: 1fr; }
+  .top > div, .top > div + div { padding: 16px 0 12px; border-top: 1px solid var(--line); }
+  .top > div:first-child { border-top: none; }
+  .huge { font-size: 52px; margin: 10px 0 6px; }
+  .mid { font-size: 28px; margin: 10px 0 6px; }
+  canvas.spark { height: 80px; }
+  #hex { height: 150px; }
+  .tabs { gap: 16px; overflow-x: auto; white-space: nowrap; }
+  .cols { grid-template-columns: 1fr; gap: 18px; }
+  .cols > div:first-child { overflow-x: auto; }
+  table { font-size: 11px; }
+  th, td { padding: 5px 4px; }
+  footer { height: auto; flex-wrap: wrap; padding: 6px 14px; gap: 4px 10px; }
+  footer .right { margin-left: 0; }
+  #chat.on { grid-template-columns: 1fr; }
+  #chats { display: none; }
+}
 </style>
 </head>
 <body>
 <header>
-  <h1><span class="dot" id="dot"></span> q4serve</h1>
-  <span class="stat" id="model"></span>
-  <span class="stat">out <b id="rate">0</b> tok/s</span>
-  <span class="stat">read <b id="rrate">0</b> tok/s</span>
-  <span class="stat">busy <b id="busy">0</b>, queued <b id="queued">0</b></span>
-  <span class="stat">up <b id="up">-</b></span>
-  <nav><button id="tab-panel" class="on">Panel</button><button id="tab-chat">Chat</button></nav>
+  <div class="logo"><i></i>q4serve</div>
+  <div class="model"><b id="model">-</b> &middot; <span class="state" id="state">connecting</span></div>
+  <nav><button id="tab-console" class="on">Console</button><button id="tab-requests">Requests<sup id="nreq"></sup></button>
+    <button id="tab-chat">Chat</button></nav>
 </header>
-<main id="panel">
-  <div class="grid" id="sessions"></div>
-  <section class="card">
-    <div class="legend"><span><i style="background:var(--accent)"></i>generated tok/s</span>
-      <span><i style="background:var(--warn)"></i>prompt read tok/s (/10)</span></div>
-    <canvas id="chart"></canvas>
-  </section>
-  <section>
-    <h2>Recent requests</h2>
-    <div class="card"><table>
-      <thead><tr><th>time</th><th>prompt</th><th>cached</th><th>read in</th><th>out</th><th>a round</th><th>tok/s</th>
-        <th>stop</th></tr></thead>
-      <tbody id="reqs"></tbody>
-    </table></div>
-  </section>
-</main>
+<div id="console">
+  <div class="top">
+    <div>
+      <div class="label">Decode <span>all sessions</span></div>
+      <div class="huge" id="dec">0.0<small>tok/s</small></div>
+      <div class="sub" id="decsub">-</div>
+      <canvas class="spark" id="spark-dec"></canvas>
+    </div>
+    <div>
+      <div class="label">Prompt reading <span id="readlabel">last read</span></div>
+      <div class="mid" id="read">-<small>tok/s</small></div>
+      <div class="sub" id="readsub">-</div>
+      <canvas class="spark" id="spark-read"></canvas>
+    </div>
+    <div>
+      <div class="label">Experts <span>tokens routed, all 40 layers</span></div>
+      <canvas id="hex"></canvas>
+      <div class="sub" id="hexsub">256 experts &middot; glow: busier than their average</div>
+      <div class="vram"><div>VRAM free<b id="vfree">-</b></div><div>K/V in VRAM<b id="vcells">-</b></div>
+        <div>context<b id="vctx">-</b></div><div>GPU<b id="gpul">-</b></div></div>
+    </div>
+  </div>
+  <div class="tabs">
+    <button class="on" data-pane="p-req">Requests<sup id="tq"></sup></button>
+    <button data-pane="p-ses">Sessions<sup id="ts"></sup></button>
+    <button data-pane="p-hw">Hardware</button>
+    <button data-pane="p-log">Logs<sup id="tl"></sup></button>
+  </div>
+  <div class="pane on" id="p-req"><div class="cols">
+    <div><h4>Queue</h4><div class="sub" id="queue" style="margin-bottom:14px">-</div>
+      <h4>Recent requests</h4>
+      <table><thead><tr><th class="l">Time</th><th class="l">ID</th><th>Session</th><th>Prompt</th><th>Cached</th>
+        <th>Output</th><th>Rate</th><th>A round</th><th>Duration</th></tr></thead><tbody id="reqs"></tbody></table></div>
+    <div><h4>Tokens per request <span>last 12</span></h4>
+      <div class="legend"><span><i style="background:#5b606b"></i>Prompt read</span>
+        <span><i style="background:var(--accent)"></i>Generated</span></div><canvas id="bars"></canvas></div>
+    <div><h4>Last request</h4><div class="kv" id="lastreq"></div>
+      <h4>Best since the server started</h4><div class="kv" id="best"></div></div>
+    <div><h4>Totals</h4><div class="kv" id="totals"></div></div>
+  </div></div>
+  <div class="pane" id="p-ses"><div class="cards" id="sessions"></div></div>
+  <div class="pane" id="p-hw"><div class="cols" style="grid-template-columns:1fr 1fr"><div><h4>GPU</h4>
+    <div class="kv" id="hw"></div></div><div><h4>Engine</h4><div class="kv" id="eng"></div></div></div></div>
+  <div class="pane" id="p-log"><div id="logs"></div></div>
+</div>
 <div id="chat">
   <aside id="chats"><button class="btn" id="new" style="width:100%;margin-bottom:8px">New chat</button>
     <div id="list"></div></aside>
@@ -117,88 +211,185 @@ select, input[type=number] { background: var(--panel); color: var(--text); borde
     </div>
   </div>
 </div>
+<footer><span class="live" id="foot">-</span><span class="right" id="foottot"></span></footer>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls;
   if (text !== undefined) e.textContent = text; return e; };
-const k = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n);
-const dur = (s) => s < 120 ? s.toFixed(0) + " s"
-  : s < 7200 ? (s / 60).toFixed(0) + " min" : (s / 3600).toFixed(1) + " h";
+const k = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? (n / 1e3).toFixed(1) + "k" : String(Math.round(n));
+const sep = (n) => Math.round(n).toLocaleString("en-US");
+const dur = (s) => s < 120 ? s.toFixed(1) + " s" : s < 7200 ? (s / 60).toFixed(0) + " min" : (s / 3600).toFixed(1) + " h";
+const kv = (id, rows) => $(id).replaceChildren(...rows.map(([a, b]) => { const d = el("div");
+  d.append(el("span", null, a), el("span", null, b)); return d; }));
 
-// panel
-const hist = [];
-let last = null;
-function sessionCard(i, s, max) {
-  const c = el("div", "card");
-  const h = el("h3", null, "session " + i);
-  const state = s.busy ? (s.reading > 0 ? "reading " + k(s.reading) : "generating") : "idle";
-  h.append(el("span", "pill" + (s.busy ? (s.reading > 0 ? " read" : " gen") : ""), state));
-  c.append(h, el("div", "big", s.busy && s.reading === 0 ? s.tok_s.toFixed(0) + " tok/s" : k(s.position)));
-  const bar = el("div", "bar"), fill = el("i");
-  fill.style.width = (100 * s.position / max).toFixed(2) + "%";
-  bar.append(fill);
-  const note = k(s.position) + " / " + k(max) + " cells" + (s.busy ? ", " + s.generated + " out" : "");
-  c.append(bar, el("div", "small", note));
-  return c;
-}
-function draw() {
-  const cv = $("chart"), r = devicePixelRatio || 1;
+// console
+const dec = [], rd = [];  // tok/s over the last 2 minutes
+let dashChat = null, last = null, lastExperts = null, heat = new Array(256).fill(0), avg = new Array(256).fill(0), smooth = 0;
+function spark(id, data, color, top) {
+  const cv = $(id), r = devicePixelRatio || 1;
   cv.width = cv.clientWidth * r; cv.height = cv.clientHeight * r;
   const g = cv.getContext("2d"), w = cv.width, h = cv.height;
   g.clearRect(0, 0, w, h);
-  const top = Math.max(100, ...hist.map((p) => Math.max(p.g, p.r / 10))) * 1.15;
-  g.strokeStyle = "#262a33"; g.fillStyle = "#8a909c"; g.font = 11 * r + "px monospace"; g.lineWidth = 1;
-  for (let i = 0; i <= 4; i++) {
-    const y = h - (h - 4 * r) * i / 4 - 2 * r;
-    g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke();
-    if (i) g.fillText(Math.round(top * i / 4), 4 * r, y + 12 * r);
+  const max = Math.max(top, ...data) * 1.1;
+  g.fillStyle = "#5b606b"; g.font = 10 * r + "px monospace"; g.textAlign = "right";
+  g.fillText(k(max), w - 2, 10 * r);
+  if (data.length < 2) return;
+  const x = (i) => w - (data.length - 1 - i) * w / 119, y = (v) => h - 2 * r - (h - 14 * r) * v / max;
+  g.beginPath(); data.forEach((v, i) => i ? g.lineTo(x(i), y(v)) : g.moveTo(x(i), y(v)));
+  g.strokeStyle = color; g.lineWidth = 1.6 * r; g.stroke();
+  g.lineTo(x(data.length - 1), h); g.lineTo(x(0), h); g.closePath();
+  const grad = g.createLinearGradient(0, 0, 0, h); grad.addColorStop(0, color + "55"); grad.addColorStop(1, color + "05");
+  g.fillStyle = grad; g.fill();
+}
+function hexes() {
+  const cv = $("hex"), r = devicePixelRatio || 1;
+  cv.width = cv.clientWidth * r; cv.height = cv.clientHeight * r;
+  const g = cv.getContext("2d"), w = cv.width, h = cv.height, cols = 22, rows = Math.ceil(256 / cols);
+  g.clearRect(0, 0, w, h);
+  const R = Math.min(w / (cols * 1.75 + 1), h / (rows * 1.52 + 0.7)), dx = R * 1.75, dy = R * 1.52;
+  for (let e = 0; e < 256; e++) {
+    const row = Math.floor(e / cols), col = e % cols, cx = R + col * dx + (row % 2) * dx / 2, cy = R + row * dy;
+    g.beginPath();
+    for (let i = 0; i < 6; i++) { const a = Math.PI / 6 + i * Math.PI / 3;
+      g.lineTo(cx + R * 0.88 * Math.cos(a), cy + R * 0.88 * Math.sin(a)); }
+    g.closePath();
+    // busier than this expert's own average: dark at half of it or less, bright at twice, glowing past that
+    const b = heat[e], f = Math.max(0, Math.min(1, (b - 0.5) / 1.5));
+    g.fillStyle = b <= 0 ? "#1b1e25" : `hsl(${22 + 18 * f}, ${55 + 40 * f}%, ${14 + 46 * f}%)`;
+    g.shadowBlur = b > 2 ? 10 * r : 0; g.shadowColor = "#ffb36b";
+    g.fill();
   }
-  for (const [key, color, div] of [["r", "#e6c36a", 10], ["g", "#8fb4ff", 1]]) {
-    g.strokeStyle = color; g.lineWidth = 2 * r; g.beginPath();
-    hist.forEach((p, i) => { const x = w * i / 119, y = h - (h - 4 * r) * (p[key] / div) / top - 2 * r;
-      i ? g.lineTo(x, y) : g.moveTo(x, y); });
-    g.stroke();
-  }
+  g.shadowBlur = 0;
+}
+function bars(reqs) {
+  const cv = $("bars"), r = devicePixelRatio || 1;
+  cv.width = cv.clientWidth * r; cv.height = cv.clientHeight * r;
+  const g = cv.getContext("2d"), w = cv.width, h = cv.height, q = reqs.slice(0, 12).reverse();
+  g.clearRect(0, 0, w, h);
+  const top = Math.max(100, ...q.map((x) => Math.max(x.input - x.cached, x.output))) * 1.1, n = 12, bw = w / n;
+  g.fillStyle = "#5b606b"; g.font = 10 * r + "px monospace"; g.textAlign = "right"; g.fillText(k(top), w - 2, 10 * r);
+  q.forEach((x, i) => {
+    const x0 = i * bw + bw * 0.15, hh = (v) => (h - 16 * r) * v / top;
+    g.fillStyle = "#3d414b"; g.fillRect(x0, h - hh(x.input - x.cached), bw * 0.32, hh(x.input - x.cached));
+    g.fillStyle = "#ff8a3d"; g.fillRect(x0 + bw * 0.36, h - hh(x.output), bw * 0.32, hh(x.output));
+  });
+}
+function sessionCard(i, s, max) {
+  const c = el("div", "card"), row = el("div", "row");
+  const size = s.cells === undefined ? max : s.cells, closed = size === 0;
+  const state = closed ? "closed" : s.busy ? (s.reading > 0 ? "reading " + k(s.reading) : "generating") : "idle";
+  row.append(el("h4", null, "session " + i), el("span", "pill" + (s.busy ? (s.reading > 0 ? " read" : " gen") : ""), state));
+  const bar = el("div", "bar"), fill = el("i");
+  fill.style.width = (closed ? 0 : 100 * s.position / size).toFixed(2) + "%"; bar.append(fill);
+  const vram = s.vram_cells === undefined ? "" : ", " + k(s.vram_cells) + " in VRAM";
+  c.append(row, el("div", "big", s.busy && s.reading === 0 ? s.tok_s.toFixed(0) + " tok/s" : k(s.position) + " cells"),
+    bar, el("div", "sub", k(s.position) + " / " + k(size) + " cells" + vram + (s.busy ? ", " + s.generated + " out" : "")));
+  return c;
 }
 async function poll() {
-  try {
-    const st = await (await fetch("/v1/status")).json();
-    const t = performance.now() / 1000;
-    let gr = 0, rr = 0;
-    if (last) { const dt = t - last.t; gr = (st.generated - last.g) / dt; rr = (st.read - last.r) / dt; }
-    last = { t, g: st.generated, r: st.read };
-    hist.push({ g: gr, r: rr }); if (hist.length > 120) hist.shift();
-    $("dot").className = "dot on";
-    $("model").textContent = st.model + ", " + st.concurrency.serving + " x " + k(st.max_context) +
-      (st.vram_cells ? " (" + k(st.vram_cells) + " in VRAM)" : "");
-    $("rate").textContent = gr.toFixed(0); $("rrate").textContent = rr.toFixed(0);
-    $("busy").textContent = st.concurrency.busy; $("queued").textContent = st.concurrency.queued;
-    $("up").textContent = dur(st.uptime_s);
-    $("sessions").replaceChildren(...st.sessions.map((s, i) => sessionCard(i, s, st.max_context)));
-    $("reqs").replaceChildren(...st.requests.map((q) => {
-      const tr = el("tr");
-      const cells = [new Date(q.at_ms).toLocaleTimeString(), k(q.input),
-        (100 * q.cached / Math.max(q.input, 1)).toFixed(0) + "%", q.prefill_s.toFixed(2) + " s", q.output,
-        q.rounds ? ((q.output - 1) / q.rounds).toFixed(2) : "-",
-        (q.output / Math.max(q.decode_s, 1e-3)).toFixed(0), q.stop];
-      cells.forEach((c, i) => tr.append(el("td", i === 7 ? "l" : null, String(c))));
-      return tr;
-    }));
-    draw();
-  } catch (e) { $("dot").className = "dot"; }
+  let st;
+  try { st = await (await fetch("/v1/status")).json(); }
+  catch (e) { $("state").textContent = "down"; $("state").className = "state down"; return; }
+  st.totals = st.totals || {}; st.requests = st.requests || []; st.lines = st.lines || [];
+  st.sessions = st.sessions || []; st.experts = st.experts || [];
+  const t = performance.now() / 1000;
+  let gr = 0, rr = 0;
+  if (last) { const dt = t - last.t; gr = (st.generated - last.g) / dt; rr = (st.read - last.r) / dt; }
+  last = { t, g: st.generated, r: st.read };
+  smooth = smooth * 0.5 + gr * 0.5;
+  dec.push(gr); rd.push(rr); if (dec.length > 120) { dec.shift(); rd.shift(); }
+  const busy = st.concurrency.busy, n = st.concurrency.serving;
+  const down = st.engine === "down";
+  $("model").textContent = down ? "engine" : st.model;
+  $("state").textContent = down ? "stopped" : busy ? (st.sessions.some((s) => s.busy && s.reading === 0) ? "generating" : "reading") : "ready";
+  $("state").className = "state" + (down ? " down" : busy ? " busy" : "");
+  $("tab-chat").style.display = st.dash && down ? "none" : "";
+  dashChat = st.dash ? location.protocol + "//" + location.hostname + ":8092/" : null;
+  $("dec").firstChild.textContent = smooth.toFixed(1);
+  $("dec").className = "huge" + (smooth > 0.9 * (st.totals.best_decode || 1e9) ? " hot" : "");
+  const tot = st.totals;
+  $("decsub").textContent = n + (n > 1 ? " sessions" : " session") + " · " + busy + " busy · " +
+    (tot.rounds ? (tot.output / tot.rounds).toFixed(2) : "-") + " tokens a round";
+  const lr = st.requests.find((q) => q.input - q.cached > 0);
+  $("read").firstChild.textContent = rr > 1 ? sep(rr) : lr ? sep((lr.input - lr.cached) / Math.max(lr.prefill_s, 1e-3)) : "-";
+  $("readlabel").textContent = rr > 1 ? "now" : "last read";
+  $("readsub").textContent = lr ? "last prompt " + k(lr.input) + " tok, " + k(lr.input - lr.cached) + " read in " +
+    lr.prefill_s.toFixed(2) + " s · " + (100 * lr.cached / Math.max(lr.input, 1)).toFixed(0) + "% cached" : "-";
+  spark("spark-dec", dec, "#ff8a3d", 100); spark("spark-read", rd, "#9aa3b5", 1000);
+  if (st.experts && st.experts.length === 256) {
+    if (lastExperts) {
+      // this second's routings against each expert's own average over about a minute
+      const d = st.experts.map((v, i) => v - lastExperts[i]), any = d.some((v) => v > 0);
+      avg = avg.map((a, i) => a === 0 ? d[i] : a * 0.97 + d[i] * 0.03);
+      heat = d.map((v, i) => !any ? heat[i] * 0.6 : avg[i] > 0 ? v / avg[i] : 0);
+    }
+    lastExperts = st.experts;
+    const all = st.experts.reduce((a, b) => a + b, 0);
+    $("hexsub").textContent = "256 experts · " + k(all) + " tokens routed since the start · glow: busier than their average";
+  }
+  hexes();
+  const vm = st.vram_mib || {}, gp = st.gpu && !st.gpu.error ? st.gpu : null;
+  $("vfree").textContent = vm.total ? sep(vm.free) + " MiB" : gp ? sep(gp.mem_total_mib - gp.mem_used_mib) + " MiB" : "-";
+  $("gpul").textContent = gp ? gp.load_pct + "% · " + gp.power_w.toFixed(0) + " W · " + gp.temp_c + "°C" : "-";
+  $("vcells").textContent = st.vram_cells ? k(st.vram_cells) + (n > 1 ? " × " + n : "") : "-";
+  $("vctx").textContent = k(st.max_context) + (n > 1 ? " × " + n : "");
+  $("nreq").textContent = st.requests.length ? sep(tot.requests) : "";
+  $("tq").textContent = st.concurrency.queued || ""; $("ts").textContent = busy + " of " + n; $("tl").textContent = st.lines.length;
+  $("queue").textContent = st.concurrency.queued ? st.concurrency.queued + " waiting" : "queue empty · no request is waiting";
+  $("reqs").replaceChildren(...st.requests.slice(0, 14).map((q) => {
+    const tr = el("tr"), rate = q.output / Math.max(q.decode_s, 1e-3);
+    [[new Date(q.at_ms).toLocaleTimeString("en-GB"), "l"], ["r_" + q.id + " · " + q.stop, "id"], ["s" + q.session],
+      [k(q.input)], [(100 * q.cached / Math.max(q.input, 1)).toFixed(0) + "%"], [sep(q.output)], [rate.toFixed(1)],
+      [q.rounds ? ((q.output - 1) / q.rounds).toFixed(2) : "-"], [dur(q.prefill_s + q.decode_s)]]
+      .forEach(([v, c]) => tr.append(el("td", c || null, String(v))));
+    return tr;
+  }));
+  bars(st.requests);
+  const q0 = st.requests[0];
+  kv("lastreq", q0 ? [["Prompt", sep(q0.input) + " tok in " + q0.prefill_s.toFixed(2) + " s"],
+    ["Prefix cache hit", (100 * q0.cached / Math.max(q0.input, 1)).toFixed(0) + "%"],
+    ["Decode", (q0.output / Math.max(q0.decode_s, 1e-3)).toFixed(1) + " tok/s"],
+    ["Tokens a round", q0.rounds ? ((q0.output - 1) / q0.rounds).toFixed(2) : "-"]] : [["-", ""]]);
+  kv("best", [["Decode", tot.best_decode ? tot.best_decode.toFixed(1) + " tok/s" : "-"],
+    ["Prompt reading", tot.best_read ? sep(tot.best_read) + " tok/s" : "-"]]);
+  kv("totals", [["Requests served", sep(tot.requests)], ["Tokens written", sep(tot.output)],
+    ["Prompt tokens", sep(tot.input)], ["Reused from cache", sep(tot.cached)], ["Time reading", dur(tot.prefill_s)], ["Time waiting for a session", dur(tot.waited_s || 0)],
+    ["Time generating", dur(tot.decode_s)], ["Average decode", (tot.output / Math.max(tot.decode_s, 1e-3)).toFixed(1) + " tok/s"],
+    ["Average read", sep((tot.input - tot.cached) / Math.max(tot.prefill_s, 1e-3)) + " tok/s"], ["Uptime", dur(st.uptime_s)],
+    ["Read again (cached before)", sep(tot.read_again || 0) + " tok, " + dur(tot.read_again_s || 0)],
+    ["Reasoning loops ended", sep(tot.loops_closed || 0)], ["Replies cut at max_tokens", sep(tot.max_tokens || 0)],
+    ["Prompts refused as too long", sep(tot.refused || 0)],
+    ["Conversations parked for room", sep(tot.evicted || 0)]]);
+  $("sessions").replaceChildren(...st.sessions.map((s, i) => sessionCard(i, s, st.max_context)));
+  kv("hw", (gp ? [["GPU", gp.name], ["VRAM used", sep(gp.mem_used_mib) + " of " + sep(gp.mem_total_mib) + " MiB"],
+    ["Load", gp.load_pct + "% (memory " + gp.mem_load_pct + "%)"], ["Power", gp.power_w.toFixed(1) + " W"],
+    ["Temperature", gp.temp_c + " °C"], ["Clocks", gp.sm_mhz + " MHz SM, " + gp.mem_mhz + " MHz memory"]]
+    : [["VRAM free", vm.total ? sep(vm.free) + " of " + sep(vm.total) + " MiB" : "-"]])
+    .concat([["K/V cells in VRAM", st.vram_cells ? sep(st.vram_cells) + " a session" : "-"]]));
+  kv("eng", [["Model", st.model], ["Sessions", String(n)], ["Context", sep(st.max_context) + " cells a session"],
+    ["Uptime", dur(st.uptime_s)]]);
+  $("logs").replaceChildren(...st.lines.map((l) => { const d = el("div"); d.append(el("b", null,
+    new Date(l.at_ms).toLocaleTimeString("en-GB")), l.text); return d; }));
+  $("foot").textContent = new Date().toLocaleTimeString("en-GB") + (down ? "  engine stopped" : "  server live") + " · decode " + gr.toFixed(0) +
+    " tok/s · read " + sep(rr) + " tok/s · " + busy + "/" + n + " busy";
+  $("foottot").textContent = sep(tot.requests) + " requests · " + k(tot.input) + " prompt · " + k(tot.output) + " output";
 }
 setInterval(poll, 1000); poll();
-
-// tabs
-for (const [btn, show] of [["tab-panel", "panel"], ["tab-chat", "chat"]]) {
-  $(btn).onclick = () => {
-    $("panel").style.display = show === "panel" ? "" : "none";
-    $("chat").className = show === "chat" ? "on" : "";
-    $("tab-panel").className = show === "panel" ? "on" : ""; $("tab-chat").className = show === "chat" ? "on" : "";
-    if (show === "chat") loadList();
-  };
+addEventListener("resize", () => { hexes(); spark("spark-dec", dec, "#ff8a3d", 100); spark("spark-read", rd, "#9aa3b5", 1000); });
+for (const b of document.querySelectorAll(".tabs button")) b.onclick = () => {
+  for (const o of document.querySelectorAll(".tabs button")) o.className = o === b ? "on" : "";
+  for (const p of document.querySelectorAll(".pane")) p.className = "pane" + (p.id === b.dataset.pane ? " on" : "");
+};
+function view(name) {
+  $("console").style.display = name === "chat" ? "none" : "";
+  $("chat").className = name === "chat" ? "on" : "";
+  for (const t of ["console", "requests", "chat"]) $("tab-" + t).className = t === name ? "on" : "";
+  if (name === "requests") document.querySelector('.tabs button[data-pane="p-req"]').click();
+  if (name === "chat") loadList();
 }
+$("tab-console").onclick = () => view("console"); $("tab-requests").onclick = () => view("requests");
+$("tab-chat").onclick = () => dashChat ? (location.href = dashChat) : view("chat");
 
 // chat
 let chat = null, busy = null;

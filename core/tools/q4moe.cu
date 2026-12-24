@@ -1,5 +1,3 @@
-// q4moe: the MoE phase on one layer's real weights against a float64 host reference, and its speed as a CUDA graph.
-//   q4moe MODEL.gguf [LAYER]
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -39,7 +37,10 @@ static double dot_row(const Host& m, int64_t row, const std::vector<double>& x) 
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: q4moe MODEL.gguf [LAYER]\n");
+        std::fprintf(
+            stderr, "%s\n",
+            R"USAGE(q4moe: the MoE phase on one layer's real weights against a float64 host reference, and its speed as a CUDA graph.
+  q4moe MODEL.gguf [LAYER])USAGE");
         return 2;
     }
     q4::GgufFile f(argv[1]);
@@ -64,7 +65,7 @@ int main(int argc, char** argv) {
     raw.sh_router = reinterpret_cast<const float*>(up("ffn_gate_inp_shexp.weight"));
     const int wtype = (int)f.need(b + "ffn_gate_exps.weight").type;
     raw.nl = wtype == q4::T_IQ4_NL;
-    const uint64_t sb = raw.nl ? 8 * 18 : 136;  // bytes of 256 values
+    const uint64_t sb = raw.nl ? 8 * 18 : 136;
     cudaStream_t st;
     CK(cudaStreamCreate(&st));
     q4::MoeWeights w = q4::moe_prepare(raw, st);
@@ -88,7 +89,7 @@ int main(int argc, char** argv) {
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::printf("%3s %8s %8s %10s %10s %8s %8s\n", "T", "experts", "routing", "rel err", "us", "GB/s", "%862");
-    for (int T : {1, 4, 8, 9, 16}) {
+    for (int T : {1, 4, 8, 9, 12, 16}) {
         std::vector<float> hx(16 * 2048);
         for (auto& v : hx) v = nd(rng);
         CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
@@ -148,8 +149,6 @@ int main(int argc, char** argv) {
         std::printf("%3d %8d %8d %10.2e %10.1f %8.1f %7.0f%%%s\n", T, nu, route_diff, rel, us, bytes / (us * 1e3),
                     100.0 * bytes / (us * 1e3) / 862.0, ok ? "" : "  FAIL");
     }
-    // a prompt chunk through the chunk path (fp16 experts) against its windows through moe_forward: equal up to
-    // rounding
     q4::MoeChunk mc = q4::moe_chunk_alloc();
     std::printf("%5s %8s %12s %12s %10s %8s %8s\n", "chunk", "experts", "rel/worst", "windows us", "chunk us", "GB/s",
                 "%862");
@@ -195,7 +194,6 @@ int main(int argc, char** argv) {
                     bytes / (cus * 1e3), 100.0 * bytes / (cus * 1e3) / 862.0, ok ? "" : "  FAIL");
         for (float* p : {cx, cy, wy}) cudaFree(p);
     }
-    // the odd experts in pinned host memory (read over PCIe): the same kernels on the same bytes give the same bits
     raw.gate = up("ffn_gate_exps.weight");
     raw.up = up("ffn_up_exps.weight");
     raw.down = up("ffn_down_exps.weight");
@@ -245,8 +243,6 @@ int main(int argc, char** argv) {
                     100.0 * bytes / (hus * 1e3) / 862.0, differ ? "  FAIL" : "");
         for (float* p : {hx_d, ya, yb}) cudaFree(p);
     }
-    // the experts in host memory multiplied on the CPU (moe_use_cpu, Q4_CPU_EXPERTS threads, 8 by default): the same
-    // bits as all in VRAM
     {
         q4::MoeScratch sc = q4::moe_alloc();
         q4::moe_use_cpu(sc, std::getenv("Q4_CPU_EXPERTS") ? std::atoi(std::getenv("Q4_CPU_EXPERTS")) : 8);
@@ -276,7 +272,6 @@ int main(int argc, char** argv) {
         }
         q4::moe_free(sc);
     }
-    // 16 experts trade places between VRAM and host memory (moe_swap): the same bits again
     {
         int swapped = 0;
         for (int a = 0, b = 1; a < 256 && b < 256 && swapped < 16; a += 2, b += 2) {
@@ -311,7 +306,6 @@ int main(int argc, char** argv) {
         }
         failures += differ != 0;
         std::printf("after %d swaps: %ld values differ%s\n", swapped, differ, differ ? "  FAIL" : "");
-        // 8 experts in host memory lent VRAM copies (moe_loan), then taken back: the same bits each time
         uint8_t* slots;
         const uint64_t eb = q4::moe_expert_bytes(wh.nl);
         CK(cudaMalloc(&slots, 8 * eb));
