@@ -50,7 +50,7 @@ A run that gains items beyond chance passes whatever its speed: the owner's rule
 the time.
 
 A part's prompt-reading rate is reported but not gated: it moves with the decode work beside its prompts in the same
-steps. `tools/speed.sh` gates prompt reading on fixed replays.
+steps. The merge gate's replays ([AGENTS.md](../AGENTS.md)) gate prompt reading.
 
 ## Real Claude Code runs
 
