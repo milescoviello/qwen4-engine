@@ -92,16 +92,17 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   neither holds, and at start it stops growing past 3 x 512 slots while the system stalls; its pages are 2 MiB only as
   far as the free 2 MiB blocks go, 256 of them left for the desktop (an iGPU driver restores desktop buffers with 2 MiB
   allocations and reclaims in a loop without them), so filling it never reclaims other programs' memory for huge pages;
-  copies of experts in VRAM give way first, `M5_RAM_COPIES=1` keeps them) and the
+  the tests' engines (`m5kv`, `m5park`, `m5span`, `m5draft`) cap it at 8 GiB (`Options::ram_max_mib`) so a check
+  run leaves the desktop's page cache alone; copies of experts in VRAM give way first, `M5_RAM_COPIES=1` keeps them) and the
   checkpoint (16 reader threads; a decoding step's reads in eight parallel pieces); a decoding step's experts that are not in VRAM run on the CPU
   (`cpuexp.hpp`, AVX-VNNI with int8 latents, an expert's tokens of a step together, `M5_CPU_THREADS` threads, 12 by default, idle ones waiting in umwait's light sleep: WAITPKG); `M5_EXPERTS` names the expert file `m5repack` writes (every expert's blob aligned, its down projection grouped:
   reads take it as it is) to read them from instead of the checkpoint; `M5_HITS` names the file of hit counts that places them at
-  start, and a decaying count of the session's own routes moves them after; `M5_PROFILE=1` reports where each prompt read's and decoding's time went, and how the experts decoding read again from disk had left RAM (a prompt's cold slot recycled, taken by a prompt, taken by decoding, given back). Its BF16 projections are kept in 12.5 bits a weight
+  start, and a decaying count of the session's own routes moves them after; `M5_PROFILE=1` reports where each prompt read's and decoding's time went, and how the experts decoding read again from disk had left RAM (a prompt's cold slot recycled, taken by a prompt, taken by decoding, given back); `M5_ROUTE_TRACE=FILE` writes each MoE block's routes as the engine meets them, for placement studies offline (per block: five int32, kind 0 a decoding step or 1 a prompt span, the block, its tokens, the resident and RAM slots then, and 10 int16 expert ids a token). Its BF16 projections are kept in 12.5 bits a weight
   and decoded exactly (`c12.cuh`; `m5run --no-c12` keeps BF16); `M5_Q8` (`m5run --q8`) a mask of those served as int8
   (1 the GDP q k v gate, 2 the GDP out, 4 the output head, 8 / 16 / 32 / 64 a GDP part alone). Its MTP block drafts
   tokens (`mtp.cu`): `M5_DRAFT=N`
   makes N drafts a decoding round, verified in one pass and each kept with the model's own probability (off by
-  default; a draft step leaves out the experts still on their way from disk, whose reads go on for later steps); `m5draft` holds drafted greedy decoding to plain greedy decoding (also on one graph with the drafts on the 8-bit head). `m5span` holds a span read with `M5_SPAN_CPU` to the same span on the GPU alone. `M5_DRAFT_SAMPLE=1` draws each draft from the MTP head's own distribution (its top 32 at the
+  default; a draft step leaves out the experts still on their way from disk, whose reads go on for later steps); `m5draft` holds drafted greedy decoding to plain greedy decoding (also on one graph with the drafts on the 8-bit head), and with `M5_EXPERTS` set an engine without the MTP block (`M5_DRAFT=0`) reading the expert file to one reading the checkpoint. `m5span` holds a span read with `M5_SPAN_CPU` to the same span on the GPU alone. `M5_DRAFT_SAMPLE=1` draws each draft from the MTP head's own distribution (its top 32 at the
   request's temperature and filters) and keeps it with min(1, p/q), the rest of p drawn in its place, instead of drafting
   its argmax. `M5_DRAFT_CARD=1` drafts with the MTP
   experts the card holds only (the others promoted for later rounds); `M5_MTP_FILE` (`m5run --mtp-file`) puts tuned
@@ -115,13 +116,23 @@ The owner's process. Every report leads with the hard benchmark, the main benchm
   lowest, kept in the graph's nodes. `M5_GPU_RAM=PCT`
   (`m5run --gpu-ram PCT`) splits a one-graph step's misses: the GPU reads a block's single-token misses held in RAM in
   place over the bus while their estimated time (an expert at PCT percent of a CPU job's) stays under the CPU's.
+  `M5_ROUGH_HEAD=1` (off by default) reads the output head of a drafted round in two stages (`rough.cu`, `pick.cu`): a
+  2-bit copy (251 MB) scores every row on the int8 tensor cores, then the int8 head gives the logits of the rows within
+  `M5_ROUGH_MARGIN` (4) of the 32nd best; a round with more than 4,096 such rows reads the whole head. `m5draft` holds
+  its top 32 to the whole head's on a real prompt.
 - `train/`: the drafter's fine-tuning in PyTorch (data from `core/build/q4taps`, the target's rows it borrows from
   `core/build/q4rows`); `train/check.py` holds it to the engine's drafter. Its prompts come from `crates/prompts`:
   `q4prompts` (tasks and files), `q4agentprompts` (agent sessions shaped like a captured request) and
   `q4sessionprompts` (real agent transcripts cut where the model speaks), the last two rendered by `q4serve render`.
-  `train/m5mtp.py` tunes Mistral 5 Nano's MTP block toward the model's own picks (data from `core/build/m5taps`:
-  tokens, final hidden rows and greedy picks), its FP8-served matrices rounded in the forward pass as the engine serves
-  them.
+  `train/m5mtp.py` tunes Mistral 5 Nano's MTP block toward the served model's sampling distribution (data from
+  `core/build/m5taps` at the served precisions, `M5_Q8` / `M5_ACT8` / `M5_INT8`: tokens, final hidden rows, picks and
+  the top 32 logits, which the trainer filters as the server samples; a shared system prompt read once and restored
+  before each conversation, so the rows are those the served model sees after it), its FP8-served matrices rounded in the forward
+  pass as the engine serves them, whole conversations held out (`--held-seq`, or every Kth with `--held-every K`) and scored by the share of drafts kept;
+  `PREFIX.mask.npy` limits the loss to the positions it marks (the model's own replies); `--two W` adds the second
+  draft's loss as served (its input the first step's output hidden and the model's own pick), and `--freeze-attn` keeps
+  the attention projections as shipped (the indexer picks the keys they read), `--freeze-front` also the input linear and
+  the norms before the attention.
 - `bench/`: the hard benchmark ([bench/BENCH.md](bench/BENCH.md)): results, time and speed of the served model on
   generated math, code, long-context and agent tasks it cannot ace, with gates against a baseline run; `gate.py`, the
   release gate's real Claude Code runs.

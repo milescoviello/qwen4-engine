@@ -151,6 +151,7 @@ void Engine::route_early(const Block& b, int T) {
 
 void Engine::moe_pairs(int layer, int T) {
     const int P = T * K;
+    trace_routes(0, layer, T, ids_h_);
     store_->begin_step();
     miss_.clear();
     for (int p = 0; p < P; ++p) {
@@ -246,6 +247,7 @@ void Engine::moe_tail(const Block& b, int T, const int* cpu, const float* ycpu) 
 
 void Engine::moe_plan(const Block& b, int T) {
     const int P = T * K;
+    trace_routes(1, b.moe_i, T, ids_h_);
     int count[NE] = {}, last[NE] = {};
     for (int p = 0; p < P; ++p) ++count[ids_h_[p]], last[ids_h_[p]] = p / K;
     for (int e = 0; e < NE; ++e)
@@ -499,6 +501,10 @@ void Engine::forward(const int32_t* tokens, int T) {
 
 // the multi-row matvec sums each row in the same order as one row alone
 void Engine::head(int T, bool verify) {
+    if (verify && T > 1 && o_.rough_head) {
+        rough_top_n(rough_, xn_, E, T, vtop_v_, vtop_i_, st_);
+        return;
+    }
     if (verify && T > 1) {
         mv(out_, xn_, E, vlogits_, V, T, st_);
         ck_cuda(
@@ -743,6 +749,7 @@ void Engine::answer(int i) {
     stats_.t_route += now_s() - t0;
     const int P = gt_ * K;
     const int* ids = rids_h_ + uint64_t(i) * VMAX * K;
+    trace_routes(0, i, gt_, ids);
     miss_.clear();
     for (int p = 0; p < P; ++p)
         if (!table_h_[i * NE + ids[p]]) miss_.push_back(p);

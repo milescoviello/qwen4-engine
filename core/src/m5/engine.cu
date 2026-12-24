@@ -146,6 +146,21 @@ Mat Engine::upload_bf16(const std::vector<const Tensor*>& parts, int cols) {
     return m;
 }
 
+RoughMat Engine::upload_rough(const Tensor& t) {
+    RoughMat m;
+    m.rows = int(t.shape[0]);
+    const uint64_t blocks = uint64_t(m.rows) * E / 32;
+    m.codes = static_cast<uint32_t*>(dalloc(blocks * 8));
+    m.scales = static_cast<uint16_t*>(dalloc(blocks * 2));
+    void* tw = nullptr;
+    ck_cuda(cudaMalloc(&tw, t.bytes), "cudaMalloc");
+    h2d(tw, t.data, t.bytes);
+    to_rough(static_cast<const uint16_t*>(tw), m, st_);
+    ck_cuda(cudaStreamSynchronize(st_), "to_rough");
+    cudaFree(tw);
+    return m;
+}
+
 Mat Engine::upload_q4(const Tensor& t, int cols) {
     Mat m;
     m.fmt = Fmt::Q4;
@@ -251,6 +266,7 @@ Engine::~Engine() {
     watch_cv_.notify_all();
     if (watch_.joinable()) watch_.join();
     if (st_) cudaStreamSynchronize(st_);
+    if (trace_) std::fclose(trace_);
     drop_graphs();
     if (store_) save_hits();
     while (!snaps_.empty()) drop_snap(snaps_.begin());
@@ -263,7 +279,7 @@ Engine::~Engine() {
         if (p) cudaFreeHost(p);
     for (void* p : {(void*)card_table_h_, (void*)card_ids_h_, (void*)table_h_, (void*)bell_h_, (void*)done_h_,
                     (void*)rids_h_, (void*)seq_h_, (void*)waited_h_, (void*)drafted_h_, (void*)rslots_h_,
-                    (void*)rbell_h_, (void*)dtop_hv_, (void*)dtop_hi_})
+                    (void*)rbell_h_, (void*)dtop_hv_, (void*)dtop_hi_, (void*)rough_count_h_})
         if (p) cudaFreeHost(p);
     for (void* p : allocs_) cudaFree(p);
     if (fork_) cudaEventDestroy(fork_);
@@ -383,6 +399,13 @@ void Engine::load() {
     out_ = upload_q8({bf("output.weight", {V, E})}, E, 4);
     wide_bytes_ = widest;
     if (o_.mtp) draft_head_ = out_.fmt == Fmt::Q8 ? out_ : upload_q4(*bf("output.weight", {V, E}), E);
+    if (o_.rough_head) {
+        if (!o_.mtp || out_.fmt != Fmt::Q8)
+            throw std::runtime_error("M5_ROUGH_HEAD: with drafts and the int8 output head (M5_Q8 bit 4)");
+        rough_.exact = out_;
+        rough_.rough = upload_rough(*bf("output.weight", {V, E}));
+        rough_.margin = o_.rough_margin;
+    }
     if (o_.mtp && !o_.draft_vocab.empty()) load_draft_vocab();
     final_norm_ = vec("norm.weight", E);
     readout_ = vec("wide_residual_readout.read_logit", WR);
@@ -426,6 +449,16 @@ void Engine::alloc_state() {
         vcand_i_ = static_cast<int*>(dalloc(uint64_t(VMAX) * TOP_N_CAND * 4));
         vtop_v_ = f(uint64_t(VMAX) * TOP_N);
         vtop_i_ = static_cast<int*>(dalloc(uint64_t(VMAX) * TOP_N * 4));
+        if (o_.rough_head) {
+            rough_.scores = vlogits_;
+            rough_.x = static_cast<int8_t*>(dalloc(uint64_t(VMAX) * E));
+            rough_.x_scale = f(uint64_t(VMAX) * E / 32);
+            rough_.bound = f(VMAX);
+            rough_.y = f(uint64_t(VMAX) * ROUGH_CAP);
+            rough_.ids = static_cast<int*>(dalloc(uint64_t(VMAX) * ROUGH_CAP * 4));
+            rough_.count = static_cast<int*>(dalloc(VMAX * 4));
+            ck_cuda(cudaMallocHost(&rough_count_h_, VMAX * 4), "pinned");
+        }
         mtp_cache_ = cache();
         if (o_.draft_sample) {
             dtop_v_ = f(TOP_N);
@@ -541,18 +574,23 @@ void Engine::alloc_state() {
     if (!pool_mem_->resize(uint64_t(slots) * SLOT)) throw std::runtime_error("no VRAM for the expert pool");
     pool_ = pool_mem_->ptr();
     pool_res_ = slots - NE;
-    std::vector<std::array<Part, 4>> src = expert_parts(*ck_, blocks_, o_.mtp);
-    if (!o_.experts.empty()) src = expert_file_parts(o_.experts, src);
+    const bool file = !o_.experts.empty();
+    std::vector<std::array<Part, 4>> src = expert_parts(*ck_, blocks_, o_.mtp || file);
+    if (file) src = expert_file_parts(o_.experts, src);
+    if (file && !o_.mtp) src.resize(src.size() - NE);
     int64_t ram_mib = meminfo_mib("MemTotal");
     if (ram_mib < 0) throw std::runtime_error("cannot read the RAM size (/proc/meminfo)");
     uint64_t ram = ram_mib > o_.ram_keep_mib ? uint64_t(ram_mib - o_.ram_keep_mib) << 20 : 0;
     ram = std::min<uint64_t>(ram, uint64_t(src.size()) * SLOT);
+    if (o_.ram_max_mib > 0) ram = std::min<uint64_t>(ram, uint64_t(o_.ram_max_mib) << 20);
     uses_.assign(src.size(), 0);
     store_ = std::make_unique<Store>(int(src.size()), std::move(src), pool_, slots - NE, NE, ram, o_.ram_keep_mib,
                                      LOAD_THREADS, uses_.data());
     store_->set_heat(o_.heat_half_life, o_.heat_margin);
     store_->set_keep_copies(o_.ram_copies);
     store_->set_cold_cap(o_.prompt_ram);
+    if (!o_.route_trace.empty() && !(trace_ = std::fopen(o_.route_trace.c_str(), "wb")))
+        throw std::runtime_error(o_.route_trace + ": cannot write the route trace");
     if (o_.one_graph) {
         nkeys_ = int(uses_.size());
         const int nmoe = int(moe_.size());
@@ -890,6 +928,15 @@ void Engine::sync_draft_vocab() {
     const int n = int(dv_sent_);
     ck_cuda(cudaMemcpyAsync(dv_n_d_, &n, 4, cudaMemcpyHostToDevice, st_), "draft vocabulary");
     ck_cuda(cudaStreamSynchronize(st_), "draft vocabulary");
+}
+
+void Engine::trace_routes(int kind, int layer, int T, const int* ids) {
+    if (!trace_) return;
+    const int32_t head[5] = {kind, layer, T, store_->resident_slots(), store_->ram_slots()};
+    trace_ids_.assign(ids, ids + uint64_t(T) * K);
+    if (std::fwrite(head, sizeof(head), 1, trace_) != 1 ||
+        std::fwrite(trace_ids_.data(), 2, trace_ids_.size(), trace_) != trace_ids_.size())
+        throw std::runtime_error(o_.route_trace + ": the route trace could not be written");
 }
 
 }  // namespace m5

@@ -385,6 +385,40 @@ static void test_q4(const Checkpoint& c, const std::string& name, int rows, int 
     cudaFree(dw), cudaFree(dq), cudaFree(ds);
 }
 
+// a 2-bit fit of a row leaves about a third of its product's size as error; codes read from the wrong place, all of it
+static void test_rough(const Checkpoint& c) {
+    constexpr int T = 3, STEP = 61;
+    const uint16_t* W = reinterpret_cast<const uint16_t*>(c.get("output.weight", DType::BF16, {V, E}).data);
+    std::vector<float> x(size_t(T) * E);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = float(std::sin(0.37 * double(i)) + 0.2);
+    const size_t blocks = size_t(V) * E / 32;
+    uint16_t* dw = dev(std::vector<uint16_t>(W, W + size_t(V) * E));
+    RoughMat m;
+    m.rows = V;
+    int8_t* x8;
+    float *xs, *dy, *dx = dev(x);
+    cudaMalloc(&m.codes, blocks * 8), cudaMalloc(&m.scales, blocks * 2);
+    cudaMalloc(&x8, size_t(T) * E), cudaMalloc(&xs, size_t(T) * E / 8), cudaMalloc(&dy, size_t(T) * V * 4);
+    to_rough(dw, m, nullptr);
+    quant8(dx, E, x8, xs, E, T, nullptr);
+    rough_scores(m, x8, xs, dy, V, T, nullptr);
+    std::vector<float> y(size_t(T) * V);
+    cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+    for (int t = 0; t < T; ++t) {
+        double err = 0, size = 0;
+        for (int r = t; r < V; r += STEP) {
+            double a = 0;
+            for (int k = 0; k < E; ++k) a += double(bf(W[size_t(r) * E + k])) * x[size_t(t) * E + k];
+            const double d = y[size_t(t) * V + size_t(perturb ? r ^ 8 : r)] - a;
+            err += d * d, size += a * a;
+        }
+        report(("rough head scores, row " + std::to_string(t) + " (error of the product's size)").c_str(),
+               std::sqrt(err / size), 0.5);
+    }
+    for (void* p : {(void*)dw, (void*)m.codes, (void*)m.scales, (void*)x8, (void*)xs, (void*)dy, (void*)dx})
+        cudaFree(p);
+}
+
 static void test_q8(const Checkpoint& c, const std::string& name, int rows, int cols) {
     const uint16_t* W = reinterpret_cast<const uint16_t*>(c.get(name, DType::BF16, {rows, cols}).data);
     std::vector<int8_t> q(size_t(rows) * cols);
@@ -762,6 +796,7 @@ int main(int argc, char** argv) {
         test_q8(c, "layers.0.attention.wq.weight", GQ, E);
         test_q8(c, "layers.0.attention.wo.weight", E, GO);
         test_q4(c, "layers.0.attention.wq.weight", GQ, E);
+        test_rough(c);
         test_mv_tokens(c, "layers.5.attention.wq", AQ, E);
         test_mv_tokens(c, "layers.5.shared_experts.w2", E, SH);
         test_c12(c, "layers.0.attention.wq.weight", GQ, E, true);

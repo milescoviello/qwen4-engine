@@ -3,6 +3,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <list>
 #include <map>
 #include <memory>
@@ -32,11 +33,13 @@ struct Options {
     int watch_ms = 1000;
     int64_t vram_keep_mib = 2560;
     int64_t ram_keep_mib = 4096;
+    int64_t ram_max_mib = 0;
     std::string mtp_file;
     std::string draft_vocab;
     int draft_vocab_n = 16384;
     std::string hits;
     std::string experts;
+    std::string route_trace;
     int chunk = 64;
     int mix = 512;
     int span = 8192;
@@ -56,6 +59,8 @@ struct Options {
     int small_prompt = 0;
     int span_cpu = 0;
     bool one_graph = false;
+    bool rough_head = false;
+    float rough_margin = 4.f;
     int gpu_ram = 0;
     bool stream_prio = false;
     bool profile = false;
@@ -72,6 +77,7 @@ struct Stats {
     double t_gdp = 0, t_attn = 0, t_moe = 0, t_dense = 0;
     double g_pre = 0, g_post = 0, g_gap = 0;
     double g_wait = 0;
+    int rough_rows = 0, rough_full = 0;
 };
 
 class Engine {
@@ -99,9 +105,9 @@ public:
     const std::vector<int32_t>& history() const { return hist_; }
     uint64_t state_hash();
     double mtp_agreement(const int32_t* tokens, int n, int from);
-    void last_rows(int T, float* hidden, int32_t* picks);
+    void last_rows(int T, float* hidden, int32_t* picks, float* top_v = nullptr, int32_t* top_i = nullptr);
     void hold_span(bool on) { span_hold_ = on; }
-    /// the MTP block's cells fill as a conversation is read, so drafting is set before it
+    // the MTP block's cells fill as a conversation is read, so drafting is set before it
     void set_drafting(bool on) { drafting_ = on && o_.mtp; }
     bool drafting() const { return drafting_; }
     static constexpr int VMAX = 4;
@@ -110,6 +116,7 @@ public:
     void draft_top(float* v, int32_t* ids) const;
     void verify(const int32_t* tokens, int T, float* logits);
     void verify_top(const int32_t* tokens, int T, float* top_v, int32_t* top_i);
+    void verified_logits(float* logits);
     void accept(int k);
     std::pair<double, std::string> check_proj(int T);
     int expert_slots() const { return store_->resident_slots(); }
@@ -157,6 +164,7 @@ private:
     Mat upload_q8(const std::vector<const Tensor*>& parts, int cols, int bit);
     Mat to_int8(const std::vector<const Tensor*>& parts, int cols);
     Mat upload_q4(const Tensor& t, int cols);
+    RoughMat upload_rough(const Tensor& t);
     Mat upload_fp8(const std::vector<std::pair<const Tensor*, const Tensor*>>& parts, int cols);
     float* upload_f32(const Tensor& t);
     void upload_f32_to(float* d, const Tensor& t);
@@ -223,6 +231,8 @@ private:
     std::vector<DenseW> dense_;
     Mat out_;
     Mat draft_head_;
+    RoughHead rough_{};
+    int* rough_count_h_ = nullptr;
     static constexpr int DV_CAP = 65536;
     std::vector<int> dv_ids_;
     std::vector<uint8_t> dv_in_;
@@ -249,7 +259,9 @@ private:
     std::vector<AttnCache> cache_;
     int pos_ = 0;
     int64_t pclock_ = 0;
-    std::vector<int32_t> hist_;  // past pos_ after a restore
+    std::FILE* trace_ = nullptr;
+    std::vector<int16_t> trace_ids_;
+    std::vector<int32_t> hist_;
 
     static constexpr int SCORE_Q = 64;
     static constexpr int LOAD_THREADS = 16;  // 8 read only 2.5 GiB/s
@@ -346,6 +358,7 @@ private:
     void round_graph();
     void decode_round(const int32_t* toks, int T);
     void answer(int i);
+    void trace_routes(int kind, int layer, int T, const int* ids);
     void wait_bell(int i);
     void cpu_jobs(int layer, const int* ids, const float* lat, float* ycpu);
     void span_cpu_pick(int layer, const int* count, bool* cpu);

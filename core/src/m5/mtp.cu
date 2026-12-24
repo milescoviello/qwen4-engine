@@ -234,18 +234,40 @@ void Engine::verify_pass(const int32_t* tokens, int T) {
 void Engine::verify(const int32_t* tokens, int T, float* logits) {
     std::lock_guard<std::recursive_mutex> run(run_mu_);
     verify_pass(tokens, T);
-    ck(cudaMemcpyAsync(logits, vlogits_, uint64_t(T) * V * 4, cudaMemcpyDeviceToHost, st_), "logits");
-    ck(cudaStreamSynchronize(st_), "verify");
     vread_ = T;
+    verified_logits(logits);
+}
+
+void Engine::verified_logits(float* logits) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
+    if (vread_ < 2) throw std::runtime_error("verified_logits: right after a verification");
+    if (o_.rough_head) mv(out_, xn_, E, vlogits_, V, vread_, st_);
+    ck(cudaMemcpyAsync(logits, vlogits_, uint64_t(vread_) * V * 4, cudaMemcpyDeviceToHost, st_), "logits");
+    ck(cudaStreamSynchronize(st_), "verify");
 }
 
 void Engine::verify_top(const int32_t* tokens, int T, float* top_v, int32_t* top_i) {
     std::lock_guard<std::recursive_mutex> run(run_mu_);
     verify_pass(tokens, T);
+    const auto read = [&] {
+        ck(cudaMemcpyAsync(top_v, vtop_v_, uint64_t(T) * TOP_N * 4, cudaMemcpyDeviceToHost, st_), "top logits");
+        ck(cudaMemcpyAsync(top_i, vtop_i_, uint64_t(T) * TOP_N * 4, cudaMemcpyDeviceToHost, st_), "top logits");
+        ck(cudaStreamSynchronize(st_), "verify");
+    };
+    if (o_.rough_head) {
+        ck(cudaMemcpyAsync(rough_count_h_, rough_.count, uint64_t(T) * 4, cudaMemcpyDeviceToHost, st_), "candidates");
+        read();
+        const int most = *std::max_element(rough_count_h_, rough_count_h_ + T);
+        stats_.rough_rows = std::max(stats_.rough_rows, most);
+        if (most <= ROUGH_CAP) {
+            vread_ = T;
+            return;
+        }
+        ++stats_.rough_full;
+        mv(out_, xn_, E, vlogits_, V, T, st_);
+    }
     top_n(vlogits_, T, vcand_v_, vcand_i_, vtop_v_, vtop_i_, st_);
-    ck(cudaMemcpyAsync(top_v, vtop_v_, uint64_t(T) * TOP_N * 4, cudaMemcpyDeviceToHost, st_), "top logits");
-    ck(cudaMemcpyAsync(top_i, vtop_i_, uint64_t(T) * TOP_N * 4, cudaMemcpyDeviceToHost, st_), "top logits");
-    ck(cudaStreamSynchronize(st_), "verify");
+    read();
     vread_ = T;
 }
 
@@ -273,7 +295,7 @@ void Engine::accept(int k) {
     ck(cudaStreamSynchronize(st_), "accept");
 }
 
-void Engine::last_rows(int T, float* hidden, int32_t* picks) {
+void Engine::last_rows(int T, float* hidden, int32_t* picks, float* top_v, int32_t* top_i) {
     if (!drafting_ || T < 1 || T > span_rows_)
         throw std::runtime_error("last_rows: a feed of 1 to span tokens, drafting on, its rows held (hold_span)");
     ck(cudaMemcpyAsync(hidden, xn_, uint64_t(T) * E * 4, cudaMemcpyDeviceToHost, st_), "hidden rows");
@@ -284,6 +306,12 @@ void Engine::last_rows(int T, float* hidden, int32_t* picks) {
             argmax(vlogits_ + uint64_t(i) * V, V, next_, st_);
             ck(cudaMemcpyAsync(picks + t + i, next_, 4, cudaMemcpyDeviceToHost, st_), "pick");
         }
+        if (!top_v) continue;
+        top_n(vlogits_, n, vcand_v_, vcand_i_, vtop_v_, vtop_i_, st_);
+        ck(cudaMemcpyAsync(top_v + uint64_t(t) * TOP_N, vtop_v_, uint64_t(n) * TOP_N * 4, cudaMemcpyDeviceToHost, st_),
+           "top logits");
+        ck(cudaMemcpyAsync(top_i + uint64_t(t) * TOP_N, vtop_i_, uint64_t(n) * TOP_N * 4, cudaMemcpyDeviceToHost, st_),
+           "top logits");
     }
     ck(cudaStreamSynchronize(st_), "last rows");
 }
@@ -293,12 +321,17 @@ double Engine::mtp_agreement(const int32_t* tokens, int n, int from) {
     if (n > o_.span || from < 0 || from + 2 >= n) throw std::runtime_error("mtp_agreement: from < n - 2, n <= span");
     reset();
     drafting_ = true;
+    const bool held = span_hold_;
+    span_hold_ = true;
     feed(tokens, n);
     // the prompt's hiddens from `from` on, kept apart from xn_ (a draft uses it)
     float* hid = nullptr;
     ck(cudaMalloc(&hid, uint64_t(n - from) * E * 4), "cudaMalloc");
     ck(cudaMemcpyAsync(hid, xn_ + uint64_t(from) * E, uint64_t(n - from) * E * 4, cudaMemcpyDeviceToDevice, st_),
        "hid");
+    ck(cudaStreamSynchronize(st_), "hid");
+    span_hold_ = held;
+    if (!held) span_fit(o_.chunk);
     int same = 0;
     for (int p = from; p + 2 < n; ++p) {
         std::memcpy(emb_h_, emb_ + uint64_t(tokens[p + 1]) * E, E * 2);

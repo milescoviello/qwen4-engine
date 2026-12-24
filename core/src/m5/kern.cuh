@@ -9,7 +9,6 @@ namespace m5 {
 
 enum class Fmt : uint8_t { BF16, FP8, Q8, C12, Q4 };
 
-/// 4-bit codes only for what does not decide the output (an MTP draft's head)
 struct Mat {
     Fmt fmt = Fmt::BF16;
     int rows = 0, cols = 0;
@@ -93,5 +92,24 @@ constexpr int TOP_N = 32, TOP_N_CAND = 64 * TOP_N;
 void top_n(const float* x, int rows, float* cand_v, int* cand_i, float* top_v, int* top_i, cudaStream_t st);
 void top_n_listed(const float* x, const int* n, const int* ids, float* cand_v, int* cand_i, float* top_v, int* top_i,
                   cudaStream_t st);
+
+constexpr int ROUGH_CAP = 4096;
+constexpr int ROUGH_TILE = 16;
+struct RoughMat {
+    uint32_t* codes = nullptr;
+    uint16_t* scales = nullptr;
+    int rows = 0;
+};
+void to_rough(const uint16_t* w, const RoughMat& m, cudaStream_t st);
+void rough_scores(const RoughMat& m, const int8_t* x, const float* x_scale, float* y, int ys, int T, cudaStream_t st);
+struct RoughHead {
+    Mat exact;
+    RoughMat rough;
+    float margin;
+    int8_t* x;
+    float *x_scale, *scores, *bound, *y;
+    int *ids, *count;
+};
+void rough_top_n(const RoughHead& h, const float* x, int xs, int T, float* top_v, int* top_i, cudaStream_t st);
 
 }  // namespace m5
