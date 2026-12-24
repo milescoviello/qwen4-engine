@@ -1,7 +1,3 @@
-//! The Qwen4 tokenizer from the GGUF (byte-level BPE: GPT-2 byte map, Qwen4's pre-tokenizer, a piece found whole in
-//! the vocabulary taken as it is) or Mistral 5's from tekken.json (tiktoken-style BPE, Tekken's pre-tokenizer), and the
-//! special tokens; plus the chat templates (`template`).
-
 pub mod gguf;
 mod pretok;
 mod tekken;
@@ -12,11 +8,9 @@ use std::collections::{BinaryHeap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
-// a text this long or longer is kept encoded (a conversation's messages come again in every request), up to CACHED
-// tokens in all
+// a conversation's messages come again in every request
 const CACHE_FROM: usize = 1024;
 const CACHED: usize = 1 << 24;
-// the loop cuts kept (encode_loop_trimmed), each a reasoning's
 const CUTS: usize = 1 << 16;
 
 fn text_key(text: &str) -> u64 {
@@ -25,7 +19,6 @@ fn text_key(text: &str) -> u64 {
     h.finish()
 }
 
-/// GPT-2's byte -> char map (printable bytes as themselves, the rest from U+0100 up).
 fn byte_chars() -> [char; 256] {
     let mut map = ['\0'; 256];
     let mut extra = 0u32;
@@ -41,7 +34,6 @@ fn byte_chars() -> [char; 256] {
     map
 }
 
-/// Which model's tokenizer and chat template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
     Qwen4,
@@ -52,10 +44,8 @@ pub struct Tokenizer {
     pub family: Family,
     tokens: Vec<String>,
     ids: HashMap<String, u32>,
-    // the GGUF's merges by the ids they join: (left, right) -> (rank, the merged token); empty for Tekken, whose rank
-    // of a pair is the id of the bytes it makes
     pairs: HashMap<(u32, u32), (u32, u32)>,
-    specials: Vec<(String, u32)>, // longest first
+    specials: Vec<(String, u32)>,
     bytes: [char; 256],
     unbytes: HashMap<char, u8>,
     breaks: Vec<bool>,
@@ -78,7 +68,6 @@ fn err(m: &str) -> Error {
     Error(m.to_string())
 }
 
-/// Standard base64 (padding optional).
 fn base64(s: &str) -> Result<Vec<u8>, Error> {
     let val = |c: u8| match c {
         b'A'..=b'Z' => Ok(c - b'A'),
@@ -102,7 +91,6 @@ fn base64(s: &str) -> Result<Vec<u8>, Error> {
 }
 
 impl Tokenizer {
-    /// From a GGUF file's tokenizer.ggml.* metadata (model gpt2, pre qwen4).
     pub fn from_gguf(path: &str) -> Result<Tokenizer, Error> {
         let kv = gguf::metadata(path).map_err(|e| Error(format!("{path}: {e}")))?;
         let s = |k: &str| kv.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -131,7 +119,6 @@ impl Tokenizer {
                 pairs.entry((x, y)).or_insert((r as u32, z));
             }
         }
-        // control (3) and user-defined (4) tokens are matched whole in text that may hold them
         let mut specials: Vec<(String, u32)> = tokens
             .iter()
             .zip(&types)
@@ -171,7 +158,6 @@ impl Tokenizer {
         })
     }
 
-    /// A model's tokenizer: Mistral 5's from a checkpoint directory (its tekken.json), else Qwen4's from a GGUF.
     pub fn open(path: &str) -> Result<Tokenizer, Error> {
         if std::path::Path::new(path).is_dir() {
             Tokenizer::from_tekken(&format!("{path}/tekken.json"))
@@ -180,8 +166,6 @@ impl Tokenizer {
         }
     }
 
-    /// From Mistral's tekken.json: the first default_num_special_tokens ids are the special tokens, then the vocabulary
-    /// by rank (each token's bytes base64), up to default_vocab_size ids in all.
     pub fn from_tekken(path: &str) -> Result<Tokenizer, Error> {
         let text = std::fs::read_to_string(path).map_err(|e| Error(format!("{path}: {e}")))?;
         let j: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error(format!("{path}: {e}")))?;
@@ -254,12 +238,10 @@ impl Tokenizer {
         self.tokens.len()
     }
 
-    /// Whether a token ends a line or a sentence, for the loop guard's rule (template::loop_start).
     pub fn is_break(&self, id: u32) -> bool {
         self.breaks.get(id as usize).copied().unwrap_or(false)
     }
 
-    /// The id of a token's exact text (a special token, say).
     pub fn id(&self, text: &str) -> Option<u32> {
         match self.family {
             Family::Qwen4 => self.ids.get(text).copied(),
@@ -267,7 +249,6 @@ impl Tokenizer {
         }
     }
 
-    // the rank of joining tokens a and b and the token it makes: the GGUF's merges, or (Tekken) the id of the bytes
     fn merge(&self, a: u32, b: u32) -> Option<(u32, u32)> {
         match self.family {
             Family::Qwen4 => self.pairs.get(&(a, b)).copied(),
@@ -278,15 +259,12 @@ impl Tokenizer {
         }
     }
 
-    // byte-level BPE: the piece whole when it is a token, else its bytes joined pair by pair, the lowest-ranked pair
-    // first (the leftmost of equals), through a heap of the candidate pairs over a linked list of the symbols
     fn bpe(&self, piece: &str, out: &mut Vec<u32>) {
         let mapped: String = piece.bytes().map(|b| self.bytes[b as usize]).collect();
         if let Some(&id) = self.ids.get(&mapped) {
             out.push(id);
             return;
         }
-        // each byte's token (a byte-level vocabulary has them all)
         let mut id: Vec<u32> = mapped
             .chars()
             .filter_map(|c| self.ids.get(&c.to_string()).copied())
@@ -326,8 +304,6 @@ impl Tokenizer {
         out.extend((0..n).filter(|&i| alive[i]).map(|i| id[i]));
     }
 
-    /// Text as tokens, special-token text included as plain text (message content can never become a control token).
-    /// encode(), from the texts encoded before when it is one of them (long texts only)
     pub fn encode_cached(&self, text: &str) -> Vec<u32> {
         if text.len() < CACHE_FROM {
             return self.encode(text);
@@ -346,9 +322,8 @@ impl Tokenizer {
         t
     }
 
-    /// A reasoning's tokens up to where it went round a loop (template::loop_start), the cut kept for long texts (an
-    /// earlier reply comes again in every request, and its rule's phrase and sentence tests cost up to ~8 ms per
-    /// 1k tokens of a table or a count)
+    /// An earlier reply comes again in every request, and the loop rule's phrase and sentence tests cost up to ~8 ms
+    /// per 1k tokens of a table or a count.
     pub fn encode_loop_trimmed(&self, text: &str) -> Vec<u32> {
         let mut ids = self.encode_cached(text);
         let key = (text.len() >= CACHE_FROM).then(|| text_key(text));
@@ -377,7 +352,6 @@ impl Tokenizer {
         out
     }
 
-    /// Text as tokens with special-token text read as those tokens (the prompt's structure).
     pub fn encode_special(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
         let mut rest = text;
@@ -398,7 +372,6 @@ impl Tokenizer {
         out
     }
 
-    /// The bytes of a token (special tokens as their text).
     pub fn token_bytes(&self, id: u32) -> Vec<u8> {
         let t = match self.tokens.get(id as usize) {
             Some(t) => t,
