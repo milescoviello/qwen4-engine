@@ -187,15 +187,15 @@ constexpr int kStage = G * 2 * 2 * kHalf * 32;
 template <int G>
 constexpr int kSmem = 2 * kStage<G> * 8;
 
-template <class F, int NT, int G>
+template <class F, int NT, int G, bool WINDOWS_FIRST>
 __global__ void __launch_bounds__(256)
     k_mmh(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint2* __restrict__ frag, int nwin,
           const float* __restrict__ sums, float* __restrict__ y) {
     extern __shared__ uint2 sm[];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int nsb = K / 256, ns = K / 16, nh = 2 * nsb;
-    const int64_t tile0 = ((int64_t)blockIdx.y * kWarps + warp) * NT;
-    const int w0 = blockIdx.x * G, nw = min(G, nwin - w0);
+    const int64_t tile0 = ((int64_t)(WINDOWS_FIRST ? blockIdx.y : blockIdx.x) * kWarps + warp) * NT;
+    const int w0 = (WINDOWS_FIRST ? blockIdx.x : blockIdx.y) * G, nw = min(G, nwin - w0);
     const bool mine = tile0 * 8 < n_out;
     auto stage = [&](int h) {
         uint2* d = sm + (h & 1) * kStage<G>;
@@ -287,14 +287,20 @@ void launch(const uint8_t* W, int64_t rows, int K, const uint2* frag, int nwin, 
     if (F::kMin) act_sums_h(frag, nwin, K, sums, st);
     static bool sized = false;
     if (!sized) {
-        cudaFuncSetAttribute(k_mmh<F, NT, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem<G>);
+        cudaFuncSetAttribute(k_mmh<F, NT, G, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem<G>);
+        cudaFuncSetAttribute(k_mmh<F, NT, G, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem<G>);
         sized = true;
     }
-    // the windows' groups along x: blocks running together read the same weight tiles, which L2 then serves (the
-    // weights come from memory about once a call, not once a group)
     const int64_t tiles = rows / 8, per = (int64_t)kWarps * NT;
-    const dim3 grid((unsigned)((nwin + G - 1) / G), (unsigned)((tiles + per - 1) / per));
-    k_mmh<F, NT, G><<<grid, 256, kSmem<G>, st>>>(W, rows, K, frag, nwin, sums, y);
+    const unsigned tile_blocks = (unsigned)((tiles + per - 1) / per), window_blocks = (unsigned)((nwin + G - 1) / G);
+    // blocks run in x order: windows first, those running together read the same weight tiles, so a large matrix comes
+    // from memory about once a call instead of once a window group (Muse Glimmer's, from 27M weights); Qwen4's, up to
+    // 25M, run 2 to 4% faster tiles first
+    if (rows * K > (25 << 20))
+        k_mmh<F, NT, G, true><<<dim3(window_blocks, tile_blocks), 256, kSmem<G>, st>>>(W, rows, K, frag, nwin, sums, y);
+    else
+        k_mmh<F, NT, G, false>
+            <<<dim3(tile_blocks, window_blocks), 256, kSmem<G>, st>>>(W, rows, K, frag, nwin, sums, y);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
