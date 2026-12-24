@@ -96,6 +96,12 @@ if [ -n "${MG_MODEL:-}" ]; then
 fi
 must_pass core/build/q4capi "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128
 must_fail core/build/q4capi "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128
+must_pass env Q4_ATTN_TOK=1 core/build/q4capi "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/long.ids 128
+SMALL="Q4_EXPERT_VRAM_MIB=5000 Q4_PREFILL_CHUNKS=4"
+must_pass env $SMALL core/build/q4group "$Q4_MODEL" oracle/long.ids 32
+must_fail env $SMALL core/build/q4group "$Q4_MODEL" oracle/long.ids 32
+must_pass env $SMALL Q4_CPU_EXPERTS=8 Q4_EXPERT_ADAPT=1 core/build/q4capi "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" \
+    oracle/code.ids 128
 must_pass core/build/q4layout "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 256
 must_fail core/build/q4layout "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 256
 must_pass core/build/q4layout "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 64 70000 0

@@ -14,15 +14,21 @@ typedef struct q4_engine q4_engine;
 
 typedef struct {
     const char* model;
-    const char* drafter;
+    const char* drafter; /* NULL: drafts are copies from the session's context only */
     const char* draft_vocab;
     int sessions;
     int max_ctx;
-    int vram_cells;    /* 0: every cell */
-    int vram_free_mib; /* 0: no limit */
-    int aux_ctx;       /* 0: every session is max_ctx */
-    int aux_vram;      /* 0: no limit */
-    int resizable;     /* needs vram_free_mib; q4_layout sizes the sessions */
+    int vram_cells;             /* 0: every cell */
+    int vram_free_mib;          /* 0: no limit */
+    int aux_ctx;                /* 0: every session is max_ctx */
+    int aux_vram;               /* 0: no limit */
+    int resizable;              /* needs vram_free_mib; q4_layout sizes the sessions */
+    int expert_vram_mib;        /* 0: every routed expert */
+    const char* expert_profile; /* NULL: an equal share of each layer in VRAM */
+    int prefill_chunks;         /* this and the next two act only with expert_vram_mib set */
+    int adapt_experts;
+    int cpu_experts;
+    int row_attention;
 } q4_options;
 
 typedef struct {

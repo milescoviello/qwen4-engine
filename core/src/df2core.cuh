@@ -531,7 +531,7 @@ struct Core {
     void draft_batch(const int* slots, const int* anchors, const int* s, int G, const DraftSampling* sampling);
     void read(int32_t* drafts, float* probs, int slot, Q* q);
 
-    std::vector<void*> owned;
+    std::vector<void*> owned, host_owned;
     void drop_graphs(int sl) {
         for (auto& g : ctx_graph[sl])
             if (g != nullptr) cudaGraphExecDestroy(g), g = nullptr;
@@ -557,6 +557,7 @@ struct Core {
         if (h_out != nullptr) cudaFreeHost(h_out);
         if (h_samp != nullptr) cudaFreeHost(h_samp);
         for (void* p : owned) cudaFree(p);
+        for (void* p : host_owned) cudaFreeHost(p);
         for (auto& y : Ls)
             for (int sl = 0; sl < MAXS; ++sl) cudaFree(y.rk[sl]), cudaFree(y.rv[sl]);
     }
@@ -647,6 +648,14 @@ void Core<Geo>::load(const DrafterTarget& tg, int n_sessions) {
                              {&succ, "candidate_selector.successor_codebook"}}) {
         const Df2Tensor& t = pk.need(name);
         if (t.dtype != "bf16" || t.cols != RANK) throw std::runtime_error(std::string("drafter: unexpected ") + name);
+        if (tg.host_codebooks) {
+            void* h = nullptr;
+            ck(cudaHostAlloc(&h, t.bytes, cudaHostAllocMapped), name);
+            host_owned.push_back(h);
+            std::memcpy(h, pk.data(t), t.bytes);
+            ck(cudaHostGetDevicePointer(reinterpret_cast<void**>(dst), h, 0), name);
+            continue;
+        }
         *dst = dalloc<__nv_bfloat16>((size_t)t.rows * RANK);
         ck(cudaMemcpy(*dst, pk.data(t), t.bytes, cudaMemcpyHostToDevice), name);
     }

@@ -13,6 +13,8 @@ struct QwenGeo {
 
 }  // namespace
 
+static_assert(Drafter::kWindow == df2::WIN);
+
 struct Drafter::Impl : df2::Core<QwenGeo> {
     using Core::Core;
 };

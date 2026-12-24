@@ -16,6 +16,7 @@ struct DrafterTarget {
     uint64_t embd_row_bytes = 0;
     const GgufFile* gguf = nullptr;
     std::string vocab_file;
+    bool host_codebooks = false;
     const uint8_t* head_q8 = nullptr;
     int head_rows = 0;
 };
@@ -38,6 +39,7 @@ using DraftQ = DraftQT<7>;
 class Drafter {
 public:
     static constexpr int kBlock = 8, kDrafts = kBlock - 1, kMaxRows = 16, kMaxSessions = 4;
+    static constexpr int kWindow = 2048;
     static_assert(kDrafts == 7, "DraftQ holds 7 drafts");
     Drafter(const std::string& pack, const DrafterTarget& target, int sessions = 1);
     ~Drafter();

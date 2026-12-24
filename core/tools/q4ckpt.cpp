@@ -1,7 +1,3 @@
-// q4ckpt: checkpoints and the top-32 logits. A session saved after its prompt and restored there must continue with
-// exactly the greedy tokens it gave the first time, also after it went elsewhere in between; with two sessions, one's
-// restore leaves the other untouched. The top 32 of every row must be the 32 largest logits (the first one the argmax).
-//   q4ckpt MODEL.gguf PROMPT.ids N
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -22,7 +18,6 @@ std::vector<int32_t> read_ids(const std::string& path) {
     return ids;
 }
 
-// session s's prompt in windows of 16, then n greedy tokens one at a time
 void prefill(q4::Engine& e, int s, const std::vector<int32_t>& p, int32_t& next) {
     for (size_t i = 0; i < p.size(); i += 16) {
         const int T = (int)std::min<size_t>(16, p.size() - i);
@@ -53,7 +48,12 @@ std::vector<int32_t> greedy(q4::Engine& e, int s, int32_t next, int n) {
 
 int main(int argc, char** argv) {
     if (argc != 4) {
-        std::fprintf(stderr, "usage: q4ckpt MODEL.gguf PROMPT.ids N\n");
+        std::fprintf(
+            stderr, "%s\n",
+            R"USAGE(q4ckpt: checkpoints and the top-32 logits. A session saved after its prompt and restored there must continue with
+exactly the greedy tokens it gave the first time, also after it went elsewhere in between; with two sessions, one's
+restore leaves the other untouched. The top 32 of every row must be the 32 largest logits (the first one the argmax).
+  q4ckpt MODEL.gguf PROMPT.ids N)USAGE");
         return 2;
     }
     const auto prompt = read_ids(argv[2]);
@@ -61,17 +61,16 @@ int main(int argc, char** argv) {
     const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
     q4::EngineOptions o;
     o.gguf = argv[1];
+    q4::engine_options_from_env(o);
     o.slots = 2;
     o.max_ctx = std::max(2048, ((int)prompt.size() + 3 * n + 64 + 63) / 64 * 64);
     q4::Engine e(o);
     int failures = 0;
-    // session 0: prompt, save, greedy; elsewhere (a second greedy run past the first); back, greedy again
     int32_t next0 = 0, next1 = 0;
     prefill(e, 0, prompt, next0);
     e.save(0, 7);
     const std::vector<int32_t> first = greedy(e, 0, next0, n);
     greedy(e, 0, first.back(), n);
-    // session 1 runs the prompt cut short while session 0 is away
     prefill(e, 1, std::vector<int32_t>(prompt.begin(), prompt.end() - 3), next1);
     const std::vector<int32_t> s1 = greedy(e, 1, next1, n / 2);
     e.restore(0, 7);
@@ -80,7 +79,6 @@ int main(int argc, char** argv) {
     const bool same = again == first;
     std::printf("session 0 after a restore: %s greedy tokens (%d)\n", same ? "the same" : "DIFFERENT", n);
     failures += !same;
-    // session 1 continues where it was: its next greedy tokens equal a fresh run's
     {
         q4::Engine& f = e;
         f.reset(0);
@@ -92,7 +90,6 @@ int main(int argc, char** argv) {
         std::printf("session 1 beside session 0's restore: %s greedy tokens\n", ok ? "the same" : "DIFFERENT");
         failures += !ok;
     }
-    // the top 32 of a window's rows against a full sort of its logits
     {
         const int T = 5;
         std::vector<float> lg((size_t)T * e.n_vocab()), tv(T * 32);

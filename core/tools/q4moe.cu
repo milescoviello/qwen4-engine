@@ -1,11 +1,10 @@
-// q4moe: the MoE phase on one layer's real weights against a float64 host reference, and its speed as a CUDA graph.
-//   q4moe MODEL.gguf [LAYER]
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -38,7 +37,10 @@ static double dot_row(const Host& m, int64_t row, const std::vector<double>& x) 
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: q4moe MODEL.gguf [LAYER]\n");
+        std::fprintf(
+            stderr, "%s\n",
+            R"USAGE(q4moe: the MoE phase on one layer's real weights against a float64 host reference, and its speed as a CUDA graph.
+  q4moe MODEL.gguf [LAYER])USAGE");
         return 2;
     }
     q4::GgufFile f(argv[1]);
@@ -63,7 +65,7 @@ int main(int argc, char** argv) {
     raw.sh_router = reinterpret_cast<const float*>(up("ffn_gate_inp_shexp.weight"));
     const int wtype = (int)f.need(b + "ffn_gate_exps.weight").type;
     raw.nl = wtype == q4::T_IQ4_NL;
-    const uint64_t sb = raw.nl ? 8 * 18 : 136;  // bytes of 256 values
+    const uint64_t sb = raw.nl ? 8 * 18 : 136;
     cudaStream_t st;
     CK(cudaStreamCreate(&st));
     q4::MoeWeights w = q4::moe_prepare(raw, st);
@@ -147,8 +149,6 @@ int main(int argc, char** argv) {
         std::printf("%3d %8d %8d %10.2e %10.1f %8.1f %7.0f%%%s\n", T, nu, route_diff, rel, us, bytes / (us * 1e3),
                     100.0 * bytes / (us * 1e3) / 862.0, ok ? "" : "  FAIL");
     }
-    // a prompt chunk through the chunk path (fp16 experts) against its windows through moe_forward: equal up to
-    // rounding
     q4::MoeChunk mc = q4::moe_chunk_alloc();
     std::printf("%5s %8s %12s %12s %10s %8s %8s\n", "chunk", "experts", "rel/worst", "windows us", "chunk us", "GB/s",
                 "%862");
@@ -194,6 +194,155 @@ int main(int argc, char** argv) {
                     bytes / (cus * 1e3), 100.0 * bytes / (cus * 1e3) / 862.0, ok ? "" : "  FAIL");
         for (float* p : {cx, cy, wy}) cudaFree(p);
     }
+    raw.gate = up("ffn_gate_exps.weight");
+    raw.up = up("ffn_up_exps.weight");
+    raw.down = up("ffn_down_exps.weight");
+    raw.sh_gate = up("ffn_gate_shexp.weight");
+    raw.sh_up = up("ffn_up_shexp.weight");
+    raw.sh_down = up("ffn_down_shexp.weight");
+    raw.router = reinterpret_cast<const float*>(up("ffn_gate_inp.weight"));
+    raw.sh_router = reinterpret_cast<const float*>(up("ffn_gate_inp_shexp.weight"));
+    bool in_vram[256];
+    for (int e = 0; e < 256; ++e) in_vram[e] = e % 2 == 0;
+    q4::MoeWeights wh = q4::moe_prepare(raw, st, in_vram);
+    for (size_t i = 8; i < raws.size(); ++i) cudaFree(raws[i]);
+    std::printf("%5s %8s %8s %10s %10s %8s %8s\n", "half", "experts", "differ", "vram us", "half us", "GB/s", "%862");
+    for (int n : {1, 9, 16, q4::kMaxChunk}) {
+        float *hx_d, *ya, *yb;
+        CK(cudaMalloc(&hx_d, (size_t)n * 2048 * 4));
+        CK(cudaMalloc(&ya, (size_t)n * 2048 * 4));
+        CK(cudaMalloc(&yb, (size_t)n * 2048 * 4));
+        std::vector<float> hx((size_t)n * 2048);
+        for (auto& v : hx) v = nd(rng);
+        CK(cudaMemcpy(hx_d, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+        auto run = [&](const q4::MoeWeights& m, float* out, cudaStream_t s2) {
+            if (n <= 16)
+                q4::moe_forward(m, hx_d, n, s, out, s2);
+            else
+                q4::moe_forward_chunk(m, hx_d, n, mc, out, s2);
+        };
+        run(w, ya, st);
+        run(wh, yb, st);
+        CK(cudaStreamSynchronize(st));
+        std::vector<float> a((size_t)n * 2048), c((size_t)n * 2048);
+        std::vector<int> kt((size_t)n * 8);
+        CK(cudaMemcpy(a.data(), ya, a.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(c.data(), yb, c.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(kt.data(), n <= 16 ? s.topk : mc.topk, kt.size() * 4, cudaMemcpyDeviceToHost));
+        if (perturb) c[c.size() / 2] += 1.0f;
+        long differ = 0;
+        for (size_t i = 0; i < a.size(); ++i) differ += std::memcmp(&a[i], &c[i], 4) != 0;
+        std::vector<char> used(256, 0);
+        for (int e : kt) used[e] = 1;
+        const int nu = std::accumulate(used.begin(), used.end(), 0) + 1;
+        const double vus = q4bench::kernel_us([&](cudaStream_t s2) { run(w, ya, s2); });
+        const double hus = q4bench::kernel_us([&](cudaStream_t s2) { run(wh, yb, s2); });
+        const double bytes = nu * 3.0 * 512 * 2048 * sb / 256;
+        failures += differ != 0;
+        std::printf("%5d %8d %8ld %10.1f %10.1f %8.1f %7.0f%%%s\n", n, nu, differ, vus, hus, bytes / (hus * 1e3),
+                    100.0 * bytes / (hus * 1e3) / 862.0, differ ? "  FAIL" : "");
+        for (float* p : {hx_d, ya, yb}) cudaFree(p);
+    }
+    {
+        q4::MoeScratch sc = q4::moe_alloc();
+        q4::moe_use_cpu(sc, std::getenv("Q4_CPU_EXPERTS") ? std::atoi(std::getenv("Q4_CPU_EXPERTS")) : 8);
+        std::printf("%5s %8s %10s %10s %10s\n", "cpu", "differ", "vram us", "gpu-host us", "cpu-host us");
+        for (int n : {1, 5, 9, 16}) {
+            float *hx_d, *ya, *yb, *yc;
+            CK(cudaMalloc(&hx_d, (size_t)n * 2048 * 4));
+            for (float** p : {&ya, &yb, &yc}) CK(cudaMalloc(p, (size_t)n * 2048 * 4));
+            std::vector<float> hx((size_t)n * 2048);
+            for (auto& v : hx) v = nd(rng);
+            CK(cudaMemcpy(hx_d, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+            q4::moe_forward(w, hx_d, n, s, ya, st);
+            q4::moe_forward(wh, hx_d, n, sc, yc, st);
+            CK(cudaStreamSynchronize(st));
+            std::vector<float> a((size_t)n * 2048), c((size_t)n * 2048);
+            CK(cudaMemcpy(a.data(), ya, a.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(c.data(), yc, c.size() * 4, cudaMemcpyDeviceToHost));
+            if (perturb) c[c.size() / 2] += 1.0f;
+            long differ = 0;
+            for (size_t i = 0; i < a.size(); ++i) differ += std::memcmp(&a[i], &c[i], 4) != 0;
+            const double vus = q4bench::kernel_us([&](cudaStream_t s2) { q4::moe_forward(w, hx_d, n, s, ya, s2); });
+            const double hus = q4bench::kernel_us([&](cudaStream_t s2) { q4::moe_forward(wh, hx_d, n, s, yb, s2); });
+            const double cus = q4bench::kernel_us([&](cudaStream_t s2) { q4::moe_forward(wh, hx_d, n, sc, yc, s2); });
+            failures += differ != 0;
+            std::printf("%5d %8ld %10.1f %10.1f %10.1f%s\n", n, differ, vus, hus, cus, differ ? "  FAIL" : "");
+            for (float* p : {hx_d, ya, yb, yc}) cudaFree(p);
+        }
+        q4::moe_free(sc);
+    }
+    {
+        int swapped = 0;
+        for (int a = 0, b = 1; a < 256 && b < 256 && swapped < 16; a += 2, b += 2) {
+            q4::moe_swap(wh, a, b, st);
+            ++swapped;
+        }
+        q4::moe_commit(wh, st);
+        CK(cudaStreamSynchronize(st));
+        long differ = 0;
+        for (int n : {9, q4::kMaxChunk}) {
+            float *hx_d, *ya, *yb;
+            CK(cudaMalloc(&hx_d, (size_t)n * 2048 * 4));
+            CK(cudaMalloc(&ya, (size_t)n * 2048 * 4));
+            CK(cudaMalloc(&yb, (size_t)n * 2048 * 4));
+            std::vector<float> hx((size_t)n * 2048);
+            for (auto& v : hx) v = nd(rng);
+            CK(cudaMemcpy(hx_d, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+            for (const q4::MoeWeights* m : {&w, &wh}) {
+                float* out = m == &w ? ya : yb;
+                if (n <= 16)
+                    q4::moe_forward(*m, hx_d, n, s, out, st);
+                else
+                    q4::moe_forward_chunk(*m, hx_d, n, mc, out, st);
+            }
+            CK(cudaStreamSynchronize(st));
+            std::vector<float> a((size_t)n * 2048), c((size_t)n * 2048);
+            CK(cudaMemcpy(a.data(), ya, a.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(c.data(), yb, c.size() * 4, cudaMemcpyDeviceToHost));
+            if (perturb) c[c.size() / 2] += 1.0f;
+            for (size_t i = 0; i < a.size(); ++i) differ += std::memcmp(&a[i], &c[i], 4) != 0;
+            for (float* p : {hx_d, ya, yb}) cudaFree(p);
+        }
+        failures += differ != 0;
+        std::printf("after %d swaps: %ld values differ%s\n", swapped, differ, differ ? "  FAIL" : "");
+        uint8_t* slots;
+        const uint64_t eb = q4::moe_expert_bytes(wh.nl);
+        CK(cudaMalloc(&slots, 8 * eb));
+        std::vector<int> lent;
+        for (int e = 0; e < 256 && lent.size() < 8; ++e)
+            if (!q4::moe_in_vram(wh, e)) {
+                q4::moe_loan(wh, e, slots + lent.size() * eb, st);
+                lent.push_back(e);
+            }
+        for (int pass = 0; pass < 2; ++pass) {
+            q4::moe_commit(wh, st);
+            long d2 = 0;
+            float *hx_d, *ya, *yb;
+            CK(cudaMalloc(&hx_d, 9 * 2048 * 4));
+            CK(cudaMalloc(&ya, 9 * 2048 * 4));
+            CK(cudaMalloc(&yb, 9 * 2048 * 4));
+            std::vector<float> hx(9 * 2048);
+            for (auto& v : hx) v = nd(rng);
+            CK(cudaMemcpy(hx_d, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+            q4::moe_forward(w, hx_d, 9, s, ya, st);
+            q4::moe_forward(wh, hx_d, 9, s, yb, st);
+            CK(cudaStreamSynchronize(st));
+            std::vector<float> a(9 * 2048), c(9 * 2048);
+            CK(cudaMemcpy(a.data(), ya, a.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(c.data(), yb, c.size() * 4, cudaMemcpyDeviceToHost));
+            if (perturb) c[c.size() / 2] += 1.0f;
+            for (size_t i = 0; i < a.size(); ++i) d2 += std::memcmp(&a[i], &c[i], 4) != 0;
+            for (float* p : {hx_d, ya, yb}) cudaFree(p);
+            failures += d2 != 0;
+            std::printf("%s %zu lent copies: %ld values differ%s\n", pass ? "after taking back" : "with", lent.size(),
+                        d2, d2 ? "  FAIL" : "");
+            for (int e : lent)
+                if (pass == 0) q4::moe_unloan(wh, e);
+        }
+        cudaFree(slots);
+    }
+    q4::moe_release(wh);
     q4::moe_chunk_free(mc);
     q4::moe_free(s);
     q4::moe_release(w);

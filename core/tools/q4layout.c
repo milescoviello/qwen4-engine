@@ -49,7 +49,14 @@ int main(int argc, char** argv) {
         np += nb;
     }
     const int max_ctx = ((np + 3 * n) / 1024 + 2) * 1024;
-    q4_options o = {argv[1], argv[2], argv[3], 2, max_ctx, vram_cells, 500, 0, 0, 1};
+    q4_options o = {.model = argv[1],
+                    .drafter = argv[2],
+                    .draft_vocab = argv[3],
+                    .sessions = 2,
+                    .max_ctx = max_ctx,
+                    .vram_cells = vram_cells,
+                    .vram_free_mib = 500,
+                    .resizable = 1};
     q4_engine* e = q4_open(&o, err, sizeof err);
     need(e != NULL, "open");
     const q4_sampling greedy = {0.0f, 1, 1.0f, 0.0f, 1, -1, -1, {0}, 0, {-1, -1}, 0};

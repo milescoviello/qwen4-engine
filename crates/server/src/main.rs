@@ -549,7 +549,7 @@ async fn main() {
     let id = |t: &str| tok.id(t).unwrap_or_else(|| panic!("the vocabulary has no {t}"));
     let tok_family = tok.family;
     let (drafter, vocab) = match tok.family {
-        Family::Qwen4 => (Some(need("Q4_DF2")), Some(need("Q4_DF2_VOCAB"))),
+        Family::Qwen4 => (std::env::var("Q4_DF2").ok(), std::env::var("Q4_DF2_VOCAB").ok()),
         Family::Muse => (std::env::var("Q4_DF2").ok(), None),
         Family::Mistral5 => (None, None),
     };
@@ -596,6 +596,16 @@ async fn main() {
             (id("<|start|>"), ([-1; 8], 0), marks, id("<|start|>") as i32)
         }
     };
+    let expert_profile = std::env::var("Q4_EXPERT_PROFILE").ok();
+    let experts = q4sys::Experts {
+        vram_mib: env("Q4_EXPERT_VRAM_MIB", "0").parse().expect("Q4_EXPERT_VRAM_MIB: MiB"),
+        profile: expert_profile.as_deref(),
+        prefill_chunks: env("Q4_PREFILL_CHUNKS", "1")
+            .parse()
+            .expect("Q4_PREFILL_CHUNKS: chunks"),
+        adapt: env("Q4_EXPERT_ADAPT", "0") != "0",
+        cpu_threads: env("Q4_CPU_EXPERTS", "0").parse().expect("Q4_CPU_EXPERTS: threads"),
+    };
     let cfg = q4sys::Config {
         model: &model,
         drafter: drafter.as_deref(),
@@ -607,11 +617,16 @@ async fn main() {
         aux_ctx,
         aux_vram,
         resizable: total > 0,
+        experts,
+        row_attention: env("Q4_ATTN_TOK", "0") != "0",
     };
     let engine = q4sys::Engine::open(&cfg).unwrap_or_else(|e| {
         eprintln!("q4serve: {e}");
         std::process::exit(1)
     });
+    if drafter.is_none() && tok_family == Family::Qwen4 {
+        eprintln!("q4serve: no drafter (Q4_DF2, Q4_DF2_VOCAB): drafts are copies from the session's context");
+    }
     let vram_cells = engine.vram_cells();
     let vision = engine.has_vision();
     let sizes: Vec<String> = (0..sessions)

@@ -1,5 +1,3 @@
-// The fast decode path: every matmul on the tensor-core kernels, the rest as batched ops, over a window of up to 16
-// tokens at a time.
 #pragma once
 #include <cuda_runtime.h>
 
@@ -13,22 +11,26 @@ namespace q4 {
 
 struct EngineOptions {
     std::string gguf;
-    int slots = 1;  // sessions (1 to 4) a step can batch; max_ctx and vram_cells are per session
+    int slots = 1;
     int max_ctx = 2048;
-    // above 0: the cells each session after the first holds instead (short sessions, for side requests), and the most
-    // of them each keeps in VRAM (0: as many as the others)
-    int aux_ctx = 0, aux_vram = 0;
-    // sessions sized at runtime by layout(), each up to max_ctx cells, all of them closed until then (a closed session
-    // holds no VRAM); every cell also in pinned host memory (so a session's VRAM can move to another)
+    int aux_ctx = 0, aux_vram = 0;  // 0: as the first session
+    // every cell is in pinned host memory too, so a session's VRAM can move to another; closed until layout()
     bool resizable = false;
-    // K/V cells each QSA layer keeps in VRAM (the newest; at least 2 MAXQT); the rest are read from pinned host memory,
-    // pinned as each session grows.
-    // 0 or max_ctx and more: all of them in VRAM
-    int vram_cells = 0;
-    std::vector<int> taps;  // layers whose attention input (the mixed streams) each step copies out, see taps()
+    int vram_cells = 0;  // 0: all of them
+    std::vector<int> taps;
+    int expert_vram_mib = 0;  // 0: every expert; the next four act only above it
+    std::string expert_profile;
+    int prefill_chunks = 1;
+    bool adapt_experts = false;
+    int cpu_experts = 0;
+    bool count_experts = false;
+    // off, a row's rounding past 2,048 positions depends on the rows beside it, so drafted and batched decoding can
+    // differ from a token at a time (#153)
+    bool row_attention = false;
 };
 
-/// A table of rows the device reads (in mapped pinned host memory): GGUF row type and bytes per row.
+void engine_options_from_env(EngineOptions& o);
+
 struct DeviceTable {
     const uint8_t* data = nullptr;
     int type = 0;
@@ -39,95 +41,79 @@ class Engine {
 public:
     explicit Engine(const EngineOptions& o);
     ~Engine();
-    /// Runs the window tokens[0..T) at positions pos()..pos()+T-1 and writes T x n_vocab logits to host `logits`.
     void forward(const int32_t* tokens, int T, float* logits);
-    /// The same without copying logits back (for timing); the logits stay on the device.
     void forward_device(const int32_t* tokens, int T);
-    /// Like forward_device, but the window is a guess: the recurrent states stay as they were before it until accept().
+    /// The recurrent states stay as they were before the window until accept().
     void verify(const int32_t* tokens, int T);
-    /// Every step graph built now (step and verify, 1 to 16 rows), so that later steps do not build theirs: before a
-    /// timed run. A layout drops them again.
+    /// Builds the step graphs before a timed run; a layout drops them again.
     void warm();
-    /// After verify: keeps the window's first n tokens (1 <= n <= T) and drops the rest.
     void accept(int n);
-    /// Starts reading the PLE rows a window of these n tokens next in the session will need (a hint: the step reads
-    /// them either way), so they load while other work runs.
+    /// A hint: the step reads the rows either way.
     void prefetch_rows(int session, const int32_t* tokens, int n);
-    /// A batched step: session s runs tokens[s][0..T[s]) after its earlier tokens (T[s] 0: not in this step), as the
-    /// step's rows in session order, at most 16 in all. With verify the windows are guesses until accept_batch().
-    /// forward_device, verify and accept are this for session 0 alone.
+    /// The step's rows are the windows in session order, at most 16 in all; T[s] 0 leaves session s out.
     void step_batch(const int32_t* const* tokens, const int* T, bool verify);
-    /// After a verified batched step: session s keeps the first n[s] tokens of its window (1 <= n[s] <= T[s]; 0 where
-    /// it did not run).
+    /// n[s] is 1 to T[s], or 0 where session s did not run.
     void accept_batch(const int* n);
-    /// The 32 largest logits of each row of the last step, largest first, to host vals and ids ([row][32]); waits.
+    /// Waits for the step, as argmax does.
     void topn(float* vals, int32_t* ids);
-    /// Checkpoint `id` of session `slot`: its recurrent states, PLE history and raw indexer keys at its position, in
-    /// device memory until saved over (K/V and pooled keys are kept by position and need no copy).
+    /// K/V and pooled keys are kept by position, so a checkpoint needs no copy of them.
     void save(int slot, int id);
-    /// Session `slot` back to checkpoint `id` (its later cells are written again as it goes on).
     void restore(int slot, int id);
-    /// Session dst as if it had read what session src read up to src's checkpoint `id`: those cells, pooled keys and
-    /// the checkpoint's states; dst's own checkpoints dropped. Src must not have gone back before the checkpoint.
+    /// Drops dst's own checkpoints. Src must not have gone back before the checkpoint.
     void copy_session(int src, int id, int dst);
-    /// Checkpoints `ids` (1 to 8) of session `slot` to the file at `path`: the tokens to the furthest, each one's
-    /// states, the cells and pooled keys.
     void park(int slot, const std::vector<int>& ids, const std::string& path);
-    /// Session `slot` as a parked file's session was at its furthest checkpoint to position `upto` (`slot`'s own
-    /// checkpoints dropped), the file's checkpoints to there `slot`'s again as ids[i] (the file's i-th; none when
-    /// ids is empty, -1 to leave one out); the tokens to there.
+    /// Drops the slot's own checkpoints; ids[i] names the file's i-th, -1 leaves it out.
     std::vector<int32_t> unpark(int slot, const std::vector<int>& ids, const std::string& path, int upto);
-    /// Where session `slot`'s checkpoint `id` is (-1: there is none).
     int checkpoint_position(int slot, int id) const;
-    /// The argmax of each row of the last step's logits, to host `out` (one per row); waits for the step.
     void argmax(int32_t* out);
-    /// The last step's taps ([T][taps][2048], device): the attention input of each layer in EngineOptions::taps.
     const float* taps() const;
-    /// Session `slot` reads n prompt tokens (a multiple of 64, kMinChunk to kChunk) a layer at a time (each expert read
-    /// once for the tokens routed to it). Afterwards argmax/topn give the chunk's last 16 rows (the last is its last
-    /// token's) and chunk_taps() the taps of all its rows ([n][taps][2048]).
+    /// n is a multiple of 16. Afterwards argmax and topn give the chunk's last 16 rows alone.
     void prefill_chunk(int slot, const int32_t* tokens, int n);
     static constexpr int kChunk = 512, kMinChunk = 128;
-    /// The chunk to read of `left` prompt tokens: up to kChunk, a multiple of 64; 0 below kMinChunk (16-token steps
-    /// are as fast there: a chunk reads most experts whatever its size).
+    /// Below kMinChunk 16-token steps are as fast: a chunk reads most experts whatever its size.
     static constexpr int chunk_size(size_t left) {
         return left < (size_t)kMinChunk ? 0 : (int)std::min<size_t>(kChunk, left / 64 * 64);
     }
     const float* chunk_taps() const;
-    /// The stream the engine's steps run on (for ordering other work against them).
+    /// The same bits as prefill_chunk over the group's chunks in turn, but a layer at a time over all of them, so each
+    /// layer's host experts cross the bus once. n is a group_size.
+    void prefill_group(int slot, const int32_t* tokens, int n);
+    int group_chunks() const;
+    /// A group reads the host experts once whatever its size, so a prompt's tail rides one down to kMinChunk; every
+    /// chunk of it but the last is kChunk tokens.
+    static constexpr int group_size(size_t left, int chunks) {
+        const int n = (int)(std::min<size_t>(left, (size_t)chunks * kChunk) / 16 * 16);
+        return n < kMinChunk ? 0 : n;
+    }
     cudaStream_t stream() const;
-    /// The token embedding on the device (a drafter shares it).
     DeviceTable token_embedding() const;
-    /// GPU time of the last step's two graphs, without the host work before and between them (waits for the step).
+    /// Waits for the step.
     float last_gpu_ms() const;
-    /// Host time spent gathering PLE rows from the table, over every step so far.
     double ple_host_ms() const;
-    /// As many K/V cells in VRAM as leave keep_free bytes of it free, up to up_to a session (the rest in pinned host
-    /// memory), shared as evenly as the sessions' sizes allow; sized once everything else on the GPU is loaded, before
-    /// the first step. Load with vram_cells kMinVramCells for it, so nothing larger is held before.
+    /// Once everything else on the GPU is loaded, before the first step. Load with vram_cells kMinVramCells for it, so
+    /// nothing larger is held before.
     void fit_vram(uint64_t keep_free, int up_to);
     static constexpr int kMinVramCells = 544;  // a prompt chunk and two windows
-    /// With EngineOptions::resizable: session s holds up to cells[s] cells from now on (0: closed, its states, cells
-    /// and checkpoints dropped), and the VRAM K/V goes to the sessions with hot[s] set, as evenly as their sizes allow
-    /// (the others keep the fewest cells). A session keeps what it read and may not have read past its new size.
-    /// Between steps, after fit_vram; the steps' graphs are captured again.
+    /// Resizable engines, between steps, after fit_vram. cells[s] 0 closes session s and drops its checkpoints; a
+    /// session may not have read past its new size. The steps' graphs are captured again.
     void layout(const int* cells, const bool* hot);
-    /// Resizable engines: VRAM each open session takes outside the engine (a drafter's), kept out of the K/V.
+    /// A drafter's VRAM for each open session, which the K/V must leave free.
     void set_session_extra(uint64_t bytes);
-    /// The K/V cells session `slot` keeps in VRAM.
     int vram_cells(int slot = 0) const;
-    /// The cells session `slot` holds.
     int session_ctx(int slot) const;
-    /// The pinned host bytes one K/V cell takes over the attention layers (the copy a cell past the VRAM ring lives
-    /// in).
     uint64_t cell_host_bytes() const;
-    /// Tokens routed to each expert since load, [layer][256] (decode windows and prompt chunks; waits for the step).
+    /// Prompt chunks count too; waits for the step.
     std::vector<uint32_t> expert_hits() const;
+    /// q4_expert_tiers' values.
+    std::vector<uint8_t> expert_tiers() const;
+    /// Between steps only.
+    int adapt_experts(int max_swaps);
+    /// Decoding's windows alone, as prompt chunks read almost every expert; needs count_experts.
+    std::vector<uint64_t> expert_counts() const;
     int n_vocab() const;
     int pos(int slot = 0) const;
-    /// Every session back to position 0 with its states cleared.
     void reset();
-    /// Session `slot` back to position 0, its states cleared and its checkpoints dropped.
+    /// Drops the slot's checkpoints too.
     void reset(int slot);
 
     struct Impl;

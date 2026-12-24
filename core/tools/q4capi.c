@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "env_options.h"
 #include "q4.h"
 
 static char err[512];
@@ -40,6 +41,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     static int32_t prompt[65536], a[4096], b[4096], c[4096], d[4096];
+    /* the prompt read in two halves: chunks split elsewhere round differently from one read */
+    static int32_t halves[4096];
     const int np = read_ids(argv[4], prompt, 65536), n = atoi(argv[5]);
     const int perturb = getenv("Q4_PERTURB") != NULL;
     if (np < 8 || n < 2 || n > 4096) return 2;
@@ -50,7 +53,14 @@ int main(int argc, char** argv) {
         nl += np;
     }
     const int short_ctx = ((nl + n + 64) / 64 + 1) * 64;
-    q4_options o = {argv[1], argv[2], argv[3], 2, ((np + 3 * n + 64) / 64 + 1) * 64, 0, 0, short_ctx, 544, 0};
+    q4_options o = {.model = argv[1],
+                    .drafter = argv[2],
+                    .draft_vocab = argv[3],
+                    .sessions = 2,
+                    .max_ctx = ((np + 3 * n + 64) / 64 + 1) * 64,
+                    .aux_ctx = short_ctx,
+                    .aux_vram = 544};
+    options_from_env(&o);
     q4_engine* e = q4_open(&o, err, sizeof err);
     need(e != NULL, "open");
     const q4_sampling greedy = {0.0f, 1, 1.0f, 0.0f, 1, -1, -1, {0}, 0, {-1, -1}, 0},
@@ -113,14 +123,19 @@ int main(int argc, char** argv) {
         need(q4_reset(e, 0, err, sizeof err) == 0, "reset");
         need(q4_feed(e, 0, prompt, half, &greedy, &next, err, sizeof err) == 0, "feed");
         need(q4_save(e, 0, 5, err, sizeof err) == 0, "save");
-        need(q4_feed(e, 0, prompt + half, np - half, &greedy, &next, err, sizeof err) == 0, "feed");
+        need(q4_feed(e, 0, prompt + half, np - half, &greedy, &halves[got++], err, sizeof err) == 0, "feed");
+        while (got < n) {
+            need(q4_decode(e, (const int[]){0}, 1, &greedy, t, &cnt, err, sizeof err) == 0, "decode");
+            for (int i = 0; i < cnt && got < n; ++i) halves[got++] = t[i];
+        }
+        got = 0;
         need(q4_copy(e, 0, 5, 1, err, sizeof err) == 0, "copy");
         need(q4_feed(e, 1, prompt + half, np - half, &greedy, &c[got++], err, sizeof err) == 0, "feed");
         while (got < n) {
             need(q4_decode(e, (const int[]){1}, 1, &greedy, t, &cnt, err, sizeof err) == 0, "decode");
             for (int i = 0; i < cnt && got < n; ++i) c[got++] = t[i];
         }
-        const int ok = memcmp(c, a, n * sizeof(int32_t)) == 0;
+        const int ok = memcmp(c, halves, n * sizeof(int32_t)) == 0;
         printf("a session started from another's checkpoint: %s\n", ok ? "the same" : "DIFFERENT");
         failures += !ok;
         need(q4_reset(e, 1, err, sizeof err) == 0, "reset");
@@ -145,7 +160,7 @@ int main(int argc, char** argv) {
             need(q4_decode(e, (const int[]){1}, 1, &greedy, t, &cnt, err, sizeof err) == 0, "decode");
             for (int i = 0; i < cnt && got < n; ++i) c[got++] = t[i];
         }
-        const int ok = pos == half && memcmp(c, a, n * sizeof(int32_t)) == 0;
+        const int ok = pos == half && memcmp(c, halves, n * sizeof(int32_t)) == 0;
         printf("a session parked to a file and put in another: %s\n", ok ? "the same" : "DIFFERENT");
         failures += !ok;
         got = 0;
@@ -156,7 +171,7 @@ int main(int argc, char** argv) {
             need(q4_decode(e, (const int[]){1}, 1, &greedy, t, &cnt, err, sizeof err) == 0, "decode");
             for (int i = 0; i < cnt && got < n; ++i) c[got++] = t[i];
         }
-        const int back = memcmp(c, a, n * sizeof(int32_t)) == 0;
+        const int back = memcmp(c, halves, n * sizeof(int32_t)) == 0;
         printf("a parked file's earlier checkpoint, back after a put-in: %s\n", back ? "the same" : "DIFFERENT");
         failures += !back;
         FILE* f = fopen(path, "rb");

@@ -1,4 +1,3 @@
-// mmv.cu - see mmv.cuh.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -23,8 +22,6 @@ __device__ __forceinline__ float wmax(float v) {
     return v;
 }
 
-// one warp per (token, 32-block); lane k writes its two int8 terms into the A-fragment slots
-// SWIGLU: x holds per token [gate(K) | up(K)] and the value quantized is silu(gate) * up
 template <bool SWIGLU>
 __global__ void k_quant_act(const float* __restrict__ x, int T, int K, int nt, uint8_t* frag, float* scale,
                             const int* count, int64_t x_stride) {
@@ -62,7 +59,6 @@ __global__ void k_quant_act(const float* __restrict__ x, int T, int K, int nt, u
     }
 }
 
-// the GGUF word (byte j: code of k = 4c+j in the low nibble, of 4c+16+j in the high one) to the tiled one
 __device__ __forceinline__ uint32_t iq4_selectors(uint32_t g) {
     uint32_t w = 0;
 #pragma unroll
@@ -112,7 +108,7 @@ __global__ void k_tile_iq4nl(const uint8_t* __restrict__ src, int64_t n_out, int
     uint4* q = reinterpret_cast<uint4*>(t + 32 * lane);
     q[0] = make_uint4(w[0], w[1], w[2], w[3]);
     q[1] = make_uint4(w[4], w[5], w[6], w[7]);
-    if (c < 2) {  // lanes c 0, 1 of row n: its scales of blocks 4c .. 4c + 3
+    if (c < 2) {
         uint16_t d[4];
 #pragma unroll
         for (int k = 0; k < 4; ++k)
@@ -141,9 +137,8 @@ __global__ void k_tile_q8(const uint8_t* __restrict__ src, int64_t n_out, int ns
     }
 }
 
-// tiles [blockIdx.x * NT, +NT); KS warps split the super-blocks and add their sums in warp order
 // HI: tokens 8..15 present (T > 8); without them the second half of the activation fragment is zeros and not read
-template <class F, int NT, int KS, bool HI>
+template <class F, int NT, int KS, bool HI, bool AT>
 __global__ void __launch_bounds__(32 * KS)
     k_mmv_int8(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ frag,
                const float4* __restrict__ scale, int T, float* __restrict__ y, MmvBatch b) {
@@ -154,7 +149,12 @@ __global__ void __launch_bounds__(32 * KS)
     if (b.count != nullptr && slot >= *b.count) return;
     const int64_t mat = b.ids != nullptr ? b.ids[slot] : slot;
     const int64_t tile_local = (blockIdx.x % ctas_per_mat) * NT;
-    const int64_t tile0 = mat * (n_out / 8) + tile_local;
+    int64_t tile0 = mat * (n_out / 8) + tile_local;
+    if constexpr (AT) {
+        if (b.pass == kVramPass && b.host[mat]) return;
+        W = b.at[mat];
+        tile0 = tile_local;
+    }
     frag += slot * b.frag_stride;
     scale += slot * b.scale_stride;
     y += slot * b.y_stride;
@@ -182,8 +182,51 @@ __global__ void __launch_bounds__(32 * KS)
         }
 }
 
-// k_mmv_int8 for two windows of activations on the same weights (rows 0..15 from a, then up to 16 more from b): each
-// warp runs its tiles against a, then against b while they are still in cache, so the weights stream from memory once
+template <class F, int NT, int KS, bool HI>
+__global__ void __launch_bounds__(32 * KS)
+    k_mmv_int8_host(int64_t n_out, int K, const uint4* __restrict__ frag, const float4* __restrict__ scale, int T,
+                    float* __restrict__ y, MmvBatch b, int n_slots) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, n = lane >> 2, c = lane & 3;
+    const int nsb = K / 256, nkb = K / 32;
+    const int64_t ctas_per_mat = (n_out / 8) / NT;
+    const int count = b.count != nullptr ? *b.count : n_slots;
+    __shared__ float red[KS][NT * 4][32];
+    for (int slot = 0; slot < count; ++slot) {
+        const int64_t mat = b.ids != nullptr ? b.ids[slot] : slot;
+        if (!b.host[mat]) continue;
+        const uint4* fr = frag + slot * b.frag_stride;
+        const float4* sc = scale + slot * b.scale_stride;
+        float* ys = y + slot * b.y_stride;
+        for (int64_t cta = blockIdx.x; cta < ctas_per_mat; cta += gridDim.x) {
+            const int64_t tile_local = cta * NT;
+            float acc[NT][4];
+#pragma unroll
+            for (int j = 0; j < NT; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+            const int s0 = (nsb * warp) / KS, s1 = (nsb * (warp + 1)) / KS;
+            i8::tile_sums<F, NT, HI>(b.at[mat], tile_local, nsb, s0, s1, fr, sc, nkb, lane, acc);
+#pragma unroll
+            for (int j = 0; j < NT; ++j)
+#pragma unroll
+                for (int u = 0; u < 4; ++u) red[warp][j * 4 + u][lane] = acc[j][u];
+            __syncthreads();
+            if (warp == 0)
+#pragma unroll
+                for (int j = 0; j < NT; ++j)
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        float v = red[0][j * 4 + u][lane];
+                        for (int w = 1; w < KS; ++w) v += red[w][j * 4 + u][lane];
+                        const int t = (u < 2) ? n : n + 8;
+                        const int64_t row = (tile_local + j) * 8 + 2 * c + (u & 1);
+                        if (t < T && row < n_out) ys[(int64_t)t * n_out + row] = v;
+                    }
+            __syncthreads();
+        }
+    }
+}
+
+// each warp runs its tiles against a, then against b while they are still in cache, so the weights stream from memory
+// once
 template <class F, int NT, int KS>
 __global__ void __launch_bounds__(32 * KS)
     k_mmv_int8_pair(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ fa,
@@ -219,8 +262,6 @@ __global__ void __launch_bounds__(32 * KS)
             }
 }
 
-// k_mmv_int8 over the experts of a window, each slot on its own tokens only (ntok[slot] of them, their indices in the
-// window tok[slot][...]) in groups of up to 8 on the one-plane path; outputs at each token's row of the slot
 template <class F, int NT, int KS>
 __global__ void __launch_bounds__(32 * KS)
     k_mmv_int8_routed(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint4* __restrict__ frag,
@@ -312,10 +353,22 @@ void launch_int8(const uint8_t* W, int64_t rows, int K, const QAct& a, float* y,
         throw std::runtime_error("mmv int8: K must be a multiple of 256 and match the activations");
     if (a.T < 1 || a.T > 16) throw std::runtime_error("mmv int8: 1 to 16 tokens");
     const unsigned grid = (unsigned)(rows / 8 / NT * n_slots);
-    if (a.T > 8)
-        k_mmv_int8<F, NT, KS, true><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
+    if (b.pass == kHostPass) {
+        // 64 warps read host memory at a time: more of them crowd PCIe (RTX 4070 Ti, q4moe window of 9 with half the
+        // experts in host memory: 2.92 ms at 64 warps, 4.05 at 128, 4.73 at 1024)
+        const unsigned hg = 64 / KS;
+        if (a.T > 8)
+            k_mmv_int8_host<F, NT, KS, true><<<hg, 32 * KS, 0, st>>>(rows, K, a.frag, a.scale, a.T, y, b, n_slots);
+        else
+            k_mmv_int8_host<F, NT, KS, false><<<hg, 32 * KS, 0, st>>>(rows, K, a.frag, a.scale, a.T, y, b, n_slots);
+    } else if (b.at != nullptr && a.T > 8)
+        k_mmv_int8<F, NT, KS, true, true><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
+    else if (b.at != nullptr)
+        k_mmv_int8<F, NT, KS, false, true><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
+    else if (a.T > 8)
+        k_mmv_int8<F, NT, KS, true, false><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
     else
-        k_mmv_int8<F, NT, KS, false><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
+        k_mmv_int8<F, NT, KS, false, false><<<grid, 32 * KS, 0, st>>>(W, rows, K, a.frag, a.scale, a.T, y, b);
     check("int8");
 }
 

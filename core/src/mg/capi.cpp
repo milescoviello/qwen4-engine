@@ -84,6 +84,9 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
             throw std::runtime_error("Muse Glimmer: the drafter scores every token (no draft vocabulary)");
         if (o->sessions != 1 || o->aux_ctx > 0 || o->resizable)
             throw std::runtime_error("Muse Glimmer: one session of a fixed size");
+        if (o->expert_vram_mib > 0 || o->prefill_chunks > 1 || o->adapt_experts || o->cpu_experts > 0 ||
+            o->row_attention)
+            throw std::runtime_error("Muse Glimmer: the Q4_EXPERT settings and Q4_ATTN_TOK are Qwen4's");
         mg::Options mo;
         mo.gguf = o->model;
         mo.ctx = o->max_ctx;

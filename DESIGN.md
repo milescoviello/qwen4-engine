@@ -33,6 +33,21 @@ Retrofitting that into a general engine fought its structure (a Strata GDN megak
 ## Languages
 
 - GPU: CUDA C++ (sm_120), inline PTX where needed (mma, cp.async, e4m3/e2m1 converts, grid-wide sync).
+- Smaller cards (measured on a 12 GB sm_89 RTX 4070 Ti): `Q4_EXPERT_VRAM_MIB` MiB of the routed experts stay in VRAM, the
+  most routed first by a profile (`q4profile` writes one, `Q4_EXPERT_PROFILE` names it), the rest in pinned host memory,
+  and the matmuls take each expert at its own address. A card that holds every expert runs the same kernels as before.
+  - Decoding: the host experts run beside the VRAM pass, on the GPU over the bus (64 warps: more crowd PCIe) or, with
+    `Q4_CPU_EXPERTS` threads, on the CPU from RAM (about 50 GB/s against PCIe's 20). The CPU repeats the int8 kernel's
+    sums exactly (the same integer dots by AVX-VNNI, the same fused multiply-adds in the same order and warp split), so a
+    row's result does not depend on where its expert ran; the passes are handed over through pinned memory by sequence
+    numbers.
+  - `Q4_EXPERT_ADAPT=1`: experts that decoding used clearly more of late (a decaying count, margins past the counting
+    noise) trade places with ones in VRAM, and the VRAM only prompt groups use holds copies of the next best between them.
+  - Prompts: groups of up to `Q4_PREFILL_CHUNKS` chunks go a layer at a time together, each layer's host experts copied
+    to VRAM once for the group and each expert's weights read once for up to four adjacent chunks: the same bits as the
+    chunks one by one (`q4group`).
+  - Below sm_90 there are no thread-block clusters: a prompt chunk's experts run as two launches. The mix's projection
+    loops over its tiles on a GPU that runs fewer than 64 of its blocks at once.
 - Host: Rust (server, tokenizer, chat template, scheduling, caching), calling the CUDA C++ core through a C ABI.
 
 ## Model math per decode token

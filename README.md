@@ -24,7 +24,7 @@ layer at a time, each weight read once per chunk, the projections and experts on
 [DESIGN.md](DESIGN.md) has the model math, the per-step byte budget and the milestones; [AGENTS.md](AGENTS.md) the
 rules for working here.
 
-- `core/`: CUDA C++ (sm_120): GGUF reader, reference path, kernels, tests and benchmarks. `core/include/q4.h` is the C
+- `core/`: CUDA C++ (sm_120; other GPUs by `CMAKE_CUDA_ARCHITECTURES`, such as 89): GGUF reader, reference path, kernels, tests and benchmarks. `core/include/q4.h` is the C
   interface: sessions read tokens and decode in drafted rounds that sample exactly from the target, with checkpoints.
 - `oracle/`: reference dumps from llama.cpp, used only to check results.
 - `train/`: fine-tuning of the DFlash2 drafter on the target's own continuations (PyTorch), from task prompts, from
@@ -38,7 +38,7 @@ rules for working here.
   conversation's session while another is free; a new conversation with the same tools and system prompt starts from
   another session's state, read once, through checkpoints where a prompt's second and third messages start; a reply's
   end token is not read, so the checkpoint after a reply is where the next turn goes on). `Q4_MODEL`, `Q4_DF2` and
-  `Q4_DF2_VOCAB` name the files; `Q4_PORT` (8092), `Q4_HOST` (127.0.0.1; 0.0.0.0
+  `Q4_DF2_VOCAB` name the files (without the last two, drafts are copies from the session's context only); `Q4_PORT` (8092), `Q4_HOST` (127.0.0.1; 0.0.0.0
   listens on every interface), `Q4_SESSIONS` (4), `Q4_CTX` (cells a session, 262144), `Q4_AUX_CTX` and
   `Q4_AUX_VRAM_CELLS` (short sessions after the first, for side requests: their cells and the most of them in VRAM),
   `Q4_TOTAL_CTX` (above 0: sessions sized as they are used, sharing that many cells, each up to `Q4_CTX`, and no more
@@ -51,7 +51,10 @@ rules for working here.
   prompt past its fair share while the others hold
   theirs gets the API's prompt-too-long error, so the client compacts), `Q4_VRAM_CELLS` and `Q4_VRAM_FREE_MIB` (VRAM
   left free once loaded, 500: fewer VRAM cells if needed), `Q4_STAGE_CACHE` (host K/V pools each session keeps in VRAM
-  per attention layer for the next step, a power of 2, about 2.3 KB a pool; 0, the default, none) and `Q4_LOOP_GUARD` (1: sampled reasoning is kept from
+  per attention layer for the next step, a power of 2, about 2.3 KB a pool; 0, the default, none), on a card that cannot hold every expert `Q4_EXPERT_VRAM_MIB` (MiB of experts in
+  VRAM, the rest in host memory; 0, the default, all in VRAM), `Q4_EXPERT_PROFILE`, `Q4_EXPERT_ADAPT` (1: they follow use),
+  `Q4_CPU_EXPERTS` (threads) and `Q4_PREFILL_CHUNKS` (DESIGN.md, smaller cards), `Q4_ATTN_TOK` (1: decoding attends row by row, so that drafted and batched
+  decoding equal a token at a time past 2,048 positions too) and `Q4_LOOP_GUARD` (1: sampled reasoning is kept from
   repeating itself or an earlier reply's reasoning, a stuck one ended, its filler words capped, and earlier replies'
   looped reasoning cut from the prompt: a sampling change off by default; DESIGN.md) set it up. `Q4_TOP_K` (20),
   `Q4_TOP_P` (0.95) and `Q4_MIN_P` (0) are the sampling of a request that does not say; `Q4_MODEL_NAME` is the name

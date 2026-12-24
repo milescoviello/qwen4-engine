@@ -26,7 +26,11 @@ int main(int argc, char** argv) {
     fclose(f);
     const int n = atoi(argv[5]);
     const unsigned seed = argc > 6 ? (unsigned)atoi(argv[6]) : 1u;
-    q4_options o = {argv[1], argv[2], argv[3], 1, ((np + n + 64) / 64 + 1) * 64, 0, 0, 0, 0, 0};
+    q4_options o = {.model = argv[1],
+                    .drafter = argv[2],
+                    .draft_vocab = argv[3],
+                    .sessions = 1,
+                    .max_ctx = ((np + n + 64) / 64 + 1) * 64};
     q4_engine* e = q4_open(&o, err, sizeof err);
     if (e == NULL) {
         fprintf(stderr, "q4samp: %s\n", err);

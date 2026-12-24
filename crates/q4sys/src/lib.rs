@@ -12,6 +12,12 @@ struct Options {
     aux_ctx: c_int,
     aux_vram: c_int,
     resizable: c_int,
+    expert_vram_mib: c_int,
+    expert_profile: *const c_char,
+    prefill_chunks: c_int,
+    adapt_experts: c_int,
+    cpu_experts: c_int,
+    row_attention: c_int,
 }
 
 #[repr(C)]
@@ -131,6 +137,17 @@ pub struct Config<'a> {
     pub aux_ctx: usize,
     pub aux_vram: usize,
     pub resizable: bool,
+    pub experts: Experts<'a>,
+    pub row_attention: bool,
+}
+
+#[derive(Default)]
+pub struct Experts<'a> {
+    pub vram_mib: usize,
+    pub profile: Option<&'a str>,
+    pub prefill_chunks: usize,
+    pub adapt: bool,
+    pub cpu_threads: usize,
 }
 
 const ERR: usize = 512;
@@ -162,6 +179,7 @@ impl Engine {
         let s = |x: &str| CString::new(x).map_err(|e| e.to_string());
         let opt = |x: Option<&str>| x.map(s).transpose();
         let (m, d, v) = (s(c.model)?, opt(c.drafter)?, opt(c.draft_vocab)?);
+        let profile = opt(c.experts.profile)?;
         let ptr = |x: &Option<CString>| x.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
         let o = Options {
             model: m.as_ptr(),
@@ -174,6 +192,12 @@ impl Engine {
             aux_ctx: c.aux_ctx as c_int,
             aux_vram: c.aux_vram as c_int,
             resizable: c.resizable as c_int,
+            expert_vram_mib: c.experts.vram_mib as c_int,
+            expert_profile: ptr(&profile),
+            prefill_chunks: c.experts.prefill_chunks as c_int,
+            adapt_experts: c.experts.adapt as c_int,
+            cpu_experts: c.experts.cpu_threads as c_int,
+            row_attention: c.row_attention as c_int,
         };
         let mut buf = [0u8; ERR];
         // SAFETY: the strings outlive the call; buf has ERR bytes.
