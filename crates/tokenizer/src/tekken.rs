@@ -42,12 +42,10 @@ fn is_n(c: char) -> bool {
 fn is_nl(c: char) -> bool {
     c == '\r' || c == '\n'
 }
-// [^\r\n\p{L}\p{N}]
 fn prefix(c: char) -> bool {
     !is_nl(c) && !is_l(c) && !is_n(c)
 }
 
-// U*L+ from k: U* as long as it can be while an L follows, then L+ as long as it can be
 fn upper_lower(s: &[char], k: usize) -> Option<usize> {
     let n = s.len();
     let mut j = k;
@@ -64,7 +62,6 @@ fn upper_lower(s: &[char], k: usize) -> Option<usize> {
     (k..j).rev().find(|&p| lower(s[p])).map(|p| p + 1)
 }
 
-// U+L* from k
 fn upper_then_lower(s: &[char], k: usize) -> Option<usize> {
     let n = s.len();
     let mut j = k;
@@ -80,7 +77,6 @@ fn upper_then_lower(s: &[char], k: usize) -> Option<usize> {
     Some(j)
 }
 
-// (?i:'s|'t|'re|'ve|'m|'ll|'d)? after a word ending at e
 fn contraction(s: &[char], e: usize) -> usize {
     if e >= s.len() || s[e] != '\'' {
         return e;
@@ -93,7 +89,6 @@ fn contraction(s: &[char], e: usize) -> usize {
     }
 }
 
-/// The end (char index) of the match at `i`, of the first alternative that matches there.
 fn piece_end(s: &[char], i: usize, o200k: bool) -> usize {
     let n = s.len();
     let word = |e: usize| if o200k { contraction(s, e) } else { e };
@@ -107,7 +102,6 @@ fn piece_end(s: &[char], i: usize, o200k: bool) -> usize {
             return word(e);
         }
     }
-    // \p{N}{1,3}: Tekken's leaves a multiple of 3 digits, o200k's takes them from the left
     if is_n(s[i]) {
         let mut d = i;
         while d < n && is_n(s[d]) {
@@ -119,7 +113,6 @@ fn piece_end(s: &[char], i: usize, o200k: bool) -> usize {
             i + (d - i - 1) % 3 + 1
         };
     }
-    // ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
     let other = |c: char| !c.is_whitespace() && !is_l(c) && !is_n(c);
     let start = if s[i] == ' ' && i + 1 < n && other(s[i + 1]) {
         i + 1
@@ -140,11 +133,9 @@ fn piece_end(s: &[char], i: usize, o200k: bool) -> usize {
     while w < n && s[w].is_whitespace() {
         w += 1;
     }
-    // \s*[\r\n]+
     if let Some(j) = (i..w).rev().find(|&k| is_nl(s[k])) {
         return j + 1;
     }
-    // \s+(?!\S), else \s+
     if w == n || w - i == 1 {
         w
     } else {
@@ -164,12 +155,10 @@ fn split_with(text: &str, o200k: bool) -> Vec<String> {
     out
 }
 
-/// The pieces of `text`, in order.
 pub fn split(text: &str) -> Vec<String> {
     split_with(text, false)
 }
 
-/// The pieces of `text` under the GPT-4o / Llama 4 pre-tokenizer, in order.
 pub fn split_o200k(text: &str) -> Vec<String> {
     split_with(text, true)
 }

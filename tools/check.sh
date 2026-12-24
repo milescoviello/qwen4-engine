@@ -1,8 +1,15 @@
 #!/bin/bash
-# Full local check: format, -Werror build, the Rust crates' tests, kernel tests against the reference, reference
-# against the llama.cpp oracle, and negative controls that must fail. Needs Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB, the oracle dumps (Q4_ORACLE_DIR),
-# the long-context oracle logits (Q4_ORACLE_LONG), a python with PyTorch (Q4_TRAIN_PYTHON) and a free GPU.
 set -euo pipefail
+if [ "${1:-}" = --help ]; then
+    cat <<'USAGE'
+tools/check.sh: format, -Werror build, the Rust crates' tests, kernel tests against the reference, the reference
+against the llama.cpp oracle, and negative controls that must fail. Needs Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB, the oracle
+dumps (Q4_ORACLE_DIR), the long-context oracle logits (Q4_ORACLE_LONG), a python with PyTorch (Q4_TRAIN_PYTHON) and a
+free GPU; M5_MODEL (a Mistral 5 Nano checkpoint directory) adds its tests, M5_EXPERTS (its m5repack expert file)
+the expert-file case; MG_MODEL (the Muse Glimmer GGUF) and MG_DRAFTER (its DFlash2 pack) add Muse Glimmer's.
+USAGE
+    exit 0
+fi
 cd "$(dirname "$0")/.."
 : "${Q4_MODEL:?set Q4_MODEL to the IQ4_XS GGUF}"
 : "${Q4_DF2:?set Q4_DF2 to the DFlash2 drafter pack}"
@@ -29,7 +36,6 @@ must_pass cargo test --release -p q4tok --test cached
 must_pass cargo test --release -p q4tok --test long_runs
 must_pass cargo test --release --workspace --lib --bins
 must_pass python3 bench/hard.py selftest
-# another workload on the GPU: a program other than the desktop holding 1 GiB or more of it
 if nvidia-smi --query-compute-apps=used_memory,process_name --format=csv,noheader,nounits |
     awk -F', ' '$1 >= 1024 && $2 !~ /kwin/ { found = 1 } END { exit !found }'; then
     echo "check: the GPU is in use"; exit 1
@@ -57,7 +63,6 @@ must_pass core/build/q4mmg "$Q4_MODEL"
 must_fail core/build/q4mmg "$Q4_MODEL"
 must_pass env Q4_ORACLE_FROM=2040 core/build/q4prefill "$Q4_MODEL" oracle/long.ids 8 "$LONG"
 must_fail env Q4_ORACLE_FROM=2040 core/build/q4prefill "$Q4_MODEL" oracle/long.ids 8 "$LONG"
-# the same past a 1024-cell VRAM ring: older cells from pinned host memory
 must_pass env Q4_VRAM_CELLS=1024 Q4_ORACLE_FROM=2040 core/build/q4prefill "$Q4_MODEL" oracle/long.ids 8 "$LONG"
 must_pass core/build/q4ckpt "$Q4_MODEL" oracle/code.ids 64
 must_fail core/build/q4ckpt "$Q4_MODEL" oracle/code.ids 64
@@ -65,7 +70,6 @@ must_pass core/build/q4ple "$Q4_MODEL"
 must_fail core/build/q4ple "$Q4_MODEL"
 must_pass core/build/q4sample
 must_fail core/build/q4sample
-# Mistral 5 Nano (when its checkpoint directory is given)
 if [ -n "${M5_MODEL:-}" ]; then
     must_pass core/build/m5test "$M5_MODEL"
     must_fail core/build/m5test "$M5_MODEL"
@@ -76,8 +80,19 @@ if [ -n "${M5_MODEL:-}" ]; then
     rm -f "${TMPDIR:-/tmp}/m5park.$$"
     must_pass core/build/m5draft "$M5_MODEL"
     must_fail core/build/m5draft "$M5_MODEL"
+    must_pass core/build/m5span "$M5_MODEL"
+    must_fail core/build/m5span "$M5_MODEL"
     must_pass cargo test --release -p q4tok --test tekken_ids
     must_fail cargo test --release -p q4tok --test tekken_ids
+fi
+if [ -n "${MG_MODEL:-}" ]; then
+    : "${MG_DRAFTER:?set MG_DRAFTER to the Muse Glimmer drafter pack}"
+    must_pass core/build/mgtest "$MG_MODEL"
+    must_fail core/build/mgtest
+    mapfile -t ids < <(seq 1000 1300)
+    must_pass core/build/mgrun "$MG_MODEL" --ctx 8192 --drafter "$MG_DRAFTER" --park-check "${TMPDIR:-/tmp}/mgpark.$$" \
+        "${ids[@]}"
+    rm -f "${TMPDIR:-/tmp}/mgpark.$$"
 fi
 must_pass core/build/q4capi "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128
 must_fail core/build/q4capi "$Q4_MODEL" "$Q4_DF2" "$Q4_DF2_VOCAB" oracle/code.ids 128

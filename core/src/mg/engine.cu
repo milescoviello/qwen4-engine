@@ -55,7 +55,7 @@ void tile(TensorType t, const uint8_t* src, int64_t rows, int K, uint8_t* dst, c
     }
 }
 
-constexpr uint64_t kStage = 64ull << 20;  // device staging for a matrix's raw rows
+constexpr uint64_t kStage = 64ull << 20;
 
 uint64_t mem_available() {
     std::ifstream f("/proc/meminfo");
@@ -273,7 +273,6 @@ void Engine::alloc_state() {
 }
 
 void Engine::alloc_caches() {
-    // windowed blocks: a ring of the newest positions
     for (int l = 0; l < NL; ++l) {
         if (global(l)) continue;
         KvLayer& c = blocks_[l].kv;
@@ -281,11 +280,9 @@ void Engine::alloc_caches() {
         c.k = static_cast<__half*>(dalloc((uint64_t)c.ring * KVD * 2));
         c.v = static_cast<__half*>(dalloc((uint64_t)c.ring * KVD * 2));
     }
-    // global blocks: as many of the newest positions in VRAM as leave vram_free_mib free; when that is short of the
-    // window, every position in pinned host memory too
     size_t freeb = 0, total = 0;
     ck(cudaMemGetInfo(&freeb, &total), "cudaMemGetInfo");
-    const uint64_t per = (uint64_t)(NL / 4) * KVD * 2 * 2;  // a position's K and V over the global blocks
+    const uint64_t per = (uint64_t)(NL / 4) * KVD * 2 * 2;
     int64_t room = (int64_t)freeb - o_.vram_free_mib * (1ll << 20);
     // a window longer than VRAM holds: the staging a prompt pass over the older keys borrows comes first
     constexpr int kOlder = 32768;
@@ -433,8 +430,6 @@ void Engine::block(int l, int T) {
     // a decoding window's splits do not depend on the position (its pass is captured once); a prompt pass's do
     const int splits =
         T <= MAXQT ? (global(l) ? std::min(24, 512 / T) : attn_splits(WIN, T, true)) : attn_splits(pos_, T, !global(l));
-    // a pass of a global block that reads keys older than its ring (a prompt pass, or a decoding window run outside
-    // the captured graphs): those staged once a pass
     if (global(l) && b.kv.hk != nullptr && (T > MAXQT || graphless_) && pos_ > b.kv.ring - MAXQT)
         attention_staged(q16_, k16_, v16_, b.kv, older_, pos_d_, pos_, T, ao_, st_);
     else
@@ -513,9 +508,9 @@ void Engine::window(int T) {
         head(0, T, nullptr);
         topk32(logits_, T, top_sv_, top_si_, top_v_, top_i_, st_);
     };
-    // captured once a size and replayed (the kernels read the position from device memory); not while probing or
-    // profiling, which synchronize between ops, nor past the global blocks' VRAM rings: there the older keys are staged
-    // by copies the host sizes for the position (each crosses the bus once a window, not once a block of rows)
+    // not while probing or profiling, which synchronize between ops, nor past the global blocks' VRAM rings: there
+    // the older keys are staged by copies the host sizes for the position (each crosses the bus once a window, not
+    // once a block of rows)
     graphless_ = older_.positions > 0 && pos_ > vram_cells_ - MAXQT;
     if (o_.profile || !o_.dump.empty() || graphless_) return run();
     cudaGraphExec_t& g = graphs_[T];
@@ -638,7 +633,7 @@ void Engine::cells_from_host(int l, int a, int b, const __half* k, const __half*
         ck(cudaStreamSynchronize(st_), "cells from host");
         std::memcpy(host_[l].first + (int64_t)a * KVD, k, (size_t)(b - a) * KVD * 2);
         std::memcpy(host_[l].second + (int64_t)a * KVD, v, (size_t)(b - a) * KVD * 2);
-        return;  // the ring is refilled from the host copy where the session lands (refill_rings)
+        return;
     }
     for (int p = a; p < b;) {
         const int slot = p % c.ring, n = std::min(b - p, c.ring - slot);
@@ -662,7 +657,7 @@ void Engine::save(int id) {
     s.pos = pos_;
     s.hist = hist_;
     const int n = std::min(pos_, WIN);
-    const uint64_t per = (uint64_t)n * KVD;  // halves of K (or V) a windowed block
+    const uint64_t per = (uint64_t)n * KVD;
     if (n > 0) {
         ck(cudaMallocHost(&s.host, per * 2 * 2 * (NL - NL / 4)), "pinned checkpoint");
         int w = 0;

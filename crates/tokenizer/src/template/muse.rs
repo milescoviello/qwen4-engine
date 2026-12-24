@@ -1,8 +1,3 @@
-//! Muse Glimmer's chat template (the GGUF's tokenizer.chat_template, function tools): a system block of the model's
-//! identity, the dates, the caller's instructions, the tools, the reasoning strength and the valid recipients; then
-//! each message as <|start|>role<|message|>text<|eot|>, an assistant's reasoning to=self, its text before tool calls to
-//! commentary, each call to its tool as an <atem:function_calls> block, its final text to=user.
-
 use serde_json::Value;
 
 use super::{ordered, py_json, Effort, Message, Out, Role, ToolCall};
@@ -10,7 +5,6 @@ use crate::{Error, Tokenizer};
 
 const CUTOFF: &str = "2026-02-28";
 
-// the template's esc: control sequences and media placeholders in caller text broken up
 fn esc(t: &str) -> String {
     t.replace("<|", "< |")
         .replace("<image>", "< image>")
@@ -34,7 +28,6 @@ fn function(t: &Value) -> &Value {
     t.get("function").unwrap_or(t)
 }
 
-// one function line: name, description and the parameters' schema with "additionalProperties": false
 fn fn_line(f: &Value) -> String {
     let name = f.get("name").cloned().unwrap_or(Value::String(String::new()));
     let desc = f.get("description").cloned().unwrap_or(Value::String(String::new()));
@@ -143,7 +136,6 @@ fn strength(e: Effort) -> u32 {
     }
 }
 
-/// The prompt for `messages`, ending with the assistant's turn opened (`<|start|>assistant`) when `generate`.
 pub(super) fn render(
     tok: &Tokenizer,
     messages: &[Message],
@@ -193,7 +185,6 @@ pub(super) fn render(
     o.tx(&parts.join("\n\n"));
     o.sp("<|eot|>");
     let msgs = ordered(rest);
-    // a tool result's name: its call's, found by id among the assistant turns
     let tool_name = |m: &Message| -> Option<String> {
         let id = m.tool_call_id.as_ref()?;
         rest.iter()
@@ -224,7 +215,6 @@ pub(super) fn render(
                 o.sp("<|eot|>");
             }
             Role::Assistant => {
-                // a reply as the model generated it after the turn's opening (its end token last)
                 if let Some(raw) = &m.raw {
                     o.sp("<|start|>");
                     o.tx("assistant");

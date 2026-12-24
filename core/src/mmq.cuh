@@ -1,9 +1,4 @@
-// The matmul over a prompt chunk on the int8 tensor cores: each token's activations as int8 with one scale per 32
-// values (8-bit activations), the weights' integer codes as stored, each 32-block's int32 sums scaled per row and token
-// (and offset by the row's minimum times the token's activation sum, for formats with minimums) into fp32.
-// A block of 8 warps takes 8 * NT weight tiles (8 rows each) and G 16-token windows; the windows' activations of each
-// half super-block pass through shared memory once for all its warps (cp.async, two stages). The windows' groups run
-// along x, so blocks running together read the same weight tiles (from L2 after the first).
+// The windows' groups run along x, so blocks running together read the same weight tiles (from L2 after the first).
 #pragma once
 #include <cuda_runtime.h>
 
@@ -16,10 +11,6 @@
 
 namespace q4 {
 
-/// x [T][K] (with swiglu, [T][2K]: gate | up, silu(gate) * up taken) as the int8 prompt activations of ceil(T / 16)
-/// windows (zeros past T): per window w and 32-block kb, frag[((w * K / 32 + kb) * 2 + plane) * 32 + lane] holds k
-/// 4c .. 4c + 3 (.x) and 16 + 4c .. 16 + 4c + 3 (.y) of token 8 plane + lane / 4 (c = lane % 4), and
-/// sc[(w * K / 32 + kb) * 16 + t] = {d, d * sum of the codes} of the window's token t (value = d * code).
 void prep_q8(const float* x, int T, int K, bool swiglu, uint2* frag, float2* sc, cudaStream_t st);
 
 namespace i8q {
@@ -30,14 +21,13 @@ __device__ __forceinline__ void mma16_s8(int (&c)[4], int a0, int a1, int b) {
                  : "r"(a0), "r"(a1), "r"(b));
 }
 
-// formats whose scales cover 16 values (F::kSplit): two k16 products a 32-block, scaled apart
 template <class F, class = void>
 struct Split : std::false_type {};
 template <class F>
 struct Split<F, std::void_t<decltype(F::kSplit)>> : std::bool_constant<F::kSplit> {};
 
-constexpr int kWarps = 8, kHalf = 4;                                       // warps a block; 32-blocks a stage
-constexpr int kFragBytes = kHalf * 2 * 32 * 8, kScBytes = kHalf * 16 * 8;  // a window's stage
+constexpr int kWarps = 8, kHalf = 4;
+constexpr int kFragBytes = kHalf * 2 * 32 * 8, kScBytes = kHalf * 16 * 8;
 template <int G>
 constexpr int kSmem = 2 * G * (kFragBytes + kScBytes);
 
@@ -46,8 +36,6 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(d), "l"(src));
 }
 
-// F: Slab<NT>, load, codes8 (the lane's two int8 words of 32-block ib: k 4c.. and 16 + 4c..), scale (rows 2c, 2c + 1),
-// scale_hi (kSplit: of the second 16), min (kMin: subtracted times the activation sums)
 template <class F, int NT, int G>
 __global__ void __launch_bounds__(256)
     k_mmq(const uint8_t* __restrict__ W, int64_t n_out, int K, const uint2* __restrict__ frag,
@@ -58,7 +46,6 @@ __global__ void __launch_bounds__(256)
     const int64_t tile0 = ((int64_t)blockIdx.y * kWarps + warp) * NT;
     const int w0 = blockIdx.x * G, nw = min(G, nwin - w0);
     const bool mine = tile0 * 8 < n_out;
-    // stage h: per window g, its frag of the half super-block's 4 32-blocks, then their scales
     auto stage = [&](int h) {
         uint8_t* d = smq + (h & 1) * G * (kFragBytes + kScBytes);
         const int kb0 = h * kHalf;

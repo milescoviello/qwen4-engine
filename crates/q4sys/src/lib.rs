@@ -1,5 +1,3 @@
-//! Safe bindings to the engine's C interface (core/include/q4.h). An `Engine` is used by one thread at a time.
-
 use std::ffi::{c_char, c_int, CString};
 
 #[repr(C)]
@@ -16,27 +14,19 @@ struct Options {
     resizable: c_int,
 }
 
-/// How a session samples: temperature 0 is greedy; top_k 1 to 32.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Sampling {
     pub temperature: f32,
     pub top_k: c_int,
     pub top_p: f32,
+    pub min_p: f32,
     pub seed: u64,
-    /// the token that ends a reply's reasoning: until it, the reasoning is kept from going round a loop of its own text
-    /// or an earlier reply's reasoning (-1: no guard)
     pub think_end: i32,
-    /// the token that opens a reasoning, to find the earlier replies'
     pub think_begin: i32,
-    /// filler tokens ("Hmm"): with the guard, a reply's reasoning holds at most two of them in its last 64 tokens
     pub filler: [i32; 8],
-    /// how many of filler (0: no cap)
     pub n_filler: i32,
-    /// tokens that end a reply: one drawn or kept is the session's pending token and nothing after it is read, so a
-    /// checkpoint after the reply is where the next prompt goes on
     pub stop: [i32; 2],
-    /// how many of stop (0: none)
     pub n_stop: i32,
 }
 
@@ -88,6 +78,17 @@ extern "C" {
     fn q4_restore(e: *mut RawEngine, s: c_int, id: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_reset(e: *mut RawEngine, s: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_wait(e: *mut RawEngine, err: *mut c_char, len: usize) -> c_int;
+    fn q4_has_vision(e: *const RawEngine) -> c_int;
+    fn q4_image(
+        e: *mut RawEngine,
+        s: c_int,
+        pixels: *const f32,
+        h: c_int,
+        w: c_int,
+        skip: c_int,
+        err: *mut c_char,
+        len: usize,
+    ) -> c_int;
     fn q4_copy(e: *mut RawEngine, src: c_int, id: c_int, dst: c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_layout(e: *mut RawEngine, cells: *const c_int, hot: *const c_int, err: *mut c_char, len: usize) -> c_int;
     fn q4_park(
@@ -119,29 +120,22 @@ pub struct Engine {
 // SAFETY: the engine has no thread affinity; Engine is not Sync, so one thread uses it at a time.
 unsafe impl Send for Engine {}
 
-/// What `Engine::open` needs.
 pub struct Config<'a> {
     pub model: &'a str,
-    /// The drafter pack and its vocabulary (none for a model without one).
     pub drafter: Option<&'a str>,
     pub draft_vocab: Option<&'a str>,
     pub sessions: usize,
     pub max_ctx: usize,
     pub vram_cells: usize,
-    /// VRAM left free once loaded (fewer VRAM cells if needed; 0: no limit).
     pub vram_free_mib: usize,
-    /// Above 0: the cells of each session after the first (short sessions for side requests), and the most K/V
-    /// cells each of those keeps in VRAM.
     pub aux_ctx: usize,
     pub aux_vram: usize,
-    /// Sessions sized at runtime by `layout`, each up to max_ctx (needs vram_free_mib).
     pub resizable: bool,
 }
 
 const ERR: usize = 512;
-/// room for the expert counters of every model served: up to 64 layers of 512 routed experts
 const EXPERT_CAP: usize = 64 * 512;
-/// Q4_DECODE_MAX in q4.h: the most tokens one session gets from a decode round.
+/// Q4_DECODE_MAX in q4.h
 pub const DECODE_MAX: usize = 16;
 
 fn message(buf: &[u8]) -> String {
@@ -149,7 +143,6 @@ fn message(buf: &[u8]) -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
-/// Runs a call that writes its error into a buffer; Err with that text when it returns nonzero.
 fn call(f: impl FnOnce(*mut c_char) -> c_int) -> Result<(), String> {
     let mut buf = [0u8; ERR];
     if f(buf.as_mut_ptr() as *mut c_char) == 0 {
@@ -159,7 +152,6 @@ fn call(f: impl FnOnce(*mut c_char) -> c_int) -> Result<(), String> {
     }
 }
 
-// a path as the C interface takes it
 fn cpath(p: &std::path::Path) -> Result<CString, String> {
     let s = p.to_str().ok_or_else(|| format!("{}: not UTF-8", p.display()))?;
     CString::new(s).map_err(|e| e.to_string())
@@ -201,17 +193,14 @@ impl Engine {
         // SAFETY: p is a live engine.
         unsafe { q4_max_ctx(self.p) as usize }
     }
-    /// The prompt tokens one feed should take (what a session reads between two rounds).
     pub fn prompt_chunk(&self) -> usize {
         // SAFETY: p is a live engine.
         unsafe { q4_prompt_chunk(self.p).max(1) as usize }
     }
-    /// The K/V cells a session keeps in VRAM (fewer than asked when vram_free_mib needed the room).
     pub fn vram_cells(&self) -> usize {
         // SAFETY: p is a live engine.
         unsafe { q4_vram_cells(self.p) as usize }
     }
-    /// Session i: the cells it holds and how many of them it keeps in VRAM.
     pub fn session_ctx(&self, i: usize) -> (usize, usize) {
         let mut vram: c_int = 0;
         // SAFETY: p is a live engine; vram is a valid out pointer; a bad index returns -1 and is caught below.
@@ -219,7 +208,6 @@ impl Engine {
         assert!(cells >= 0, "q4_session_ctx: no session {i}");
         (cells as usize, vram as usize)
     }
-    /// The pinned host bytes one K/V cell takes over the attention layers.
     pub fn cell_host_bytes(&self) -> u64 {
         // SAFETY: p is a live engine.
         unsafe { q4_cell_host_bytes(self.p) as u64 }
@@ -228,8 +216,6 @@ impl Engine {
         // SAFETY: p is a live engine.
         unsafe { q4_sessions(self.p) as usize }
     }
-    /// Tokens routed to each expert, [layer][experts_per_layer], since load (Mistral 5: on from its hits file); call
-    /// between steps.
     pub fn expert_hits(&self) -> Result<Vec<u32>, String> {
         let mut v = vec![0u32; EXPERT_CAP];
         // SAFETY: p is a live engine and v holds the cap counters passed.
@@ -240,13 +226,10 @@ impl Engine {
         v.truncate(n as usize);
         Ok(v)
     }
-    /// The routed experts of a layer (a layer's row in expert_hits and expert_tiers).
     pub fn experts_per_layer(&self) -> usize {
         // SAFETY: p is a live engine.
         unsafe { q4_experts_per_layer(self.p).max(1) as usize }
     }
-    /// Where each expert is now, in expert_hits' order: 0 VRAM, 1 VRAM with a copy in host RAM, 2 host RAM, 3 only the
-    /// model file; call between steps.
     pub fn expert_tiers(&self) -> Result<Vec<u8>, String> {
         let mut v = vec![0u8; EXPERT_CAP];
         // SAFETY: p is a live engine and v holds the cap entries passed.
@@ -257,20 +240,16 @@ impl Engine {
         v.truncate(n as usize);
         Ok(v)
     }
-    /// The bytes one routed expert takes, when the engine reports it.
     pub fn expert_bytes(&self) -> Option<u64> {
         // SAFETY: p is a live engine.
         let b = unsafe { q4_expert_bytes(self.p) };
         (b > 0).then_some(b as u64)
     }
-    /// Expert lookups since load served from VRAM, host RAM and the model file; None when the engine does not count
-    /// them (every expert in VRAM). Call between steps.
     pub fn expert_lookups(&self) -> Option<[u64; 3]> {
         let mut v = [0u64; 3];
         // SAFETY: p is a live engine and v holds the three counters the call writes.
         (unsafe { q4_expert_lookups(self.p, v.as_mut_ptr()) } == 0).then_some(v)
     }
-    /// Whether the loop guard ended the session's current reply's reasoning, stuck in a loop.
     pub fn loop_closed(&self, session: usize) -> bool {
         // SAFETY: p is a live engine; the C side checks the session.
         unsafe { q4_loop_closed(self.p, session as c_int) == 1 }
@@ -280,7 +259,31 @@ impl Engine {
         unsafe { q4_position(self.p, session as c_int).max(0) as usize }
     }
 
-    /// Reads tokens into the session and returns the sampled token after them (pending).
+    pub fn has_vision(&self) -> bool {
+        // SAFETY: p is a live engine.
+        unsafe { q4_has_vision(self.p) == 1 }
+    }
+    pub fn image(&mut self, session: usize, pixels: &[f32], h: usize, w: usize, skip: usize) -> Result<usize, String> {
+        if pixels.len() != 3 * h * w {
+            return Err(format!("image: {} floats for 3 x {h} x {w}", pixels.len()));
+        }
+        let mut rows = 0;
+        // SAFETY: pixels holds 3 h w floats for the call; the error buffer is ERR bytes.
+        call(|e| unsafe {
+            rows = q4_image(
+                self.p,
+                session as c_int,
+                pixels.as_ptr(),
+                h as c_int,
+                w as c_int,
+                skip as c_int,
+                e,
+                ERR,
+            );
+            rows.min(0)
+        })?;
+        Ok(rows as usize)
+    }
     pub fn feed(&mut self, session: usize, tokens: &[i32], s: &Sampling) -> Result<i32, String> {
         let mut next = 0i32;
         // SAFETY: tokens and next are valid for the call; the error buffer is ERR bytes.
@@ -299,7 +302,6 @@ impl Engine {
         Ok(next)
     }
 
-    /// One drafted round for the sessions: each one's new tokens (the last its new pending token).
     pub fn decode(&mut self, sessions: &[usize], s: &[Sampling]) -> Result<Vec<Vec<i32>>, String> {
         if sessions.len() != s.len() {
             return Err("decode: a sampler per session".into());
@@ -333,21 +335,16 @@ impl Engine {
         // SAFETY: p is a live engine; the error buffer is ERR bytes.
         call(|e| unsafe { q4_restore(self.p, session as c_int, id, e, ERR) })
     }
-    /// Session dst as if it had read what session src read up to src's checkpoint id.
     pub fn copy_session(&mut self, src: usize, id: i32, dst: usize) -> Result<(), String> {
         // SAFETY: p is a live engine; the error buffer is ERR bytes.
         call(|e| unsafe { q4_copy(self.p, src as c_int, id, dst as c_int, e, ERR) })
     }
-    /// Checkpoints ids (1 to 4) of a session to a file: the tokens to the furthest, each one's states, the cells and
-    /// pooled keys.
     pub fn park(&mut self, session: usize, ids: &[i32], path: &std::path::Path) -> Result<(), String> {
         let p = cpath(path)?;
         let n = ids.len() as c_int;
         // SAFETY: p is a live engine; ids and the NUL-terminated path outlive the call; ERR bytes of error.
         call(|e| unsafe { q4_park(self.p, session as c_int, ids.as_ptr(), n, p.as_ptr(), e, ERR) })
     }
-    /// A parked file into a session, as that session was at its furthest checkpoint to `upto`, the file's checkpoints
-    /// to there the session's again as `ids` (the file's in order; empty: none, -1: left out); that position.
     pub fn unpark(
         &mut self,
         session: usize,
@@ -377,13 +374,10 @@ impl Engine {
         // SAFETY: p is a live engine; the error buffer is ERR bytes.
         call(|e| unsafe { q4_reset(self.p, session as c_int, e, ERR) })
     }
-    /// Waits for the engine's queued GPU work (a prompt chunk feed left running).
     pub fn wait(&mut self) -> Result<(), String> {
         // SAFETY: p is a live engine; the error buffer is ERR bytes.
         call(|e| unsafe { q4_wait(self.p, e, ERR) })
     }
-    /// Resizable engines: session i holds up to cells[i] cells (0: closed and reset); the VRAM K/V goes to the
-    /// sessions with hot[i]. One entry a session.
     pub fn layout(&mut self, cells: &[usize], hot: &[bool]) -> Result<(), String> {
         let n = self.sessions();
         if cells.len() != n || hot.len() != n {
@@ -403,7 +397,6 @@ impl Drop for Engine {
     }
 }
 
-/// Bytes free to this user on the filesystem that holds `path`.
 pub fn disk_free(path: &std::path::Path) -> Result<u64, String> {
     let p = cpath(path)?;
     // SAFETY: the NUL-terminated path outlives the call.
@@ -411,7 +404,6 @@ pub fn disk_free(path: &std::path::Path) -> Result<u64, String> {
     u64::try_from(n).map_err(|_| format!("{}: no filesystem size", path.display()))
 }
 
-/// Free and total VRAM of the device, in MiB.
 pub fn vram_info() -> Result<(usize, usize), String> {
     let (mut f, mut t): (c_int, c_int) = (0, 0);
     // SAFETY: both pointers are to live locals.

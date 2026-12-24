@@ -68,8 +68,8 @@ template <int NT>
 struct Q6Slab {
     uint4 lo[NT][2];
     uint4 hi[NT];
-    uint4 sc[NT][2];  // int8 scales of rows 2c and 2c + 1
-    uint32_t d[NT];   // their d, fp16 pair
+    uint4 sc[NT][2];
+    uint32_t d[NT];
 };
 
 template <int NT>
@@ -96,7 +96,6 @@ __device__ __forceinline__ float sc8(const uint4& v, int g) {
 }
 
 // HI: tokens 8..15 present (T > 8); without them the second half of the activation fragment is zeros and not read
-// one warp's sums for tiles [tile0, tile0 + NT) over super-blocks [s0, s1) against a window's int8 activations
 template <int NT, bool HI>
 __device__ __forceinline__ void q6_sums(const uint8_t* __restrict__ W, int64_t tile0, int nsb, int s0, int s1,
                                         const uint4* __restrict__ frag, const float4* __restrict__ scale, int nkb,
@@ -115,7 +114,6 @@ __device__ __forceinline__ void q6_sums(const uint8_t* __restrict__ W, int64_t t
             const int kb = sb * 8 + ib;
             const uint4 f0 = __ldg(f0p + kb * 32), f1 = HI ? __ldg(f1p + kb * 32) : make_uint4(0, 0, 0, 0);
             const float4 sc = __ldg(scp + kb * 8);
-            // per token, the activation sums of the two 16-value groups (for the -32 offset)
             float sx[2][2];
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
@@ -156,7 +154,6 @@ __device__ __forceinline__ void q6_sums(const uint8_t* __restrict__ W, int64_t t
     }
 }
 
-// the warps' sums (red [KS][2][NT * 4][32]) of windows h < H added in warp order, window h's rows below T[h] to y[h]
 template <int NT, int KS, int H>
 __device__ __forceinline__ void q6_out(float (&red)[KS][2][NT * 4][32], int64_t tile0, int64_t n_out, const int (&T)[2],
                                        float* const (&y)[2]) {
@@ -202,8 +199,6 @@ __global__ void __launch_bounds__(32 * KS)
     q6_out<NT, KS, H>(red, tile0, n_out, T, y);
 }
 
-// Q6_K for the fp16 chunk matmul (mmh.cuh): row lane >> 2's codes q - 32 of 32-block ib (exact in fp16), each
-// 16-step scaled by its own 16 values' d * scale (F::kSplit)
 struct HQ6 {
     template <int NT>
     using Slab = Q6Slab<NT>;
@@ -242,7 +237,6 @@ struct HQ6 {
     }
 };
 
-// Q6_K for the int8 chunk matmul (mmq.cuh): codes q - 32 as int8, each 16's d * scale
 struct Q6I {
     template <int NT>
     using Slab = Q6Slab<NT>;

@@ -1,7 +1,3 @@
-// mgref: Muse Glimmer's exact reference on the CPU, from the GGUF's weights as stored (each row dequantized to fp32,
-// sums in fp64): the logits of every position of a few tokens, the engine's correctness baseline.
-// usage: mgref MODEL.gguf OUT.f32 TOKEN...   (OUT: [n][V] floats; MG_REF_DUMP=DIR: each block's output rows to
-//        DIR/blk<l>.f32)
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -24,7 +20,6 @@ using Vec = std::vector<double>;
 
 const q4::GgufFile* G;
 
-// y[t][r] = W[r] . x[t] for the n tokens (W a [rows][K] tensor), rows split over the threads
 std::vector<Vec> mat(const std::string& name, const std::vector<Vec>& x) {
     const q4::TensorInfo& t = G->need(name);
     const int K = (int)t.shape[0];
@@ -48,7 +43,6 @@ std::vector<Vec> mat(const std::string& name, const std::vector<Vec>& x) {
     return y;
 }
 
-// MG_REF_DUMP: rows of one op of blocks 0 and 6 to DIR/op<l>_<op>.f32
 void dump_op(int l, const char* op, const std::vector<Vec>& rows) {
     const char* dd = std::getenv("MG_REF_DUMP");
     if (dd == nullptr || (l != 0 && l != 6)) return;
@@ -88,7 +82,7 @@ void rope(Vec& x, size_t off, int pos, double base) {
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: mgref MODEL.gguf OUT.f32 TOKEN...\n");
+        std::fprintf(stderr, "usage: [MG_REF_DUMP=DIR] mgref MODEL.gguf OUT.f32 TOKEN...\n");
         return 2;
     }
     try {
@@ -108,7 +102,6 @@ int main(int argc, char** argv) {
                 rms(x[t], nullptr, EPS);
             }
         }
-        // every block's K and V of every position ([l][t][KVD])
         std::vector<std::vector<Vec>> K(NL), Vv(NL);
         for (int l = 0; l < NL; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";

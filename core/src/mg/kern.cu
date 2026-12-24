@@ -22,7 +22,6 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-// the sum of v over the block (blockDim.x a multiple of 32, at most 1024)
 __device__ float block_sum(float v) {
     __shared__ float part[32];
     v = warp_sum(v);
@@ -94,7 +93,6 @@ __global__ void __launch_bounds__(kNormThreads)
     }
 }
 
-// one warp a head, a lane its dims 4l .. 4l + 3 (two rope pairs); heads 0..QH-1 q, then KVH k, then KVH v
 constexpr int kPrepHeads = QH + 2 * KVH;
 
 __global__ void __launch_bounds__(128)
@@ -123,7 +121,7 @@ __global__ void __launch_bounds__(128)
         const double p = (double)(*posp + t);
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
-            const int i = d / 2 + u;  // pair (2i, 2i + 1)
+            const int i = d / 2 + u;
             const double ang = fmod(p * pow((double)base, -2.0 * i / HD), 6.283185307179586);
             float sn, cs;
             sincosf((float)ang, &sn, &cs);
@@ -139,7 +137,6 @@ __global__ void __launch_bounds__(128)
     o[1] = __floats2half2_rn(a.z, a.w);
 }
 
-// 16-byte pieces: 2 x KVH x HD / 8 a position
 __global__ void k_kv_store(const __half* __restrict__ k, const __half* __restrict__ v, __half* __restrict__ ck,
                            __half* __restrict__ cv, int ring, const int* __restrict__ posp, int first, int n) {
     constexpr int per = KVD / 8;
@@ -152,7 +149,6 @@ __global__ void k_kv_store(const __half* __restrict__ k, const __half* __restric
     reinterpret_cast<uint4*>(cv + slot * KVD)[piece] = reinterpret_cast<const uint4*>(v + (int64_t)t * KVD)[piece];
 }
 
-// every position of the window into the host copy
 __global__ void k_kv_host(const __half* __restrict__ k, const __half* __restrict__ v, __half* hk, __half* hv,
                           const int* __restrict__ posp, int n) {
     constexpr int per = KVD / 8;
@@ -164,8 +160,6 @@ __global__ void k_kv_host(const __half* __restrict__ k, const __half* __restrict
     reinterpret_cast<uint4*>(hk + at)[piece] = reinterpret_cast<const uint4*>(k + (int64_t)t * KVD)[piece];
     reinterpret_cast<uint4*>(hv + at)[piece] = reinterpret_cast<const uint4*>(v + (int64_t)t * KVD)[piece];
 }
-
-// ---- attention: 64 rows (4 tokens x 16 heads of one KV head) a block, 4 warps of 16 rows, keys in tiles of 64 ----
 
 constexpr int BM = 64, BN = 64, LDS = HD + 8, kAttnThreads = 128, kMaxPartRows = 512;
 constexpr float kLog2e = 1.4426950408889634f;
@@ -215,16 +209,13 @@ struct AttnArgs {
     const __half *ck, *cv, *hk, *hv;
     const int* posp;
     int ring, T, window, splits;
-    float scale;  // log2(e) / sqrt(HD)
+    float scale;
     float *part, *out;
-    // a piece of the keys (khi >= 0): only keys klo..khi, from the staged copy sk / sv of positions s0.. when given,
-    // the result a partial (part, split 0) for attn_fold
     const __half *sk = nullptr, *sv = nullptr;
     int s0 = 0, klo = 0, khi = -1;
 };
 
-// a tile of BN keys from c0 into s (keys past hi zero): the window's own from pos on, the ring's, or (older than the
-// ring keeps) the host copy's, read plainly (cp.async takes device memory)
+// cp.async takes device memory only, so the host copy's keys are read plainly
 __device__ __forceinline__ void load_tile(__half (*s)[LDS], const __half* own, const __half* cache, const __half* host,
                                           const __half* stage, int s0, int ring, int pos, int c0, int lo, int hi,
                                           int g) {
@@ -264,7 +255,6 @@ __global__ void __launch_bounds__(kAttnThreads) k_attn(AttnArgs A) {
     const int per = (ntiles + A.splits - 1) / A.splits;
     const int ta = t0 + z * per, tb = min(t0 + ntiles, ta + per);
 
-    // the block's 64 query rows into sK, then each warp's 16 into registers
 #pragma unroll
     for (int j = 0; j < BM * HD / 8 / kAttnThreads; ++j) {
         const int i = threadIdx.x + j * kAttnThreads, r = i / (HD / 8), piece = i % (HD / 8);
@@ -282,7 +272,6 @@ __global__ void __launch_bounds__(kAttnThreads) k_attn(AttnArgs A) {
         ldsm_x4(qf[kk], &sK[warp * 16 + (((lane >> 3) & 1) << 3) + (lane & 7)][kk * 16 + ((lane >> 4) << 3)]);
     __syncthreads();
 
-    // the two rows this thread holds: their positions and first visible keys
     int rp[2], rlo[2];
 #pragma unroll
     for (int u = 0; u < 2; ++u) {
@@ -395,8 +384,6 @@ __global__ void __launch_bounds__(kAttnThreads) k_attn(AttnArgs A) {
     }
 }
 
-// one block of HD threads a (token, head) row: a piece's partials (m, l, o; `splits` of them, `rows` rows apart) folded
-// into the row's running one (first: none yet); a partial with no keys for the row (m = -inf) changes nothing
 __global__ void __launch_bounds__(HD)
     k_attn_fold(float* __restrict__ acc, const float* __restrict__ part, int splits, int64_t rows, int first) {
     const int64_t row = blockIdx.x;
@@ -420,7 +407,6 @@ __global__ void __launch_bounds__(HD) k_attn_finish(const float* __restrict__ ac
     out[row * HD + threadIdx.x] = acc[row * (HD + 2) + 2 + threadIdx.x] / acc[row * (HD + 2) + 1];
 }
 
-// one block of HD threads a (token, head) row: the splits' partials into its output
 __global__ void __launch_bounds__(HD)
     k_attn_join(const float* __restrict__ part, int splits, int rows, float* __restrict__ out) {
     const int64_t row = blockIdx.x;
@@ -497,8 +483,6 @@ __global__ void __launch_bounds__(1024) k_argmax(const float* __restrict__ x, in
     if (l == 0) out[blockIdx.x] = bi;
 }
 
-// ---- the 32 largest of a row: 128 parts of a row to 32 each, then the 4,096 candidates to 32 ----
-
 constexpr int kTop = 32, kParts = 128, kPart = (V + kParts - 1) / kParts;
 
 __device__ __forceinline__ bool better(float a, int ia, float b, int ib) {
@@ -517,8 +501,6 @@ __device__ __forceinline__ void insert(float (&v)[P], int (&ix)[P], float x, int
         }
 }
 
-// the warp's 32 best of its lanes' sorted lists (each lane's best first) to ov / oi: 32 times the best head, which its
-// lane drops
 template <int P>
 __device__ __forceinline__ void warp_top32(float (&v)[P], int (&ix)[P], int lane, float* ov, int* oi) {
     for (int k = 0; k < kTop; ++k) {
@@ -539,8 +521,6 @@ __device__ __forceinline__ void warp_top32(float (&v)[P], int (&ix)[P], int lane
     }
 }
 
-// a block's 32 best of n values (v[i] with index idx[i], or base + i when idx is null) to ov / oi; W warps, each
-// thread holding at most P of them
 template <int W, int P>
 __device__ void block_top32(const float* v, const int32_t* idx, int base, int n, float* ov, int32_t* oi) {
     __shared__ float cv[W * kTop];
@@ -678,7 +658,7 @@ void attention_staged(const __half* q, const __half* k, const __half* v, const K
         pass(sg.k[b], sg.v[b], p, p + n - 1, p == 0);
         if (cudaEventRecord(sg.done[b], st) != cudaSuccess) throw std::runtime_error("mg attention_staged: event");
     }
-    pass(nullptr, nullptr, oldest, INT_MAX, false);  // the newest keys: the ring's and the window's own
+    pass(nullptr, nullptr, oldest, INT_MAX, false);
     k_attn_finish<<<T * QH, HD, 0, st>>>(sg.acc, out);
     check("attention finish");
 }

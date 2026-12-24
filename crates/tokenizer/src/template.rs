@@ -1,8 +1,3 @@
-//! The chat templates (Qwen4's, the GGUF's tokenizer.chat_template; Mistral 5's, as mistral-common's tokenizer v15
-//! lays a request out), rendered to tokens: the structure as control tokens, each run of text between two of them
-//! tokenized whole, message text never read as control tokens. Muse Glimmer's (the GGUF's tokenizer.chat_template) is
-//! in `muse`.
-
 mod muse;
 
 use serde_json::Value;
@@ -50,9 +45,17 @@ pub struct Message {
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
-    /// an assistant reply as the model generated it, its end token last: the Mistral 5 and Muse templates render it
-    /// as is
     pub raw: Option<Vec<u32>>,
+    pub images: Vec<ImageTokens>,
+}
+
+pub const IMAGE_MARK: char = '\u{FFFC}';
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageTokens {
+    pub cols: u32,
+    pub rows: u32,
+    pub id: i32,
 }
 
 impl Message {
@@ -64,6 +67,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             raw: None,
+            images: Vec::new(),
         }
     }
 }
@@ -130,7 +134,6 @@ fn write_json(v: &Value, s: &mut String) {
     }
 }
 
-/// Today's date (UTC) as YYYY-MM-DD.
 fn today() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -178,6 +181,34 @@ impl Out<'_> {
     fn ids(&mut self, v: Vec<u32>) {
         self.pieces.push(Piece::Ids(v));
     }
+    fn content(&mut self, text: &str, images: &[ImageTokens]) -> Result<(), Error> {
+        let mut parts = text.split(IMAGE_MARK);
+        self.tx(parts.next().unwrap_or(""));
+        let (mut seen, mut ids) = (0, None);
+        for part in parts {
+            let im = images
+                .get(seen)
+                .ok_or_else(|| Error("an image mark without its image".into()))?;
+            seen += 1;
+            let (brk, end) = *ids.get_or_insert(self.image_ids()?);
+            let mut v = Vec::with_capacity(((im.cols + 1) * im.rows) as usize);
+            for _ in 0..im.rows {
+                v.extend(std::iter::repeat_n(im.id as u32, im.cols as usize));
+                v.push(brk);
+            }
+            *v.last_mut().ok_or_else(|| Error("an image of no cells".into()))? = end;
+            self.ids(v);
+            self.tx(part);
+        }
+        if seen != images.len() {
+            return Err(Error(format!("{} images for {seen} image marks", images.len())));
+        }
+        Ok(())
+    }
+    fn image_ids(&self) -> Result<(u32, u32), Error> {
+        let id = |t: &str| self.tok.id(t).ok_or_else(|| Error(format!("no token {t}")));
+        Ok((id("[IMG_BREAK]")?, id("[IMG_END]")?))
+    }
     fn tokens(self) -> Result<Vec<u32>, Error> {
         let mut out = Vec::new();
         for p in self.pieces {
@@ -191,13 +222,9 @@ impl Out<'_> {
     }
 }
 
-/// Where a reasoning's loop starts (its length when there is none), by the engine's loop guard's rule (`loop_stuck` in
-/// core/src/sample.hpp, which ends a reasoning there): the first point where the last STUCK_WINDOW tokens hold fewer than
-/// STUCK_DISTINCT distinct tokens, at least half of them end a STUCK_GRAM-token phrase said earlier in the window, and at
-/// least STUCK_SAID of them are in sentences or lines (ending at a token `brk` marks) said whole earlier in it; and so
-/// did the window STUCK_HOLD tokens before. Counting, tables and code use few tokens and repeat phrases too, but their
-/// lines change: they are kept. An earlier reply's loop left in the prompt primes more: in real agent sessions 0.3% of
-/// reasoning blocks loop with no loop earlier in the conversation, 14% after one, 40% or more after two.
+/// An earlier reply's loop left in the prompt primes more: in real agent sessions 0.3% of reasoning blocks loop with
+/// no loop earlier in the conversation, 14% after one, 40% or more after two. Counting, tables and code use few
+/// tokens and repeat phrases too, but their lines change: they are kept.
 pub fn loop_start(ids: &[u32], brk: impl Fn(u32) -> bool) -> usize {
     const STUCK_WINDOW: usize = 256;
     const STUCK_DISTINCT: usize = 40;
@@ -208,7 +235,6 @@ pub fn loop_start(ids: &[u32], brk: impl Fn(u32) -> bool) -> usize {
     if n < STUCK_WINDOW + STUCK_HOLD {
         return n;
     }
-    // under[e]: the window ending at e holds fewer than STUCK_DISTINCT distinct tokens (the cheap test, kept running)
     let mut count = std::collections::HashMap::<u32, u32>::new();
     let mut under = vec![false; n + 1];
     for e in 0..n {
@@ -285,7 +311,6 @@ fn tool_calls(o: &mut Out, calls: &[ToolCall]) {
     }
 }
 
-// tool results after an assistant turn, in the order of that turn's calls when every result names one of them
 fn ordered(messages: &[Message]) -> Vec<&Message> {
     let mut out = Vec::new();
     let mut calls: Vec<String> = Vec::new();
@@ -318,9 +343,6 @@ fn ordered(messages: &[Message]) -> Vec<&Message> {
     out
 }
 
-/// The prompt for `messages` (after the template's own system block: effort, then the tools), ending with the
-/// assistant's turn opened when `generate`; with `trim_loops`, an earlier reply's reasoning only up to where it went
-/// round a loop (loop_start).
 pub fn render(
     tok: &Tokenizer,
     messages: &[Message],
@@ -398,10 +420,6 @@ pub fn render(
     o.tokens()
 }
 
-/// Mistral 5's request (mistral-common, tokenizer v15): <s>, system prompts where they are, the tools and the model
-/// settings before the first user message, [INST] user [/INST], an assistant's [THINK] reasoning [/THINK], text and
-/// [TOOL_CALLS] name [ARGS] arguments closed by </s>, [TOOL_RESULTS] result [/TOOL_RESULTS]; the model's turn needs no
-/// opening token.
 fn render_mistral5(tok: &Tokenizer, messages: &[Message], tools: &[Value], effort: Effort) -> Result<Vec<u32>, Error> {
     let level = match effort {
         Effort::Off | Effort::Low => "low",
@@ -437,7 +455,7 @@ fn render_mistral5(tok: &Tokenizer, messages: &[Message], tools: &[Value], effor
                     set = true;
                 }
                 o.sp("[INST]");
-                o.tx(&m.content);
+                o.content(&m.content, &m.images)?;
                 o.sp("[/INST]");
             }
             Role::Assistant => {
@@ -461,7 +479,7 @@ fn render_mistral5(tok: &Tokenizer, messages: &[Message], tools: &[Value], effor
             }
             Role::Tool => {
                 o.sp("[TOOL_RESULTS]");
-                o.tx(&m.content);
+                o.content(&m.content, &m.images)?;
                 o.sp("[/TOOL_RESULTS]");
             }
         }

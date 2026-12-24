@@ -1,4 +1,3 @@
-// draft.cu - Muse Glimmer's DFlash2 drafter: the shared core (df2core.cuh) at its geometry.
 #include "df2core.cuh"
 #include "mg/draft.hpp"
 #include "mg/geo.hpp"
@@ -8,7 +7,7 @@ namespace {
 
 struct MuseGeo {
     static constexpr int N = geo::NE, NH = 32, NKV = 8, FF = geo::FF, B = Drafter::kBlock, MAXS = 1;
-    static constexpr int TOPP = 112;  // the head's 202,048 rows in parts of 1,804
+    static constexpr int TOPP = 112;
     static constexpr float EPS = 1e-5f;
     static constexpr double THETA = 5e5;
 };

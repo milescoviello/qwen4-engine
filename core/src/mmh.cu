@@ -1,4 +1,3 @@
-// The fp16 chunk matmul for IQ4_XS and IQ4_NL weights (mmh.cuh) and the windows' fp16 activations.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -13,8 +12,6 @@
 namespace q4 {
 namespace {
 
-// x [T][K] to the fp16 fragments of ceil(T / 16) windows (mmh.cuh, zeros past T): a thread per (window, plane,
-// 16-step, lane)
 __global__ void k_prep_h(const float* __restrict__ x, int T, int nwin, int K, uint2* __restrict__ frag) {
     const int ns = K / 16;
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -25,8 +22,6 @@ __global__ void k_prep_h(const float* __restrict__ x, int T, int nwin, int K, ui
     frag[i] = make_uint2(hgemm::h2(v.x, v.y), hgemm::h2(v.z, v.w));
 }
 
-// a warp per (token, 32-block): the int8 codes (round to nearest of value / d, d = amax / 127) into the lanes' bytes
-// of its window's fragment, d and d * sum of the codes into the scales
 template <bool SWIGLU>
 __global__ void __launch_bounds__(256) k_prep_q8(const float* __restrict__ x, int T, int K, int ntok,
                                                  uint8_t* __restrict__ frag, float2* __restrict__ sc) {

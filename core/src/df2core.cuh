@@ -1,7 +1,3 @@
-// df2core.cuh - the DFlash2 block drafter's kernels and its engine-side core for any geometry (hidden size, heads, MLP
-// width, block width, sessions, the head's parts): 5 small layers that read hidden rows of the target (its taps) and
-// propose the tokens after the newest one in one pass over a block (it, then mask tokens). df2.cu runs Qwen4's,
-// mg/draft.cu Muse Glimmer's.
 #pragma once
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -24,12 +20,10 @@
 namespace q4::df2 {
 namespace {
 
-// what every drafter shares
 constexpr int L = 5, HD = 128, WIN = 2048, RANK = 256, TOPK = 16, NTAP = 5, RING = 4096, MAXR = 16, kMaxRings = 4;
-constexpr int ACH = 64, AKS = HD + 8;                     // AKS: shared row stride (halves)
-constexpr size_t ASMEM = 4 * ACH * AKS * sizeof(__half);  // K and V, hi and lo
+constexpr int ACH = 64, AKS = HD + 8;
+constexpr size_t ASMEM = 4 * ACH * AKS * sizeof(__half);
 
-// a kernel's geometry from its Geo (N, NH, NKV, FF, B, MAXS, TOPP, EPS, THETA) and what follows from it
 #define DF2_GEO(G)                                                                                  \
     [[maybe_unused]] constexpr int N = G::N, NH = G::NH, NKV = G::NKV, FF = G::FF, B = G::B;        \
     [[maybe_unused]] constexpr int NG = N / 16, CS = 4 * NG, QKV = (NH + 2 * NKV) * HD, ND = B - 1; \
@@ -38,8 +32,6 @@ constexpr size_t ASMEM = 4 * ACH * AKS * sizeof(__half);  // K and V, hi and lo
     [[maybe_unused]] constexpr float EPS = G::EPS;                                                  \
     [[maybe_unused]] constexpr double THETA = G::THETA
 
-// A draft's groups in device memory, 4 ints a group (one session's block of B rows): [0] the session, [1] the anchor,
-// [2] the anchor's position
 struct Rings {
     const float *k[kMaxRings], *v[kMaxRings];
 };
@@ -65,8 +57,7 @@ __device__ float block_sum(float v) {
     v = lane < (int)(blockDim.x >> 5) ? s[lane] : 0.0f;
     return warp_sum(v);
 }
-// each block's tokens: its group's anchor, then mask tokens; a row's values over N / 256 blocks, one each a thread, so
-// the reads of the table (in host memory, over PCIe) are all in flight at once
+// a value block a thread, so that the reads of the table (in host memory, over PCIe) are all in flight at once
 template <class Geo>
 __global__ void k_embed(const uint8_t* E, int type, uint64_t rb, const int* bm, int mask, float* h) {
     DF2_GEO(Geo);
@@ -75,7 +66,6 @@ __global__ void k_embed(const uint8_t* E, int type, uint64_t rb, const int* bm, 
     h[(int64_t)r * N + i] = q4_elem(type, row, i);
 }
 
-// y = x rsqrt(mean x^2 + eps) w, a block per row
 template <class Geo>
 __global__ void k_rms(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y) {
     DF2_GEO(Geo);
@@ -86,9 +76,6 @@ __global__ void k_rms(const float* __restrict__ x, const float* __restrict__ w, 
     for (int i = threadIdx.x; i < N; i += blockDim.x) y[(int64_t)blockIdx.x * N + i] = xr[i] * r * w[i];
 }
 
-// The grouped dynamic 2-tap convolution over each block's rows: out[b][c] = resid[b][c] + sum over o in {0, 1} with
-// row b - o in the same block of (base[o][c] + dyn[b][o][c / 16]) x[b - o][c]; dyn rows of CS, this convolution's half
-// at dyn_off.
 template <class Geo>
 __global__ void k_conv(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_off,
                        const float* __restrict__ base, const float* resid, float* out) {
@@ -103,8 +90,6 @@ __global__ void k_conv(const float* __restrict__ x, const float* __restrict__ dy
     out[(int64_t)b * N + c] = resid != nullptr ? resid[(int64_t)b * N + c] + acc : acc;
 }
 
-// RMS norm over one head of 128 with gamma, then NeoX rope over all 128 dims at position pos (angle in double, reduced
-// to [-pi, pi]); in place on x. A block of 128 per (row, head).
 template <class Geo>
 __device__ void norm_rope(float* x, const float* g, int pos) {
     DF2_GEO(Geo);
@@ -122,7 +107,6 @@ __device__ void norm_rope(float* x, const float* g, int pos) {
     x[d] = d < 64 ? y[d] * c - y[d + 64] * s : y[d] * c + y[d - 64] * s;
 }
 
-// each block's q and k heads (rows of QKV: q heads, k heads, v heads), at positions s + row of the block
 template <class Geo>
 __global__ void k_qk(float* qkv, const float* qn, const float* kn, const int* bm) {
     DF2_GEO(Geo);
@@ -131,7 +115,6 @@ __global__ void k_qk(float* qkv, const float* qn, const float* kn, const int* bm
     norm_rope<Geo>(x, h < NH ? qn : kn, bm[4 * (r / B) + 2] + r % B);
 }
 
-// context rows: k (normed, roped) and v into the ring slot of each row's position; kv rows of [k heads | v heads]
 template <class Geo>
 __global__ void k_ring(float* kv, const float* kn, const int* meta, float* rk, float* rv) {
     DF2_GEO(Geo);
@@ -143,20 +126,13 @@ __global__ void k_ring(float* kv, const float* kn, const int* meta, float* rk, f
     rv[((int64_t)h * RING + slot) * HD + threadIdx.x] = kv[(int64_t)r * 2 * NKV * HD + (NKV + h) * HD + threadIdx.x];
 }
 
-// Attention of each block's rows over the context rows of the window before the block in its session's ring (row r at
-// position s + r sees positions in (s + r - WIN, s)) and all of the block's rows, in chunks of ACH keys of the list
-// [context from s - WIN + 1, then the block], on the fp16 tensor cores with every operand split as hi + lo (fp16 each:
-// products hi hi + lo hi + hi lo, about fp32). Grid block (chunk, kv head, group) holds the chunk's K and V in shared
-// memory and takes the group's B rows x GH = NH / NKV q heads that read that kv head: 64 query rows, 16 a warp (row q:
-// block row q / GH, head q % GH); scores, the softmax over the chunk and P V by mma, one partial (max, sum, P V) a
-// query row for the merge.
+// fp16 tensor cores with every operand split as hi + lo: hi hi + lo hi + hi lo comes to about fp32
 __device__ __forceinline__ void mma_f16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-// two values as fp16 pairs: hi = round(v), lo = round(v - hi)
 __device__ __forceinline__ void split2(float a, float b, uint32_t& hi, uint32_t& lo) {
     const __half2 h = __floats2half2_rn(a, b);
     const float2 hf = __half22float2(h);
@@ -180,7 +156,6 @@ __global__ void __launch_bounds__(128)
     const int gr = lane >> 2, c = lane & 3;
     const int lo = max(0, s - WIN + 1), nctx = s - lo, nk = nctx + B, k0 = ch * ACH;
     if (k0 >= nk) return;
-    // the chunk's K and V rows, all of a thread's loads issued before the stores
     {
         constexpr int PER = ACH * HD / 4 / 128;
         float4 kr[PER], vr[PER];
@@ -206,7 +181,6 @@ __global__ void __launch_bounds__(128)
             split2(vr[u].z, vr[u].w, a[1], b[1]);
         }
     }
-    // the warp's 16 query rows (scaled by 1/sqrt(HD)) as A fragments: rows q0 + gr and q0 + gr + 8
     const int qa = 16 * w + gr, qb = qa + 8;
     const float* qpa = qkv + (int64_t)(gb + qa / GH) * QKV + (kvh * GH + qa % GH) * HD;
     const float* qpb = qkv + (int64_t)(gb + qb / GH) * QKV + (kvh * GH + qb % GH) * HD;
@@ -221,7 +195,6 @@ __global__ void __launch_bounds__(128)
         split2(qpb[d + 8] * sc, qpb[d + 9] * sc, qh[kk][3], ql[kk][3]);
     }
     __syncthreads();
-    // scores: 8 n-tiles of 8 keys
     float S[ACH / 8][4];
 #pragma unroll
     for (int nt = 0; nt < ACH / 8; ++nt) {
@@ -238,8 +211,7 @@ __global__ void __launch_bounds__(128)
             mma_f16(S[nt], qh[kk], l0, l1);
         }
     }
-    // visibility, then each row's max and sum over the chunk (the 4 lanes of a row hold its 64 keys)
-    const int ra = qa / GH, rb = qb / GH;  // block rows
+    const int ra = qa / GH, rb = qb / GH;
     float ma = -INFINITY, mb = -INFINITY;
 #pragma unroll
     for (int nt = 0; nt < ACH / 8; ++nt)
@@ -276,7 +248,6 @@ __global__ void __launch_bounds__(128)
         la += __shfl_xor_sync(0xffffffffu, la, o);
         lb += __shfl_xor_sync(0xffffffffu, lb, o);
     }
-    // P V: the scores' accumulators of n-tiles 2j, 2j + 1 are the A fragment of k-step j
     float O[HD / 8][4] = {};
 #pragma unroll
     for (int j = 0; j < ACH / 16; ++j) {
@@ -296,7 +267,6 @@ __global__ void __launch_bounds__(128)
             mma_f16(O[dt], ph, l0, l1);
         }
     }
-    // the partials: rows qa (O[..][0..1]) and qb (O[..][2..3]), dims 8 dt + 2c, + 1
     float* pa_out = part + (((int64_t)ch * NH + kvh * GH + qa % GH) * BR + gb + ra) * (HD + 2);
     float* pb_out = part + (((int64_t)ch * NH + kvh * GH + qb % GH) * BR + gb + rb) * (HD + 2);
     if (c == 0) pa_out[0] = ma, pa_out[1] = la, pb_out[0] = mb, pb_out[1] = lb;
@@ -329,8 +299,6 @@ __global__ void k_attn_merge(const float* __restrict__ part, const int* bm, floa
 __device__ __forceinline__ bool better(float a, int ia, float b, int ib) {
     return a > b || (a == b && ia < ib);
 }
-// The 16 best of a warp's sorted per-lane lists (best first) to ov, oi (indices through map when given): 16 times the
-// warp's best head, which its lane drops
 template <int P>
 __device__ __forceinline__ void warp_top16(float (&v)[P], int (&ix)[P], int lane, float* ov, int* oi,
                                            const int32_t* map = nullptr) {
@@ -362,9 +330,6 @@ __device__ __forceinline__ void insert(float (&v)[P], int (&ix)[P], float x, int
         }
 }
 
-// The 16 largest of n <= 2048 values (ties to the lower index) of block (row, part): values v + (row * parts + part) *
-// n with indices idx (null: part * n + i); out[(row * parts + part)][16], indices mapped through map when given. A
-// thread sorts its 8 values, each warp takes its 16 best, then warp 0 the block's from the warps' 128.
 __global__ void __launch_bounds__(256)
     k_top16(const float* __restrict__ v, const int32_t* __restrict__ idx, int n, const int32_t* __restrict__ map,
             float* __restrict__ ov, int32_t* __restrict__ oi) {
@@ -395,13 +360,6 @@ __global__ void __launch_bounds__(256)
     warp_top16(bv, bi, lane, ov + blk * TOPK, oi + blk * TOPK, map);
 }
 
-// The selector's walk over block blockIdx.x's draft rows (rows 1 .. ND of it): draft row i scores each of its 16
-// candidates as its logit plus succ[cand] . (pred[prev] * hp[i]) and moves on with one of them. Greedy (the group's
-// seed bm[4 g + 3] zero): the best, its probability q 1. Sampled: a draw from q, the softmax of the scores at the
-// group's temperature cut to its top-k and top-p (samp[4 g ..]: temperature, top-p, top-k), with the uniform
-// hash(seed, i), after a greedy walk (gd, gp: drafts and probs that do not depend on the draws). Per session: the ND
-// drafts, probs (the best one's softmax probability at temperature 1: how sure the drafter is), q of each draft and
-// every candidate's q (cq, tokens ct; 0 off the cut).
 __device__ __forceinline__ float hash_uniform(uint32_t seed, int i) {
     uint64_t x = ((uint64_t)seed << 32 | (uint32_t)i) + 0x9E3779B97F4A7C15ull;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
@@ -441,7 +399,7 @@ __global__ void __launch_bounds__(256)
             __syncthreads();
             if (t == 0) {
                 int ord[TOPK];
-                for (int j = 0; j < TOPK; ++j) {  // the candidates by score, the best first (ties to the lower index)
+                for (int j = 0; j < TOPK; ++j) {
                     int k = j;
                     for (; k > 0 && sc[ord[k - 1]] < sc[j]; --k) ord[k] = ord[k - 1];
                     ord[k] = j;
@@ -486,7 +444,6 @@ __global__ void __launch_bounds__(256)
     }
 }
 
-// captures `record` on the drafter's stream into *g once
 template <class F>
 void capture(cudaStream_t ds, cudaGraphExec_t* g, F record) {
     if (*g != nullptr) return;
@@ -511,12 +468,11 @@ struct Core {
     Df2Pack pack;
     std::vector<int> taps;
     int mask = 0, nvocab = 0;
-    bool head_q8 = false;  // the target's whole Q8_0 head (borrowed), else Q6_K rows of the draft vocabulary
+    bool head_q8 = false;
     const uint8_t* embd;
     int embd_type;
     uint64_t embd_rb;
-    // a tiled matrix and its format (q8_0, or iq4_nl: pack_iq4nl.py; the drafter's precision, which its drafts' kept
-    // rate may feel but the output does not, the target checking every draft)
+    // the drafter's precision moves how many drafts are kept, never the output: the target checks every draft
     struct Mat {
         uint8_t* w = nullptr;
         bool nl = false;
@@ -526,53 +482,43 @@ struct Core {
     struct Layer {
         Mat akp, mkp, qkv, o, gu, down;
         float *in_ln, *post_ln, *qn, *kn, *abase, *mbase;
-        float *rk[MAXS] = {}, *rv[MAXS] = {};  // each open session's K/V ring
+        float *rk[MAXS] = {}, *rv[MAXS] = {};
     };
     Layer Ls[L];
     Mat fc, hp;
     const uint8_t* head = nullptr;
     float *hidden_norm, *norm;
     __nv_bfloat16 *pred, *succ;
-    const int32_t* vocab = nullptr;  // the draft vocabulary's ids (null: every token, in order)
-    QAct qt, qa, qb;                 // qb: rows MAXR .. of a draft of more than two blocks
+    const int32_t* vocab = nullptr;
+    QAct qt, qa, qb;
     float *fcy, *cxn, *kvy, *h, *xn, *dyn, *xc, *qkvy, *att, *o, *gu, *mlp, *fn, *logits, *partv, *topv, *hsel, *probs,
         *apart;
-    int32_t *parti, *topt, *drafts;  // drafts and probs: ND per session
-    float *dq, *cq;                  // q of each draft, of each draft row's candidates (TOPK a row)
-    int32_t* ct;                     // each draft row's candidates
-    int32_t* gd;                     // the greedy walk's drafts (a sampled draft's), probs in gp
+    int32_t *parti, *topt, *drafts;
+    float *dq, *cq;
+    int32_t* ct;
+    int32_t* gd;
     float* gp;
-    float *samp = nullptr, *h_samp = nullptr;  // each group's temperature, top-p, top-k (4 floats a group)
-    // each session's round scalars on the device (4 a session: [0] anchor, [1] its position, [2] the first context
-    // row's position), staged through pinned memory; the drafter's own stream and, per session, the graphs of a draft
-    // and of a context update of n rows
-    // and a draft's groups (bm, 4 ints a group), likewise
+    float *samp = nullptr, *h_samp = nullptr;
     int sessions = 1;
-    // h_out: drafts, probs, then dq, ct and cq (floats as int32 bits)
     int32_t *meta = nullptr, *h_meta = nullptr, *h_out = nullptr;
     int32_t *bm = nullptr, *h_bm = nullptr;
     cudaStream_t ds = nullptr;
     cudaEvent_t in = nullptr, out = nullptr, staged = nullptr;
-    // a context update stages its meta in a slot of its own (kRing in turn), so the host never waits for an earlier
-    // update to reach its copy: a prompt's next chunk is prepared while the last one runs
+    // a slot of its own per context update, so the host never waits for an earlier update to reach its copy: a
+    // prompt's next chunk is prepared while the last one runs
     static constexpr int kRing = 64;
     int32_t* h_ring = nullptr;
     cudaEvent_t ring_ev[kRing] = {};
     int ring_at = 0;
     cudaGraphExec_t draft_graph[MAXS + 1] = {}, ctx_graph[MAXS][MAXR + 1] = {};
-    float* ctx_in = nullptr;  // the context rows' taps, copied in for the graph
+    float* ctx_in = nullptr;
 
     void record_context(int n, int sl);
     void record_draft(int G);
-    // y[r][o] = W[o] . x[r] for the R rows of x quantized by quant (in halves of MAXR rows)
     void quant(const float* x, int R, int K, bool swiglu = false);
     void mm(const Mat& W, int rows, int K, int R, float* y);
-    // runs `g` on the drafter's stream after the caller's stream reaches here, with session sl's meta from h_meta (and
-    // n rows of taps copied in first when given), or with the draft groups when sl < 0; then the caller's stream waits
-    // for it
     void run(cudaGraphExec_t g, cudaStream_t st, int sl, const float* taps = nullptr, int n = 0,
              const int32_t* h_src = nullptr, cudaEvent_t copied = nullptr);
-    // the public operations (Drafter's, which see)
     void load(const DrafterTarget& tg, int n_sessions);
     void open(int slot);
     void close(int slot);
@@ -585,8 +531,7 @@ struct Core {
     void draft_batch(const int* slots, const int* anchors, const int* s, int G, const DraftSampling* sampling);
     void read(int32_t* drafts, float* probs, int slot, Q* q);
 
-    std::vector<void*> owned;  // every device allocation but the rings, freed with the drafter
-    // the graphs that hold session sl's rings (its context steps and every draft)
+    std::vector<void*> owned;
     void drop_graphs(int sl) {
         for (auto& g : ctx_graph[sl])
             if (g != nullptr) cudaGraphExecDestroy(g), g = nullptr;
@@ -637,7 +582,6 @@ struct Core {
     void mv(const uint8_t* W, bool nl, int rows, int K, const QAct& a, float* y) {
         (nl ? mmv_iq4nl : mmv_q8)(W, rows, K, a, y, ds);
     }
-    // matrices stacked by rows (the same K and format), tiled
     Mat mat(const std::vector<std::string>& names, int K) {
         std::vector<uint8_t> raw;
         Mat m;
@@ -707,12 +651,10 @@ void Core<Geo>::load(const DrafterTarget& tg, int n_sessions) {
         ck(cudaMemcpy(*dst, pk.data(t), t.bytes, cudaMemcpyHostToDevice), name);
     }
     if (tg.head_q8 != nullptr) {
-        // the target's own tiled Q8_0 head, every token a candidate
         head = tg.head_q8, head_q8 = true, nvocab = tg.head_rows, vocab = nullptr;
         if (nvocab % TOPP != 0 || nvocab / TOPP > 2048)
             throw std::runtime_error("drafter: the head does not split into the drafter's parts");
     } else {
-        // the head rows of the draft vocabulary, gathered from the target's GGUF and tiled
         std::FILE* vf = std::fopen(tg.vocab_file.c_str(), "rb");
         if (vf == nullptr) throw std::runtime_error("drafter: cannot open " + tg.vocab_file);
         std::vector<int32_t> ids;
@@ -819,8 +761,6 @@ template <class Geo>
 uint64_t Core<Geo>::session_bytes() const {
     return (uint64_t)L * 2 * NKV * RING * HD * sizeof(float);
 }
-// session slot's rings to host memory (session_bytes(): each layer's K ring then its V ring) and back, after the
-// drafter's queued work: a conversation parked and taken up again drafts from its own context
 template <class Geo>
 void Core<Geo>::save_rings(int slot, void* host) {
     if (slot < 0 || slot >= sessions || Ls[0].rk[slot] == nullptr) throw std::runtime_error("drafter: no open session");
@@ -857,7 +797,6 @@ void Core<Geo>::record_context(int n, int sl) {
     quantize_act(cxn, n, N, qa, ds);
     for (int l = 0; l < L; ++l) {
         const Layer& y = Ls[l];
-        // the k and v rows of the stacked q/k/v matrix: tiles NH * HD / 8 onward
         mv(y.qkv.w + tiled(NH * HD, N, y.qkv.nl), y.qkv.nl, 2 * NKV * HD, N, qa, kvy);
         k_ring<Geo><<<dim3(n, NKV), HD, 0, ds>>>(kvy, y.kn, meta, y.rk[sl], y.rv[sl]);
     }
@@ -883,8 +822,6 @@ void Core<Geo>::mm(const Mat& W, int rows, int K, int R, float* y) {
         mv(W.w, W.nl, rows, K, qa, y);
 }
 
-// a draft of G groups (one session's block each): the blocks' rows together through every layer, the head and top 16
-// of every row, then each session's selector walk
 template <class Geo>
 void Core<Geo>::record_draft(int G) {
     const int R = G * B;
@@ -917,7 +854,6 @@ void Core<Geo>::record_draft(int G) {
         k_conv<Geo><<<dim3(R, N / 256), 256, 0, ds>>>(mlp, dyn, CS / 2, y.mbase + 2 * N, h, h);
         k_rms<Geo><<<R, 256, 0, ds>>>(h, next, l + 1 < L ? xn : fn);
     }
-    // every row of the final norm: the head over the draft vocabulary, its top 16, the selector projection
     quant(fn, R, N);
     if (R > MAXR)
         (head_q8 ? mmv_q8_pair : mmv_q6k_pair)(head, nvocab, N, qa, qb, logits, logits + (int64_t)MAXR * nvocab, ds);

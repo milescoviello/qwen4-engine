@@ -26,6 +26,7 @@ use q4checks::{greedy, request, stream, text_of};
 use serde_json::{json, Value};
 
 static SERVER_PID: AtomicU32 = AtomicU32::new(0);
+static SERVER_LOG: Mutex<Option<Arc<Mutex<Vec<String>>>>> = Mutex::new(None);
 // the tokens that open a reply: a prompt the cache holds is read again from where its reply opens
 const OPENING: u64 = 8;
 
@@ -61,6 +62,7 @@ impl Server {
                 l.lock().unwrap().push(line);
             }
         });
+        *SERVER_LOG.lock().unwrap() = Some(log.clone());
         let srv = Server { port, chats, proc, log };
         for _ in 0..600 {
             if let Ok(r) = request(port, "GET", "/health", None) {
@@ -85,9 +87,16 @@ impl Server {
     }
 }
 
-// a failure stops the server it started too
+// a failure prints the last lines of the server it started, then stops it
 fn fail(name: &str, detail: &str) -> ! {
     eprintln!("serve_check: FAIL: {name} {detail}");
+    if let Some(log) = SERVER_LOG.lock().unwrap().as_ref() {
+        let log = log.lock().unwrap();
+        eprintln!("serve_check: the server's last lines:");
+        for line in &log[log.len().saturating_sub(40)..] {
+            eprintln!("  {line}");
+        }
+    }
     let pid = SERVER_PID.load(Ordering::SeqCst);
     if pid != 0 {
         let _ = Command::new("kill").arg(pid.to_string()).status();
@@ -765,6 +774,10 @@ fn main() {
     ];
     let mut srv = Server::start(&binary, &fixed);
     run(&srv);
+    srv.stop();
+    // the takeover case starts from four empty sessions: a session the earlier cases left waiting for its client's
+    // next tool turn is held from new conversations, which then share three sessions
+    let mut srv = Server::start(&binary, &fixed);
     run_takeover(&srv);
     run_interrupt(&srv);
     srv.stop();

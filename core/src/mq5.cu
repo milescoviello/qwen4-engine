@@ -59,7 +59,7 @@ template <int NT>
 struct Q5Slab {
     uint4 q[NT][2];
     uint2 hb[NT];
-    uint4 h[NT][2];  // headers of rows 2c and 2c + 1
+    uint4 h[NT][2];
 };
 
 template <int NT>
@@ -80,7 +80,6 @@ __device__ __forceinline__ uint32_t pick(const uint4& v, int i) {
     return (i & 3) == 0 ? v.x : (i & 3) == 1 ? v.y : (i & 3) == 2 ? v.z : v.w;
 }
 
-// d * sc and dmin * m of 32-block ib from a row header (bytes 4-15: the 6-bit scale and min codes)
 __device__ __forceinline__ void q5_scale(const uint4& h, int ib, float& dsc, float& dm) {
     auto sb = [&](int i) { return (pick(make_uint4(h.y, h.z, h.w, 0u), i >> 2) >> (8 * (i & 3))) & 0xFFu; };
     uint32_t sc, m;
@@ -125,7 +124,6 @@ __global__ void __launch_bounds__(32 * KS)
             const float4 sc = __ldg(scp + kb * 8);
             const int a[4] = {(int)f0.x, (int)f1.x, (int)f0.y, (int)f1.y};
             const int ar[4] = {(int)f0.z, (int)f1.z, (int)f0.w, (int)f1.w};
-            // the sum of each token's activations over this 32-block, for the min term
             int si[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
             int sr[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
             mma_s8(si, a, kOnes, kOnes);
@@ -175,8 +173,6 @@ __global__ void __launch_bounds__(32 * KS)
         }
 }
 
-// Q5_K for the fp16 chunk matmul (mmh.cuh): row lane >> 2's weights d q - m of 32-block ib, its (d, m) from the lane
-// holding that row's header
 struct HQ5 {
     template <int NT>
     using Slab = Q5Slab<NT>;
@@ -209,7 +205,6 @@ struct HQ5 {
     }
 };
 
-// Q5_K for the int8 chunk matmul (mmq.cuh): codes 0..31 as int8, d * sc and dmin * m per row
 struct Q5I {
     template <int NT>
     using Slab = Q5Slab<NT>;

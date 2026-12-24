@@ -1,5 +1,6 @@
-// m5bench - the Mistral 5 kernels' speed on this card: decode matvecs (GB/s, % of 862) and prompt matmuls (TFLOPS),
-// on checkpoint-sized random weights (four copies of each matrix, taken in turn, so that L2 holds none of them).
+#include <sys/mman.h>
+
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -32,22 +33,48 @@ static double timed(F f, int reps) {
     return (now() - t0) / reps;
 }
 
-// routed experts for a step of T tokens (T * 10 pairs) whose tokens share `shared` of their 10 experts, slots from a
-// pool too big for L2, the slot tables uploaded beforehand: kernel time, and GB/s of the distinct experts read
-static void bench_experts() {
-    const int slots = 256, TABLES = 64, MAXT = 4;
+static uint8_t* expert_pool(int slots, float* lat, int n, bool host) {
+    std::vector<uint8_t> e(SLOT);
+    uint32_t r = 12345;
+    auto next = [&] { return r = r * 1664525u + 1013904223u; };
+    for (auto& b : e) b = uint8_t(next() >> 24);
+    for (uint64_t i = W1B; i < W1B + S1B; ++i) e[i] = uint8_t(119 + (next() >> 30));
+    for (uint64_t i = W1B + S1B + W2B; i < SLOT; ++i) e[i] = uint8_t(119 + (next() >> 30));
+    group_down_host(e.data() + DOWN);
     uint8_t* pool;
-    cudaMalloc(&pool, size_t(slots) * SLOT);
-    cudaMemset(pool, 0x11, size_t(slots) * SLOT);
+    if (host)
+        cudaMallocHost(&pool, size_t(slots) * SLOT);
+    else
+        cudaMalloc(&pool, size_t(slots) * SLOT);
+    for (int s = 0; s < slots; ++s) cudaMemcpy(pool + size_t(s) * SLOT, e.data(), SLOT, cudaMemcpyDefault);
+    std::vector<float> x(n);
+    for (int i = 0; i < n; ++i) x[i] = std::sin(0.37f * float(i)) + 0.3f * std::sin(1.9f * float(i));
+    cudaMemcpy(lat, x.data(), size_t(n) * 4, cudaMemcpyHostToDevice);
+    return pool;
+}
+
+static double nonzero(const float* h, int n) {
+    std::vector<float> v(n);
+    cudaMemcpy(v.data(), h, size_t(n) * 4, cudaMemcpyDeviceToHost);
+    int nz = 0;
+    for (float x : v) nz += x != 0.f;
+    return double(nz) / n;
+}
+
+static void bench_experts(bool host) {
+    const int slots = 256, TABLES = 64, MAXT = 4;
     const uint8_t** dp;
     cudaMalloc(&dp, size_t(TABLES) * MAXT * K * sizeof(void*));
     float *lat, *h, *yy;
     cudaMalloc(&lat, MAXT * K * RX * 4);
     cudaMalloc(&h, MAXT * K * FE * 4);
     cudaMalloc(&yy, MAXT * K * LAT * 4);
-    cudaMemset(lat, 0, MAXT * K * RX * 4);
-    for (auto [t_, sh_] : {std::pair{1, 0}, {2, 0}, {2, 3}, {2, 5}, {2, 10}, {4, 5}}) {
-        const int T = t_, shared = sh_;
+    uint8_t* pool = expert_pool(slots, lat, MAXT * K * RX, host);
+    std::vector<std::array<int, 3>> runs = {{1, 0, 10}, {2, 0, 20}, {2, 3, 20}, {2, 5, 20}, {2, 10, 20}, {4, 5, 40}};
+    if (host)
+        for (int n : {1, 2, 3, 4, 6}) runs.push_back({1, 0, n});
+    for (const auto& run : runs) {
+        const int T = run[0], shared = run[1], pairs = run[2];
         std::vector<const uint8_t*> tab(size_t(TABLES) * MAXT * K);
         int next = 0, distinct = 0;
         for (int i = 0; i < TABLES; ++i) {
@@ -55,7 +82,8 @@ static void bench_experts() {
             for (int k = 0; k < K; ++k) row[k] = pool + size_t(next++ % slots) * SLOT;
             for (int t = 1; t < T; ++t)
                 for (int k = 0; k < K; ++k) row[t * K + k] = k < shared ? row[k] : pool + size_t(next++ % slots) * SLOT;
-            if (i == 0) distinct = K + (T - 1) * (K - shared);
+            for (int p = pairs; p < T * K; ++p) row[p] = nullptr;
+            if (i == 0) distinct = std::min(pairs, K + (T - 1) * (K - shared));
         }
         cudaMemcpy(dp, tab.data(), tab.size() * sizeof(void*), cudaMemcpyHostToDevice);
         int it = 0;
@@ -66,26 +94,51 @@ static void bench_experts() {
                 expert_down(d, h, yy, T * K, nullptr);
             },
             200);
-        std::printf("routed experts, T=%d sharing %2d of 10: %7.1f us  %6.1f GB/s  %5.1f%% of 862 (%d distinct)\n", T,
-                    shared, sec * 1e6, distinct * double(SLOT) / sec / 1e9,
-                    100 * distinct * double(SLOT) / sec / 1e9 / 862, distinct);
+        const double nz = nonzero(h, pairs * FE), bytes = distinct * (double(DOWN) + nz * double(DOWNB));
+        if (host && pairs < K) {
+            int* flags = nullptr;
+            const int one = 1;
+            cudaMalloc(&flags, (1 + MAXT * K) * sizeof(int));
+            RamList* list = nullptr;
+            cudaMalloc(&list, sizeof(RamList));
+            cudaMemcpy(flags, &one, sizeof(int), cudaMemcpyHostToDevice);
+            int i2 = 0;
+            const double ram = timed(
+                [&] {
+                    experts_ram(dp + size_t(i2++ % TABLES) * MAXT * K, flags, lat + NE, RX, h, yy, flags + 1, list,
+                                T * K, nullptr);
+                },
+                200);
+            cudaFree(flags), cudaFree(list);
+            std::printf("routed experts in pinned RAM, %d pairs, the down pass split: %7.1f us  %6.1f GB/s\n", pairs,
+                        ram * 1e6, bytes / ram / 1e9);
+        }
+        std::printf(
+            "routed experts%s, T=%d sharing %2d of 10, %2d pairs: %7.1f us  %6.1f GB/s  %5.1f%% of 862 (%d distinct, "
+            "%.0f%% of hidden values nonzero)\n",
+            host ? " in pinned RAM" : "", T, shared, pairs, sec * 1e6, bytes / sec / 1e9, 100 * bytes / sec / 1e9 / 862,
+            distinct, 100 * nz);
     }
-    cudaFree(pool), cudaFree(dp), cudaFree(lat), cudaFree(h), cudaFree(yy);
+    if (host)
+        cudaFreeHost(pool);
+    else
+        cudaFree(pool);
+    cudaFree(dp), cudaFree(lat), cudaFree(h), cudaFree(yy);
 }
 
-// routed experts on the CPU as a decoding step runs them: J jobs of n tokens each, experts from a pool too big for the
-// last-level cache, the engine's thread count; time a run and GB/s of the experts read
-static void bench_cpu_experts(int threads) {
+static void bench_cpu_experts(int threads, bool zero) {
     const int POOL = 96;
-    std::vector<uint8_t> pool(size_t(POOL) * SLOT);
-    for (size_t i = 0; i < pool.size(); ++i) pool[i] = uint8_t(i * 2654435761u >> 13);
-    for (int e = 0; e < POOL; ++e) {  // scales in a sane range
-        uint8_t* b = pool.data() + size_t(e) * SLOT;
+    const size_t bytes = (size_t(POOL) * SLOT + (2u << 20) - 1) / (2u << 20) * (2u << 20);
+    uint8_t* pool = static_cast<uint8_t*>(std::aligned_alloc(2u << 20, bytes));
+    madvise(pool, bytes, MADV_HUGEPAGE);
+    for (size_t i = 0; i < size_t(POOL) * SLOT; ++i) pool[i] = uint8_t(i * 2654435761u >> 13);
+    for (int e = 0; e < POOL; ++e) {  // E8M0 120 is 2^-7: random scale bytes would overflow the sums
+        uint8_t* b = pool + size_t(e) * SLOT;
         std::memset(b + W1B, 120, S1B);
         std::memset(b + W1B + S1B + W2B, 120, S2B);
     }
     std::vector<float> lat(4 * LAT), y(16 * 4 * LAT);
-    for (size_t i = 0; i < lat.size(); ++i) lat[i] = float(std::sin(0.1 * i));
+    for (size_t i = 0; i < lat.size(); ++i) lat[i] = zero ? 0.f : float(std::sin(0.1 * i));
     CpuExperts cpu(threads);
     for (auto [j_, n_] : {std::pair{1, 1}, {2, 1}, {3, 1}, {4, 1}, {3, 2}}) {
         const int J = j_, n = n_;
@@ -93,8 +146,8 @@ static void bench_cpu_experts(int threads) {
         auto jobs = [&] {
             std::vector<CpuJob> v;
             for (int j = 0; j < J; ++j) {
-                const uint8_t* r = pool.data() + size_t(next++ % POOL) * SLOT;
-                CpuJob c{{r, r + W1B, r + W1B + S1B, r + W1B + S1B + W2B}, n, {}, {}};
+                const uint8_t* r = pool + size_t(next++ % POOL) * SLOT;
+                CpuJob c{r, r + W1B, r + DOWN, n, {}, {}};
                 for (int t = 0; t < n; ++t) c.lat[t] = lat.data() + t * LAT, c.y[t] = y.data() + (j * 4 + t) * LAT;
                 v.push_back(c);
             }
@@ -105,18 +158,201 @@ static void bench_cpu_experts(int threads) {
         double t0 = now();
         for (int r = 0; r < reps; ++r) cpu.run(jobs());
         double sec = (now() - t0) / reps;
-        std::printf("cpu experts, %d jobs of %d token%s, %d threads: %7.1f us  %6.1f GB/s\n", J, n, n > 1 ? "s" : "",
-                    threads, sec * 1e6, J * double(SLOT) / sec / 1e9);
+        std::printf("cpu experts%s, %d jobs of %d token%s, %d threads: %7.1f us  %6.1f GB/s\n",
+                    zero ? " (zero latents: no down pass)" : "", J, n, n > 1 ? "s" : "", threads, sec * 1e6,
+                    J * double(SLOT) / sec / 1e9);
     }
 }
 
+static void bench_gemm8() {
+    const int R = GPROJ, C = E;
+    int8_t *w8, *x8;
+    float *wf, *xf, *yy;
+    cudaMalloc(&w8, size_t(R) * C), cudaMalloc(&wf, size_t(R) * C / 32 * 4);
+    cudaMalloc(&x8, size_t(4096) * C), cudaMalloc(&xf, size_t(4096) * C / 32 * 4);
+    cudaMalloc(&yy, size_t(4096) * R * 4);
+    cudaMemset(w8, 3, size_t(R) * C), cudaMemset(x8, 5, size_t(4096) * C);
+    cudaMemset(wf, 0, size_t(R) * C / 32 * 4), cudaMemset(xf, 0, size_t(4096) * C / 32 * 4);
+    const GemmW g{WFmt::Q8, R, C, w8, nullptr, wf, 1};
+    for (int t : {1024, 4096}) {
+        const double ops = 2.0 * R * C * t;
+        const double a = timed([&] { gemm8(g, x8, xf, t, yy, R, nullptr); }, 10);
+        const double b = timed([&] { gemm8_simple(g, x8, xf, t, yy, R, nullptr); }, 10);
+        std::printf("matmul q8 int8 %d x %d, T=%d: pipelined %7.1f us %6.1f TOPS, one-stage %7.1f us %6.1f TOPS\n", R,
+                    C, t, a * 1e6, ops / a / 1e12, b * 1e6, ops / b / 1e12);
+    }
+    cudaFree(w8), cudaFree(wf), cudaFree(x8), cudaFree(xf), cudaFree(yy);
+}
+
+static float* randf(size_t n, float scale, uint32_t seed) {
+    std::vector<float> h(n);
+    for (auto& x : h) seed = seed * 1664525u + 1013904223u, x = scale * (float(seed >> 8) / 16777216.f - 0.5f);
+    float* d;
+    cudaMalloc(&d, n * 4);
+    cudaMemcpy(d, h.data(), n * 4, cudaMemcpyHostToDevice);
+    return d;
+}
+
+static void bench_mixers() {
+    for (int T : {2, 512}) {
+        float *conv = randf(size_t(T) * GCONV, 2.f, 1), *proj = randf(size_t(T) * GPROJ, 2.f, 2),
+              *al = randf(GH, 1.f, 3), *dt = randf(GH, 1.f, 4), *S = randf(size_t(GH) * GK * GV, 0.02f, 5),
+              *o = randf(size_t(T) * GO, 0.f, 6), *sc = randf(size_t(T) * GH * GSC, 0.f, 7);
+        const double sec =
+            timed([&] { gdp_step(conv, proj, al, dt, S, o, sc, T, nullptr, nullptr); }, T > 8 ? 20 : 500);
+        const double gbs = 2.0 * GH * GK * GV * 4 / sec / 1e9;
+        std::printf("gdp recurrence, T=%d: %7.1f us  %5.2f us a token  %6.1f GB/s of state  %5.1f%% of 862\n", T,
+                    sec * 1e6, sec * 1e6 / T, gbs, 100 * gbs / 862);
+        for (float* p : {conv, proj, al, dt, S, o, sc}) cudaFree(p);
+    }
+    const int cap = 65536, T = 512;
+    std::vector<uint8_t> kv(size_t(cap) * AD);
+    uint32_t r = 9;
+    for (auto& x : kv) r = r * 1664525u + 1013904223u, x = uint8_t((r >> 8) % 127) | uint8_t((r >> 20) & 0x80);
+    uint8_t *k, *v;
+    cudaMalloc(&k, kv.size()), cudaMalloc(&v, kv.size());
+    cudaMemcpy(k, kv.data(), kv.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(v, kv.data(), kv.size(), cudaMemcpyHostToDevice);
+    std::vector<float> scales(size_t(cap) * 2, 1.f / 64);
+    float *ks = randf(scales.size(), 0.f, 1), *vs = randf(scales.size(), 0.f, 2);
+    cudaMemcpy(ks, scales.data(), scales.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(vs, scales.data(), scales.size() * 4, cudaMemcpyHostToDevice);
+    const AttnCache c{k, v, nullptr, ks, vs, nullptr, cap};
+    float *ax = randf(size_t(T) * AXR, 2.f, 3), *o = randf(size_t(T) * AQ, 0.f, 4),
+          *part = randf(ATTN_PART_FLOATS, 0.f, 5);
+    int *sel, *posp;
+    cudaMalloc(&sel, size_t(T) * TOPK * 4), cudaMalloc(&posp, 4);
+    for (int pos : {1500, 60000}) {
+        std::vector<int> h(size_t(T) * TOPK);
+        for (auto& j : h) r = r * 1664525u + 1013904223u, j = int((r >> 4) % uint32_t(pos));
+        cudaMemcpy(sel, h.data(), h.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(posp, &pos, 4, cudaMemcpyHostToDevice);
+        const double sec = timed([&] { attn(ax, c, sel, posp, T, o, part, nullptr); }, 10);
+        const double flops = 2.0 * 2 * 2 * T * AH * std::min(pos, TOPK) * double(AD);
+        std::printf("sparse attention, T=%d at %d: %7.1f us  %6.1f TFLOPS (two planes: 2 MMAs per product)\n", T, pos,
+                    sec * 1e6, flops / sec / 1e12);
+    }
+    for (void* p :
+         {(void*)k, (void*)v, (void*)ks, (void*)vs, (void*)ax, (void*)o, (void*)part, (void*)sel, (void*)posp})
+        cudaFree(p);
+}
+
+static void bench_draft_head() {
+    for (Fmt fmt : {Fmt::Q4, Fmt::Q8}) {
+        const size_t row = fmt == Fmt::Q4 ? E / 2 : E;
+        Mat m;
+        m.fmt = fmt, m.rows = V, m.cols = E;
+        void* w = nullptr;
+        cudaMalloc(&w, size_t(V) * row);
+        cudaMemset(w, 0x5a, size_t(V) * row);
+        m.w = w;
+        float* sc = randf(size_t(V) * E / 32, 0.01f, 5);
+        m.f = sc;
+        float *x = randf(E, 1.f, 6), *y, *p;
+        int *out, n = 20480;
+        std::vector<int> ids(n);
+        for (int i = 0; i < n; ++i) ids[i] = int((uint64_t(i) * 2654435761u) % V);
+        int *di, *dn;
+        cudaMalloc(&di, size_t(n) * 4), cudaMalloc(&dn, 4), cudaMalloc(&y, size_t(V) * 4), cudaMalloc(&out, 4);
+        cudaMalloc(&p, 4);
+        cudaMemcpy(di, ids.data(), size_t(n) * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dn, &n, 4, cudaMemcpyHostToDevice);
+        const double whole = timed([&] { mv(m, x, E, y, V, 1, nullptr), top_prob(y, V, out, p, nullptr); }, 200);
+        const double listed =
+            timed([&] { mv_rows(m, di, dn, 65536, x, y, nullptr), top_prob_listed(y, dn, di, out, p, nullptr); }, 200);
+        const double gbs = double(n) * row / listed / 1e9;
+        std::printf("draft head %s, 262,144 rows: %7.1f us; %d listed rows: %7.1f us (%.1f GB/s, %.0f%% of 862)\n",
+                    fmt == Fmt::Q4 ? "4-bit" : "8-bit", whole * 1e6, n, listed * 1e6, gbs, gbs / 8.62);
+        cudaFree(w), cudaFree(sc), cudaFree(x), cudaFree(y), cudaFree(p), cudaFree(out), cudaFree(di), cudaFree(dn);
+    }
+}
+
+static void bench_verify_head() {
+    Mat exact;
+    exact.fmt = Fmt::Q8, exact.rows = V, exact.cols = E;
+    const size_t blocks = size_t(V) * E / 32;
+    void *w8, *codes, *scales;
+    cudaMalloc(&w8, size_t(V) * E), cudaMalloc(&codes, blocks * 8), cudaMalloc(&scales, blocks * 2);
+    cudaMemset(w8, 0x5a, size_t(V) * E), cudaMemset(codes, 0x6c, blocks * 8), cudaMemset(scales, 0x3c, blocks * 2);
+    float* s8 = randf(blocks, 0.01f, 5);
+    exact.w = w8, exact.f = s8;
+    const RoughMat rough{static_cast<uint32_t*>(codes), static_cast<uint16_t*>(scales), V};
+    float *x = randf(size_t(3) * E, 1.f, 6), *y, *xs;
+    int8_t* x8;
+    cudaMalloc(&y, size_t(3) * V * 4), cudaMalloc(&x8, size_t(3) * E), cudaMalloc(&xs, size_t(3) * E / 8);
+    for (int T : {2, 3}) {
+        const double a = timed([&] { mv(exact, x, E, y, V, T, nullptr); }, 200);
+        const double b =
+            timed([&] { quant8(x, E, x8, xs, E, T, nullptr), rough_scores(rough, x8, xs, y, V, T, nullptr); }, 200);
+        std::printf("verify head T=%d: int8 %7.1f us (%.0f%% of 862 GB/s), 2-bit %7.1f us (%.0f%%)\n", T, a * 1e6,
+                    double(blocks) * 36 / a / 8.62e9, b * 1e6, double(blocks) * 10 / b / 8.62e9);
+    }
+    for (void* p : {w8, codes, scales, (void*)s8, (void*)x, (void*)y, (void*)x8, (void*)xs}) cudaFree(p);
+}
+
+static void bench_top_n() {
+    for (int rows : {2, 3, 4}) {
+        float *x = randf(size_t(rows) * V, 4.f, 7), *cv, *tv;
+        int *ci, *ti;
+        cudaMalloc(&cv, size_t(rows) * TOP_N_CAND * 4), cudaMalloc(&ci, size_t(rows) * TOP_N_CAND * 4);
+        cudaMalloc(&tv, size_t(rows) * TOP_N * 4), cudaMalloc(&ti, size_t(rows) * TOP_N * 4);
+        const double sec = timed([&] { top_n(x, rows, cv, ci, tv, ti, nullptr); }, 200);
+        std::printf("top 32 of %d rows of logits: %7.1f us  %6.1f GB/s\n", rows, sec * 1e6,
+                    double(rows) * V * 4 / sec / 1e9);
+        cudaFree(x), cudaFree(cv), cudaFree(ci), cudaFree(tv), cudaFree(ti);
+    }
+}
+
+static void bench_select() {
+    const int cap = 524288 + 8;
+    uint8_t* ik;
+    cudaMalloc(&ik, size_t(cap) * ID);
+    cudaMemset(ik, 0x38, size_t(cap) * ID);
+    float* iks = randf(cap, 1.f, 3);
+    const AttnCache c{nullptr, nullptr, ik, nullptr, nullptr, iks, cap};
+    constexpr int TMAX = 64;
+    float *qi = randf(TMAX * IH * ID, 1.f, 4), *wi = randf(TMAX * IH, 1.f, 5), *scores;
+    int *sel, *posp, *work;
+    cudaMalloc(&scores, size_t(TMAX) * cap * 4), cudaMalloc(&sel, size_t(TMAX) * TOPK * 4), cudaMalloc(&posp, 4);
+    cudaMalloc(&work, TOPK_WORK_INTS * 4);
+    cudaMemset(work, 0, TOPK_WORK_INTS * 4);
+    for (int pos : {65536, 262144, 524288})
+        for (int T : {1, 3, 64}) {
+            cudaMemcpy(posp, &pos, 4, cudaMemcpyHostToDevice);
+            const double a = timed([&] { index_scores(qi, wi, c, posp, pos, T, scores, cap, nullptr); }, 50);
+            const double b = timed([&] { topk(scores, cap, posp, T, sel, work, nullptr); }, 50);
+            const double gbs = double(pos) * ID / a / 1e9, tflops = 2.0 * T * IH * ID * pos / a / 1e12;
+            std::printf(
+                "key selection at %d, T=%d: index scores %7.1f us (keys %6.1f GB/s, %5.1f%% of 862; %5.1f TFLOP/s), "
+                "top-k %7.1f us\n",
+                pos, T, a * 1e6, gbs, 100 * gbs / 862, tflops, b * 1e6);
+        }
+    for (void* p : {(void*)ik, (void*)iks, (void*)qi, (void*)wi, (void*)scores, (void*)sel, (void*)posp, (void*)work})
+        cudaFree(p);
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "gemm8") {
+        bench_gemm8();
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "select") {
+        bench_select();
+        bench_verify_head();
+        bench_top_n();
+        bench_draft_head();
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "mixers") {
+        bench_mixers();
+        return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "experts") {
-        bench_experts();
+        bench_experts(argc > 2 && std::string(argv[2]) == "host");
         return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "cpu") {
-        bench_cpu_experts(argc > 2 ? std::atoi(argv[2]) : 12);
+        bench_cpu_experts(argc > 2 ? std::atoi(argv[2]) : 12, argc > 3 && std::string(argv[3]) == "zero");
         return 0;
     }
     const int R = GPROJ, C = E, T = 2048, COPIES = 4;
@@ -165,7 +401,6 @@ int main(int argc, char** argv) {
         std::printf("matmul %-4s %5d x %d, T=%d: %7.2f ms  %6.1f TFLOPS (split activations: 2 MMAs per product)\n",
                     name, R, C, T, sec * 1e3, 2.0 * R * C * T * 2 / sec / 1e12);
     }
-    // a 12.5-bit matrix widened to BF16 (a prompt's matmul past C12_WIDEN_T tokens), against its matmul at that size
     {
         int it = 0;
         double sec = timed(
@@ -185,19 +420,15 @@ int main(int argc, char** argv) {
                 std::printf("matmul %-4s %5d x %d, T=%d: %7.1f us\n", name, R, C, t, ms * 1e6);
             }
     }
-    // routed experts for one token: 10 slots of a pool too big for L2
     {
         const int slots = 256;
-        uint8_t* pool;
-        cudaMalloc(&pool, size_t(slots) * SLOT);
-        cudaMemset(pool, 0x11, size_t(slots) * SLOT);
         const uint8_t** dp;
         cudaMalloc(&dp, K * sizeof(void*));
         float *lat, *h, *yy;
         cudaMalloc(&lat, K * RX * 4);
         cudaMalloc(&h, K * FE * 4);
         cudaMalloc(&yy, K * LAT * 4);
-        cudaMemset(lat, 0, K * RX * 4);
+        uint8_t* pool = expert_pool(slots, lat, K * RX, false);
         int it = 0;
         std::vector<const uint8_t*> ptrs(K);
         double sec = timed(
@@ -209,9 +440,15 @@ int main(int argc, char** argv) {
                 expert_down(dp, h, yy, K, nullptr);
             },
             50);
-        std::printf("routed experts, 10 for one token: %7.1f us  %6.1f GB/s (with a 80-byte upload of slots)\n",
-                    sec * 1e6, K * double(SLOT) / sec / 1e9);
+        const double nz = nonzero(h, K * FE);
+        std::printf(
+            "routed experts, 10 for one token: %7.1f us  %6.1f GB/s (with a 80-byte upload of slots; %.0f%% of "
+            "hidden values nonzero)\n",
+            sec * 1e6, K * (double(DOWN) + nz * double(DOWNB)) / sec / 1e9, 100 * nz);
     }
-    bench_experts();
+    bench_gemm8();
+    bench_experts(false);
+    bench_mixers();
+    bench_select();
     return 0;
 }

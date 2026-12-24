@@ -1,6 +1,3 @@
-//! Long runs of one character class (a separator line, padding, an unbroken hex or letter string, as tool outputs
-//! hold) tokenize in time that grows with their length, not its square. Needs Q4_MODEL (a GGUF).
-
 use std::time::Instant;
 
 use q4tok::Tokenizer;

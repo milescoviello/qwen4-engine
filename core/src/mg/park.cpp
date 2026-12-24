@@ -1,7 +1,3 @@
-// park.cpp - the session's checkpoints to a file and back (the server parks a conversation when the server stops or
-// another prompt needs the session): the tokens to the furthest checkpoint, the global blocks' cells to there (every
-// checkpoint's are a prefix of them), each checkpoint's windowed cells (its newest WIN positions), and with a drafter
-// its context rings (version 2: a conversation taken up again drafts from its own context, not the last one's).
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -16,13 +12,13 @@ using namespace geo;
 
 namespace {
 
-constexpr uint32_t kVersion = 2;  // 1: no drafter rings (still read)
+constexpr uint32_t kVersion = 2;
 constexpr int kWindowed = NL - NL / 4;
 
 struct Head {
     char magic[4];
     uint32_t version;
-    int32_t checkpoints, cells;  // cells: the furthest checkpoint's position
+    int32_t checkpoints, cells;
 };
 
 struct File {
@@ -83,7 +79,6 @@ void Engine::park(const std::vector<int>& ids, const std::vector<int32_t>& pendi
         f.put(rec, sizeof rec);
         f.put(s.host, window_halves(s.pos) * 2);
     }
-    // the drafter's rings as they are at pos_ (-1: no drafter)
     const int32_t ring_pos = dr_ ? pos_ : -1;
     f.put(&ring_pos, sizeof ring_pos);
     if (dr_) {
@@ -180,7 +175,6 @@ Engine::Unparked Engine::unpark(const std::string& path, int upto, const std::ve
             snaps_[ids[i]] = std::move(s);
         }
     }
-    // the drafter's rings back when they still hold every position a draft at pos reads
     if (dr_ && ring_pos >= pos && ring_pos - pos <= Drafter::kRing - Drafter::kWindow) {
         std::vector<uint8_t> rings(dr_->session_bytes());
         std::fseek(f.f, rings_at, SEEK_SET);

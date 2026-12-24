@@ -1,4 +1,3 @@
-// m5run - load a Mistral 5 checkpoint, read a prompt of token ids, decode greedily; prints ids and speeds.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -33,8 +32,8 @@ int main(int argc, char** argv) {
     bool stepwise = false, check = false;
     int repeat = 1;
     int n = 16;
-    int agree_from = -1;  // --mtp-agreement FROM: the MTP block's first drafts against the prompt's tokens
-    int drafts = 0;       // --draft D: greedy decoding with D drafts a round, verified in one pass
+    int agree_from = -1;
+    int drafts = 0;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -66,12 +65,26 @@ int main(int argc, char** argv) {
             o.bf16_all = true;
         else if (a == "--no-graphs")
             o.graphs = false;
+        else if (a == "--one-graph")
+            o.one_graph = true;
+        else if (a == "--draft-vocab")
+            o.draft_vocab = next();
+        else if (a == "--draft-vocab-n")
+            o.draft_vocab_n = std::atoi(next().c_str());
+        else if (a == "--cpu-threads")
+            o.cpu_threads = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--gpu-ram")
+            o.gpu_ram = std::atoi(next().c_str());
+        else if (a == "--prio")
+            o.stream_prio = true;
         else if (a == "--profile")
             o.profile = true;
         else if (a == "--q8")
             o.q8 = std::atoi(next().c_str());
         else if (a == "--act8")
             o.act8 = true;
+        else if (a == "--int8")
+            o.act8 = o.int8 = true;
         else if (a == "--no-c12")
             o.c12 = false;
         else if (a == "--mtp-agreement")
@@ -88,6 +101,10 @@ int main(int argc, char** argv) {
             repeat = std::atoi(next().c_str());
         else if (a == "--hits-db")
             o.hits = next();
+        else if (a == "--mtp-file")
+            o.mtp_file = next();
+        else if (a == "--experts")
+            o.experts = next();
         else if (a == "--hits")
             hits_file = next();
         else if (a == "--check-proj")
@@ -95,10 +112,13 @@ int main(int argc, char** argv) {
         else if (a == "--mix")
             o.mix = std::atoi(next().c_str());
         else {
-            std::fprintf(stderr,
-                         "usage: m5run --model DIR (--ids 1,2,3 | --ids-file F) [-n N] [--ctx N] [--chunk N] "
-                         "[--keep-mib N] [--logits OUT.f32] [--force IDS] [--bf16] [--q8 MASK] [--no-c12] [--stepwise] "
-                         "[--mv-max N] [--mix N]\n");
+            std::fprintf(
+                stderr,
+                "usage: m5run --model DIR (--ids 1,2,3 | --ids-file F) [-n N] [--ctx N] [--chunk N] "
+                "[--keep-mib N] [--logits OUT.f32] [--force IDS] [--bf16] [--q8 MASK] [--no-c12] [--stepwise] "
+                "[--mv-max N] [--mix N] [--no-graphs | --one-graph [--gpu-ram PCT] [--prio]] [--cpu-threads N] "
+                "[--draft-vocab F [--draft-vocab-n N]] "
+                "[--hits-db F] [--experts FILE]\n");
             return 2;
         }
     }
@@ -156,7 +176,7 @@ int main(int argc, char** argv) {
             if (!forced.empty() && !logits_file.empty()) lf.open(logits_file + ".steps", std::ios::binary);
             uint64_t drafted = 0, kept = 0;
             double t_draft = 0, t_verify = 0;
-            int made = n - 1;  // tokens decoded after the first
+            int made = n - 1;
             std::vector<float> vl;
             auto top = [](const float* l) { return int(std::max_element(l, l + m5::geo::V) - l); };
             for (int i = 1; drafts > 0 && i < n;) {
@@ -206,8 +226,19 @@ int main(int argc, char** argv) {
                              (unsigned long long)kept, (unsigned long long)drafted,
                              1.0 + double(kept) * drafts / std::max<uint64_t>(drafted, 1), t_draft, t_verify);
             if (o.profile)
-                std::fprintf(stderr, "decode graphs (GPU): %.2f s before routing, %.2f s after, %.2f s between\n",
-                             s1.g_pre - s0.g_pre, s1.g_post - s0.g_post, s1.g_gap - s0.g_gap);
+                std::fprintf(stderr,
+                             "decode graphs (GPU): %.2f s before routing, %.2f s after, %.2f s between, %.2f s waiting "
+                             "for the CPU experts\n",
+                             s1.g_pre - s0.g_pre, s1.g_post - s0.g_post, s1.g_gap - s0.g_gap, s1.g_wait - s0.g_wait);
+            std::fprintf(
+                stderr,
+                "decode: CPU experts %.2f s, RAM reads %.2f s; %llu of %llu experts on the CPU (%.0f%% of their "
+                "hidden columns read)\n",
+                s1.t_cpu - s0.t_cpu, s1.t_ram - s0.t_ram, (unsigned long long)(s1.cpu_experts - s0.cpu_experts),
+                (unsigned long long)(s1.expert_uses - s0.expert_uses),
+                s1.cpu_cols > s0.cpu_cols
+                    ? 100.0 * double(s1.cpu_cols_read - s0.cpu_cols_read) / double(s1.cpu_cols - s0.cpu_cols)
+                    : 0.0);
             if (o.profile)
                 std::fprintf(stderr, "prompt blocks: GDP %.2f s, attention %.2f s, MoE %.2f s, dense %.2f s\n",
                              s0.t_gdp, s0.t_attn, s0.t_moe, s0.t_dense);

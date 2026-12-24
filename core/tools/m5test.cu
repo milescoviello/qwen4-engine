@@ -1,6 +1,3 @@
-// m5test - the Mistral 5 kernels against a CPU reference on checkpoint weights: dense matvec (BF16, FP8), routed
-// experts (MXFP4); the 12.5-bit BF16 format against BF16 itself, bit for bit; the expert store's copies against the
-// checkpoint, byte for byte.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -8,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -20,67 +18,14 @@
 #include "m5/kern.cuh"
 #include "m5/st.hpp"
 #include "m5/store.hpp"
+#include "m5/vision.hpp"
+#include "m5check.cuh"
 
 using namespace m5;
 using namespace m5::geo;
 
-static float bf(uint16_t h) {
-    uint32_t u = uint32_t(h) << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
+using namespace m5check;
 
-// nearest E4M3 value (ties to even), saturating at 448
-static float e4m3_round(float v) {
-    float a = std::fabs(v);
-    if (a >= 448.f) return std::copysign(448.f, v);
-    int e = a < std::ldexp(1.f, -6) ? -6 : std::ilogb(a);
-    float step = std::ldexp(1.f, e - 3);
-    return std::copysign(std::nearbyint(a / step) * step, v);
-}
-
-template <class T>
-static T* dev(const std::vector<T>& h) {
-    T* d;
-    cudaMalloc(&d, h.size() * sizeof(T));
-    cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
-    return d;
-}
-
-static double rel(const std::vector<double>& ref, const std::vector<float>& got) {
-    double num = 0, den = 0;
-    for (size_t i = 0; i < ref.size(); ++i) num += (ref[i] - got[i]) * (ref[i] - got[i]), den += ref[i] * ref[i];
-    return std::sqrt(num / den);
-}
-
-static int fails = 0;
-static const bool perturb = std::getenv("Q4_PERTURB") != nullptr;  // negative control: the GPU gets a changed input
-static void report(const char* what, double e, double tol) {
-    std::printf("%-34s rel err %.3e %s\n", what, e, e <= tol ? "ok" : "FAIL");
-    if (e > tol) ++fails;
-}
-
-static uint16_t to_bf(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    u += 0x7FFF + ((u >> 16) & 1);
-    return uint16_t(u >> 16);
-}
-
-static void report_exact(const std::string& what, uint64_t differ) {
-    std::printf("%-34s %llu differ %s\n", what.c_str(), (unsigned long long)differ, differ == 0 ? "ok" : "FAIL");
-    if (differ) ++fails;
-}
-
-template <class T>
-static uint64_t differ(const std::vector<T>& a, const std::vector<T>& b) {
-    uint64_t n = 0;
-    for (size_t i = 0; i < a.size(); ++i) n += std::memcmp(&a[i], &b[i], sizeof(T)) != 0;
-    return n;
-}
-
-// the 12.5-bit format: back to the same BF16 bits, and the matvec and matmul give the BF16 kernels' sums bit for bit
 static void test_c12(const Checkpoint& c, const std::string& name, int rows, int cols, bool sums) {
     const Tensor& w = c.get(name, DType::BF16, {rows, cols});
     const uint16_t* W = reinterpret_cast<const uint16_t*>(w.data);
@@ -129,8 +74,7 @@ static void test_c12(const Checkpoint& c, const std::string& name, int rows, int
     cudaFree(dw), cudaFree(din), cudaFree(dback), cudaFree(dp), cudaFree(bad);
 }
 
-// each token's sums the same bits whether it is multiplied alone or among T (drafts verified in one pass decode as
-// they would one at a time), in every weight format
+// drafts verified in one pass must decode as they would one at a time
 static void test_mv_tokens(const Checkpoint& c, const std::string& name, int rows, int cols) {
     const int T = 5;
     const Tensor& w = c.get(name + ".weight", DType::BF16, {rows, cols});
@@ -165,7 +109,6 @@ static void test_mv_tokens(const Checkpoint& c, const std::string& name, int row
     ms[2].fmt = Fmt::Q8, ms[2].w = dq, ms[2].f = df;
     ms[3].fmt = Fmt::C12, ms[3].w = dc;
     const char* names[4] = {"bf16", "fp8", "int8", "c12"};
-    // a matrix with a block of more than 16 exponents has no 12.5-bit form (the engine keeps it BF16)
     if (h) std::printf("%-34s no 12.5-bit form (a block of more than 16 exponents)\n", (name + " c12").c_str());
     for (int f = 0; f < (h ? 3 : 4); ++f) {
         Mat& m = ms[f];
@@ -228,7 +171,6 @@ static void test_mv(const Checkpoint& c, const std::string& name, int rows, int 
     cudaFree(dx), cudaFree(dy), cudaFree(dw), cudaFree(ds), cudaFree(d8), cudaFree(de);
 }
 
-// the tensor-core matmul over T tokens against the CPU (BF16 inputs, fp64 sums), BF16 and FP8 weights
 static void test_gemm(const Checkpoint& c, const std::string& name, int rows, int cols, int T) {
     const Tensor& w = c.get(name + ".weight", DType::BF16, {rows, cols});
     const Tensor& s = c.get(name + ".qscale_weight", DType::F32, {rows, cols / 32});
@@ -279,7 +221,6 @@ static void test_gemm(const Checkpoint& c, const std::string& name, int rows, in
     cudaFree(dw), cudaFree(dx), cudaFree(ds), cudaFree(dy), cudaFree(d8), cudaFree(de);
 }
 
-// the grouped expert matmuls (up with sqrelu to BF16, then down to each pair's row) against the CPU
 static void test_grouped(const Checkpoint& c, int layer) {
     static const float lut[16] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6};
     const int experts[2] = {0, 3}, T = 150;
@@ -301,7 +242,6 @@ static void test_grouped(const Checkpoint& c, int layer) {
     };
     std::vector<uint16_t> lat(size_t(T) * LAT);
     for (size_t i = 0; i < lat.size(); ++i) lat[i] = to_bf(float(std::sin(0.11 * i + 0.5)));
-    // order positions: expert 0 takes tokens 0, 2, 4, ... (75), expert 3 takes tokens 1, 4, 7, ... (50)
     std::vector<int> token_of, pair_of;
     std::vector<int> start{0};
     for (int t = 0; t < T; t += 2) token_of.push_back(t), pair_of.push_back(t * K);
@@ -330,7 +270,7 @@ static void test_grouped(const Checkpoint& c, int layer) {
     }
     if (perturb) lat[0] = to_bf(bf(lat[0]) + 1.f);
     lat.resize(2 * lat.size(), 0);
-    uint8_t *r0 = dev(rec[0]), *r1 = dev(rec[1]);
+    uint8_t *r0 = dev(ram_copy(rec[0])), *r1 = dev(ram_copy(rec[1]));
     std::vector<GemmTile> tiles;
     for (int g = 0; g < 2; ++g)
         for (int t0 = start[g]; t0 < start[g + 1]; t0 += 64)
@@ -348,12 +288,49 @@ static void test_grouped(const Checkpoint& c, int layer) {
     std::vector<float> y(size_t(T) * K * LAT);
     cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
     report(("grouped experts layer " + std::to_string(layer)).c_str(), rel(yref, y), 2e-3);
+    std::vector<float> latf(size_t(T) * LAT);
+    for (size_t i = 0; i < latf.size(); ++i) latf[i] = bf(lat[i]);
+    float* dlf = dev(latf);
+    int8_t* dl8;
+    float *dls, *dhs;
+    uint8_t* dh8;
+    cudaMalloc(&dl8, size_t(T) * LAT);
+    cudaMalloc(&dls, size_t(T) * LAT / 8);
+    cudaMalloc(&dh8, size_t(P) * FE);
+    cudaMalloc(&dhs, size_t(P) * FE / 8);
+    cudaMemset(dy, 0, size_t(T) * K * LAT * 4);
+    quant8(dlf, LAT, dl8, dls, LAT, T, nullptr);
+    gemm8_experts_up(dl8, dls, dtok, dt, int(tiles.size()), dh8, dhs, nullptr);
+    gemm8_experts_down(dh8, dhs, dpair, dt, int(tiles.size()), dy, nullptr);
+    cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+    report(("grouped experts int8 layer " + std::to_string(layer)).c_str(), rel(yref, y), 3e-2);
+    cudaFree(dlf), cudaFree(dl8), cudaFree(dls), cudaFree(dh8), cudaFree(dhs);
     cudaFree(r0), cudaFree(r1), cudaFree(dt), cudaFree(dtok), cudaFree(dpair), cudaFree(dl), cudaFree(dh), cudaFree(dy);
 }
 
-// int8 weights (absmax / 127 per 32 columns): the matvec and the matmul against the CPU on the same codes
-// the 4-bit format of an MTP draft's head: the GPU's codes and scales equal the reference quantizer's, and its matvec
-// the reference sums over the same 4-bit weights
+static void test_rows(const Mat& m, const float* dx, const std::vector<float>& full, const std::string& fmt) {
+    std::vector<int> ids;
+    for (int r = m.rows - 1; r >= 0; r -= 7) ids.push_back(r);
+    const int n = int(ids.size()), cap = n + 100;
+    int *di = dev(ids), *dn = dev(std::vector<int>{n}), *dout = dev(std::vector<int>{-1});
+    float *dy, *dp = dev(std::vector<float>{0.f});
+    cudaMalloc(&dy, size_t(cap) * 4);
+    mv_rows(m, di, dn, cap, dx, dy, nullptr);
+    top_prob_listed(dy, dn, di, dout, dp, nullptr);
+    std::vector<float> y(n);
+    int got = -1;
+    cudaMemcpy(y.data(), dy, size_t(n) * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(&got, dout, 4, cudaMemcpyDeviceToHost);
+    int wrong = 0, best = 0;
+    for (int i = 0; i < n; ++i) {
+        wrong += y[i] != full[ids[i]];
+        if (full[ids[i]] > full[ids[best]]) best = i;
+    }
+    report((fmt + " matvec over listed rows (rows not the whole one's)").c_str(), wrong, 0);
+    report((fmt + " listed rows' most likely id (wrong)").c_str(), got != ids[best], 0);
+    cudaFree(di), cudaFree(dn), cudaFree(dout), cudaFree(dy), cudaFree(dp);
+}
+
 static void test_q4(const Checkpoint& c, const std::string& name, int rows, int cols) {
     const uint16_t* W = reinterpret_cast<const uint16_t*>(c.get(name, DType::BF16, {rows, cols}).data);
     std::vector<uint8_t> q(size_t(rows) * cols / 2);
@@ -402,17 +379,50 @@ static void test_q4(const Checkpoint& c, const std::string& name, int rows, int 
         std::vector<float> y(size_t(T) * rows);
         cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
         report((name + " q4 matvec T=" + std::to_string(T)).c_str(), rel(ref, y), 1e-5);
+        if (T == 1) test_rows(m, dx, y, "q4");
         cudaFree(dx), cudaFree(dy);
     }
     cudaFree(dw), cudaFree(dq), cudaFree(ds);
+}
+
+// a 2-bit fit of a row leaves about a third of its product's size as error; codes read from the wrong place, all of it
+static void test_rough(const Checkpoint& c) {
+    constexpr int T = 3, STEP = 61;
+    const uint16_t* W = reinterpret_cast<const uint16_t*>(c.get("output.weight", DType::BF16, {V, E}).data);
+    std::vector<float> x(size_t(T) * E);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = float(std::sin(0.37 * double(i)) + 0.2);
+    const size_t blocks = size_t(V) * E / 32;
+    uint16_t* dw = dev(std::vector<uint16_t>(W, W + size_t(V) * E));
+    RoughMat m;
+    m.rows = V;
+    int8_t* x8;
+    float *xs, *dy, *dx = dev(x);
+    cudaMalloc(&m.codes, blocks * 8), cudaMalloc(&m.scales, blocks * 2);
+    cudaMalloc(&x8, size_t(T) * E), cudaMalloc(&xs, size_t(T) * E / 8), cudaMalloc(&dy, size_t(T) * V * 4);
+    to_rough(dw, m, nullptr);
+    quant8(dx, E, x8, xs, E, T, nullptr);
+    rough_scores(m, x8, xs, dy, V, T, nullptr);
+    std::vector<float> y(size_t(T) * V);
+    cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+    for (int t = 0; t < T; ++t) {
+        double err = 0, size = 0;
+        for (int r = t; r < V; r += STEP) {
+            double a = 0;
+            for (int k = 0; k < E; ++k) a += double(bf(W[size_t(r) * E + k])) * x[size_t(t) * E + k];
+            const double d = y[size_t(t) * V + size_t(perturb ? r ^ 8 : r)] - a;
+            err += d * d, size += a * a;
+        }
+        report(("rough head scores, row " + std::to_string(t) + " (error of the product's size)").c_str(),
+               std::sqrt(err / size), 0.5);
+    }
+    for (void* p : {(void*)dw, (void*)m.codes, (void*)m.scales, (void*)x8, (void*)xs, (void*)dy, (void*)dx})
+        cudaFree(p);
 }
 
 static void test_q8(const Checkpoint& c, const std::string& name, int rows, int cols) {
     const uint16_t* W = reinterpret_cast<const uint16_t*>(c.get(name, DType::BF16, {rows, cols}).data);
     std::vector<int8_t> q(size_t(rows) * cols);
     std::vector<float> sc(size_t(rows) * cols / 32);
-    // the scale search as k_to_q8 does it, its sums in the same xor-butterfly order; no group's squared error above
-    // the plain max / 127 scale's
     size_t worse = 0;
     for (size_t b = 0; b < sc.size(); ++b) {
         float v[32], m = 0.f;
@@ -445,7 +455,7 @@ static void test_q8(const Checkpoint& c, const std::string& name, int rows, int 
         for (int i = 0; i < 32; ++i) q[b * 32 + i] = int8_t(m > 0.f ? code(v[i], best) : 0.f);
     }
     report((name + " q8 scale search no worse than max / 127").c_str(), double(worse), 0.5);
-    for (int T : {3, 50}) {
+    for (int T : {3, 50, 300}) {
         std::vector<float> x(size_t(T) * cols);
         std::vector<uint16_t> xb(2 * x.size(), 0);
         for (size_t i = 0; i < x.size(); ++i) xb[i] = to_bf(float(std::sin(0.37 * i))), x[i] = bf(xb[i]);
@@ -484,6 +494,23 @@ static void test_q8(const Checkpoint& c, const std::string& name, int rows, int 
         cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
         std::string what = name + (T <= 8 ? " q8 matvec" : " q8 matmul") + (diff ? " (codes differ)" : "");
         report(what.c_str(), rel(ref, y) + double(diff), 1e-5);
+        if (T == 3) test_rows(m, dx, std::vector<float>(y.begin(), y.begin() + rows), "q8");
+        if (T > 8) {
+            int8_t* dx8;
+            float* dxs;
+            cudaMalloc(&dx8, x.size());
+            cudaMalloc(&dxs, x.size() / 8);
+            quant8(dx, cols, dx8, dxs, cols, T, nullptr);
+            gemm8(GemmW{WFmt::Q8, rows, cols, dq, nullptr, ds, 1}, dx8, dxs, T, dy, rows, nullptr);
+            cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+            report((name + " q8 int8 matmul T=" + std::to_string(T)).c_str(), rel(ref, y), 2e-2);
+            // the pipelined kernel sums as the one-stage one does: the same floats
+            std::vector<float> y1(y.size());
+            gemm8_simple(GemmW{WFmt::Q8, rows, cols, dq, nullptr, ds, 1}, dx8, dxs, T, dy, rows, nullptr);
+            cudaMemcpy(y1.data(), dy, y1.size() * 4, cudaMemcpyDeviceToHost);
+            report_exact(name + " q8 int8 pipelined = one-stage T=" + std::to_string(T), y1 != y);
+            cudaFree(dx8), cudaFree(dxs);
+        }
         cudaFree(dw), cudaFree(dq), cudaFree(ds), cudaFree(dx), cudaFree(dxb), cudaFree(dy);
     }
 }
@@ -494,9 +521,68 @@ static double e4m3(uint8_t c) {
     return c & 0x80 ? -v : v;
 }
 
-// attention over a cache of E4M3 keys and values with a power-of-two scale per 128-value half (the halves' scales
-// differ), against double-precision softmax attention over the dequantized cache: queries with every key (position
-// 1000) and with TOPK selected keys (3000), decoding-sized calls (keys split) and longer ones (one pass)
+static void test_select() {
+    const int cap = 6000, pos = 5000;
+    uint32_t seed = 777;
+    auto rnd = [&] { return seed = seed * 1664525u + 1013904223u, seed >> 8; };
+    std::vector<uint8_t> ik(size_t(cap) * ID);
+    for (auto& x : ik) x = uint8_t(rnd() % 127) | uint8_t(rnd() & 0x80);
+    std::vector<float> iks(cap);
+    for (auto& x : iks) x = std::ldexp(1.f, -int(rnd() % 4) - 2);
+    const AttnCache c{nullptr, nullptr, dev(ik), nullptr, nullptr, dev(iks), cap};
+    int* dpos = dev(std::vector<int>{pos});
+    for (int T : {1, 3, 6, 12, 64}) {
+        std::vector<float> qi(size_t(T) * IH * ID), wi(size_t(T) * IH);
+        for (auto& x : qi) x = float(e4m3(uint8_t(rnd() % 127) | uint8_t(rnd() & 0x80)));
+        for (size_t i = 0; i < wi.size(); ++i) wi[i] = float(0.5 + 0.25 * std::cos(1.3 * i));
+        std::vector<double> want(size_t(T) * cap, 0.0);
+        std::vector<float> got(size_t(T) * cap, 0.f);
+        for (int t = 0; t < T; ++t)
+            for (int j = 0; j <= pos + t; ++j) {
+                double sc = 0;
+                for (int h = 0; h < IH; ++h) {
+                    double d = 0;
+                    for (int i = 0; i < ID; ++i)
+                        d += double(qi[(size_t(t) * IH + h) * ID + i]) * e4m3(ik[size_t(j) * ID + i]);
+                    sc += wi[t * IH + h] * std::max(d, 0.0);
+                }
+                want[size_t(t) * cap + j] = sc * iks[j];
+            }
+        if (perturb) qi[7] += 1.f;
+        float *dq = dev(qi), *dw = dev(wi), *dsc;
+        int* dsel;
+        cudaMalloc(&dsc, size_t(T) * cap * 4);
+        cudaMemset(dsc, 0, size_t(T) * cap * 4);
+        cudaMalloc(&dsel, size_t(T) * TOPK * 4);
+        int* dwork;
+        cudaMalloc(&dwork, TOPK_WORK_INTS * 4);
+        cudaMemset(dwork, 0, TOPK_WORK_INTS * 4);
+        index_scores(dq, dw, c, dpos, pos, T, dsc, cap, nullptr);
+        topk(dsc, cap, dpos, T, dsel, dwork, nullptr);
+        cudaMemcpy(got.data(), dsc, got.size() * 4, cudaMemcpyDeviceToHost);
+        std::vector<int> sel(size_t(T) * TOPK);
+        cudaMemcpy(sel.data(), dsel, sel.size() * 4, cudaMemcpyDeviceToHost);
+        report(("index scores, " + std::to_string(T) + " queries").c_str(), rel(want, got), 1e-5);
+        int wrong = 0;
+        for (int t = 0; t < T; ++t) {
+            std::vector<int> order(pos + t + 1);
+            for (int j = 0; j <= pos + t; ++j) order[j] = j;
+            const float* g = got.data() + size_t(t) * cap;
+            std::sort(order.begin(), order.end(), [&](int a, int b) { return g[a] > g[b] || (g[a] == g[b] && a < b); });
+            std::vector<int> mine(sel.begin() + size_t(t) * TOPK, sel.begin() + size_t(t + 1) * TOPK);
+            std::sort(mine.begin(), mine.end());
+            std::vector<int> top(order.begin(), order.begin() + TOPK);
+            std::sort(top.begin(), top.end());
+            const float cut = g[order[TOPK - 1]];
+            for (int k = 0; k < TOPK; ++k)
+                if (mine[k] != top[k] && g[mine[k]] != cut) ++wrong;
+        }
+        report_exact(("top 2,048 positions, " + std::to_string(T) + " queries").c_str(), uint64_t(wrong));
+        cudaFree(dq), cudaFree(dw), cudaFree(dsc), cudaFree(dsel), cudaFree(dwork);
+    }
+    cudaFree(c.ik), cudaFree(c.iks), cudaFree(dpos);
+}
+
 static void test_attn() {
     const int cap = 4096;
     uint32_t seed = 12345;
@@ -508,8 +594,8 @@ static void test_attn() {
     for (auto& x : ks) x = std::ldexp(1.f, -int(rnd() % 6) - 4);
     for (auto& x : vs) x = std::ldexp(1.f, -int(rnd() % 6) - 4);
     AttnCache c{dev(k), dev(v), nullptr, dev(ks), dev(vs), nullptr, cap};
-    for (int pos : {1000, 3000})
-        for (int T : {2, 6}) {
+    for (int pos : {40, 1000, 3000})
+        for (int T : {2, 6, 9}) {
             std::vector<float> ax(size_t(T) * AXR);
             for (size_t i = 0; i < ax.size(); ++i) ax[i] = float(std::sin(0.37 * i + pos));
             std::vector<int> sel(size_t(T) * TOPK);
@@ -563,156 +649,127 @@ static void test_attn() {
     cudaFree(c.k), cudaFree(c.v), cudaFree(c.ks), cudaFree(c.vs);
 }
 
-static void test_expert(const Checkpoint& c, int layer, int e) {
-    static const float lut[16] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6};
-    std::string pre = "layers." + std::to_string(layer) + ".experts." + std::to_string(e);
-    const Tensor* t[4] = {&c.get(pre + ".w1.weight", DType::U8, {FE, LAT / 2}),
-                          &c.get(pre + ".w1.weight_scale", DType::U8, {FE, LAT / 32}),
-                          &c.get(pre + ".w2.weight", DType::U8, {LAT, FE / 2}),
-                          &c.get(pre + ".w2.weight_scale", DType::U8, {LAT, FE / 32})};
-    std::vector<uint8_t> slot;
-    for (auto* x : t) slot.insert(slot.end(), x->data, x->data + x->bytes);
-    auto deq = [&](const uint8_t* codes, const uint8_t* sc, int cols, int r, int k) {
-        uint8_t b = codes[size_t(r) * cols / 2 + k / 2];
-        float v = lut[k & 1 ? b >> 4 : b & 15];
-        uint8_t ex = sc[size_t(r) * cols / 32 + k / 32];
-        return v * (ex ? std::ldexp(1.f, int(ex) - 127) : std::ldexp(1.f, -127));
-    };
-    std::vector<float> x(size_t(K) * LAT);
-    for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.11 * i + 0.5);
-    std::vector<double> href(size_t(K) * FE), yref(size_t(K) * LAT);
-    for (int p = 0; p < K; ++p) {
-        for (int r = 0; r < FE; ++r) {
-            double a = 0;
-            for (int k = 0; k < LAT; ++k) a += deq(t[0]->data, t[1]->data, LAT, r, k) * x[size_t(p / K) * LAT + k];
-            double v = CLAMP * std::tanh(a / CLAMP);
-            href[size_t(p) * FE + r] = v > 0 ? v * v : 0;
-        }
-        for (int r = 0; r < LAT; ++r) {
-            double a = 0;
-            for (int k = 0; k < FE; ++k) a += deq(t[2]->data, t[3]->data, FE, r, k) * href[size_t(p) * FE + k];
-            yref[size_t(p) * LAT + r] = a;
-        }
+static void test_batches() {
+    const int ne = 16, max_rows = 8192;
+    const int counts[ne] = {100, 0, 9000, 37, 8192, 1, 0, 64, 65, 300, 8191, 2, 0, 0, 5000, 3};
+    std::vector<int> start(ne + 1, 0);
+    std::vector<const void*> w(ne, nullptr);
+    for (int e = 0; e < ne; ++e) {
+        start[e + 1] = start[e] + counts[e];
+        if (counts[e]) w[e] = reinterpret_cast<const void*>(uintptr_t(4096) * (e + 1));
     }
-    uint8_t* ds = dev(slot);
-    std::vector<const uint8_t*> ptrs(K, ds);
-    const uint8_t** dp = dev(ptrs);
-    if (perturb) x[0] += 1.f;
-    float* dx = dev(x);
-    float *dh, *dy;
-    cudaMalloc(&dh, size_t(K) * FE * 4);
-    cudaMalloc(&dy, size_t(K) * LAT * 4);
-    expert_up(dp, dx, LAT, dh, K, nullptr);
-    expert_down(dp, dh, dy, K, nullptr);
-    std::vector<float> h(size_t(K) * FE), y(size_t(K) * LAT);
-    cudaMemcpy(h.data(), dh, h.size() * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
-    report(("expert " + pre + " up").c_str(), rel(href, h), 1e-5);
-    report(("expert " + pre + " down").c_str(), rel(yref, y), 1e-5);
-    std::vector<float> yc(size_t(K) * LAT);
-    std::vector<CpuJob> jobs;  // the K pairs as jobs of up to CpuJob::MAX tokens (one decode of each row for all)
-    for (int p = 0; p < K; ++p) {
-        if (jobs.empty() || jobs.back().n == CpuJob::MAX)
-            jobs.push_back({{t[0]->data, t[1]->data, t[2]->data, t[3]->data}, 0, {}, {}});
-        CpuJob& j = jobs.back();
-        j.lat[j.n] = x.data() + size_t(p / K) * LAT;
-        j.y[j.n++] = yc.data() + size_t(p) * LAT;
+    std::vector<GemmTile> tiles(start[ne] / 64 + ne);
+    std::vector<GemmBatch> batches;
+    const int nt = plan_batches(start.data(), ne, w.data(), max_rows, tiles.data(), batches);
+    uint64_t bad = 0;
+    int next = 0, seen = 0;
+    for (const GemmBatch& b : batches) {
+        bad += b.tile0 != seen;
+        for (int i = 0; i < b.ntiles; ++i) {
+            const GemmTile& g = tiles[b.tile0 + i];
+            const int lo = b.base + g.tok0, hi = b.base + g.end;
+            const int e = int(std::upper_bound(start.begin(), start.end(), lo) - start.begin()) - 1;
+            bad += lo != next || hi <= lo || hi - lo > 64 || g.end > max_rows || hi > start[e + 1] || g.w != w[e];
+            next = hi;
+        }
+        seen += b.ntiles;
     }
-    CpuExperts(8).run(jobs);
-    report(("cpu expert " + pre).c_str(), rel(yref, yc), 1e-5);
-    cudaFree(ds), cudaFree(dp), cudaFree(dx), cudaFree(dh), cudaFree(dy);
+    bad += next != start[ne] || seen != nt;
+    report_exact("grouped matmul batches within PMAX pairs", bad);
 }
 
-// a layer's experts: where they are in the checkpoint (appended to src) and the bytes of those at step multiples
-static std::vector<std::vector<uint8_t>> store_layer(const Checkpoint& c, int layer, int step,
-                                                     std::vector<std::array<Part, 4>>& src) {
-    std::vector<std::vector<uint8_t>> want;
-    for (int e = 0; e < NE; ++e) {
-        std::string pre = "layers." + std::to_string(layer) + ".experts." + std::to_string(e);
-        const Tensor* t[4] = {&c.get(pre + ".w1.weight", DType::U8, {FE, LAT / 2}),
-                              &c.get(pre + ".w1.weight_scale", DType::U8, {FE, LAT / 32}),
-                              &c.get(pre + ".w2.weight", DType::U8, {LAT, FE / 2}),
-                              &c.get(pre + ".w2.weight_scale", DType::U8, {LAT, FE / 32})};
-        src.push_back({Part{t[0]->dfd, t[0]->off, t[0]->bytes}, Part{t[1]->dfd, t[1]->off, t[1]->bytes},
-                       Part{t[2]->dfd, t[2]->off, t[2]->bytes}, Part{t[3]->dfd, t[3]->off, t[3]->bytes}});
-        if (e % step) continue;
-        want.emplace_back();
-        for (auto* x : t) want.back().insert(want.back().end(), x->data, x->data + x->bytes);
+static void test_top_n() {
+    const int rows = 4;
+    std::vector<float> x(size_t(rows) * V);
+    for (size_t i = 0; i < x.size(); ++i)
+        x[i] = std::floor(8.f * std::sin(0.37f * float(i % 9973)) * std::cos(0.011f * float(i))) / 4.f;
+    x[size_t(2) * V + 77] = 9.f;
+    if (perturb) x[5] += 100.f;
+    std::vector<float> host(x);
+    if (perturb) host[5] -= 100.f;
+    float *dx = dev(x), *cv, *tv;
+    int *ci, *ti;
+    cudaMalloc(&cv, size_t(rows) * TOP_N_CAND * 4), cudaMalloc(&ci, size_t(rows) * TOP_N_CAND * 4);
+    cudaMalloc(&tv, size_t(rows) * TOP_N * 4), cudaMalloc(&ti, size_t(rows) * TOP_N * 4);
+    top_n(dx, rows, cv, ci, tv, ti, nullptr);
+    std::vector<float> gv(size_t(rows) * TOP_N);
+    std::vector<int> gi(size_t(rows) * TOP_N), order(V);
+    cudaMemcpy(gv.data(), tv, gv.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(gi.data(), ti, gi.size() * 4, cudaMemcpyDeviceToHost);
+    int wrong = 0;
+    for (int r = 0; r < rows; ++r) {
+        const float* lg = host.data() + size_t(r) * V;
+        std::iota(order.begin(), order.end(), 0);
+        std::partial_sort(order.begin(), order.begin() + TOP_N, order.end(),
+                          [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
+        for (int k = 0; k < TOP_N; ++k)
+            wrong += gi[size_t(r) * TOP_N + k] != order[k] || gv[size_t(r) * TOP_N + k] != lg[order[k]];
     }
-    return want;
+    report("top 32 of 4 rows (entries not the host's)", wrong, 0);
+    cudaFree(dx), cudaFree(cv), cudaFree(ci), cudaFree(tv), cudaFree(ti);
 }
 
-// the expert store, RAM for one layer's experts: a layer's experts read from the checkpoint and uploaded are the
-// checkpoint's bytes; pushed out of VRAM after RAM dropped them (copied down) and wanted back at once, they come back
-// whole (a regression: their uploads waited for a read that never came, and the store hung)
-static void test_store(const Checkpoint& c) {
-    const int R = 16, STEP = 32;
-    std::vector<std::array<Part, 4>> src;
-    auto a = store_layer(c, 5, STEP, src), b = store_layer(c, 41, STEP, src);
-    if (perturb) a[3][SLOT / 2] ^= 1;
-    uint8_t* pool;
-    cudaMalloc(&pool, uint64_t(R) * SLOT);
-    cudaStream_t s;
-    cudaStreamCreate(&s);
-    std::vector<uint32_t> uses(2 * NE, 0);
-    auto in_vram = [&](Store& st, int key, const std::vector<uint8_t>& want) {
-        const uint8_t* d = st.vram(key);
-        if (!d) throw std::runtime_error("expert store: a promoted expert is not in VRAM");
-        std::vector<uint8_t> got(SLOT);
-        cudaMemcpy(got.data(), d, SLOT, cudaMemcpyDeviceToHost);
-        return got != want;
-    };
-    auto settle = [&](Store& st) {
-        auto done = std::async(std::launch::async, [&] {
-            st.wait(s);
-            cudaStreamSynchronize(s);
-        });
-        if (done.wait_for(std::chrono::seconds(30)) == std::future_status::timeout) {
-            std::printf("store: uploads still not done after 30 s FAIL\n");
-            std::fflush(stdout);
-            std::_Exit(1);
+static void test_gdp(int T) {
+    std::vector<float> conv(size_t(T) * GCONV), proj(size_t(T) * GPROJ), a_log(GH), dtb(GH), S(size_t(GH) * GK * GV);
+    for (size_t i = 0; i < conv.size(); ++i) conv[i] = float(std::sin(0.37 * i + 0.1));
+    for (size_t i = 0; i < proj.size(); ++i) proj[i] = float(std::sin(0.23 * i + 0.7));
+    for (int h = 0; h < GH; ++h) a_log[h] = float(-1.0 + 0.1 * h), dtb[h] = float(0.05 * h - 0.5);
+    for (size_t i = 0; i < S.size(); ++i) S[i] = float(0.01 * std::sin(0.11 * i));
+    std::vector<double> Sr(S.begin(), S.end()), oref(size_t(T) * GO), snref(size_t(T - 1) * GH * GK * GV);
+    auto sig = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+    for (int h = 0; h < GH; ++h) {
+        double* Sh = Sr.data() + size_t(h) * GK * GV;
+        for (int t = 0; t < T; ++t) {
+            const float* c = conv.data() + size_t(t) * GCONV;
+            const float* p = proj.data() + size_t(t) * GPROJ + GCONV + GO;
+            auto unit = [&](const float* x, double scale) {
+                double ss = 0;
+                for (int i = 0; i < GK; ++i) ss += double(x[i]) * x[i];
+                std::vector<double> u(GK);
+                for (int i = 0; i < GK; ++i) u[i] = x[i] / std::sqrt(ss + IEPS) * scale;
+                return u;
+            };
+            const std::vector<double> q = unit(c + h * GK, 1.0 / std::sqrt(double(GK)));
+            const double d = p[GH * NHH + h] + dtb[h], sp = d > 20 ? d : std::log1p(std::exp(d));
+            const double g = std::exp(-std::exp(double(a_log[h])) * sp);
+            for (int i = 0; i < GK * GV; ++i) Sh[i] *= g;
+            for (int u = 0; u < NHH; ++u) {
+                const std::vector<double> k = unit(c + GQ + (h * NHH + u) * GK, 1.0);
+                const float* v = c + GQ + GKD + (h * NHH + u) * GV;
+                const double beta = sig(p[h * NHH + u]);
+                for (int jj = 0; jj < GV; ++jj) {
+                    double pred = 0;
+                    for (int r = 0; r < GK; ++r) pred += Sh[r * GV + jj] * k[r];
+                    const double diff = beta * (v[jj] - pred);
+                    for (int r = 0; r < GK; ++r) Sh[r * GV + jj] += k[r] * diff;
+                }
+            }
+            for (int jj = 0; jj < GV; ++jj) {
+                double a = 0;
+                for (int r = 0; r < GK; ++r) a += Sh[r * GV + jj] * q[r];
+                oref[size_t(t) * GO + h * GV + jj] = a;
+            }
+            if (t + 1 < T) std::copy(Sh, Sh + GK * GV, snref.begin() + (size_t(t) * GH + h) * GK * GV);
         }
-        done.get();
-    };
-    uint64_t ram_differ = 0, vram_differ = 0, back_differ = 0;
-    {
-        Store st(2 * NE, std::move(src), pool, R, 0, uint64_t(NE) * (SLOT + 4 * 4096), 4096, 8, uses.data());
-        st.begin_step();
-        for (int i = 0; i < R; ++i) st.prefetch_ram(i * STEP);
-        for (int i = 0; i < R; ++i) ram_differ += std::memcmp(st.ram(i * STEP), a[i].data(), SLOT) != 0;
-        for (int i = 0; i < R; ++i) st.promote(i * STEP);
-        settle(st);
-        for (int i = 0; i < R; ++i) vram_differ += in_vram(st, i * STEP, a[i]);
-        // the second layer streamed through RAM, as a prompt reads it (each expert in one read, the first layer's in
-        // pieces), pushes out the first's copies (what VRAM holds goes first)
-        st.begin_step();
-        st.prefetch_layer(NE, 2 * NE);
-        for (int e = 0; e < NE; e += STEP) ram_differ += std::memcmp(st.ram(NE + e), b[e / STEP].data(), SLOT) != 0;
-        for (int e = 0; e < NE; ++e) st.ram(NE + e);
-        // hotter experts of the second layer take the VRAM slots, the first layer's copied down to RAM; then the
-        // first layer's, hotter still, want them back before those copies are done
-        st.begin_step();
-        for (int i = 0; i < R; ++i) {
-            for (int h = 0; h < 3; ++h) st.hit(NE + i * STEP);
-            st.promote(NE + i * STEP);
-        }
-        st.begin_step();
-        for (int i = 0; i < R; ++i) {
-            for (int h = 0; h < 5; ++h) st.hit(i * STEP);
-            st.promote(i * STEP);
-        }
-        settle(st);
-        for (int i = 0; i < R; ++i) back_differ += in_vram(st, i * STEP, a[i]);
-        std::printf("store: %llu experts copied down from VRAM\n", (unsigned long long)st.stats().demotions);
-        if (st.stats().demotions == 0) ++fails;
     }
-    report_exact("store RAM copies", ram_differ);
-    report_exact("store VRAM copies", vram_differ);
-    report_exact("store VRAM copies wanted back", back_differ);
-    cudaStreamDestroy(s);
-    cudaFree(pool);
+    if (perturb) conv[5] += 1.f;
+    float *dc = dev(conv), *dp = dev(proj), *da = dev(a_log), *dd = dev(dtb), *dS = dev(S), *dout, *dsc, *dsn = nullptr;
+    cudaMalloc(&dout, size_t(T) * GO * 4);
+    cudaMalloc(&dsc, size_t(T) * GH * GSC * 4);
+    if (T > 1) cudaMalloc(&dsn, snref.size() * 4);
+    gdp_step(dc, dp, da, dd, dS, dout, dsc, T, nullptr, dsn);
+    std::vector<float> o(size_t(T) * GO), S1(S.size()), sn(snref.size());
+    cudaMemcpy(o.data(), dout, o.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(S1.data(), dS, S1.size() * 4, cudaMemcpyDeviceToHost);
+    if (dsn) cudaMemcpy(sn.data(), dsn, sn.size() * 4, cudaMemcpyDeviceToHost);
+    const std::string n = std::to_string(T) + " tokens";
+    report(("gdp recurrence outputs, " + n).c_str(), rel(oref, o), 1e-4);
+    report(("gdp recurrence state, " + n).c_str(), rel(Sr, S1), 1e-4);
+    if (dsn) report(("gdp recurrence snapshots, " + n).c_str(), rel(snref, sn), 1e-4);
+    cudaFree(dc), cudaFree(dp), cudaFree(da), cudaFree(dd), cudaFree(dS), cudaFree(dout), cudaFree(dsc), cudaFree(dsn);
 }
 
+// the GPU rounds activations to BF16, the model's own precision
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: m5test CHECKPOINT_DIR\n");
@@ -725,6 +782,12 @@ int main(int argc, char** argv) {
         test_mv(c, "layers.5.shared_experts.w2", E, SH, 2);
         test_mv(c, "layers.1.ffn.ffn.w2", E, FD, 1);
         test_attn();
+        test_select();
+        test_top_n();
+        for (int T : {1, 2, 7, 40}) test_gdp(T);
+        test_vision(c);
+        test_drop_rows();
+        test_batches();
         test_expert(c, 5, 0);
         test_expert(c, 41, 311);
         test_gemm(c, "layers.5.shared_experts.w2", E, SH, 100);
@@ -733,6 +796,7 @@ int main(int argc, char** argv) {
         test_q8(c, "layers.0.attention.wq.weight", GQ, E);
         test_q8(c, "layers.0.attention.wo.weight", E, GO);
         test_q4(c, "layers.0.attention.wq.weight", GQ, E);
+        test_rough(c);
         test_mv_tokens(c, "layers.5.attention.wq", AQ, E);
         test_mv_tokens(c, "layers.5.shared_experts.w2", E, SH);
         test_c12(c, "layers.0.attention.wq.weight", GQ, E, true);
@@ -740,6 +804,9 @@ int main(int argc, char** argv) {
         test_c12(c, "layers.5.routed_expert_down_proj.weight", LAT, E, false);
         test_c12(c, "output.weight", V, E, false);
         test_store(c);
+        test_cold_by_prompt_pos(c);
+        test_free_ram_first(c);
+        test_huge_blocks();
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "m5test: %s\n", ex.what());
         return 1;

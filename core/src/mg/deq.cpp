@@ -12,7 +12,7 @@ float half_to_float(uint16_t h) {
     if (e == 0) {
         if (m == 0) {
             f = s;
-        } else {  // subnormal: normalize
+        } else {
             int ee = -1;
             uint32_t mm = m;
             do {

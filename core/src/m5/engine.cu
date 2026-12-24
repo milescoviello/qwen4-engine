@@ -11,6 +11,7 @@
 
 #include "c12.cuh"
 #include "engine.hpp"
+#include "experts.hpp"
 #include "json.hpp"
 
 namespace m5 {
@@ -122,7 +123,6 @@ Mat Engine::upload_bf16(const std::vector<const Tensor*>& parts, int cols) {
     }
     m.w = d;
     if (!c12) return m;
-    // 12.5 bits when every block of 256 has at most 16 distinct exponents, else BF16 as it ships
     uint8_t* p = nullptr;
     ck_cuda(cudaMalloc(&p, c12_bytes(m.rows, cols) + 4), "cudaMalloc");
     int* bad = reinterpret_cast<int*>(p + c12_bytes(m.rows, cols));
@@ -143,6 +143,21 @@ Mat Engine::upload_bf16(const std::vector<const Tensor*>& parts, int cols) {
     wide_bytes_ = std::max(wide_bytes_, uint64_t(m.rows) * cols * 2);
     m.fmt = Fmt::C12;
     m.w = p;
+    return m;
+}
+
+RoughMat Engine::upload_rough(const Tensor& t) {
+    RoughMat m;
+    m.rows = int(t.shape[0]);
+    const uint64_t blocks = uint64_t(m.rows) * E / 32;
+    m.codes = static_cast<uint32_t*>(dalloc(blocks * 8));
+    m.scales = static_cast<uint16_t*>(dalloc(blocks * 2));
+    void* tw = nullptr;
+    ck_cuda(cudaMalloc(&tw, t.bytes), "cudaMalloc");
+    h2d(tw, t.data, t.bytes);
+    to_rough(static_cast<const uint16_t*>(tw), m, st_);
+    ck_cuda(cudaStreamSynchronize(st_), "to_rough");
+    cudaFree(tw);
     return m;
 }
 
@@ -223,8 +238,15 @@ Mat Engine::upload_fp8(const std::vector<std::pair<const Tensor*, const Tensor*>
 }
 
 Engine::Engine(const Options& o) : o_(o) {
-    ck_cuda(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking), "stream");
+    int low = 0, high = 0;
+    if (o.stream_prio) ck_cuda(cudaDeviceGetStreamPriorityRange(&low, &high), "stream priorities");
+    ck_cuda(cudaStreamCreateWithPriority(&st_, cudaStreamNonBlocking, high), "stream");
+    ck_cuda(cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, low), "stream");
+    ck_cuda(cudaEventCreateWithFlags(&fork_, cudaEventDisableTiming), "event");
+    ck_cuda(cudaEventCreateWithFlags(&join_, cudaEventDisableTiming), "event");
     ck_ = std::make_unique<Checkpoint>(o.dir);
+    if (!o.mtp_file.empty())
+        std::fprintf(stderr, "m5: %d MTP tensors from %s\n", ck_->override_with(o.mtp_file), o.mtp_file.c_str());
     std::string params = read_file(o.dir + "/params.json");
     Json p = Json::parse(params.data(), params.data() + params.size());
     check_params(p);
@@ -244,17 +266,25 @@ Engine::~Engine() {
     watch_cv_.notify_all();
     if (watch_.joinable()) watch_.join();
     if (st_) cudaStreamSynchronize(st_);
+    if (trace_) std::fclose(trace_);
     drop_graphs();
     if (store_) save_hits();
     while (!snaps_.empty()) drop_snap(snaps_.begin());
     store_.reset();
     cpu_.reset();
-    for (void* p : {(void*)lat_h_, (void*)ycpu_h_, (void*)pos_h_})
+    for (void* p : {(void*)lat_h_, (void*)ycpu_h_, (void*)pos_h_, (void*)slat_h_, (void*)sycpu_h_, (void*)scpu_h_})
         if (p) cudaFreeHost(p);
     if (routed_) cudaEventDestroy(routed_);
     for (void* p : {(void*)emb_h_, (void*)ids_h_, (void*)slots_h_, (void*)tok_h_, (void*)pair_h_, (void*)tiles_h_})
         if (p) cudaFreeHost(p);
+    for (void* p : {(void*)card_table_h_, (void*)card_ids_h_, (void*)table_h_, (void*)bell_h_, (void*)done_h_,
+                    (void*)rids_h_, (void*)seq_h_, (void*)waited_h_, (void*)drafted_h_, (void*)rslots_h_,
+                    (void*)rbell_h_, (void*)dtop_hv_, (void*)dtop_hi_, (void*)rough_count_h_})
+        if (p) cudaFreeHost(p);
     for (void* p : allocs_) cudaFree(p);
+    if (fork_) cudaEventDestroy(fork_);
+    if (join_) cudaEventDestroy(join_);
+    if (side_) cudaStreamDestroy(side_);
     if (st_) cudaStreamDestroy(st_);
 }
 
@@ -266,7 +296,6 @@ void Engine::load() {
         return std::make_pair(bf(n + ".weight", {r, cols}), f32(n + ".qscale_weight", {r, cols / 32}));
     };
     auto vec = [&](const std::string& n, int64_t len) { return upload_f32(*bf(n, {len})); };
-    // a sparse attention layer's and an MoE's weights under a name prefix (a layer of the model, or the MTP block's)
     auto attn_w = [&](const std::string& p) {
         AttnW a;
         a.x8 = upload_fp8(
@@ -292,14 +321,6 @@ void Engine::load() {
         m.lat_norm = vec(p + "routed_expert_norm.weight", LAT);
         m.sc_norm = vec(p + "shortcut_moe_pre_norm.weight", E);
         m.sc_read = reader ? vec(p + "shortcut_moe_reader.read_logit", WR) : nullptr;
-        for (int e = 0; e < NE; ++e) {
-            std::string pre = p + "experts." + std::to_string(e);
-            const Tensor* t[4] = {&c.get(pre + ".w1.weight", DType::U8, {FE, LAT / 2}),
-                                  &c.get(pre + ".w1.weight_scale", DType::U8, {FE, LAT / 32}),
-                                  &c.get(pre + ".w2.weight", DType::U8, {LAT, FE / 2}),
-                                  &c.get(pre + ".w2.weight_scale", DType::U8, {LAT, FE / 32})};
-            for (int i = 0; i < 4; ++i) m.src[e][i] = t[i]->data, m.part[e][i] = {t[i]->dfd, t[i]->off, t[i]->bytes};
-        }
         return m;
     };
     bw_.resize(blocks_.size());
@@ -321,7 +342,6 @@ void Engine::load() {
         }
         if (b.mixer == Mixer::Gdp) {
             GdpW g;
-            // q k v gate, each int8 with bit 1 or its own bit; adjacent parts of one format share a matrix
             const std::tuple<const char*, int, int> parts[] = {{"attention.wq.weight", GQ, 8},
                                                                {"attention.wk.weight", GKD, 16},
                                                                {"attention.wv.weight", GVD, 32},
@@ -364,7 +384,6 @@ void Engine::load() {
         }
     }
     if (o_.mtp) {
-        // the MTP block: [embedding, hidden] through one linear, a sparse attention layer and an MoE (mtp.cu)
         const std::string p = "mtp_layers.0.";
         mtp_.lin = upload_fp8({fp8("mtp_linear", E, 2 * E)}, 2 * E);
         mtp_.norm_e = vec("mtp_norm_e.weight", E);
@@ -375,15 +394,23 @@ void Engine::load() {
         mtp_.a = attn_w(p);
         mtp_.m = moe_w(p, false);
     }
-    // the head only ever multiplies a few rows at a time (mv), so it is never widened to BF16 for a prompt's matmul:
-    // the widening buffer is sized by the other matrices (805 MB for the head, the largest)
+    // the head multiplies a few rows at a time (mv), so it is never widened: the buffer is sized by the other matrices
     const uint64_t widest = wide_bytes_;
     out_ = upload_q8({bf("output.weight", {V, E})}, E, 4);
     wide_bytes_ = widest;
-    if (o_.mtp) draft_head_ = upload_q4(*bf("output.weight", {V, E}), E);
+    if (o_.mtp) draft_head_ = out_.fmt == Fmt::Q8 ? out_ : upload_q4(*bf("output.weight", {V, E}), E);
+    if (o_.rough_head) {
+        if (!o_.mtp || out_.fmt != Fmt::Q8)
+            throw std::runtime_error("M5_ROUGH_HEAD: with drafts and the int8 output head (M5_Q8 bit 4)");
+        rough_.exact = out_;
+        rough_.rough = upload_rough(*bf("output.weight", {V, E}));
+        rough_.margin = o_.rough_margin;
+    }
+    if (o_.mtp && !o_.draft_vocab.empty()) load_draft_vocab();
     final_norm_ = vec("norm.weight", E);
     readout_ = vec("wide_residual_readout.read_logit", WR);
     emb_ = reinterpret_cast<const uint16_t*>(bf("tok_embeddings.weight", {V, E})->data);
+    c.release_except(*bf("tok_embeddings.weight", {V, E}));
 }
 
 void Engine::alloc_state() {
@@ -418,11 +445,30 @@ void Engine::alloc_state() {
         vsnap_S_ = f(uint64_t(gdp_.size()) * (VMAX - 1) * GH * GK * GV);
         vsnap_h_ = f(uint64_t(gdp_.size()) * (VMAX - 1) * 3 * GCONV);
         vlogits_ = f(uint64_t(VMAX) * V);
+        vcand_v_ = f(uint64_t(VMAX) * TOP_N_CAND);
+        vcand_i_ = static_cast<int*>(dalloc(uint64_t(VMAX) * TOP_N_CAND * 4));
+        vtop_v_ = f(uint64_t(VMAX) * TOP_N);
+        vtop_i_ = static_cast<int*>(dalloc(uint64_t(VMAX) * TOP_N * 4));
+        if (o_.rough_head) {
+            rough_.scores = vlogits_;
+            rough_.x = static_cast<int8_t*>(dalloc(uint64_t(VMAX) * E));
+            rough_.x_scale = f(uint64_t(VMAX) * E / 32);
+            rough_.bound = f(VMAX);
+            rough_.y = f(uint64_t(VMAX) * ROUGH_CAP);
+            rough_.ids = static_cast<int*>(dalloc(uint64_t(VMAX) * ROUGH_CAP * 4));
+            rough_.count = static_cast<int*>(dalloc(VMAX * 4));
+            ck_cuda(cudaMallocHost(&rough_count_h_, VMAX * 4), "pinned");
+        }
         mtp_cache_ = cache();
+        if (o_.draft_sample) {
+            dtop_v_ = f(TOP_N);
+            dtop_i_ = static_cast<int*>(dalloc(TOP_N * 4));
+            ck_cuda(cudaMallocHost(&dtop_hv_, TOP_N * 4), "pinned");
+            ck_cuda(cudaMallocHost(&dtop_hi_, TOP_N * 4), "pinned");
+        }
     }
+    if (o_.int8 && !o_.act8) throw std::runtime_error("m5: int8 prompt matmuls take 8-bit activations (act8)");
     const uint64_t S = o_.span, M = o_.mix, TD = o_.chunk;
-    // the workspaces a span's rows fill: reserved for the whole span, mapped for the decode-sized rows (span_fit maps
-    // a prompt span's)
     auto ws = [&](uint64_t per, uint64_t floor = 0) {
         span_mem_.push_back({std::make_unique<Vmem>(std::max(S * per, floor)), per, floor});
         SpanWs& w = span_mem_.back();
@@ -446,6 +492,7 @@ void Engine::alloc_state() {
     um_ = f(M * E);
     proj_ = f(M * GPROJ);
     conv_ = f(M * GCONV);
+    gdp_sc_ = f(M * GH * GSC);
     og_ = f(M * GO);
     ax_ = f(M * AXR);
     xq_ = f(M * E);
@@ -467,6 +514,8 @@ void Engine::alloc_state() {
         h2d(jit_, j.data(), E * 4);
     }
     sel_ = static_cast<int*>(dalloc(M * TOPK * 4));
+    topk_work_ = static_cast<int*>(dalloc(TOPK_WORK_INTS * 4));
+    ck_cuda(cudaMemset(topk_work_, 0, TOPK_WORK_INTS * 4), "memset");
     ids_ = static_cast<int*>(dalloc(S * K * 4));
     next_ = static_cast<int*>(dalloc(4));
     next_p_ = f(1);
@@ -476,6 +525,14 @@ void Engine::alloc_state() {
     if (wide_bytes_) wide_ = static_cast<uint16_t*>(dalloc(wide_bytes_));
     latb_ = reinterpret_cast<uint16_t*>(ws(LAT * 4));
     hb_ = static_cast<uint16_t*>(dalloc(uint64_t(PMAX) * FE * 4));
+    if (o_.int8) {
+        x8_ = reinterpret_cast<int8_t*>(ws(SH, M * FD));
+        x8s_ = reinterpret_cast<float*>(ws(SH / 8, M * FD / 8));
+        lat8_ = reinterpret_cast<int8_t*>(ws(LAT));
+        lat8s_ = reinterpret_cast<float*>(ws(LAT / 8));
+        h8_ = static_cast<uint8_t*>(dalloc(uint64_t(PMAX) * FE));
+        h8s_ = static_cast<float*>(dalloc(uint64_t(PMAX) * FE / 8));
+    }
     emb_d_ = reinterpret_cast<uint16_t*>(ws(E * 2));
     slots_d_ = static_cast<const uint8_t**>(dalloc(TD * K * (sizeof(void*) + sizeof(int))));
     cpu_d_ = reinterpret_cast<int*>(slots_d_ + TD * K);
@@ -490,9 +547,20 @@ void Engine::alloc_state() {
     ck_cuda(cudaMallocHost(&tok_h_, S * K * 4), "pinned");
     ck_cuda(cudaMallocHost(&pair_h_, S * K * 4), "pinned");
     ck_cuda(cudaMallocHost(&tiles_h_, maxtiles * sizeof(GemmTile)), "pinned");
-    cpu_ = std::make_unique<CpuExperts>(CPU_THREADS);
+    cpu_ = std::make_unique<CpuExperts>(o_.cpu_threads);
     ck_cuda(cudaMallocHost(&lat_h_, TD * LAT * 4), "pinned");
+    if (o_.draft_card && o_.mtp) {
+        card_table_d_ = static_cast<const uint8_t**>(dalloc(uint64_t(NE) * sizeof(void*)));
+        ck_cuda(cudaMallocHost(&card_table_h_, uint64_t(NE) * sizeof(void*)), "pinned");
+        ck_cuda(cudaMallocHost(&card_ids_h_, uint64_t(VMAX) * K * 4), "pinned");
+    }
     ck_cuda(cudaMallocHost(&ycpu_h_, TD * K * LAT * 4), "pinned");
+    if (o_.span_cpu > 0) {
+        ck_cuda(cudaMallocHost(&slat_h_, uint64_t(SPAN_CPU_T) * LAT * 4), "pinned");
+        ck_cuda(cudaMallocHost(&sycpu_h_, uint64_t(SPAN_CPU_ROWS) * LAT * 4), "pinned");
+        ck_cuda(cudaMallocHost(&scpu_h_, uint64_t(SPAN_CPU_T) * K * 4), "pinned");
+        scpu_d_ = static_cast<int*>(dalloc(uint64_t(SPAN_CPU_T) * K * 4));
+    }
     ck_cuda(cudaEventCreateWithFlags(&routed_, cudaEventDisableTiming), "event");
     size_t freeb = 0, total = 0;
     ck_cuda(cudaMemGetInfo(&freeb, &total), "cudaMemGetInfo");
@@ -500,24 +568,58 @@ void Engine::alloc_state() {
     int slots = room > 0 ? int(room / int64_t(SLOT)) : 0;
     if (slots < 2 * NE) throw std::runtime_error("not enough VRAM for the routed experts (a bank and a resident set)");
     pool_mem_ = std::make_unique<Vmem>(uint64_t(slots) * SLOT);
+    vis_mem_ = std::make_unique<Vmem>(Vision::work_bytes(Vision::MAXSIDE, Vision::MAXSIDE));
+    img_mem_ = std::make_unique<Vmem>(uint64_t(MAX_IMAGE_ROWS) * E * 4);
+    img_pos_d_ = static_cast<int*>(dalloc(uint64_t(std::max(o_.span, o_.chunk)) * 4));
     if (!pool_mem_->resize(uint64_t(slots) * SLOT)) throw std::runtime_error("no VRAM for the expert pool");
     pool_ = pool_mem_->ptr();
     pool_res_ = slots - NE;
-    std::vector<std::array<Part, 4>> src;
-    for (const MoeW& m : moe_)
-        for (int e = 0; e < NE; ++e) src.push_back({m.part[e][0], m.part[e][1], m.part[e][2], m.part[e][3]});
-    if (o_.mtp)
-        for (int e = 0; e < NE; ++e)
-            src.push_back({mtp_.m.part[e][0], mtp_.m.part[e][1], mtp_.m.part[e][2], mtp_.m.part[e][3]});
-    // room for as much pinned RAM as the system could ever spare; the store pins what is spare now, then follows
+    const bool file = !o_.experts.empty();
+    std::vector<std::array<Part, 4>> src = expert_parts(*ck_, blocks_, o_.mtp || file);
+    if (file) src = expert_file_parts(o_.experts, src);
+    if (file && !o_.mtp) src.resize(src.size() - NE);
     int64_t ram_mib = meminfo_mib("MemTotal");
     if (ram_mib < 0) throw std::runtime_error("cannot read the RAM size (/proc/meminfo)");
     uint64_t ram = ram_mib > o_.ram_keep_mib ? uint64_t(ram_mib - o_.ram_keep_mib) << 20 : 0;
     ram = std::min<uint64_t>(ram, uint64_t(src.size()) * SLOT);
+    if (o_.ram_max_mib > 0) ram = std::min<uint64_t>(ram, uint64_t(o_.ram_max_mib) << 20);
     uses_.assign(src.size(), 0);
     store_ = std::make_unique<Store>(int(src.size()), std::move(src), pool_, slots - NE, NE, ram, o_.ram_keep_mib,
                                      LOAD_THREADS, uses_.data());
     store_->set_heat(o_.heat_half_life, o_.heat_margin);
+    store_->set_keep_copies(o_.ram_copies);
+    store_->set_cold_cap(o_.prompt_ram);
+    if (!o_.route_trace.empty() && !(trace_ = std::fopen(o_.route_trace.c_str(), "wb")))
+        throw std::runtime_error(o_.route_trace + ": cannot write the route trace");
+    if (o_.one_graph) {
+        nkeys_ = int(uses_.size());
+        const int nmoe = int(moe_.size());
+        table_d_ = static_cast<const uint8_t**>(dalloc(uint64_t(nkeys_) * sizeof(void*)));
+        ck_cuda(cudaMallocHost(&table_h_, uint64_t(nkeys_) * sizeof(void*)), "pinned");
+        ck_cuda(cudaMallocHost(&bell_h_, uint64_t(nmoe + 1) * 4), "pinned");
+        ck_cuda(cudaMallocHost(&done_h_, uint64_t(nmoe + 1) * 4), "pinned");
+        ck_cuda(cudaMallocHost(&rids_h_, uint64_t(nmoe + 1) * VMAX * K * 4), "pinned");
+        ck_cuda(cudaMallocHost(&drafted_h_, 8), "pinned");
+        ck_cuda(cudaMallocHost(&seq_h_, 4), "pinned");
+        ck_cuda(cudaMallocHost(&waited_h_, 16), "pinned");
+        std::memset(bell_h_, 0, uint64_t(nmoe + 1) * 4);
+        std::memset(done_h_, 0, uint64_t(nmoe + 1) * 4);
+        *seq_h_ = 0;
+        waited_h_[0] = waited_h_[1] = 0;
+        if (o_.gpu_ram > 0) {
+            int direct = 0;
+            ck_cuda(cudaDeviceGetAttribute(&direct, cudaDevAttrCanUseHostPointerForRegisteredMem, 0), "device");
+            if (!direct) throw std::runtime_error("M5_GPU_RAM: this device cannot read pinned RAM by its address");
+            ck_cuda(cudaMallocHost(&rslots_h_, uint64_t(nmoe) * VMAX * K * sizeof(void*)), "pinned");
+            ck_cuda(cudaMallocHost(&rbell_h_, uint64_t(nmoe) * 4), "pinned");
+            std::memset(rslots_h_, 0, uint64_t(nmoe) * VMAX * K * sizeof(void*));
+            std::memset(rbell_h_, 0, uint64_t(nmoe) * 4);
+            rlist_d_ = static_cast<RamList*>(dalloc(sizeof(RamList)));
+        }
+        seq_d_ = static_cast<unsigned*>(dalloc(4));
+        nmiss_d_ = static_cast<int*>(dalloc(4));
+    }
+    if (!o_.experts.empty()) store_->set_grouped_source();
     {  // the top resident slots a full span's workspaces borrow are not stable: their experts keep their RAM copies
         uint64_t take = 0;
         for (const SpanWs& w : span_mem_)
@@ -540,6 +642,7 @@ void Engine::drop_snap(std::map<int, Snap>::iterator it) {
 }
 
 void Engine::save(int id) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
     const uint64_t sb = gdp_.size() * GH * GK * GV * 4, hb = gdp_.size() * 3 * GCONV * 4;
     auto it = snaps_.find(id);
     if (it == snaps_.end()) {
@@ -558,6 +661,7 @@ void Engine::save(int id) {
 }
 
 void Engine::restore(int id) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
     auto it = snaps_.find(id);
     if (it == snaps_.end()) throw std::runtime_error("restore: no such checkpoint");
     const uint64_t sb = gdp_.size() * GH * GK * GV * 4, hb = gdp_.size() * 3 * GCONV * 4;
@@ -565,11 +669,10 @@ void Engine::restore(int id) {
     ck_cuda(cudaMemcpyAsync(gdp_hist_, it->second.hist, hb, cudaMemcpyHostToDevice, st_), "restore");
     ck_cuda(cudaStreamSynchronize(st_), "restore");
     pos_ = it->second.pos;
-    mtp_wait_ = -2;  // the MTP block's hidden at the position before is not kept
+    mtp_wait_ = -2;
 }
 
-// the hit counts of earlier runs (o_.hits): each layer's most routed-to experts into resident VRAM, the next ones into
-// pinned RAM, least used first so the most used are the most recent
+// least used first, so the most used end up the most recent
 void Engine::preload() {
     if (o_.hits.empty()) return;
     std::ifstream f(o_.hits, std::ios::binary);
@@ -578,7 +681,6 @@ void Engine::preload() {
     f.seekg(0, std::ios::end);
     const uint64_t bytes = uint64_t(f.tellg());
     f.seekg(0);
-    // the model's layers, then the MTP block's when the file was written with it loaded (read here only if it is)
     const uint64_t model = moe_.size() * NE * 4, with_mtp = model + NE * 4;
     if ((bytes != model && bytes != with_mtp) ||
         !f.read(reinterpret_cast<char*>(h.data()), std::min<uint64_t>(bytes, h.size() * 4)))
@@ -600,7 +702,6 @@ void Engine::preload() {
     store_->seed_heat();
 }
 
-// the hit counts back to o_.hits (through a temporary file, renamed over it)
 void Engine::save_hits() const {
     if (o_.hits.empty()) return;
     std::string tmp = o_.hits + ".tmp";
@@ -612,6 +713,14 @@ void Engine::save_hits() const {
 }
 
 void Engine::drop_graphs() {
+    for (auto& g : one_) {
+        if (g) cudaGraphExecDestroy(g);
+        g = nullptr;
+    }
+    for (auto& g : dgraph_) {
+        if (g) cudaGraphExecDestroy(g);
+        g = nullptr;
+    }
     for (auto& g : pre_) {
         for (auto e : g) cudaGraphExecDestroy(e);
         g.clear();
@@ -622,7 +731,6 @@ void Engine::drop_graphs() {
     }
 }
 
-// the memory the attention caches (and index scores) map for cap positions
 uint64_t Engine::kv_bytes(int cap) const {
     const uint64_t g = Vmem::granule();
     uint64_t b = 0;
@@ -630,8 +738,6 @@ uint64_t Engine::kv_bytes(int cap) const {
     return b;
 }
 
-// the caches mapped for `need` positions (whole o_.kv_step blocks, at least one): growing takes the room from the
-// resident expert slots, shrinking gives it back; the decoding graphs are captured again for the new size
 void Engine::span_fit(int rows) {
     rows = std::max(rows, o_.chunk);
     if (rows == span_rows_) return;
@@ -656,7 +762,7 @@ void Engine::span_fit(int rows) {
         while (res >= NE && pool_bytes(store_->resident_slots()) - pool_bytes(res) < more) --res;
         for (;;) {
             if (res < NE) throw std::runtime_error("no VRAM for a span of " + std::to_string(rows) + " tokens");
-            store_->hold(res, store_->resident_slots());  // the experts it takes, put back when it ends
+            store_->hold(res, store_->resident_slots());
             store_->set_resident(res);
             pool_mem_->resize(pool_bytes(res));
             if (map(rows)) break;
@@ -685,7 +791,6 @@ void Engine::kv_fit(int need) {
     auto pool_bytes = [&](int r) { return (uint64_t(NE + r) * SLOT + g - 1) / g * g; };
     int res = store_->resident_slots();
     if (cap > kv_cap_) {
-        // the fewest resident slots given back whose granules cover what the caches map more
         res_at_[kv_cap_] = res;
         const uint64_t more = kv_bytes(cap) - kv_bytes(kv_cap_);
         while (res >= NE && pool_bytes(store_->resident_slots()) - pool_bytes(res) < more) --res;
@@ -697,8 +802,6 @@ void Engine::kv_fit(int need) {
             res -= 64;  // the device had less to give than the granules freed
         }
     } else {
-        // back to the slots the pool had at this size before it grew (the same granules), else the most whose
-        // granules fit in what the caches gave up
         const uint64_t freed = kv_bytes(kv_cap_) - kv_bytes(cap);
         map(cap);
         const int was = res;
@@ -711,13 +814,73 @@ void Engine::kv_fit(int need) {
         }
         res_at_.erase(res_at_.upper_bound(cap), res_at_.end());
     }
-    std::fprintf(stderr, "m5: attention caches hold %d positions, %d experts resident in VRAM\n", cap,
-                 store_->resident_slots());
+    size_t fr = 0, tot = 0;
+    ck_cuda(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
+    std::fprintf(stderr,
+                 "m5: attention caches hold %d positions, %d experts resident in VRAM (and %d in the bank's slots "
+                 "while decoding), %zu MiB free\n",
+                 cap, store_->resident_slots(), NE, fr >> 20);
     kv_cap_ = cap;
     drop_graphs();
 }
 
+bool Engine::has_vision() const {
+    return ck_->has("vision_encoder.patch_conv.weight");
+}
+
+void Engine::drop_images() {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
+    img_n_ = img_used_ = 0;
+    img_mem_->resize(0);
+}
+
+int Engine::encode_image(const float* pixels, int h, int w, int skip) {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
+    if (!has_vision()) throw std::runtime_error("image: the checkpoint has no vision encoder");
+    if (!vision_) vision_ = std::make_unique<Vision>(*ck_);
+    if (h <= 0 || w <= 0 || h % Vision::CELL || w % Vision::CELL || h > Vision::MAXSIDE || w > Vision::MAXSIDE)
+        throw std::runtime_error("image: sides multiples of 28 up to 1540");
+    const int cells = (h / Vision::CELL) * (w / Vision::CELL);
+    if (skip < 0 || skip >= cells) throw std::runtime_error("image: rows to skip out of range");
+    if (img_used_ == img_n_) img_n_ = img_used_ = 0;
+    if (uint64_t(img_n_ + cells) > MAX_IMAGE_ROWS)
+        throw std::runtime_error("image: more image rows than a prompt holds");
+    store_->wait(st_);
+    ck_cuda(cudaStreamSynchronize(st_), "image");
+    const uint64_t g = Vmem::granule(), work = Vision::work_bytes(h, w), rows = uint64_t(img_n_ + cells) * E * 4;
+    auto up = [&](uint64_t b) { return (b + g - 1) / g * g; };
+    auto pool_bytes = [&](int r) { return up(uint64_t(NE + r) * SLOT); };
+    const uint64_t need = up(work) + (up(rows) > img_mem_->mapped() ? up(rows) - img_mem_->mapped() : 0);
+    const int was = store_->resident_slots();
+    int res = was;
+    while (res >= NE && pool_bytes(was) - pool_bytes(res) < need) --res;
+    for (;;) {
+        if (res < NE) throw std::runtime_error("no VRAM to encode an image");
+        store_->hold(res, store_->resident_slots());
+        store_->set_resident(res);
+        pool_mem_->resize(pool_bytes(res));
+        if (vis_mem_->resize(work) && img_mem_->resize(rows)) break;
+        res -= 64;
+    }
+    float* rows_d = reinterpret_cast<float*>(img_mem_->ptr()) + uint64_t(img_n_) * E;
+    vision_->encode(pixels, h, w, vis_mem_->ptr(), rows_d, st_);
+    drop_rows(rows_d, cells, skip, E, st_);
+    ck_cuda(cudaStreamSynchronize(st_), "image");
+    img_n_ += cells - skip;
+    vis_mem_->resize(0);
+    int back = was;
+    while (back > res && !pool_mem_->resize(pool_bytes(back))) --back;
+    store_->set_resident(back);
+    store_->reinstate();
+    drop_graphs();
+    std::fprintf(stderr, "m5: an image of %d x %d encoded (%d rows, %d kept), %d experts resident in VRAM\n", w, h,
+                 cells, cells - skip, back);
+    return cells - skip;
+}
+
 void Engine::reset() {
+    std::lock_guard<std::recursive_mutex> run(run_mu_);
+    drop_images();
     ck_cuda(cudaMemsetAsync(gdp_S_, 0, gdp_.size() * GH * GK * GV * 4, st_), "memset");
     ck_cuda(cudaMemsetAsync(gdp_hist_, 0, gdp_.size() * 3 * GCONV * 4, st_), "memset");
     ck_cuda(cudaStreamSynchronize(st_), "reset");
@@ -726,6 +889,54 @@ void Engine::reset() {
     mtp_wait_ = -2;
     hist_.clear();
     while (!snaps_.empty()) drop_snap(snaps_.begin());
+    for (size_t i = dv_base_; i < dv_ids_.size(); ++i) dv_in_[dv_ids_[i]] = 0;
+    if (!dv_ids_.empty()) dv_ids_.resize(dv_base_);
+    dv_seen_ = 0;
+}
+
+void Engine::load_draft_vocab() {
+    if (!o_.one_graph || o_.draft_card) throw std::runtime_error("M5_DRAFT_VOCAB: drafts in one graph (M5_ONE_GRAPH)");
+    std::ifstream f(o_.draft_vocab, std::ios::binary);
+    std::vector<int32_t> ids;
+    for (int32_t id; f.read(reinterpret_cast<char*>(&id), 4);) ids.push_back(id);
+    if (ids.empty()) throw std::runtime_error("M5_DRAFT_VOCAB: no token ids in " + o_.draft_vocab);
+    const size_t n = std::min<size_t>({ids.size(), size_t(std::max(1, o_.draft_vocab_n)), size_t(DV_CAP)});
+    dv_in_.assign(V, 0);
+    for (size_t i = 0; i < n; ++i) {
+        if (ids[i] < 0 || ids[i] >= V) throw std::runtime_error("M5_DRAFT_VOCAB: a token id out of range");
+        if (!dv_in_[ids[i]]) dv_in_[ids[i]] = 1, dv_ids_.push_back(ids[i]);
+    }
+    dv_base_ = dv_ids_.size();
+    dv_ids_d_ = static_cast<int*>(dalloc(uint64_t(DV_CAP) * 4));
+    dv_n_d_ = static_cast<int*>(dalloc(4));
+    std::fprintf(stderr, "m5: drafts read %zu head rows of %s and the conversation's tokens\n", dv_base_,
+                 o_.draft_vocab.c_str());
+}
+
+void Engine::sync_draft_vocab() {
+    dv_seen_ = std::min(dv_seen_, hist_.size());
+    for (; dv_seen_ < hist_.size(); ++dv_seen_) {
+        const int t = hist_[dv_seen_];
+        if (t >= 0 && !dv_in_[t] && dv_ids_.size() < size_t(DV_CAP)) dv_in_[t] = 1, dv_ids_.push_back(t);
+    }
+    if (dv_sent_ == dv_ids_.size()) return;
+    if (dv_ids_.size() > dv_sent_)
+        ck_cuda(cudaMemcpyAsync(dv_ids_d_ + dv_sent_, dv_ids_.data() + dv_sent_, (dv_ids_.size() - dv_sent_) * 4,
+                                cudaMemcpyHostToDevice, st_),
+                "draft vocabulary");
+    dv_sent_ = dv_ids_.size();
+    const int n = int(dv_sent_);
+    ck_cuda(cudaMemcpyAsync(dv_n_d_, &n, 4, cudaMemcpyHostToDevice, st_), "draft vocabulary");
+    ck_cuda(cudaStreamSynchronize(st_), "draft vocabulary");
+}
+
+void Engine::trace_routes(int kind, int layer, int T, const int* ids) {
+    if (!trace_) return;
+    const int32_t head[5] = {kind, layer, T, store_->resident_slots(), store_->ram_slots()};
+    trace_ids_.assign(ids, ids + uint64_t(T) * K);
+    if (std::fwrite(head, sizeof(head), 1, trace_) != 1 ||
+        std::fwrite(trace_ids_.data(), 2, trace_ids_.size(), trace_) != trace_ids_.size())
+        throw std::runtime_error(o_.route_trace + ": the route trace could not be written");
 }
 
 }  // namespace m5

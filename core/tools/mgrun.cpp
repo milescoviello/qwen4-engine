@@ -1,17 +1,3 @@
-// mgrun: Muse Glimmer on the engine. Reads the tokens, then:
-//   --logits OUT.f32   every position's logits ([n][V]) through 16-token windows, and the last one again through the
-//                      prompt path (its largest difference printed)
-//   --gen N            N tokens decoded greedily after them, one a step (tok/s)
-//   --bench P          a prompt of P tokens read (tok/s), then 64 tokens decoded
-//   --drafter PACK     decoding drafted greedily (each round the drafts the model's greedy tokens agree with, then
-//                      its own token): tokens a round
-//   --act8             prompt matmuls on the int8 tensor cores (8-bit activations)
-//   --dump DIR         diagnostic: each block's output rows to DIR/blk<l>.f32, NaN / Inf named by block and op
-//   --vram-cells N     diagnostic: at most N positions of the global caches in VRAM (the rest read from pinned RAM)
-//   --park-check FILE  with --drafter: the drafts after the tokens, parked to FILE, another conversation read, the
-//                      file taken up again: the same drafts (the drafter's context comes back with the file)
-// usage: mgrun MODEL.gguf [--ctx N] [--chunk N] [--profile] [--act8] [--drafter PACK] [--logits OUT] [--gen N]
-//        [--bench P] [--park-check FILE] TOKEN...
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -35,8 +21,6 @@ int argmax(const float* x, int n) {
     return b;
 }
 
-// the drafts after the tokens; then parked, the tokens reversed read in their place, unparked: the drafts again (equal
-// when the park file brings the drafter's context back); returns whether they match
 bool park_check(mg::Engine& e, const std::vector<int32_t>& toks, const std::string& path) {
     if (!e.drafting() || toks.size() < 2) throw std::runtime_error("--park-check needs --drafter and tokens");
     const int n = (int)toks.size();
@@ -60,8 +44,6 @@ bool park_check(mg::Engine& e, const std::vector<int32_t>& toks, const std::stri
     return same == mg::Drafter::kDrafts && dp < 1e-4f;
 }
 
-// greedy decoding of n tokens from `next` (the pending token): one a step, or drafted rounds when the engine drafts;
-// returns the rounds
 int decode(mg::Engine& e, int32_t next, int n, std::vector<int32_t>& out) {
     const int V = mg::geo::V;
     std::vector<float> lg((size_t)mg::Drafter::kBlock * V);
@@ -117,9 +99,20 @@ void logits_check(mg::Engine& e, const std::vector<int32_t>& toks, const std::st
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr,
-                     "usage: mgrun MODEL.gguf [--ctx N] [--chunk N] [--profile] [--logits OUT] [--gen N] [--bench P] "
-                     "TOKEN...\n");
+        std::fprintf(stderr, "%s",
+                     R"(usage: mgrun MODEL.gguf [options] TOKEN...
+  --ctx N            positions the session holds
+  --chunk N          tokens a prompt pass takes
+  --logits OUT.f32   every position's logits through 16-token windows, the last one again through the prompt path
+  --gen N            N tokens decoded greedily after the prompt
+  --bench P          a prompt of P tokens read, then 128 tokens decoded
+  --drafter PACK     drafted decoding (a pack from train/df2_pack.py)
+  --act8             prompt matmuls on the int8 tensor cores
+  --profile          each prompt pass's time by kind of op
+  --dump DIR         each block's output rows to DIR, a NaN or Inf named by block and op
+  --vram-cells N     at most N positions of the global caches in VRAM
+  --park-check FILE  with --drafter: the drafts are the same after a park to FILE and back
+)");
         return 2;
     }
     try {

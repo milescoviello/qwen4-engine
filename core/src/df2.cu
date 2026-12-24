@@ -1,4 +1,3 @@
-// df2.cu - Qwen4's DFlash2 drafter: the shared core (df2core.cuh) at its geometry.
 #include "df2.hpp"
 #include "df2core.cuh"
 
@@ -7,7 +6,7 @@ namespace {
 
 struct QwenGeo {
     static constexpr int N = 2048, NH = 16, NKV = 2, FF = 6144, B = Drafter::kBlock, MAXS = Drafter::kMaxSessions;
-    static constexpr int TOPP = 32;  // the draft vocabulary's parts (up to 2048 tokens each)
+    static constexpr int TOPP = 32;
     static constexpr float EPS = 1e-6f;
     static constexpr double THETA = 1e7;
 };

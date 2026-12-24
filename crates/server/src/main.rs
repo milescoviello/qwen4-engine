@@ -1,28 +1,10 @@
-//! q4serve: the engine behind the Anthropic Messages API (streaming, thinking, tool use), for Claude Code.
-//! Configuration from the environment: Q4_MODEL, Q4_DF2, Q4_DF2_VOCAB (the files), Q4_PORT (8092), Q4_SESSIONS (4),
-//! Q4_CTX (cells a session, 262144), Q4_AUX_CTX (above 0: the cells of each session after the first instead, short
-//! sessions that side requests take), Q4_AUX_VRAM_CELLS (the most K/V cells each of those keeps in VRAM; 0: no limit),
-//! Q4_TOTAL_CTX (above 0: sessions sized as they are used, sharing that many cells, each up to Q4_CTX; a session past
-//! its fair share when the others need theirs gets the prompt-too-long error, so the client compacts), Q4_RAM_FREE_GB (the
-//! system RAM, GiB, the shared sessions leave available: they hold no more cells than that allows; 4), Q4_DECODE_SHARE
-//! (the GPU time sessions writing a reply get while another reads a prompt, 0.5; 0: a round a chunk), Q4_HOT_S (how long
-//! after its last request a resizable session keeps VRAM, 60), Q4_PARK and Q4_PARK_GB (where conversations of 8192
-//! tokens or more are parked when their session goes to another or the server stops, read back when a prompt goes on
-//! from them; default the user's cache folder, a folder a model file; up to 16 GB, 0: none), Q4_PARK_FREE_GB (the disk
-//! space parking leaves free, 20 GB),
-//! Q4_VRAM_CELLS (K/V cells a session keeps in VRAM; 0: all), Q4_VRAM_FREE_MIB
-//! (VRAM left free once loaded, by fewer VRAM cells if needed: the desktop needs room to wake its screens; 500),
-//! Q4_MODEL_NAME, Q4_HOST (the address it listens on, 127.0.0.1; 0.0.0.0 for every interface the firewall lets
-//! through), Q4_CHATS (the panel's chats). The control panel is at /. Logs carry token counts only, never message text.
-//! `q4serve render` reads one request (JSON) on stdin and prints the prompt's token ids as the server would read
-//! them, comma-separated (only Q4_MODEL is needed): the drafter's training prompts come from it.
-
 mod api;
 mod blocks;
 mod openai;
 mod out;
 mod panel;
 mod park;
+mod pixels;
 mod replies;
 mod sched;
 mod sizes;
@@ -37,7 +19,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use q4tok::template::{render, Effort};
+use q4tok::template::{render, Effort, ImageTokens, IMAGE_MARK};
 use q4tok::{Family, Tokenizer};
 use serde_json::{json, Value};
 use tokio_stream::wrappers::ReceiverStream;
@@ -49,17 +31,17 @@ struct App {
     marks: out::Marks,
     think_begin: u32,
     loop_guard: bool,
-    filler: ([i32; 8], i32), // the filler tokens the loop guard caps in reasoning, and how many
+    filler: ([i32; 8], i32),
     max_ctx: usize,
     sessions: usize,
     vram_cells: usize,
     model: String,
     log: panel::Log,
     t0: Instant,
-    replies: Mutex<replies::Replies>, // Mistral 5: the replies written, for prompts that send them back rewritten
+    replies: Mutex<replies::Replies>,
+    vision: bool,
 }
 
-// the vocabulary's filler tokens ("Hmm", " hmm": an h and two or more m's) for the loop guard's cap on filler spirals
 fn filler_tokens(tok: &Tokenizer) -> ([i32; 8], i32) {
     let mut f = ([-1; 8], 0);
     for id in 0..tok.n_vocab() as u32 {
@@ -76,7 +58,6 @@ fn filler_tokens(tok: &Tokenizer) -> ([i32; 8], i32) {
     f
 }
 
-// Q4_LOOP_GUARD=1: sampled reasoning is kept out of loops, and an earlier reply's looped reasoning is cut from the prompt
 fn loop_guard() -> bool {
     match env("Q4_LOOP_GUARD", "0").as_str() {
         "0" => false,
@@ -143,6 +124,37 @@ async fn status(State(a): State<Arc<App>>) -> Json<Value> {
     }))
 }
 
+fn see(vision: bool, req: &mut api::Request) -> Result<Vec<Arc<pixels::Image>>, String> {
+    let sources = std::mem::take(&mut req.images);
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !vision {
+        for m in &mut req.messages {
+            m.content = m.content.replace(IMAGE_MARK, api::NO_IMAGES);
+        }
+        return Ok(Vec::new());
+    }
+    let images = sources
+        .iter()
+        .map(|s| pixels::of_source(s).map(Arc::new))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut next = images.iter();
+    for m in &mut req.messages {
+        m.images = (0..m.content.matches(IMAGE_MARK).count())
+            .map(|_| {
+                next.next().map(|i| ImageTokens {
+                    cols: i.cols as u32,
+                    rows: i.rows as u32,
+                    id: i.id,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("more image marks than images")?;
+    }
+    Ok(images)
+}
+
 fn prompt_of(a: &App, req: &api::Request) -> Result<Vec<i32>, Response> {
     let toks = render(&a.tok, &req.messages, &req.tools, req.effort, true, a.loop_guard)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e.0))?;
@@ -154,7 +166,8 @@ fn prompt_of(a: &App, req: &api::Request) -> Result<Vec<i32>, Response> {
 }
 
 async fn count_tokens(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Response {
-    match api::parse(&body, 0) {
+    let parsed = api::parse(&body, 0, a.tok.family).and_then(|mut r| see(a.vision, &mut r).map(|_| r));
+    match parsed {
         Ok(req) => match render(&a.tok, &req.messages, &req.tools, req.effort, true, a.loop_guard) {
             Ok(t) => Json(json!({"input_tokens": t.len()})).into_response(),
             Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e.0),
@@ -163,7 +176,6 @@ async fn count_tokens(State(a): State<Arc<App>>, Json(body): Json<Value>) -> Res
     }
 }
 
-/// the request's API: Anthropic Messages or OpenAI chat completions
 #[derive(Clone, Copy, PartialEq)]
 enum Api {
     Messages,
@@ -182,8 +194,8 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
     let s = now_ns();
     let t_start = Instant::now();
     let parsed = match kind {
-        Api::Messages => api::parse(&body, s),
-        Api::Chat => openai::parse(&body, s),
+        Api::Messages => api::parse(&body, s, a.tok.family),
+        Api::Chat => openai::parse(&body, s, a.tok.family),
     };
     let mut req = match parsed {
         Ok(r) => r,
@@ -192,6 +204,10 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
     if matches!(a.tok.family, Family::Mistral5 | Family::Muse) {
         a.replies.lock().unwrap().apply(&mut req.messages);
     }
+    let images = match see(a.vision, &mut req) {
+        Ok(i) => i,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &e),
+    };
     let prompt = match prompt_of(&a, &req) {
         Ok(p) => p,
         Err(r) => return r,
@@ -200,7 +216,6 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
     let n_prompt = prompt.len();
     let job = sched::Job {
         prompt,
-        // with Q4_LOOP_GUARD=1 a reply that reasons is kept from going round a loop of its own reasoning
         sampling: q4sys::Sampling {
             think_end: if a.loop_guard && req.effort != Effort::Off {
                 a.marks.think_end as i32
@@ -216,8 +231,10 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
         },
         max_tokens: req.max_tokens,
         client: body["metadata"]["user_id"].as_str().map(str::to_string),
+        images,
         tx,
         at: Instant::now(),
+        side_request: req.tools.is_empty() && req.effort == Effort::Off,
     };
     if a.jobs.lock().unwrap().send(sched::Work::Job(job)).is_err() {
         return error(
@@ -226,7 +243,7 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
             "the engine is not running",
         );
     }
-    // the scheduler's first word (the job started, or it does not fit beside the other sessions) before replying
+    // the status code goes out before the stream, so it waits for the scheduler to take or refuse the job
     let first = match rx.recv().await {
         Some(sched::Gen::Refused(m)) => {
             a.log.refused(&m);
@@ -270,8 +287,7 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
         let mut evicted = 0usize;
         let mut waited = 0f64;
         let mut lookups = None;
-        let (mut generated, mut calls) = (Vec::new(), Vec::new()); // the reply's tokens and tool call ids
-                                                                   // an event: named (the Messages API's) or data alone (chat completions')
+        let (mut generated, mut calls) = (Vec::new(), Vec::new());
         let send = |etx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>, name: String, v: String| {
             let ev = if name.is_empty() {
                 Event::default().data(v)
@@ -319,7 +335,12 @@ async fn serve(a: Arc<App>, body: Value, kind: Api) -> Response {
                         parser.push(t, &app.tok.token_bytes(t), &mut evs);
                     }
                 }
-                sched::Gen::Done(stop, r, closed, l) => {
+                sched::Gen::Done {
+                    stop,
+                    rounds: r,
+                    loop_closed: closed,
+                    lookups: l,
+                } => {
                     parser.finish(&mut evs);
                     (done, ended, rounds, looped, lookups) = (Ok(stop), true, r, closed, l);
                 }
@@ -474,13 +495,21 @@ fn render_stdin() {
         eprintln!("q4serve render: not JSON: {e}");
         std::process::exit(1)
     });
-    let ids = api::parse(&body, 0)
+    let vision = tok.family == Family::Mistral5;
+    let ids = api::parse(&body, 0, tok.family)
+        .and_then(|mut r| see(vision, &mut r).map(|_| r))
         .and_then(|r| render(&tok, &r.messages, &r.tools, r.effort, true, loop_guard()).map_err(|e| e.0))
         .unwrap_or_else(|e| {
             eprintln!("q4serve render: {e}");
             std::process::exit(1)
         });
-    println!("{}", ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+    println!(
+        "{}",
+        ids.iter()
+            .map(|&t| (t as i32).to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
 }
 
 #[tokio::main]
@@ -518,10 +547,7 @@ async fn main() {
         std::process::exit(1)
     });
     let id = |t: &str| tok.id(t).unwrap_or_else(|| panic!("the vocabulary has no {t}"));
-    // Qwen4 reads with its drafter and the prompt opens the reasoning; Mistral 5 (a checkpoint directory) has no
-    // drafter, opens its own reasoning and writes [TOOL_CALLS] name [ARGS] JSON calls
     let tok_family = tok.family;
-    // Muse Glimmer drafts with its DFlash2 pack when Q4_DF2 names one, every token a candidate (no draft vocabulary)
     let (drafter, vocab) = match tok.family {
         Family::Qwen4 => (Some(need("Q4_DF2")), Some(need("Q4_DF2_VOCAB"))),
         Family::Muse => (std::env::var("Q4_DF2").ok(), None),
@@ -552,8 +578,6 @@ async fn main() {
             };
             (id("[THINK]"), ([-1; 8], 0), marks, id("[INST]") as i32)
         }
-        // Muse Glimmer: a turn ends with <|eot|> (the GGUF's eos is <|end_of_text|>), its messages with <|eom|>; a
-        // call is a message to the tool, no token of its own
         Family::Muse => {
             let marks = out::Marks {
                 think_begin: None,
@@ -561,6 +585,7 @@ async fn main() {
                 call: u32::MAX,
                 call_end: None,
                 args: None,
+                // the GGUF's eos is <|end_of_text|>, which no turn ends with
                 eos: id("<|eot|>"),
                 muse: Some(out::MuseMarks {
                     start: id("<|start|>"),
@@ -588,6 +613,7 @@ async fn main() {
         std::process::exit(1)
     });
     let vram_cells = engine.vram_cells();
+    let vision = engine.has_vision();
     let sizes: Vec<String> = (0..sessions)
         .map(|i| {
             let (cells, vram) = engine.session_ctx(i);
@@ -608,11 +634,14 @@ async fn main() {
     let st = stats.clone();
     let hot = std::time::Duration::from_secs(hot_s);
     let call = if marks.muse.is_some() { -1 } else { marks.call as i32 };
+    let img_end = match tok_family {
+        Family::Mistral5 => id("[IMG_END]") as i32,
+        _ => -1,
+    };
     let bytes: Vec<Vec<u8>> = (0..tok.n_vocab() as u32).map(|t| tok.token_bytes(t)).collect();
     let park_free: u64 = env("Q4_PARK_FREE_GB", "20").parse().expect("Q4_PARK_FREE_GB: GB");
     let park = (park_gb > 0).then(|| park_store(&model, park_gb, park_free));
     let parked = park.as_ref().map_or(0, |p| p.len());
-    // the replies table beside the parked files (their folder keeps only parked files): kept across restarts
     let replies_file = park.as_ref().map(|p| {
         let mut f = p.dir().as_os_str().to_owned();
         f.push(".replies.json");
@@ -630,7 +659,13 @@ async fn main() {
         sched::run(
             engine,
             jrx,
-            sched::Tokens { eos, open, call, bytes },
+            sched::Tokens {
+                eos,
+                open,
+                call,
+                img_end,
+                bytes,
+            },
             sched::Budget {
                 total,
                 ram_free,
@@ -664,6 +699,7 @@ async fn main() {
         log: panel::Log::default(),
         t0: Instant::now(),
         replies: Mutex::new(replies),
+        vision,
     });
     let chats = Router::new()
         .route("/panel/chats", get(panel::list))
@@ -683,7 +719,7 @@ async fn main() {
         .route("/v1/messages/count_tokens", post(count_tokens))
         .with_state(app)
         .merge(chats)
-        .layer(DefaultBodyLimit::max(256 << 20)); // a 1M-token conversation is MBs of JSON, more with pictures
+        .layer(DefaultBodyLimit::max(256 << 20));
     let host = env("Q4_HOST", "127.0.0.1");
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
@@ -712,8 +748,6 @@ async fn main() {
     }
 }
 
-// the parked conversations of this model file (its name, size and change time name their folder): Q4_PARK, else the
-// user's cache folder; up to Q4_PARK_GB, leaving Q4_PARK_FREE_GB of the disk free
 fn park_store(model: &str, gb: u64, free_gb: u64) -> park::Store {
     let meta = std::fs::metadata(model).unwrap_or_else(|e| {
         eprintln!("q4serve: {model}: {e}");

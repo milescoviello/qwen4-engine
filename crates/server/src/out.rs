@@ -1,36 +1,22 @@
-//! The model's output as Anthropic content blocks: thinking up to the reasoning's end token, then text, with each tool
-//! call a tool_use block: Qwen4's <tool_call>...</tool_call> (parameters typed by the tool's input schema), or Mistral
-//! 5's [TOOL_CALLS] name [ARGS] JSON, which runs to the next call or the end token. Muse Glimmer writes messages,
-//! <|start|>assistant to=RECIPIENT<|message|>...<|eom|>: to self its reasoning, to commentary or the user text, to a
-//! tool an <atem:function_calls> block (parameters typed as Qwen4's); its turn ends with <|eot|>.
-
 use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ev {
-    /// a block opens: thinking, text, or a whole tool call (id, name, input)
     Thinking,
     Text,
     Tool(String, String, Value),
-    /// more text for the open thinking or text block
     Delta(String),
-    /// the open block closes
     Stop,
 }
 
-/// The structural tokens the parser reacts to.
 #[derive(Clone, Copy)]
 pub struct Marks {
-    /// the token that opens a reasoning the model starts itself (Mistral 5); None: the prompt opens it
     pub think_begin: Option<u32>,
     pub think_end: u32,
     pub call: u32,
-    /// None: a call ends at the next call or the end token
     pub call_end: Option<u32>,
-    /// the token between a call's name and its JSON arguments (Mistral 5); None: Qwen4's XML-like call
     pub args: Option<u32>,
     pub eos: u32,
-    /// Muse Glimmer's message tokens; None for the other families
     pub muse: Option<MuseMarks>,
 }
 
@@ -46,7 +32,6 @@ enum Mode {
     Thinking,
     Text,
     Call,
-    /// a Muse message's header, to its <|message|>
     Header,
 }
 
@@ -64,7 +49,6 @@ pub struct Parser {
     next_id: u64,
 }
 
-/// The longest valid UTF-8 prefix of b, taken out of it.
 fn take_utf8(b: &mut Vec<u8>) -> String {
     let n = match std::str::from_utf8(b) {
         Ok(_) => b.len(),
@@ -77,7 +61,6 @@ fn take_utf8(b: &mut Vec<u8>) -> String {
 }
 
 impl Parser {
-    /// thinking: the prompt opened a <think> block; schemas: tool name -> its input schema.
     pub fn new(marks: Marks, thinking: bool, schemas: Map<String, Value>, seed: u64) -> Parser {
         Parser {
             marks,
@@ -124,7 +107,6 @@ impl Parser {
     fn text(&mut self, bytes: &[u8], out: &mut Vec<Ev>) {
         self.pending.extend_from_slice(bytes);
         if self.mode == Mode::Text && !self.started_text {
-            // the reply's leading whitespace (the template trims it when the turn comes back)
             let lead = self.pending.iter().take_while(|b| b.is_ascii_whitespace()).count();
             self.pending.drain(..lead);
             if self.pending.is_empty() {
@@ -139,7 +121,6 @@ impl Parser {
         }
     }
 
-    // the open Muse message ends: its block closes, a call becomes its tool_use block
     fn end_message(&mut self, out: &mut Vec<Ev>) {
         match self.mode {
             Mode::Thinking | Mode::Text => self.close(out),
@@ -182,7 +163,6 @@ impl Parser {
         false
     }
 
-    /// One token (with its bytes); true when it ends the turn.
     pub fn push(&mut self, tok: u32, bytes: &[u8], out: &mut Vec<Ev>) -> bool {
         let m = self.marks;
         if let Some(mm) = m.muse {
@@ -221,7 +201,6 @@ impl Parser {
         false
     }
 
-    // the call read so far as a tool_use block, or as the text the model wrote when it does not parse
     fn end_call(&mut self, out: &mut Vec<Ev>) {
         let text = String::from_utf8_lossy(&self.call).into_owned();
         self.mode = Mode::Text;
@@ -250,11 +229,9 @@ impl Parser {
             }));
             self.close(out);
         }
-        // whitespace between calls is not a text block of its own
         self.started_text = false;
     }
 
-    /// Closes what is open (the turn ended without the end token); a call that runs to the end token ends here too.
     pub fn finish(&mut self, out: &mut Vec<Ev>) {
         if self.marks.muse.is_some() {
             self.end_message(out);
@@ -267,14 +244,12 @@ impl Parser {
         }
     }
 
-    // "NAME[ARGS]{...}": the name and its JSON object of arguments
     fn parse_json_call(t: &str) -> Option<(String, Value)> {
         let (name, args) = t.split_once("[ARGS]")?;
         let input: Value = serde_json::from_str(args.trim()).ok()?;
         input.is_object().then(|| (name.trim().to_string(), input))
     }
 
-    // a parameter's value: as written for a string parameter, else the JSON it holds (a string when it holds none)
     fn typed(&self, name: &str, key: &str, raw: &str) -> Value {
         let typ = self
             .schemas
@@ -290,17 +265,15 @@ impl Parser {
         }
     }
 
-    // "<atem:function_calls>\n<atem:invoke name=\"NAME\">\n<atem:parameter name=\"P\">VALUE</atem:parameter>\n...
-    // </atem:invoke>\n</atem:function_calls>" (names as HTML attributes), or a JSON object for the message's recipient.
-    // The tool is the invoke tag's last name="..." or, when the model garbled that tag (seen: `name name="Bash"`,
-    // `name actions="Agent"`), the recipient; either way the request's declared tool it means (declared).
+    // Muse garbles some calls (seen: `name name="Bash"`, `name actions="Agent"`): the invoke tag's last name, else
+    // the recipient, names the tool.
     fn parse_atem(&self, t: &str) -> Option<(String, Value)> {
         let Some((raw, mut params)) = self.atem_raw(t) else {
             return self.json_call(t);
         };
         let name = match self.declared(&raw) {
             Some(n) => n,
-            // a generic recipient whose parameters name the tool (seen: `functions.call` with name="Bash")
+            // seen: `functions.call` with name="Bash"
             None => match params
                 .iter()
                 .position(|(k, v)| k == "name" && self.declared(v).is_some())
@@ -319,7 +292,6 @@ impl Parser {
         Some((name, Value::Object(input)))
     }
 
-    // the invoke tag's tool name (or the recipient) and its parameters as written, once the invoke is whole
     fn atem_raw(&self, t: &str) -> Option<(String, Vec<(String, String)>)> {
         let unattr = |s: &str| {
             s.replace("&quot;", "\"")
@@ -358,8 +330,7 @@ impl Parser {
         t[b..].contains("</atem:invoke>").then_some((name, params))
     }
 
-    // a JSON object as the call's text (seen with recipients like `functions.Bash`): the recipient's declared tool, or a
-    // generic recipient's tool named in the object (its "name" taken out)
+    // seen with recipients like `functions.Bash`
     fn json_call(&self, t: &str) -> Option<(String, Value)> {
         let Ok(Value::Object(mut input)) = serde_json::from_str::<Value>(t.trim()) else {
             return None;
@@ -378,8 +349,7 @@ impl Parser {
         Some((name, Value::Object(input)))
     }
 
-    // the request's declared tool a name means: itself, else one equal to it or to its last dotted part ignoring case
-    // (seen: `default.bash`, `builtin.bash`, `functions.Bash`); None when the request declares none of them
+    // seen: `default.bash`, `builtin.bash`, `functions.Bash`
     fn declared(&self, n: &str) -> Option<String> {
         if self.schemas.contains_key(n) {
             return Some(n.to_string());
@@ -391,7 +361,6 @@ impl Parser {
             .cloned()
     }
 
-    // "\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n...</function>\n"
     fn parse_call(&self, t: &str) -> Option<(String, Value)> {
         let a = t.find("<function=")? + 10;
         let b = a + t[a..].find('>')?;
@@ -427,7 +396,6 @@ mod tests {
         eos: 4,
         muse: None,
     };
-    // Mistral 5: [THINK] 5 opens the reasoning, [TOOL_CALLS] 2 each call, [ARGS] 6 its arguments
     const MISTRAL: Marks = Marks {
         think_begin: Some(5),
         think_end: 1,
@@ -437,7 +405,6 @@ mod tests {
         eos: 4,
         muse: None,
     };
-    // Muse: <|start|> 20, <|message|> 21, <|eom|> 22, <|eot|> 4
     const MUSE: Marks = Marks {
         think_begin: None,
         think_end: 22,
@@ -536,8 +503,7 @@ mod tests {
         assert_eq!(p.tools, 2);
     }
 
-    // tool names as Muse has written them in agent sessions, each meant for a declared tool (Claude Code refused them
-    // as written: "No such tool available")
+    // names Muse wrote in agent sessions, which Claude Code refused as written ("No such tool available")
     #[test]
     fn muse_calls_map_to_declared_tools() {
         let schema = serde_json::json!({"Bash": {"properties": {"command": {"type": "string"}}}, "Read": {}});
@@ -597,7 +563,6 @@ mod tests {
             tools[3],
             ("Bash".to_string(), serde_json::json!({"command": "ls /work"}))
         );
-        // a name meaning no declared tool goes out as written
         assert_eq!(tools[4].0, "functions.Nope");
     }
 

@@ -1,15 +1,13 @@
-// mgtest: Muse Glimmer's own kernels against plain CPU math: attention over a window's own keys and a ring or a whole
-// cache (windowed and global, decoding windows and prompt chunks), the cache's writer, q/k preparation, the norms; with
-// the model, a Q5_K and a Q6_K matrix of it through the window (int8) and prompt (fp16) matmuls against its rows.
-// usage: mgtest [MODEL.gguf]
 #include <cuda_fp16.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gguf.hpp"
@@ -26,6 +24,7 @@ namespace {
 using namespace mg::geo;
 
 int failures = 0;
+const bool perturb = std::getenv("Q4_PERTURB") != nullptr;
 
 void ok(bool c, const std::string& what) {
     std::printf("%s %s\n", c ? "pass" : "FAIL", what.c_str());
@@ -58,13 +57,9 @@ std::vector<__half> randh(size_t n, std::mt19937& rng, float scale) {
     return v;
 }
 
-// a cache of `ring` slots holding positions [0, pos) (position c at c % ring), the window's T new tokens, and the
-// attention of every (token, head) against the CPU's
-// staged: the prompt path that copies the keys older than the ring in pieces of `staged` positions (attention_staged)
 void attn_case(int pos, int T, bool window, int ring, std::mt19937& rng, bool spill = false, int staged = 0) {
     const std::vector<__half> q = randh((size_t)T * QD, rng, 1.0f), k = randh((size_t)T * KVD, rng, 1.0f),
                               v = randh((size_t)T * KVD, rng, 1.0f);
-    // every position's K and V; the cache gets the ones before pos in their slots
     const std::vector<__half> kall = randh((size_t)pos * KVD, rng, 1.0f), vall = randh((size_t)pos * KVD, rng, 1.0f);
     std::vector<__half> ck_((size_t)ring * KVD, __float2half(0.0f)), cv_ = ck_;
     for (int c = 0; c < pos; ++c)
@@ -75,7 +70,7 @@ void attn_case(int pos, int T, bool window, int ring, std::mt19937& rng, bool sp
     mg::KvLayer c;
     c.k = dev(ck_), c.v = dev(cv_), c.ring = ring;
     __half *hk = nullptr, *hv = nullptr;
-    if (spill) {  // every position in mapped pinned memory, the ring only the newest
+    if (spill) {
         ck(cudaHostAlloc(&hk, (size_t)pos * KVD * 2 + 16, cudaHostAllocMapped));
         ck(cudaHostAlloc(&hv, (size_t)pos * KVD * 2 + 16, cudaHostAllocMapped));
         std::copy(kall.begin(), kall.end(), hk);
@@ -116,10 +111,12 @@ void attn_case(int pos, int T, bool window, int ring, std::mt19937& rng, bool sp
         return __half2float(cc >= pos ? v[((size_t)(cc - pos) * KVH + g) * HD + i]
                                       : vall[(size_t)cc * KVD + g * HD + i]);
     };
-    double worst = 0;
-    for (int t = 0; t < T; ++t)
-        for (int h = 0; h < QH; ++h) {
-            const int p = pos + t, g = h / GQ, lo = window ? std::max(0, p - WIN + 1) : 0;
+    const int nt = std::min(T, 12);
+    std::vector<double> far(nt, 0.0);
+    auto rows = [&](int w) {
+        for (int r = w; r < T * QH; r += nt) {
+            const int t = r / QH, h = r % QH;
+            const int p = pos + t, g = h / GQ, lo = std::min(p, (window ? std::max(0, p - WIN + 1) : 0) + perturb);
             std::vector<double> s(p + 1);
             double mx = -1e300;
             for (int cc = lo; cc <= p; ++cc) {
@@ -133,9 +130,14 @@ void attn_case(int pos, int T, bool window, int ring, std::mt19937& rng, bool sp
             for (int i = 0; i < HD; ++i) {
                 double a = 0;
                 for (int cc = lo; cc <= p; ++cc) a += s[cc] * Vv(cc, g, i);
-                worst = std::max(worst, std::fabs(a / sum - got[((size_t)t * QH + h) * HD + i]));
+                far[w] = std::max(far[w], std::fabs(a / sum - got[((size_t)t * QH + h) * HD + i]));
             }
         }
+    };
+    std::vector<std::thread> pool;
+    for (int w = 0; w < nt; ++w) pool.emplace_back(rows, w);
+    for (auto& th : pool) th.join();
+    const double worst = *std::max_element(far.begin(), far.end());
     char name[160];
     std::snprintf(name, sizeof name, "attention pos %d T %d %s ring %d%s%s: largest difference %.2e", pos, T,
                   window ? "window" : "global", ring, spill ? " + host copy" : "", staged ? " staged" : "", worst);
@@ -247,12 +249,11 @@ void norm_case(std::mt19937& rng) {
     cudaFree(dx), cudaFree(dy), cudaFree(dw), cudaFree(o);
 }
 
-// topk32 against a sort on the CPU, rows with ties
 void topk_case(std::mt19937& rng) {
     const int rows = 3;
     std::uniform_int_distribution<int> ud(-5000, 5000);
     std::vector<float> x((size_t)rows * V);
-    for (auto& v : x) v = 0.01f * (float)ud(rng);  // many equal values
+    for (auto& v : x) v = 0.01f * (float)ud(rng);
     float *dx = dev(x), *sv, *vals;
     int32_t *si, *ids;
     ck(cudaMalloc(&sv, mg::topk_scratch(rows) * 4));
@@ -276,8 +277,6 @@ void topk_case(std::mt19937& rng) {
     cudaFree(dx), cudaFree(sv), cudaFree(si), cudaFree(vals), cudaFree(ids);
 }
 
-// a matrix of the model (its first `rows` rows) times T random activations: the window matmul (T <= 16 at a time) and
-// the prompt matmul against fp64 sums of its dequantized rows
 void matmul_case(const q4::GgufFile& g, const std::string& name, int rows, int T, std::mt19937& rng) {
     const q4::TensorInfo& t = g.need(name);
     const int K = (int)t.shape[0];
@@ -366,22 +365,21 @@ int main(int argc, char** argv) {
         topk_case(rng);
         attn_case(0, 1, true, 2112, rng);
         attn_case(37, 1, false, 4096, rng);
-        attn_case(5000, 1, true, 2112, rng);    // the ring wrapped
-        attn_case(5000, 16, true, 2112, rng);   // a verification window
-        attn_case(3000, 16, false, 3016, rng);  // global, splits
+        attn_case(5000, 1, true, 2112, rng);
+        attn_case(5000, 16, true, 2112, rng);
+        attn_case(3000, 16, false, 3016, rng);
         attn_case(2100, 9, false, 4096, rng);
-        attn_case(4500, 300, true, 4096, rng);  // a prompt chunk over the window
-        attn_case(700, 300, false, 1000, rng);  // a prompt chunk, global
-        attn_case(0, 200, true, 2112, rng);     // a first chunk
-        attn_case(100, 520, true, 2112, rng);   // past 512 rows: one split, no partial rows (a regression: refused)
-        attn_case(100, 520, false, 1024, rng);  // the same, global
-        attn_case(6000, 16, false, 1024, rng, true);  // global past the VRAM ring: the oldest from the host copy
+        attn_case(4500, 300, true, 4096, rng);
+        attn_case(700, 300, false, 1000, rng);
+        attn_case(0, 200, true, 2112, rng);
+        attn_case(100, 520, true, 2112, rng);  // past 512 rows, which was once refused
+        attn_case(100, 520, false, 1024, rng);
+        attn_case(6000, 16, false, 1024, rng, true);
         attn_case(5000, 300, false, 1024, rng, true);
-        // the prompt path staging the older keys: pieces that end inside a tile, a last short piece, past 512 rows
         attn_case(5000, 300, false, 1024, rng, true, 700);
         attn_case(2500, 40, false, 1024, rng, true, 1000);
         attn_case(3000, 600, false, 1024, rng, true, 4096);
-        attn_case(6000, 16, false, 1024, rng, true, 1000);  // a decoding window past the ring, its pieces split
+        attn_case(6000, 16, false, 1024, rng, true, 1000);
         attn_case(9000, 1, false, 1024, rng, true, 4096);
         if (argc > 1) {
             q4::GgufFile g(argv[1]);

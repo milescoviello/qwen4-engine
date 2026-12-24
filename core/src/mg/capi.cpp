@@ -1,7 +1,3 @@
-// capi.cpp - q4.h for Muse Glimmer: one session, drafted by its DFlash2 drafter when a pack is given
-// (q4_options.drafter); a checkpoint holds the windowed blocks' newest cells (the global blocks' stay where they were
-// written); a parked session is its checkpoints, tokens and cells in a file (park.cpp). Sampling as the other engines'
-// (sample.hpp) over the top TOPN logits.
 #include <sys/statvfs.h>
 
 #include <algorithm>
@@ -45,10 +41,10 @@ struct q4_engine {
     bool seeded = false;
     int32_t pending = -1;
     std::map<int, int32_t> saved;
-    std::vector<float> tv = std::vector<float>(mg::geo::MAXQT * 32);  // each verified row's 32 largest logits
+    std::vector<float> tv = std::vector<float>(mg::geo::MAXQT * 32);
     std::vector<int32_t> ti = std::vector<int32_t>(mg::geo::MAXQT * 32);
-    int drafts = 0;        // MG_DRAFT: the most drafts a round verifies (0: none)
-    float draft_p = 0.0f;  // MG_DRAFT_P: the drafter's probability a draft needs (lower ones end the round's drafts)
+    int drafts = 0;
+    float draft_p = 0.0f;
 
     void check(int session) const {
         if (session != 0) throw std::runtime_error("Muse Glimmer: one session (session 0)");
@@ -58,14 +54,10 @@ struct q4_engine {
             throw std::runtime_error("Muse Glimmer: the loop guard is not implemented (Q4_LOOP_GUARD=0)");
         if (!seeded) rng.seed(s.seed), seeded = true;
     }
-    // row i's distribution from its 32 largest logits (picked on the GPU)
     q4::Dist dist(int i, const q4_sampling& s) const {
         return q4::top_dist(&tv[(size_t)i * TOPN], &ti[(size_t)i * TOPN], TOPN, s.temperature, s.top_k, s.top_p,
-                            nullptr, -1, nullptr, 0);
+                            s.min_p, nullptr, -1, nullptr, 0);
     }
-    // a round with drafts: the drafter's tokens after the pending one while it is sure enough of each, read with it in
-    // one pass; each kept with the model's own probability of it (else the token drawn in its place ends the round),
-    // and after all of them one drawn: out gets the kept drafts and the new pending token, their count returned
     int drafted(const q4_sampling& s, int32_t* out) {
         int32_t t[mg::Drafter::kBlock] = {pending}, d[mg::Drafter::kDrafts];
         float p[mg::Drafter::kDrafts];
@@ -96,17 +88,13 @@ q4_engine* q4_open(const q4_options* o, char* err, size_t len) {
         mo.gguf = o->model;
         mo.ctx = o->max_ctx;
         if (o->vram_free_mib > 0) mo.vram_free_mib = o->vram_free_mib;
-        // MG_CHUNK: tokens a prompt pass reads (2048)
         if (const char* c = std::getenv("MG_CHUNK")) mo.chunk = std::max(16, std::atoi(c) / 16 * 16);
-        // MG_PROFILE=1: each prompt read's time by kind of op, to stderr
         const char* pf = std::getenv("MG_PROFILE");
         mo.profile = pf != nullptr && std::strcmp(pf, "0") != 0;
         if (o->drafter != nullptr) mo.drafter = o->drafter;
-        // MG_ACT8=1: prompt matmuls on the int8 tensor cores (each activation int8, a scale per 32)
         if (const char* a = std::getenv("MG_ACT8")) mo.act8 = std::strcmp(a, "0") != 0;
         auto E = std::make_unique<q4_engine>();
         if (o->drafter != nullptr) E->drafts = mg::Drafter::kDrafts;
-        // MG_DRAFT=N (0 to 15): the most drafts a round verifies; MG_DRAFT_P: the drafter's probability each needs
         if (const char* d = std::getenv("MG_DRAFT")) E->drafts = std::clamp(std::atoi(d), 0, mg::Drafter::kDrafts);
         if (const char* d = std::getenv("MG_DRAFT_P")) E->draft_p = float(std::atof(d));
         if (o->drafter == nullptr) E->drafts = 0;
@@ -278,6 +266,13 @@ int q4_reset(q4_engine* E, int session, char* err, size_t len) {
 }
 int q4_wait(q4_engine*, char*, size_t) {
     return 0;
+}
+int q4_has_vision(const q4_engine*) {
+    return 0;
+}
+int q4_image(q4_engine*, int, const float*, int, int, int, char* err, size_t len) {
+    set_err(err, len, "Muse Glimmer: no vision encoder in this engine yet");
+    return -1;
 }
 
 }  // extern "C"

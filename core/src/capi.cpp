@@ -1,6 +1,3 @@
-// capi.cpp - see q4.h. Sampling: a row's distribution is the softmax of its top_k logits at the temperature, cut to the
-// smallest prefix holding top_p; a draft d is kept with probability p(d) (the drafter proposes deterministically, so
-// this is exact), a rejected row draws from p without d, and a fully kept window draws one more from its last row.
 #include <sys/statvfs.h>
 
 #include <algorithm>
@@ -42,11 +39,10 @@ constexpr double ROW_MIN[2] = {0.3, 0.4};
 constexpr int LOOKUP_MIN = 8, MAXD = Q4_DECODE_MAX - 1;
 constexpr float LOOKUP_DOUBT = 0.5f;
 
-// a row's distribution from its top TOPN logits (largest first), under the loop guard with `guard`
 Dist dist(const float* v, const int32_t* id, const q4_sampling& s, const std::vector<int32_t>* guard = nullptr,
           bool stuck = false) {
     const bool full = guard != nullptr && s.n_filler > 0 && q4::filler_full(*guard, s.filler, s.n_filler);
-    return q4::top_dist(v, id, TOPN, s.temperature, s.top_k, s.top_p, guard, stuck ? s.think_end : -1,
+    return q4::top_dist(v, id, TOPN, s.temperature, s.top_k, s.top_p, s.min_p, guard, stuck ? s.think_end : -1,
                         full ? s.filler : nullptr, full ? s.n_filler : 0);
 }
 
@@ -54,12 +50,12 @@ struct Session {
     int32_t pending = -1;
     bool seeded = false;
     Rng rng;
-    std::map<int, std::pair<int32_t, size_t>> saved;  // checkpoint id -> its pending token and context length
-    q4::Lookup look;                                  // the tokens the session has read
-    double copy_rate = 0.9;                           // the rate a copied draft is kept
-    size_t reply_from = 0;                            // where the reply began (the end of the last prompt read)
-    bool reasoning = false;                           // the reply is in its reasoning, under the loop guard
-    bool closed = false;                              // the guard ended this reply's reasoning, stuck in a loop
+    std::map<int, std::pair<int32_t, size_t>> saved;
+    q4::Lookup look;
+    double copy_rate = 0.9;
+    size_t reply_from = 0;
+    bool reasoning = false;
+    bool closed = false;
     void seed_once(const q4_sampling& s) {
         if (s.n_filler < 0 || s.n_filler > 8) throw std::runtime_error("q4_sampling: 0 to 8 filler tokens");
         if (s.n_stop < 0 || s.n_stop > 2) throw std::runtime_error("q4_sampling: 0 to 2 stop tokens");
@@ -89,7 +85,7 @@ struct q4_engine {
     q4::Engine e;
     std::unique_ptr<q4::Drafter> d;
     std::vector<Session> ses;
-    std::vector<uint8_t> brk;  // the tokens that end a line or a sentence (the loop guard's stuck check)
+    std::vector<uint8_t> brk;
     int max_ctx, ntap;
 
     static q4::EngineOptions opts(const q4_options& o) {
@@ -101,7 +97,7 @@ struct q4_engine {
         eo.aux_ctx = o.aux_ctx;
         eo.aux_vram = o.aux_vram;
         eo.resizable = o.resizable != 0;
-        // with a VRAM margin the K/V is sized after the drafter loads (fit_vram), up to the cells asked
+        // with a VRAM margin fit_vram sizes the K/V once the drafter is loaded
         eo.vram_cells = o.vram_free_mib > 0 ? q4::Engine::kMinVramCells : o.vram_cells;
         for (int t : probe.cfg_ints("taps")) eo.taps.push_back(t + 1);  // a tap is the next layer's attention input
         return eo;
@@ -114,13 +110,11 @@ struct q4_engine {
         const q4::DeviceTable emb = e.token_embedding();
         d = std::make_unique<q4::Drafter>(
             o.drafter, q4::DrafterTarget{emb.data, emb.type, emb.row_bytes, &f, o.draft_vocab}, o.sessions);
-        // resizable: a session's drafter ring is allocated when it opens, in the VRAM the engine keeps for it
         if (o.resizable) {
             for (int s = 0; s < o.sessions; ++s) d->close(s);
             e.set_session_extra(d->session_bytes());
         }
-        // plus what the first steps still allocate (their graphs and buffers: up to 330 MiB measured with four
-        // sessions busy)
+        // the first steps still allocate graphs and buffers: up to 330 MiB measured with four sessions busy
         if (o.vram_free_mib > 0)
             e.fit_vram((uint64_t)(o.vram_free_mib + 512) << 20,
                        o.vram_cells > 0 && o.vram_cells < o.max_ctx ? o.vram_cells : o.max_ctx);
@@ -179,7 +173,6 @@ int q4_expert_hits(const q4_engine* e, uint32_t* out, int cap) {
 int q4_experts_per_layer(const q4_engine*) {
     return 256;
 }
-// this engine keeps every expert in VRAM
 int q4_expert_tiers(const q4_engine* e, uint8_t* out, int cap) {
     try {
         const size_t n = e->e.expert_hits().size();
@@ -227,7 +220,6 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
         for (int i = 0; i < n; ++i) se.look.push(tokens[i]);
         float v[MAXROWS * TOPN];
         int32_t id[MAXROWS * TOPN];
-        // chunks a layer at a time, the rest in steps; the drafter's context 16 rows at a time
         for (int i = 0, T = 0; i < n; i += T) {
             const int p0 = E->e.pos(session), C = q4::Engine::chunk_size(n - i);
             if (C > 0) {
@@ -245,7 +237,7 @@ int q4_feed(q4_engine* E, int session, const int32_t* tokens, int n, const q4_sa
                 E->d->context(E->e.taps(), T, p0, E->e.stream(), session);
             }
             if (i + T == n) {
-                const int last = std::min(T, MAXROWS) - 1;  // a chunk leaves its last 16 rows
+                const int last = std::min(T, MAXROWS) - 1;  // a chunk leaves only its last 16 rows
                 E->e.topn(v, id);
                 se.pending = draw(dist(v + last * TOPN, id + last * TOPN, *s), se.rng);
             }
@@ -271,11 +263,6 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             se.seed_once(s[i]);
             slot[i] = sessions[i], anchor[i] = se.pending, at[i] = E->e.pos(sessions[i]);
         }
-        // a sampling session's drafts are drawn from the drafter's distribution q (speculative sampling: each kept
-        // with min(1, p / q), a rejection drawn from max(0, p - q)), so the output follows the target's sampling
-        // exactly
-        // a copy from each session's context, and the PLE rows of its window's first token and the copy requested
-        // while the drafter runs
         int32_t cp[MAXS][MAXD];
         int kc[MAXS];
         for (int i = 0; i < n; ++i) {
@@ -292,8 +279,6 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
                 dsamp[i] = q4::DraftSampling{s[i].temperature, s[i].top_p, std::min(s[i].top_k, TOPK_DRAFT),
                                              (uint32_t)E->ses[slot[i]].rng.next()};
         E->d->draft_batch(slot, anchor, at, n, dsamp);
-        // each session's drafts within DRAFT_CONF and ROW_MIN, or a copy from its context; past the step's rows, the
-        // likeliest kept first
         int32_t dr[MAXS][MAXD];
         float pr[MAXS][MAXD];
         q4::DraftQ dq[MAXS];
@@ -351,8 +336,6 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
             int m = 0;
             int32_t nt = -1;
             const bool sampled = s[i].temperature > 0.0f && !copied[i];
-            // row m's distribution, under the loop guard while the reply reasons (its reasoning so far, up to
-            // kLoopWindow tokens, and the drafts kept before row m)
             std::vector<int32_t> tx;
             if (se.reasoning) tx = q4::loop_text(se.look.tokens(), se.reply_from, s[i].think_begin, s[i].think_end);
             const auto row = [&](int r) {
@@ -364,7 +347,6 @@ int q4_decode(q4_engine* E, const int* sessions, int n, const q4_sampling* s, in
                 const Dist pd = row(m);
                 nt = sampled ? q4::verify_drawn(pd, dq[i].tok[m], dq[i].q[m], TOPK_DRAFT, dr[i][m], dq[i].of[m], se.rng)
                              : q4::verify_fixed(pd, dr[i][m], se.rng);
-                // a kept draft that ends the reply is its pending token, as if drawn there: nothing after it is read
                 if (nt < 0 && std::find(s[i].stop, s[i].stop + s[i].n_stop, dr[i][m]) != s[i].stop + s[i].n_stop)
                     nt = dr[i][m];
                 if (nt < 0 && se.reasoning) tx.push_back(dr[i][m]);
@@ -467,6 +449,13 @@ int q4_wait(q4_engine* E, char* err, size_t len) {
     return guard(err, len, [&] {
         if (cudaStreamSynchronize(E->e.stream()) != cudaSuccess) throw std::runtime_error("q4_wait: the stream failed");
     });
+}
+int q4_has_vision(const q4_engine*) {
+    return 0;
+}
+int q4_image(q4_engine*, int, const float*, int, int, int, char* err, size_t len) {
+    set_err(err, len, "Qwen4: no vision encoder in this engine yet");
+    return -1;
 }
 
 }  // extern "C"
